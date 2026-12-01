@@ -59,6 +59,7 @@ import {
 	sanitizeOpenAIResponsesAssistantFallbackItemsForReplay,
 	sanitizeOpenAIResponsesAssistantHistoryItemsForReplay,
 	stripOpenAIResponsesComputerLinkedReasoningIdsForReplay,
+	stripOpenAIResponsesOutputOnlyStatusesForReplay,
 } from "../utils";
 import { clearStreamingPartialJson, kStreamingLastParseLen, kStreamingPartialJson } from "../utils/block-symbols";
 import { hasVisibleAssistantContent } from "../utils/empty-completion-retry";
@@ -2629,7 +2630,7 @@ class CodexStreamProcessor {
 				const nativeOutputItems = runtime.finalizeNativeOutputItems();
 				const replayableResponseItems = sanitizeOpenAIResponsesAssistantHistoryItemsForReplay(
 					cloneJsonTree(nativeOutputItems),
-					{ supportsImageDetailOriginal: model.compat.supportsImageDetailOriginal },
+					{ supportsImageDetailOriginal: model.compat.supportsImageDetailOriginal, keepItemStatus: true },
 				);
 				if (responseId && replayableResponseItems && replayableResponseItems.length === nativeOutputItems.length) {
 					state.lastResponseId = responseId;
@@ -4342,7 +4343,10 @@ function convertMessages(model: Model<"openai-codex-responses">, context: Contex
 				| undefined;
 			if (historyItems) {
 				const redactedHistoryItems = redactSensitiveInObject(historyItems).result as Array<ResponseInput[number]>;
-				const sanitizedHistoryItems = dropMalformedOpenAIResponsesToolCalls(redactedHistoryItems);
+				const sanitizedHistoryItems = stripOpenAIResponsesOutputOnlyStatusesForReplay(
+					dropMalformedOpenAIResponsesToolCalls(redactedHistoryItems),
+					{ keepItemStatus: true },
+				);
 				const clampedHistoryItems = clampOpenAIResponsesImageDetailForReplay(
 					sanitizedHistoryItems,
 					model.compat.supportsImageDetailOriginal,
@@ -4384,8 +4388,11 @@ function convertMessages(model: Model<"openai-codex-responses">, context: Contex
 			const historyItems = providerPayload?.items as Array<Record<string, unknown>> | undefined;
 			let suppressHiddenEmptyFallback = false;
 			if (historyItems) {
+				// Calls and messages keep their output `status`, as codex-rs replays them: GPT-6.2 drops every
+				// reasoning item after a call replayed without it (`prefix_mismatch`).
 				const sanitizedHistoryItems = sanitizeOpenAIResponsesAssistantHistoryItemsForReplay(historyItems, {
 					supportsImageDetailOriginal: model.compat.supportsImageDetailOriginal,
+					keepItemStatus: true,
 				});
 				if (sanitizedHistoryItems) {
 					const rawReplayItems =

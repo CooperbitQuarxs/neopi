@@ -8203,6 +8203,9 @@ describe("openai-codex SSE statelessness", () => {
 		expect(sentRequests).toHaveLength(2);
 		expect(sentRequests[0]?.previous_response_id).toBeUndefined();
 		expect(sentRequests[1]?.previous_response_id).toBeUndefined();
+		expect(sentRequests[1]?.input).toContainEqual(
+			expect.objectContaining({ type: "message", role: "assistant", status: "completed" }),
+		);
 		const secondInput = JSON.stringify(sentRequests[1]?.input);
 		expect(secondInput).toContain("First question");
 		expect(secondInput).toContain("Second question");

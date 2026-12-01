@@ -9,6 +9,8 @@
 
 ### Fixed
 
+- Keep Codex prompt-cache reuse available across side requests and reconnects ([#946](https://github.com/PsychedelicShayna/neopi/issues/946), adapted from [@alphastorm](https://github.com/can1357/oh-my-pi/pull/21228)).
+
 - Model requests omit individual unsupported sampling options instead of letting one incompatible setting fail the request ([#759](https://github.com/PsychedelicShayna/neopi/issues/759)).
 - Credential-pinned gateway requests retain their approved origin and private CA policy before sending to a provider.
 - Preserve terminal credential-scope refusals through transport, provider and turn error classification so rejected origins, redirects and replacement certificates do not enter retry loops ([#649](https://github.com/PsychedelicShayna/neopi/issues/649), [#651](https://github.com/PsychedelicShayna/neopi/issues/651)).
