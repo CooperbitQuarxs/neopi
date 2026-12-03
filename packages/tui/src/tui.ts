@@ -955,6 +955,7 @@ export class TUI extends Container {
 	#previousWidth = 0;
 	#previousHeight = 0;
 	#focusedComponent: Component | null = null;
+	#focusGeneration = 0;
 	#debugServer: TuiDebugServer | undefined;
 	#debugPaint:
 		| {
@@ -1302,6 +1303,14 @@ export class TUI extends Container {
 		return this.#lastFrameCostMs;
 	}
 
+	/**
+	 * Bumped whenever keyboard focus moves to a different component, so a multi-key gesture can
+	 * tell that the context its first key was pressed in is gone.
+	 */
+	get focusGeneration(): number {
+		return this.#focusGeneration;
+	}
+
 	setFocus(component: Component | null): void {
 		const holder = this.#getKeyHolderOverlay();
 		if (holder && !isOverlayFocusTarget(holder.component, component)) {
@@ -1317,7 +1326,10 @@ export class TUI extends Container {
 		}
 
 		const previousFocusedComponent = this.#focusedComponent;
-		if (previousFocusedComponent !== component) this.onFocusChange?.();
+		if (previousFocusedComponent !== component) {
+			this.#focusGeneration++;
+			this.onFocusChange?.();
+		}
 		// Clear focused flag on old component
 		if (isFocusable(previousFocusedComponent)) {
 			previousFocusedComponent.focused = false;

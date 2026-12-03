@@ -10,7 +10,9 @@ import { stringifyYamlConfig } from "@oh-my-pi/pi-utils/yaml-config";
 import { JSONC, YAML } from "bun";
 import { formatKeyHints } from "./key-hint-format";
 import {
+	type BindingKey,
 	canonicalKeyId,
+	isKeySequence,
 	type Keybinding,
 	type KeybindingDefinitions,
 	type KeybindingsConfig,
@@ -80,6 +82,7 @@ interface AppKeybindings {
 	"app.navigation.back": true;
 	"app.navigation.forward": true;
 	"app.links.hint": true;
+	"app.transcript.copyMode": true;
 	"app.stt.toggle": true;
 	"app.dictation.toggle": true;
 	"app.live.toggle": true;
@@ -341,6 +344,12 @@ export const KEYBINDINGS = {
 		defaultKeys: [],
 		description: "Pick an extension link on screen by its hint tag",
 	},
+	"app.transcript.copyMode": {
+		// Neovim's terminal escape, pressed in the composer's Vim Normal mode: an ordered sequence,
+		// so neither key alone does anything. Ctrl+B is Tern's tmux prefix; Alt+C chains.
+		defaultKeys: "ctrl+\\ ctrl+n",
+		description: "Open copy mode over the whole transcript (composer in Vim Normal mode)",
+	},
 	"app.navigation.forward": {
 		// Ctrl+I is distinct from Tab only under the Kitty keyboard protocol or
 		// xterm modifyOtherKeys; elsewhere both arrive as 0x09 and Tab keeps its
@@ -401,9 +410,9 @@ export const RESERVED_KEYS = {
 	"ctrl+space": "app.stt.toggle",
 } as const satisfies Record<string, Keybinding>;
 
-/** Whether `key` (in any spelling `canonicalKeyId` accepts) is a system-reserved key. */
-export function isReservedKey(key: KeyId): boolean {
-	return Object.hasOwn(RESERVED_KEYS, canonicalKeyId(key));
+/** Whether `key` (in any spelling `canonicalKeyId` accepts) is a system-reserved key; a sequence never is. */
+export function isReservedKey(key: BindingKey): boolean {
+	return !isKeySequence(key) && Object.hasOwn(RESERVED_KEYS, canonicalKeyId(key));
 }
 
 const RESERVED_KEY_OWNERS: ReadonlySet<string> = new Set(Object.values(RESERVED_KEYS));
@@ -723,7 +732,7 @@ function getFallbackKey(keybinding: Keybinding): KeyId | undefined {
 	if (keybinding === DEQUEUE_KEYBINDING) return MACOS_DEQUEUE_FALLBACK_KEY;
 	return undefined;
 }
-function keyListIncludes(keys: KeyId | KeyId[] | undefined, target: KeyId): boolean {
+function keyListIncludes(keys: BindingKey | BindingKey[] | undefined, target: KeyId): boolean {
 	if (keys === undefined) return false;
 	const keyList = Array.isArray(keys) ? keys : [keys];
 	for (const key of keyList) {
@@ -837,9 +846,9 @@ export class KeybindingsManager extends TuiKeybindingsManager {
 		return this.getResolvedBindings();
 	}
 
-	/** Display string for a keybinding's keys (see {@link formatKeyHints}); empty when unbound. */
+	/** Display string for a keybinding's keys, sequences included (see {@link formatKeyHints}); empty when unbound. */
 	getDisplayString(keybinding: Keybinding): string {
-		return formatKeyHints(this.getKeys(keybinding));
+		return formatKeyHints([...this.getKeys(keybinding), ...this.getBindingKeys(keybinding).filter(isKeySequence)]);
 	}
 
 	/**

@@ -307,6 +307,10 @@ export interface InteractiveModeContext {
 	 * input, editor or custom UI, or an ask) calls this before mounting, so it is not hidden behind it.
 	 */
 	closeLinkBrowser(): void;
+	/** Open fullscreen copy mode over the viewed transcript; false when it is already open. */
+	openTranscriptCopyMode(): boolean;
+	/** Close copy mode if it is open. */
+	closeTranscriptCopyMode(): void;
 	/** Redraw the link browser's copy of the reply sent at `timestamp`, if the browser is open. */
 	rerenderInLinkBrowser(timestamp: number): void;
 	/**

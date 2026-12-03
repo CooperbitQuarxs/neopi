@@ -388,6 +388,10 @@ import { Composer, type ComposerPreferences, type ComposerStatusCache } from "@o
 import { PINNED_HUD_TOGGLE_ID } from "../task/output-manager";
 import { isUserRequestEntry, type TranscriptEntryLike } from "@oh-my-pi/pi-tui/chat/transcript-entry";
 import { LinkBrowserComponent, type LinkBrowserDeps } from "@oh-my-pi/pi-tui/overlays/link-browser";
+import {
+	TranscriptCopyModeComponent,
+	type TranscriptCopyModeDeps,
+} from "@oh-my-pi/pi-tui/overlays/transcript-copy-mode";
 import { getAssistantMessageLinkTargets } from "@oh-my-pi/pi-tui/prompt/interactive-context-helpers";
 import { setMagicKeywords } from "@oh-my-pi/pi-tui/prompt/magic-keywords";
 import { MAGIC_KEYWORDS } from "./magic-keywords";
@@ -2597,6 +2601,8 @@ export class InteractiveMode implements InteractiveModeContext {
 	#extensionLinkRebuildPending = false;
 	/** The fullscreen extension link browser while it is shown. */
 	#linkBrowser: { component: LinkBrowserComponent; handle: OverlayHandle } | undefined;
+	/** Fullscreen copy mode over the transcript while it is shown. */
+	#copyMode: { component: TranscriptCopyModeComponent; handle: OverlayHandle } | undefined;
 	/**
 	 * The start of the viewed branch the link browser last found no extension link in: its first
 	 * `checked` entries, the last of them `lastId`. They end where a user turn starts, so no later
@@ -5502,7 +5508,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		// overlay a link handler opened on top.
 		open.handle.hide();
 		open.component.dispose();
-		if (this.#scrollbackRebuildPending) this.rebuildTranscriptScrollback();
+		if (this.#scrollbackRebuildPending && !this.#copyMode) this.rebuildTranscriptScrollback();
 		this.ui.requestRender();
 	}
 
@@ -5512,12 +5518,71 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#linkBrowser?.component.rerenderMessage(timestamp);
 	}
 
+	/**
+	 * Open copy mode over the viewed transcript: a fullscreen, read-only replay of the whole branch
+	 * with a Vim cursor. Yanks go to the clipboard; the draft is untouched. Returns false when it is
+	 * already open.
+	 */
+	openTranscriptCopyMode(): boolean {
+		this.composer.cancelLinkHints();
+		if (this.#copyMode) return false;
+		this.closeLinkBrowser();
+		const view = this.viewSession;
+		const entries: TranscriptEntryLike[] = view.sessionManager.getBranch().filter(isTranscriptEntry);
+		// A reply still streaming is copied as far as it has come, as the link browser shows it.
+		const streaming = view.isStreaming ? this.streamingMessage : undefined;
+		if (streaming) {
+			entries.push({
+				type: "message",
+				id: "omp:copy-mode-streaming-reply",
+				parentId: null,
+				timestamp: new Date(streaming.timestamp).toISOString(),
+				message: streaming,
+			});
+		}
+		const deps: TranscriptCopyModeDeps = {
+			ui: this.ui,
+			getTool: name => view.getToolByName(name),
+			isBuiltInTool: name => view.hasBuiltInTool(name),
+			getMessageRenderer: type => view.extensionRunner?.getMessageRenderer(type),
+			cwd: view.sessionManager.getCwd(),
+			hideThinkingBlock: () => this.effectiveHideThinkingBlock,
+			proseOnlyThinking: () => this.proseOnlyThinking,
+			expandThinkingBlocks: () => this.expandThinkingBlocks,
+			linkTargets: getAssistantMessageLinkTargets(this),
+			textRenderers: view.extensionRunner?.getAssistantTextRenderers() ?? [],
+			requestRender: () => this.ui.requestRender(),
+			onYank: text => void this.#copyYankToClipboard(text),
+			onClose: () => this.closeTranscriptCopyMode(),
+		};
+		const component = new TranscriptCopyModeComponent(entries, deps);
+		const handle = this.ui.showOverlay(component, {
+			anchor: "bottom-center",
+			width: "100%",
+			maxHeight: "100%",
+			margin: 0,
+			fullscreen: true,
+		});
+		this.#copyMode = { component, handle };
+		return true;
+	}
+
+	closeTranscriptCopyMode(): void {
+		const open = this.#copyMode;
+		if (!open) return;
+		this.#copyMode = undefined;
+		open.handle.hide();
+		open.component.dispose();
+		if (this.#scrollbackRebuildPending) this.rebuildTranscriptScrollback();
+		this.ui.requestRender();
+	}
+
 	rebuildTranscriptScrollback(): void {
 		// This replay (or the one deferred to the link browser's close) covers a queued one.
 		this.#redrawReplay?.cancel();
 		this.#redrawReplay = undefined;
 		// The browser covers the screen: rebuild once, when it closes, rather than under it.
-		this.#scrollbackRebuildPending = this.#linkBrowser !== undefined;
+		this.#scrollbackRebuildPending = this.#linkBrowser !== undefined || this.#copyMode !== undefined;
 		if (this.#scrollbackRebuildPending) return;
 		// The replay renders synchronously; the blocks it redraws report changes it already wrote.
 		this.#replaying = true;

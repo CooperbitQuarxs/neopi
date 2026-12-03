@@ -19,6 +19,7 @@ import {
 import { getAgentDir, isEnoent, logger, postmortem, sanitizeText } from "@oh-my-pi/pi-utils";
 import { t, t as translate } from "@oh-my-pi/pi-utils/i18n";
 import { formatDoubleTap } from "@oh-my-pi/pi-tui/app-keybindings";
+import { canonicalKeyId, KeySequenceReader } from "@oh-my-pi/pi-tui/keybindings";
 import { appKey, editorKey } from "@oh-my-pi/pi-tui/chrome/keybinding-hints";
 import { sanitizeStatusText } from "@oh-my-pi/pi-tui/chrome/shared";
 import { currentDeferredDraft, runWithoutDetachedDraft } from "@oh-my-pi/pi-tui/draft-scope";
@@ -370,6 +371,11 @@ export class InputController {
 	#inlineMouseListenerInstalled = false;
 	#linkHintListenerInstalled = false;
 	#askCancelListenerInstalled = false;
+	#copyModeListenerInstalled = false;
+	/** Follows the copy-mode opener sequence (`Ctrl+\ Ctrl+N` by default) across keypresses. */
+	readonly #copyModeSequence = new KeySequenceReader();
+	/** Focus generation the opener's first key was pressed in; any focus move disarms it. */
+	#copyModeArmedFocus = -1;
 
 	/** Click-candidate id the hover band currently tracks; repaint only on change. */
 	#lastHoverClickId: string | undefined;
@@ -440,6 +446,10 @@ export class InputController {
 				}
 				return undefined;
 			});
+		}
+		if (!this.#copyModeListenerInstalled) {
+			this.#copyModeListenerInstalled = true;
+			this.ctx.ui.addInputListener(data => this.#handleCopyModeSequence(data));
 		}
 		if (!this.#linkHintListenerInstalled) {
 			this.#linkHintListenerInstalled = true;
@@ -958,6 +968,8 @@ export class InputController {
 			case "app.retry":
 				void this.handleRetry();
 				return true;
+			case "app.transcript.copyMode":
+				return this.ctx.openTranscriptCopyMode();
 			case "app.clipboard.pasteImage":
 				void this.handleImagePaste();
 				return true;
@@ -1071,6 +1083,41 @@ export class InputController {
 		if (event.motion) this.#updateHoverHighlight(event.row);
 		else if (event.leftClick && !this.#activateClickedLink(event.row, event.col)) this.#focusClickedAgent(event.row);
 		return { consume: true };
+	}
+
+	/**
+	 * The copy-mode opener: an ordered key sequence (`Ctrl+\ Ctrl+N`, Neovim's terminal escape),
+	 * honoured only while the composer has focus in Vim Normal mode with no overlay up. The first
+	 * key arms it and is swallowed; the very next key opens copy mode or disarms it and goes on as
+	 * usual. Moving focus between the two keys disarms it too, so a first key left pending in
+	 * another context can never complete the sequence.
+	 */
+	#handleCopyModeSequence(data: string): { consume?: boolean } | undefined {
+		if (isKeyRelease(data) || isKeyRepeat(data) || data.startsWith("\x1b[<")) return undefined;
+		const sequences = this.ctx.keybindings.getSequences("app.transcript.copyMode");
+		if (sequences.length === 0) return undefined;
+		const editor = this.ctx.editor;
+		const ready =
+			!this.ctx.ui.hasOverlay() &&
+			this.ctx.ui.getFocused() === editor &&
+			editor.vimEnabled &&
+			editor.vimMode === "normal";
+		const focus = this.ctx.ui.focusGeneration;
+		if (!ready || (this.#copyModeSequence.armed && focus !== this.#copyModeArmedFocus)) {
+			this.#copyModeSequence.reset();
+			if (!ready) return undefined;
+		}
+		const parsed = parseKey(data);
+		const step = this.#copyModeSequence.feed(parsed === undefined ? undefined : canonicalKeyId(parsed), sequences);
+		if (step === "armed") {
+			this.#copyModeArmedFocus = focus;
+			return { consume: true };
+		}
+		if (step === "complete") {
+			this.ctx.openTranscriptCopyMode();
+			return { consume: true };
+		}
+		return undefined;
 	}
 
 	/**

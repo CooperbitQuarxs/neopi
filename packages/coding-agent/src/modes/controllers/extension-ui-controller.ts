@@ -874,6 +874,7 @@ export class ExtensionUiController {
 						},
 					);
 					this.ctx.closeLinkBrowser();
+					this.ctx.closeTranscriptCopyMode();
 					this.ctx.editorContainer.clear();
 					this.ctx.editorContainer.addChild(dialog);
 					this.ctx.editorContainer.addChild(editor);
@@ -1114,6 +1115,7 @@ export class ExtensionUiController {
 		options: { cancel: () => void; keepsOpenOnSteer: boolean; closePrompt?: () => void },
 	): AskSlot {
 		this.ctx.closeLinkBrowser();
+		this.ctx.closeTranscriptCopyMode();
 		if (this.#ask?.detached) this.#ask.cancel();
 		const ask: MountedAsk = { component, ...options, detached: false };
 		this.#ask = ask;
@@ -1445,6 +1447,7 @@ export class ExtensionUiController {
 					);
 					placedPrompt = promptEditor;
 					this.ctx.closeLinkBrowser();
+					this.ctx.closeTranscriptCopyMode();
 					this.ctx.editorContainer.clear();
 					this.ctx.editorContainer.addChild(promptEditor);
 					this.ctx.ui.setFocus(promptEditor);
@@ -1777,6 +1780,7 @@ export class ExtensionUiController {
 				},
 			);
 			this.ctx.closeLinkBrowser();
+			this.ctx.closeTranscriptCopyMode();
 			this.ctx.editorContainer.clear();
 			this.ctx.editorContainer.addChild(this.ctx.hookSelector);
 			this.ctx.ui.setFocus(this.ctx.hookSelector);
@@ -1841,6 +1845,7 @@ export class ExtensionUiController {
 				},
 			);
 			this.ctx.closeLinkBrowser();
+			this.ctx.closeTranscriptCopyMode();
 			this.ctx.editorContainer.clear();
 			this.ctx.editorContainer.addChild(this.ctx.hookInput);
 			this.ctx.ui.setFocus(this.ctx.hookInput);
@@ -1884,6 +1889,7 @@ export class ExtensionUiController {
 				},
 			);
 			this.ctx.closeLinkBrowser();
+			this.ctx.closeTranscriptCopyMode();
 			this.ctx.editorContainer.clear();
 			this.ctx.editorContainer.addChild(this.ctx.hookEditor);
 			this.ctx.ui.setFocus(this.ctx.hookEditor);
@@ -1996,6 +2002,7 @@ export class ExtensionUiController {
 				}
 				editorReplaced = true;
 				this.ctx.closeLinkBrowser();
+				this.ctx.closeTranscriptCopyMode();
 				this.ctx.editorContainer.clear();
 				this.ctx.editorContainer.addChild(component);
 				this.ctx.ui.setFocus(component);

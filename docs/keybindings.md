@@ -78,6 +78,7 @@ app.history.search: []
 | `app.tree.previousBranch`    | Unbound                                                               | Jump to the previous visible branch in `/tree` ([details](./tree.md))                                                                                                                |
 | `app.tree.nextBranch`        | Unbound                                                               | Jump to the next visible branch in `/tree` ([details](./tree.md))                                                                                                                    |
 | `app.links.hint` | Unbound | Tag visible extension links to pick them; press the binding again or `Page Up` to browse all. Assign a binding in keybindings; NeoPi retains `Alt+O` for menu history forward. |
+| `app.transcript.copyMode` | `Ctrl+\` `Ctrl+N` (in Vim Normal mode) | Open [copy mode](#copy-mode) over the whole transcript. The two keys are an ordered sequence pressed while the composer is in Vim Normal mode; neither does anything alone. Rebind it with a space-separated pair such as `"ctrl+\\ ctrl+n"`. |
 | `app.approval.approve` | `Ctrl+Enter`, `Ctrl+Q` | Approve a pending tool call; `Ctrl+C` denies. |
 | `app.local.open` | `Alt+G` | Pick a session local file for the external editor. |
 | `app.session.pin` | `Alt+K` | Pin the selected resume-picker session. |
@@ -288,3 +289,26 @@ A selection that would cut through an attachment placeholder such as `[Image #1,
 `Ctrl+C` cancels active work in either mode without clearing the draft. In Normal mode, `u` undoes an edit and `Ctrl+R` or `Alt+U` redoes it. Neither redo chord is bound by default in Insert mode or with Vim mode off.
 
 Vim keys do not shadow app chords: `Enter` still submits from Normal mode, and `Tab` and app shortcuts keep their normal behavior. A shortcut also cancels a half-typed command (`d`, `r`, `f`) first, so the command never carries over into the next prompt. Prompt history stays on `Up`/`Down` in Insert mode only — in Normal mode those keys are `k` and `j`, so navigating a multi-line draft never loads a previous prompt.
+
+## Copy mode
+
+Copy mode replays the whole session transcript fullscreen as a read-only buffer, so text that has scrolled away in a terminal without scrollback (such as Tern) can be read and copied again. With Vim editing on, press `Ctrl+\` then `Ctrl+N` (Neovim's terminal escape) while the composer is in Normal mode. The draft is left as it was. The footer shows the mode (`COPY`, `VISUAL`, `V-LINE`, `V-BLOCK`), any pending keys or search prompt, and `line:column/lines`.
+
+| Keys | Meaning |
+| --- | --- |
+| `h` `j` `k` `l`, arrows | Move by character and line |
+| `w` `b` `e`, `W` `B` `E` | Word motions, across lines |
+| `0` `^` `$` | Line start / first non-blank / line end |
+| `f` `F` `t` `T` + char, `;` `,` | Find on the line, repeat, reverse |
+| `gg` `G`, `H` `M` `L`, `%`, `{` `}` | Top / bottom (with a count, that line), screen top / middle / bottom, matching bracket (with a count, that percentage), paragraphs |
+| `Ctrl+D` `Ctrl+U`, `Ctrl+F` `Ctrl+B`, `Ctrl+E` `Ctrl+Y`, `zz` `zt` `zb` | Scroll half a page, a page, a line; put the cursor line at the middle, top or bottom |
+| `]]` `[[`, `]u` `[u`, `]t` `[t`, `]c` `[c` | Next / previous message, prompt, tool call, code block |
+| `m` + letter, `'` / `` ` `` + letter, `''` | Set a mark, jump to its line / position, jump back |
+| `/` `?`, `n` `N`, `*` `#` | Search forward / backward (matches highlight as you type; an uppercase letter makes it case-sensitive), next / previous, whole word under the cursor |
+| `v` `V` `Ctrl+V` | Character / line / block selection; `o` swaps its ends |
+| `y` | Copy the selection and return to Normal mode; copy mode stays open |
+| `yy` `Y`, `y` + motion, `y` + text object | Copy lines, over a motion, or a text object |
+| `Enter` in a selection | Copy it and close copy mode |
+| `q`, `Esc` | Close (`Esc` first cancels a selection or pending keys); `Ctrl+C` always closes |
+
+Counts work with motions and `yy`. Text objects are those of the composer (`iw`, `i"`, `i(`, `ip`, …) plus `im` / `am` for the message under the cursor and `ic` / `ac` for the code block. Copied lines lose the transcript's indent; a block selection drops trailing spaces. Copies go through the same clipboard path as the composer's `y`, including OSC 52 over SSH and Tern. Editing, registers, macros and `.` are left out: there is nothing to edit.
