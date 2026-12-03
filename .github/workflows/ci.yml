@@ -645,8 +645,20 @@ jobs:
       name: Build native addons (bazel, cross targets)
       if: github.event_name != 'pull_request'
       runs-on: ubuntu-22.04
+      # Uncached hosted builds of all seven targets took 1h51m (run 47066659204).
+      timeout-minutes: 180
       steps:
          - uses: actions/checkout@v4
+         # Resolve the Mach-O inspector before the long uncached build, not after
+         # it: the hosted x64 image ships no llvm-objdump, and the pruned
+         # hermetic darwin toolchain ships none either.
+         - name: Preflight llvm-objdump
+           run: |
+              set -euo pipefail
+              command -v llvm-objdump-14 >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq llvm-14 >/dev/null; }
+              llvm-objdump-14 --version | head -2
+              llvm-objdump-14 --help | grep -q -- '--dylibs-used' || { echo "::error::llvm-objdump-14 lacks --dylibs-used"; exit 1; }
+              echo "LLVM_OBJDUMP=llvm-objdump-14" >> "$GITHUB_ENV"
          - id: cache
            uses: ./.github/actions/bazel-cache
          - name: Build cross-target native addons
@@ -686,7 +698,7 @@ jobs:
               # on older macOS.
               grep -aqF OmpAppleFm "$addon" ||
                  { echo "::error::Darwin arm64 addon was built without the Apple Foundation Models bridge"; exit 1; }
-              dylibs="$(llvm-objdump --macho --dylibs-used "$addon")"
+              dylibs="$("$LLVM_OBJDUMP" --macho --dylibs-used "$addon")"
               if grep -E 'libswift|FoundationModels' <<< "$dylibs"; then
                  echo "::error::Darwin arm64 addon links the Swift runtime or FoundationModels directly"; exit 1
               fi
