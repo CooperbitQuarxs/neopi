@@ -1,4 +1,4 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, spyOn } from "bun:test";
 import { streamSimple } from "@oh-my-pi/pi-ai/stream";
 import type { Api, Context, FetchImpl, Model } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
@@ -39,6 +39,14 @@ function rejection(): Response {
 		},
 		{ status: 400 },
 	);
+}
+
+function transientFailure(): Response {
+	return Response.json({ error: { message: "too many requests" } }, { status: 429 });
+}
+
+function isCapabilityProbe(body: Record<string, unknown>): boolean {
+	return JSON.stringify(body.messages ?? "").includes("17 times 23");
 }
 
 function chatSuccess(reasoningTokens = 0): Response {
@@ -95,6 +103,33 @@ function googleSuccess(): Response {
 function nested(body: Record<string, unknown>, key: string): Record<string, unknown> {
 	const value = body[key];
 	return isRecord(value) ? value : {};
+}
+
+function probe(temp: TempDir, respond: (body: Record<string, unknown>) => Response | Promise<Response>) {
+	const model = unknownModel("openai-completions");
+	const dbPath = temp.join("models.db");
+	const requests: Record<string, unknown>[] = [];
+	const fetch: FetchImpl = async (_url, init) => {
+		const body = bodyRecord(init);
+		requests.push(body);
+		return respond(body);
+	};
+	return {
+		requests,
+		saved: () => readThinkingCapability(model, dbPath),
+		sent() {
+			const body = requests.at(-1);
+			if (!body) throw new Error("Missing real request");
+			return body;
+		},
+		run: (reasoning: Effort) =>
+			streamSimple(unknownModel("openai-completions"), context, {
+				apiKey: "test",
+				fetch,
+				reasoning,
+				thinkingCapabilityDbPath: dbPath,
+			}).result(),
+	};
 }
 
 describe("unknown-model thinking negotiation", () => {
@@ -300,5 +335,245 @@ describe("unknown-model thinking negotiation", () => {
 			efforts: [],
 		});
 		expect(requests.at(-1)?.reasoning_effort).toBeUndefined();
+	});
+
+	it("saves a finished alternate format when another format in the batch fails transiently", async () => {
+		await using temp = await TempDir.create("@thinking-probe-");
+		const model = unknownModel("openai-completions");
+		const dbPath = temp.join("models.db");
+		const requests: Record<string, unknown>[] = [];
+		let sawTransient = false;
+		const fetch: FetchImpl = async (_url, init) => {
+			const body = bodyRecord(init);
+			requests.push(body);
+			if (!isCapabilityProbe(body)) return chatSuccess();
+			if (typeof body.reasoning_effort === "string") return rejection();
+			const effort = nested(body, "reasoning").effort;
+			if (typeof effort === "string") return chatSuccess();
+			const kwargs = body.chat_template_kwargs;
+			if (isRecord(kwargs) && kwargs.thinking === true) {
+				if (kwargs.reasoning_effort === "minimal") {
+					sawTransient = true;
+					return transientFailure();
+				}
+				return rejection();
+			}
+			if (body.thinking || body.enable_thinking || body.chat_template_kwargs) return rejection();
+			return chatSuccess();
+		};
+		const result = await streamSimple(model, context, {
+			apiKey: "test",
+			fetch,
+			reasoning: Effort.Max,
+			thinkingCapabilityDbPath: dbPath,
+		}).result();
+		expect(result.stopReason).toBe("stop");
+		expect(sawTransient).toBe(true);
+		expect(readThinkingCapability(model, dbPath)?.format).toBe("openrouter");
+		expect(requests.at(-1)?.reasoning).toEqual({ effort: "max" });
+		expect(requests.at(-1)?.reasoning_effort).toBeUndefined();
+	});
+
+	it("caches accepted tiers of a partially failed ladder briefly instead of reprobing every turn", async () => {
+		await using temp = await TempDir.create("@thinking-probe-");
+		const test = probe(temp, body => {
+			if (isCapabilityProbe(body) && body.reasoning_effort === "medium") {
+				return Response.json({ error: { message: "bad gateway" } }, { status: 502 });
+			}
+			return chatSuccess();
+		});
+		expect((await test.run(Effort.Low)).stopReason).toBe("stop");
+		expect(test.requests).toHaveLength(8);
+		expect(test.saved()).toMatchObject({
+			format: "openai",
+			efforts: [Effort.Minimal, Effort.Low, Effort.High, Effort.XHigh, Effort.Max],
+			partial: true,
+		});
+
+		expect((await test.run(Effort.Low)).stopReason).toBe("stop");
+		expect(test.requests).toHaveLength(9);
+		expect(test.sent().reasoning_effort).toBe("low");
+	});
+
+	it.each([true, false])(
+		"reprobes an unfinished preferred format after the retry window with accepted tiers=%s",
+		async alreadyAccepted => {
+			await using temp = await TempDir.create("@thinking-probe-");
+			const incomplete = alreadyAccepted ? "medium" : "high";
+			let failedOnce = false;
+			const test = probe(temp, body => {
+				if (!isCapabilityProbe(body)) return chatSuccess();
+				if (body.reasoning_effort !== undefined) return rejection();
+				const effort = nested(body, "reasoning").effort;
+				if (effort === incomplete && !failedOnce) {
+					failedOnce = true;
+					return transientFailure();
+				}
+				if (typeof effort === "string")
+					return effort === "high" || effort === incomplete ? chatSuccess() : rejection();
+				if (isRecord(body.thinking)) return chatSuccess();
+				return body.enable_thinking || body.chat_template_kwargs ? rejection() : chatSuccess();
+			});
+			expect((await test.run(Effort.Max)).stopReason).toBe("stop");
+			expect(failedOnce).toBe(true);
+			expect(test.saved()).toMatchObject({ format: alreadyAccepted ? "openrouter" : "zai", partial: true });
+			expect(test.sent().reasoning).toEqual(alreadyAccepted ? { effort: "high" } : undefined);
+			expect(test.sent().thinking).toEqual(alreadyAccepted ? undefined : { type: "enabled" });
+			expect(test.sent().reasoning_effort).toBeUndefined();
+
+			const clock = spyOn(Date, "now").mockReturnValue(Date.now() + 31 * 60_000);
+			try {
+				expect((await test.run(alreadyAccepted ? Effort.Medium : Effort.Max)).stopReason).toBe("stop");
+				const saved = test.saved();
+				expect(saved).toMatchObject({
+					format: "openrouter",
+					efforts: alreadyAccepted ? [Effort.Medium, Effort.High] : [Effort.High],
+				});
+				expect(saved?.partial).toBeUndefined();
+			} finally {
+				clock.mockRestore();
+			}
+			expect(test.sent().reasoning).toEqual({ effort: incomplete });
+			expect(test.sent().thinking).toBeUndefined();
+		},
+	);
+
+	it("uses an accepted effort from an unfinished ladder and does not repeat a rejected format", async () => {
+		await using temp = await TempDir.create("@thinking-probe-");
+		const model = unknownModel("openai-completions");
+		const dbPath = temp.join("models.db");
+		const requests: Record<string, unknown>[] = [];
+		let sawTransient = false;
+		const fetch: FetchImpl = async (_url, init) => {
+			const body = bodyRecord(init);
+			requests.push(body);
+			if (!isCapabilityProbe(body)) return chatSuccess();
+			if (typeof body.reasoning_effort === "string") return rejection();
+			const effort = nested(body, "reasoning").effort;
+			if (typeof effort === "string") {
+				if (effort === "high") return chatSuccess();
+				if (effort === "medium") {
+					sawTransient = true;
+					return transientFailure();
+				}
+				return rejection();
+			}
+			if (body.thinking || body.enable_thinking || body.chat_template_kwargs) return rejection();
+			return chatSuccess();
+		};
+		const result = await streamSimple(model, context, {
+			apiKey: "test",
+			fetch,
+			reasoning: Effort.Max,
+			thinkingCapabilityDbPath: dbPath,
+		}).result();
+		expect(result.stopReason).toBe("stop");
+		expect(sawTransient).toBe(true);
+		expect(readThinkingCapability(model, dbPath)).toMatchObject({
+			format: "openrouter",
+			efforts: [Effort.High],
+			partial: true,
+		});
+		expect(requests.at(-1)?.reasoning).toEqual({ effort: "high" });
+		expect(requests.at(-1)?.reasoning_effort).toBeUndefined();
+	});
+
+	it("skips thinking formats the probe already rejected when a later one did not finish", async () => {
+		await using temp = await TempDir.create("@thinking-probe-");
+		const model = unknownModel("openai-completions");
+		const dbPath = temp.join("models.db");
+		const requests: Record<string, unknown>[] = [];
+		const fetch: FetchImpl = async (_url, init) => {
+			const body = bodyRecord(init);
+			requests.push(body);
+			if (!isCapabilityProbe(body)) return chatSuccess();
+			if (typeof body.reasoning_effort === "string") return rejection();
+			if (typeof nested(body, "reasoning").effort === "string") return rejection();
+			if (isRecord(body.thinking)) return rejection();
+			if (body.enable_thinking || body.chat_template_kwargs) return transientFailure();
+			return chatSuccess();
+		};
+		const result = await streamSimple(model, context, {
+			apiKey: "test",
+			fetch,
+			reasoning: Effort.High,
+			thinkingCapabilityDbPath: dbPath,
+		}).result();
+		expect(result.stopReason).toBe("stop");
+		expect(readThinkingCapability(model, dbPath)).toBeUndefined();
+		expect(requests.at(-1)?.enable_thinking).toBe(true);
+		expect(requests.at(-1)?.thinking).toBeUndefined();
+		expect(requests.at(-1)?.reasoning_effort).toBeUndefined();
+		expect(requests.at(-1)?.reasoning).toBeUndefined();
+	});
+
+	it("does not send an effort the probe already rejected when the rest of that ladder is inconclusive", async () => {
+		await using temp = await TempDir.create("@thinking-probe-");
+		const model = unknownModel("openai-completions");
+		const dbPath = temp.join("models.db");
+		const requests: Record<string, unknown>[] = [];
+		const fetch: FetchImpl = async (_url, init) => {
+			const body = bodyRecord(init);
+			requests.push(body);
+			if (!isCapabilityProbe(body)) return chatSuccess();
+			if (typeof body.reasoning_effort === "string") return rejection();
+			const effort = nested(body, "reasoning").effort;
+			if (effort === "max") return rejection();
+			if (typeof effort === "string") return transientFailure();
+			if (body.thinking || body.enable_thinking || body.chat_template_kwargs) return transientFailure();
+			return chatSuccess();
+		};
+		const result = await streamSimple(model, context, {
+			apiKey: "test",
+			fetch,
+			reasoning: Effort.Max,
+			thinkingCapabilityDbPath: dbPath,
+		}).result();
+		expect(result.stopReason).toBe("stop");
+		expect(readThinkingCapability(model, dbPath)).toBeUndefined();
+		expect(requests.at(-1)?.reasoning).toEqual({ effort: "xhigh" });
+		expect(requests.at(-1)?.reasoning_effort).toBeUndefined();
+	});
+
+	it("sends a plain request and does not save it when the plain check does not finish and every thinking style is refused", async () => {
+		await using temp = await TempDir.create("@thinking-probe-");
+		const model = unknownModel("openai-completions");
+		const dbPath = temp.join("models.db");
+		const requests: Record<string, unknown>[] = [];
+		let plainProbeFailed = false;
+		const fetch: FetchImpl = async (_url, init) => {
+			const body = bodyRecord(init);
+			requests.push(body);
+			if (!isCapabilityProbe(body)) return chatSuccess();
+			if (
+				body.reasoning_effort ||
+				body.reasoning ||
+				body.thinking ||
+				body.enable_thinking ||
+				body.chat_template_kwargs
+			) {
+				return rejection();
+			}
+			plainProbeFailed = true;
+			return transientFailure();
+		};
+		const result = await streamSimple(model, context, {
+			apiKey: "test",
+			fetch,
+			reasoning: Effort.High,
+			thinkingCapabilityDbPath: dbPath,
+		}).result();
+		expect(result.stopReason).toBe("stop");
+		expect(plainProbeFailed).toBe(true);
+		expect(requests.some(body => typeof body.reasoning_effort === "string")).toBe(true);
+		expect(readThinkingCapability(model, dbPath)).toBeUndefined();
+		const sent = requests.at(-1);
+		if (!sent) throw new Error("Missing real request");
+		expect(isCapabilityProbe(sent)).toBe(false);
+		expect(sent.reasoning_effort).toBeUndefined();
+		expect(sent.reasoning).toBeUndefined();
+		expect(sent.thinking).toBeUndefined();
+		expect(sent.enable_thinking).toBeUndefined();
+		expect(sent.chat_template_kwargs).toBeUndefined();
 	});
 });

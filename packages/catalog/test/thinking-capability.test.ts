@@ -184,6 +184,28 @@ describe("persisted thinking controls", () => {
 		expect(applyThinkingCapability(configured, capability())).toBe(configured);
 	});
 
+	it("keeps a model with only partial evidence unverified so it is probed again after the retry window", () => {
+		const model = buildModel(spec());
+		writeThinkingCapability(model, capability({ partial: true }), dbPath);
+		expect(readThinkingCapability(model, dbPath)?.efforts).toEqual([Effort.Low, Effort.High]);
+		expect(withThinkingCapability(model, dbPath)).toBe(model);
+	});
+
+	it("does not let a partial result overwrite fresh complete evidence, but lets complete evidence replace partial", () => {
+		const model = buildModel(spec());
+		const complete = capability();
+		writeThinkingCapability(model, complete, dbPath);
+		const partial = capability({ efforts: [Effort.Low], partial: true });
+		expect(writeThinkingCapability(model, partial, dbPath)).toEqual(complete);
+		expect(readThinkingCapability(model, dbPath)).toEqual(complete);
+
+		const stale = capability({ checkedAt: Date.now() - 31 * 86_400_000 });
+		writeThinkingCapability(model, stale, dbPath);
+		expect(writeThinkingCapability(model, partial, dbPath)).toEqual(partial);
+		expect(writeThinkingCapability(model, complete, dbPath)).toEqual(complete);
+		expect(readThinkingCapability(model, dbPath)).toEqual(complete);
+	});
+
 	it("learns binary toggles without inventing effort parameters and maps native modes", () => {
 		const model = buildModel(spec());
 		const binaryFormats: readonly ("zai" | "qwen")[] = ["zai", "qwen"];
@@ -231,21 +253,28 @@ describe("persisted thinking controls", () => {
 		}
 	});
 
-	it("expires successful controls after 30 days and no-dial results after one day", () => {
+	it("expires successful controls after 30 days, no-dial results after one day, and partial results after 30 minutes", () => {
 		const model = buildModel(spec());
-		const day = 24 * 60 * 60 * 1000;
-		writeThinkingCapability(model, capability({ checkedAt: Date.now() - 29 * day }), dbPath);
-		expect(readThinkingCapability(model, dbPath)).toBeDefined();
-		writeThinkingCapability(model, capability({ checkedAt: Date.now() - 31 * day }), dbPath);
-		expect(readThinkingCapability(model, dbPath)).toBeUndefined();
-		writeThinkingCapability(
-			model,
-			capability({ format: "none", efforts: [], checkedAt: Date.now() - 2 * day }),
-			dbPath,
-		);
-		expect(readThinkingCapability(model, dbPath)).toBeUndefined();
-		writeThinkingCapability(model, capability({ checkedAt: Date.now() + day }), dbPath);
-		expect(readThinkingCapability(model, dbPath)).toBeUndefined();
+		const minute = 60_000;
+		const day = 86_400_000;
+		const now = Date.now();
+		for (const [format, partial, age, fresh] of [
+			["openai", false, 29 * day, true],
+			["openai", false, 31 * day, false],
+			["none", false, 2 * day, false],
+			["openai", false, -day, false],
+			["openai", true, 29 * minute, true],
+			["openai", true, 31 * minute, false],
+		] as const) {
+			const entry = capability({
+				format,
+				checkedAt: now - age,
+				...(format === "none" && { efforts: [] }),
+				...(partial && { partial }),
+			});
+			writeThinkingCapability(model, entry, dbPath);
+			expect(readThinkingCapability(model, dbPath)).toEqual(fresh ? entry : undefined);
+		}
 	});
 
 	it("ignores malformed stored metadata and recovers a corrupt database through the model-cache opener", async () => {
