@@ -840,6 +840,8 @@ export interface SettingsCallbacks {
 	/** Allow the host to provide a richer personality picker. */
 	createPersonalityManager?: (currentValue: string, done: (value?: string) => void) => Component;
 	personalityOptions?: () => readonly SubmenuOption[];
+	/** Live personas (built-in and custom) for the `live.persona` picker. */
+	livePersonaOptions?: () => readonly SubmenuOption[];
 	/** Called when any setting value changes */
 	onChange: (path: string, newValue: unknown) => void;
 	/** Called for theme preview while browsing */
@@ -2068,6 +2070,8 @@ export class SettingsSelectorComponent implements Component {
 	/** A submenu's choices: the declared ones, or the runtime ones (thinking levels, themes, composer shapes). */
 	#submenuOptions(def: SettingDef & { type: "submenu" }): readonly SubmenuOption[] {
 		if (def.path === "personality" && this.#callbacks.personalityOptions) return this.#callbacks.personalityOptions();
+		if (def.path === "live.persona" && this.#callbacks.livePersonaOptions)
+			return this.#callbacks.livePersonaOptions();
 		if (def.path === "defaultThinkingLevel") {
 			// Prepend `auto`; the rest are the model's runtime-supported efforts.
 			const levels: ConfiguredThinkingLevel[] = [AUTO_THINKING, ...this.#context.availableThinkingLevels];

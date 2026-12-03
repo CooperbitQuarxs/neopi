@@ -70,7 +70,6 @@ const deferCancelValues = argumentValues("cancel");
 // Compile the static wrapper without prompt.format(), which would rewrite payload whitespace.
 
 const PERSONA_DEFS: SubcommandDef[] = PERSONA_SUBCOMMANDS.map(item => ({ ...item }));
-const LIVE_PERSONA_DEFS = PERSONA_DEFS.filter(item => item.name !== "live");
 const LOADOUT_DEFS: SubcommandDef[] = [
 	{
 		name: "set",
@@ -197,31 +196,12 @@ function personaArgumentCompletions(
 	prefix: string,
 	runtime: TuiSlashCommandRuntime | undefined,
 ): Promise<AutocompleteItem[] | null> {
-	const lead = /^live\s+/i.exec(prefix)?.[0] ?? "";
-	const scope = lead ? "live" : "persona";
 	const names = (): Promise<PersonaNameItem[]> =>
-		personaNameItems(scope, runtime?.ctx.viewSession.sessionManager.getSessionId());
-	return subcommandThenNameCompletions(
-		prefix.slice(lead.length),
-		lead,
-		lead ? LIVE_PERSONA_DEFS : PERSONA_DEFS,
-		PERSONA_NAME_VERBS,
-		names,
-		new Set(["clone"]),
-	).then(
-		items =>
-			// Bare `/persona live` opens the live editor, so accepting it runs it.
-			items?.map(item => (item.value === "live " ? { ...item, submitsCommand: true } : item)) ?? null,
-	);
+		personaNameItems(runtime?.ctx.viewSession.sessionManager.getSessionId());
+	return subcommandThenNameCompletions(prefix, "", PERSONA_DEFS, PERSONA_NAME_VERBS, names, new Set(["clone"]));
 }
 
-const personaSubcommandHint = buildSubcommandInlineHint(PERSONA_DEFS);
-const livePersonaSubcommandHint = buildSubcommandInlineHint(LIVE_PERSONA_DEFS);
-
-function personaInlineHint(argumentText: string): string | null {
-	const lead = /^\s*live\s+/i.exec(argumentText)?.[0];
-	return lead ? livePersonaSubcommandHint(argumentText.slice(lead.length)) : personaSubcommandHint(argumentText);
-}
+const personaInlineHint = buildSubcommandInlineHint(PERSONA_DEFS);
 
 function loadoutUsage() {
 	return t("commands.neopi.loadoutUsage");
@@ -311,7 +291,7 @@ async function focusedRuntimeChoice(runtime: TuiSlashCommandRuntime, command: "p
 	if (!target) return;
 	const items =
 		command === "persona"
-			? await personaNameItems("persona", target.sessionManager.getSessionId())
+			? await personaNameItems(target.sessionManager.getSessionId())
 			: (await loadoutFeature().data()).items.map(item => ({
 					name: item.name,
 					description: item.loadout.mainModel,
@@ -706,7 +686,7 @@ export const BUILTIN_NEOPI_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		get acpDescription() {
 			return t("commands.neopi.personaAcpDescription");
 		},
-		acpInputHint: "[live] [set <name>|off|list|show <name>|status|clone <source> <name>|delete <name>]",
+		acpInputHint: "[set <name>|off|list|show <name>|status|clone <source> <name>|delete <name>]",
 		subcommands: PERSONA_DEFS,
 		getTuiArgumentCompletions: personaArgumentCompletions,
 		getTuiInlineHint: personaInlineHint,
@@ -733,7 +713,7 @@ export const BUILTIN_NEOPI_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 					await focusedRuntimeChoice(runtime, "persona");
 					return;
 				}
-				ctx.showPersonaConfigure(parsed.scope);
+				ctx.showPersonaConfigure("persona");
 				return;
 			}
 			try {
@@ -743,17 +723,6 @@ export const BUILTIN_NEOPI_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			} catch (error) {
 				ctx.showError(errorMessage(error));
 			}
-		},
-	},
-	{
-		name: "live-persona",
-		icon: "prompt",
-		get description() {
-			return t("commands.neopi.livePersonaDescription");
-		},
-		handleTui: async (_command, runtime) => {
-			clearSubmittedText(runtime);
-			runtime.ctx.showPersonaConfigure("live");
 		},
 	},
 	{

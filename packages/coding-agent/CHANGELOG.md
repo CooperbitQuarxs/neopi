@@ -15,6 +15,7 @@
 
 ### Added
 
+- Choose the live persona for `/live` in `/settings` (**Live Persona**) or `/live configure`, per user, project, or session; the previous selection carries over to your user settings. `/live configure` replaces `/persona live` and `/live-persona`.
 - Alt+I opens the IRC client for rooms, DMs and pinned conversations; Alt+Shift+I jumps to Traffic. Persisted sessions resume their recent IRC history in the same NeoPi profile ([#926](https://github.com/PsychedelicShayna/neopi/issues/926)).
 - Choose which messages in each IRC room or DM show a card and draw Alt+I there, without losing unread counts. You can also turn off incoming DMs in Settings ([#930](https://github.com/PsychedelicShayna/neopi/issues/930)).
 - Alt+R opens the IRC reply composer for the latest message that notified you or the selected IRC message; retrying the last failed turn now uses Ctrl+Alt+R.
@@ -25,11 +26,11 @@
 - Press `f` in the Agents side panel to change filters and sort order, or `?` in any side-panel view for navigation help. In short terminals, use PageDown or End to read the rest of the help and Esc to return to the panel.
 - Open `/moa web` to edit your workspace's Mixture of Agents graph in a local browser and refresh the running session's roster when you save. Like Deck, it warns and asks for confirmation before saving a rewrite that drops source fields ([#849](https://github.com/PsychedelicShayna/neopi/issues/849)).
 - `npi ctl <target> state` shows the model, effort, fast mode, session name, and transcript file. The `ctl` tool can read and change its own session with `self` or no target, and abort its own turn without hanging ([#581](https://github.com/PsychedelicShayna/neopi/issues/581)).
-- `/live` and `/live-transcript` can use an eligible scoped NeoProxy key when no Codex sign-in is available or its refresh temporarily fails; `live.endpoint` still overrides automatic routing.
+- `/live` can use an eligible scoped NeoProxy key when no Codex sign-in is available or its refresh temporarily fails; `live.endpoint` still overrides automatic routing.
 - Use `/fast force fast` or `/fast force ultra` to request an OpenAI-compatible service tier even when the current model doesn't advertise it.
-- Start `/live-transcript` to keep the live conversation together across handoffs, without spoken reasoning or progress updates. Edit its built-in **Codex** prompt, model, and voice in `/live-persona` without changing regular `/live` ([#816](https://github.com/PsychedelicShayna/neopi/issues/816)).
+- `/live` keeps the live conversation together when Iris hands work to the main agent, and the selected live persona drives every call from `/live`, extensions, RPC, and Tern. Choose it with the **Live Persona** setting (user, project, or session scope) and edit personas, including the built-in **Codex** prompt, model, and voice, in `/live configure` ([#816](https://github.com/PsychedelicShayna/neopi/issues/816)).
+- During a live call, Iris quietly learns about messages you type or send over RPC to the main agent, along with their answers. She speaks an answer only when you send with the **both** destination ([#20152](https://github.com/can1357/oh-my-pi/issues/20152)).
 - Restart one live advisor with `Shift+R` in Agent Hub or `/advisor restart [slug|name]` without losing its conversation or interrupting other advisors ([#798](https://github.com/PsychedelicShayna/neopi/issues/798)).
-- Start or stop `/live-transcript` to keep the live conversation together when Iris hands work to the main agent, without spoken reasoning or progress updates ([#816](https://github.com/PsychedelicShayna/neopi/issues/816)).
 - RPC hosts and terminal attachments can opt in to render an extension's entire form in one typed dialog ([#857](https://github.com/PsychedelicShayna/neopi/issues/857)).
 - Create named Model Variants in `/models`, choose their base model and per-model request settings, and use them in model selections and roles ([#759](https://github.com/PsychedelicShayna/neopi/issues/759)).
 - Tab completes slash arguments beyond the first verb, including live session, account, model, tool, job, and configuration choices. `/chron`, `/fork`, and `/autoresearch` show verbs before typing a prefix and still run bare on Enter ([#848](https://github.com/PsychedelicShayna/neopi/issues/848)).
@@ -140,7 +141,7 @@
 - Opus 5 now receives an inspectable model-family adapter with scope discipline and effort guidance; customize or disable it independently through `npi prompts` ([#23](https://github.com/PsychedelicShayna/neopi/issues/23)).
 - Inspect, unpack, override and reset embedded prompt templates with `npi prompts`, browse the interpolation lexicon, and validate overrides with file-and-line diagnostics ([#2](https://github.com/PsychedelicShayna/neopi/issues/2)).
 - Generate live personas with a chosen model and explicitly selected default, persona, or prompt-template references, then edit the result before saving ([#219](https://github.com/PsychedelicShayna/neopi/issues/219)).
-- Live calls can silently load recent primary transcript history with a per-persona toggle and token budget in `/persona live` ([#205](https://github.com/PsychedelicShayna/neopi/issues/205)).
+- Live calls can silently load recent primary transcript history with a per-persona toggle and token budget in `/live configure` ([#205](https://github.com/PsychedelicShayna/neopi/issues/205)).
 - Named profiles can preload selected persistent memory files before the first turn through `launch-memory.json`; inspect the loaded snapshot with `/launch-profile` ([#65](https://github.com/PsychedelicShayna/neopi/issues/65)).
 - Agents can read `model://` for live model facts, supported reasoning levels, effort policy and provenance, role Auto choices and fallbacks, with observed active effort kept separate from pending Auto ([#150](https://github.com/PsychedelicShayna/neopi/issues/150)).
 - Fill missing model facts from an optional ordered source chain, pin or borrow individual fields, and add unlisted models with a provenance preview through F6 in `/models`; invalid saved fields show warnings without blocking startup, and unresolved facts preserve discovery's conservative request defaults ([#70](https://github.com/PsychedelicShayna/neopi/issues/70)).

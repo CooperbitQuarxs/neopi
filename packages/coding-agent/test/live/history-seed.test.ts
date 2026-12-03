@@ -9,6 +9,7 @@ import { buildLiveHistorySeed } from "../../src/live/history-seed";
 import { normalizeLiveIngestSettings } from "../../src/live/ingest-settings";
 import { LivePersonaStore, type LivePersonaState } from "../../src/live/personas";
 import { CONTEXT_CHUNK_BYTES, type LiveClientMessage } from "../../src/live/protocol";
+import { cfgLivePersona } from "../../src/live/settings";
 import type { AgentSession } from "../../src/session/agent-session";
 import { LIVE_DELEGATION_MESSAGE_TYPE } from "../../src/session/messages";
 import { beginSettingsTest, restoreSettingsTestState } from "../helpers/settings-test-state";
@@ -117,8 +118,11 @@ function harness(
 	state: LivePersonaState,
 	messages = [user("ongoing primary work")],
 	send?: (message: LiveClientMessage) => Promise<void>,
+	persona?: string,
 ) {
 	vi.spyOn(LivePersonaStore.prototype, "read").mockResolvedValue(state);
+	const settings = Settings.isolated();
+	if (persona) settings.writeScopeValue(cfgLivePersona, persona, "session");
 	const sent: LiveClientMessage[] = [];
 	const delegate = vi.fn();
 	const recorder = vi.fn(() => ({ stop() {} }));
@@ -126,7 +130,7 @@ function harness(
 		session: {
 			messages,
 			modelRegistry: { authStorage: {} },
-			settings: Settings.isolated(),
+			settings,
 			sessionId: "history-seed-test",
 			sessionManager: { getCwd: () => process.cwd() },
 			subscribe: () => () => {},
@@ -234,7 +238,6 @@ describe("live startup history delivery", () => {
 		const h = harness(
 			{
 				schemaVersion: 1,
-				active: "iris",
 				defaultIngest: normalizeLiveIngestSettings({ seedHistory: false }),
 				personas: {
 					iris: {
@@ -251,6 +254,7 @@ describe("live startup history delivery", () => {
 					await release.promise;
 				}
 			},
+			"iris",
 		);
 		try {
 			const starting = h.controller.start();

@@ -1,6 +1,7 @@
 import { APP_NAME } from "@oh-my-pi/pi-utils";
 import { type PauseWorkStatus, runPauseScreen } from "@oh-my-pi/pi-tui/overlays/pause-screen";
 import { t } from "@oh-my-pi/pi-utils/i18n";
+import { entryProvenance } from "../config/entry-provenance";
 import { LIVE_MODEL_OPTIONS } from "../live/protocol";
 import { cfgLiveModel } from "../live/settings";
 import { eventAudioCommand } from "../event-audio/observer";
@@ -154,7 +155,7 @@ export const BUILTIN_CONTROL_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			return t("commands.control.liveDescription");
 		},
 		allowArgs: true,
-		inlineHint: "[model [slug]]",
+		inlineHint: "[model [slug]|configure]",
 		subcommands: [
 			{
 				name: "model",
@@ -165,6 +166,13 @@ export const BUILTIN_CONTROL_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 				arguments: [
 					prefix => liveModelValues(prefix)?.map(item => ({ ...item, preserveInputOnSubmit: true })) ?? null,
 				],
+			},
+			{
+				name: "configure",
+				get description() {
+					return t("commands.control.liveConfigureDescription");
+				},
+				provenance: entryProvenance("commands", "live configure"),
 			},
 		],
 		handleTui: async (command, runtime) => {
@@ -184,22 +192,15 @@ export const BUILTIN_CONTROL_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 				}
 				return;
 			}
+			if (verb === "configure" && !rest) {
+				runtime.ctx.showPersonaConfigure("live");
+				return;
+			}
 			if (verb) {
 				runtime.ctx.showError(t("commands.control.liveUsage"));
 				return;
 			}
 			await runtime.ctx.handleLiveCommand();
-		},
-	},
-	{
-		name: "live-transcript",
-		icon: "voice",
-		get description() {
-			return t("commands.control.voiceDescription");
-		},
-		handleTui: async (_command, runtime) => {
-			clearSubmittedText(runtime);
-			await runtime.ctx.handleLiveCommand("transcript");
 		},
 	},
 	{

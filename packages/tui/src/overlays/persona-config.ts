@@ -1,5 +1,5 @@
 /**
- * Fullscreen `/persona` and `/live-persona` overlay: a mouse- and
+ * Fullscreen `/persona` and `/live configure` overlay: a mouse- and
  * keyboard-driven editor for named personas, built on the same frame and
  * primitives as {@link ./chain-config} and {@link ./advisor-config}.
  *
@@ -335,7 +335,9 @@ export class PersonaConfigOverlayComponent implements Component {
 						scope: this.#cb.scopeLabel?.() ?? t("overlaysModel.personaConfig.project"),
 					})
 				: this.#deps.variant === "live"
-					? t("overlaysModel.personaConfig.liveHeading")
+					? t("overlaysModel.personaConfig.liveHeading", {
+							scope: this.#cb.scopeLabel?.() ?? t("overlaysModel.personaConfig.project"),
+						})
 					: t("overlaysModel.personaConfig.personasHeading");
 		const title = t("overlaysModel.personaConfig.title", {
 			heading,

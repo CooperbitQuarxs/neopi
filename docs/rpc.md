@@ -2608,7 +2608,7 @@ In offline mode (`models.offline`), automatic routing is limited
 to the active session provider: `openai-codex` or `neoproxy`.
 
 Set `live.endpoint` to a server's base URL (for example `http://127.0.0.1:8080/v1`)
-to override automatic routing for every live session (`/live`, `/live-transcript`,
+to override automatic routing for every live session (`/live`,
 `live_start`, `live_connect`, extension `startLive`). This explicit endpoint is
 allowed in offline mode. The server speaks the public OpenAI Realtime WebRTC
 API relative to the base:

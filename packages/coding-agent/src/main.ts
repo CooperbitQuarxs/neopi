@@ -439,14 +439,23 @@ export async function submitInteractiveInput(
 		| "restoreDroppedPrompt"
 	> &
 		Partial<Pick<InteractiveMode, "loopPrompt" | "pauseLoop">>,
-	session: Pick<AgentSession, "buildUserSkillPrompt" | "prompt" | "promptCustomMessage" | "resume" | "isStreaming">,
+	session: Pick<AgentSession, "buildUserSkillPrompt" | "prompt" | "promptCustomMessage" | "resume" | "isStreaming"> &
+		Partial<Pick<AgentSession, "sessionManager">>,
 	input: SubmittedUserInput,
 ): Promise<void> {
+	/** Ids a live call reserved for this submission; released when it never reaches the session. */
+	const live = input.entryId !== undefined || (input.followUpEntryIds?.length ?? 0) > 0;
+	const releaseEntryIds = () => {
+		session.sessionManager?.releaseEntryId(input.entryId);
+		for (const id of input.followUpEntryIds ?? []) session.sessionManager?.releaseEntryId(id);
+	};
 	return consumeDeferredInput(input, async () => {
 		if (input.cancelled) {
+			releaseEntryIds();
 			return;
 		}
 		if (!isDeferredSubmissionActive()) {
+			releaseEntryIds();
 			mode.finishPendingSubmission(input);
 			return;
 		}
@@ -505,25 +514,49 @@ export async function submitInteractiveInput(
 			} else if (isKnownSkillCommand(skillHost, input.text)) {
 				// Resubmitted skill text must dispatch through the skill path, or the
 				// model receives a literal `/skill:` token.
-				await invokeSkillCommandFromText(skillHost, input.text, streamingBehavior, {
-					images: input.images,
-					imageLinks: input.imageLinks,
-					optimistic: true,
-					propagateErrors: true,
-					followUps: input.followUps,
-				});
+				let admitted = false;
+				try {
+					await invokeSkillCommandFromText(skillHost, input.text, streamingBehavior, {
+						images: input.images,
+						imageLinks: input.imageLinks,
+						optimistic: true,
+						propagateErrors: true,
+						followUps: input.followUps,
+						...(live && {
+							entryId: input.entryId,
+							followUpEntryIds: input.followUpEntryIds,
+							onPromptAdmitted: () => {
+								admitted = true;
+							},
+						}),
+					});
+				} finally {
+					if (live && !admitted) releaseEntryIds();
+				}
 			} else {
 				let forwarded = false;
+				let admitted = false;
 				try {
 					forwarded = await session.prompt(input.text, {
 						images: input.images,
 						streamingBehavior,
 						...(input.commandActor && { commandActor: input.commandActor }),
 						followUps: input.followUps,
+						...(live && {
+							entryId: input.entryId,
+							followUpEntryIds: input.followUpEntryIds,
+							onPromptAdmitted: () => {
+								admitted = true;
+							},
+						}),
 					});
 				} catch (error: unknown) {
 					mode.showError(error instanceof Error ? error.message : "Unknown error occurred");
 				}
+				// Never admitted: neither it nor its follow-ups reached the session. Admitted but not
+				// forwarded: a local command consumed it, writing no entry; its follow-ups still queue.
+				if (live && !admitted) releaseEntryIds();
+				else if (live && !forwarded) session.sessionManager?.releaseEntryId(input.entryId);
 				// Dispatch consumed the body locally (void custom command) or rejected
 				// instead of starting a turn: when it is the armed loop body, park the
 				// loop rather than resubmitting a failed or local-only body after

@@ -10498,7 +10498,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// count.
 		const claimEpoch = this.#inFlightEpoch;
 		this.#clientPromptInFlightCount++;
-		const followUps = this.#createPromptFollowUps(options?.followUps);
+		const followUps = this.#createPromptFollowUps(options?.followUps, options?.followUpEntryIds);
 		try {
 			this.#rejectQueuedExtensionCommands(options?.followUps);
 			// Blocking compaction rewrites history before the next prompt. A prompt
@@ -10834,7 +10834,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		},
 		options?: Pick<
 			PromptOptions,
-			"streamingBehavior" | "toolChoice" | "entryId" | "runOwner" | "onPromptAdmitted" | "followUps"
+			"streamingBehavior" | "toolChoice" | "entryId" | "runOwner" | "onPromptAdmitted" | "followUps" | "followUpEntryIds"
 		> & {
 			queueChipText?: string;
 			queueOnly?: boolean;
@@ -10855,7 +10855,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		},
 		options?: Pick<
 			PromptOptions,
-			"streamingBehavior" | "toolChoice" | "entryId" | "onPromptAdmitted" | "followUps"
+			"streamingBehavior" | "toolChoice" | "entryId" | "onPromptAdmitted" | "followUps" | "followUpEntryIds"
 		> & {
 			queueChipText?: string;
 			queueOnly?: boolean;
@@ -10863,7 +10863,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		},
 	): Promise<boolean> {
 		if (!isDeferredSubmissionActive()) return false;
-		const followUps = this.#createPromptFollowUps(options?.followUps);
+		const followUps = this.#createPromptFollowUps(options?.followUps, options?.followUpEntryIds);
 		try {
 			this.#rejectQueuedExtensionCommands(options?.followUps);
 			// Same barrier/claim protocol as prompt(): skill invocations, collab peer
@@ -10909,7 +10909,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			origin?: MessageOrigin;
 		},
 		options:
-			| (Pick<PromptOptions, "streamingBehavior" | "toolChoice" | "entryId" | "onPromptAdmitted" | "followUps"> & {
+			| (Pick<PromptOptions, "streamingBehavior" | "toolChoice" | "entryId" | "onPromptAdmitted" | "followUps" | "followUpEntryIds"> & {
 					queueChipText?: string;
 					queueOnly?: boolean;
 					onPromptQueued?: PromptOptions["onPromptQueued"];
@@ -12176,29 +12176,41 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/** Queue text follow-ups without yielding, as {@link followUp} queues them without images. */
-	#queueFollowUpTexts(texts: readonly string[]): void {
+	#queueFollowUpTexts(texts: readonly string[], entryIds: readonly string[] = []): void {
 		this.#advisors.autoResumeSuppressed = false;
-		for (const text of texts) {
+		for (let index = 0; index < texts.length; index++) {
+			const text = texts[index] ?? "";
 			const expandedText = expandPromptTemplate(text, [...this.#promptTemplates]);
-			this.#pushQueuedUserMessage(
-				"followUp",
-				[],
-				{
-					role: "user",
-					content: [{ type: "text", text: expandedText }],
-					attribution: "user",
-					timestamp: Date.now(),
-				},
-				text,
-			);
+			const message: AgentMessage = {
+				role: "user",
+				content: [{ type: "text", text: expandedText }],
+				attribution: "user",
+				timestamp: Date.now(),
+			};
+			const entryId = entryIds[index];
+			if (entryId !== undefined) setMessageEntryId(message, entryId);
+			this.#pushQueuedUserMessage("followUp", [], message, text);
 		}
 		this.#scheduleIdleQueueDrain();
 	}
 
 	/** The {@link PromptOptions.followUps} batch for one prompt, or undefined without follow-ups. */
-	#createPromptFollowUps(texts: readonly string[] | undefined): PromptFollowUps | undefined {
-		if (!texts?.length) return undefined;
-		return new PromptFollowUps(texts, released => this.#queueFollowUpTexts(released));
+	#createPromptFollowUps(
+		texts: readonly string[] | undefined,
+		entryIds?: readonly string[],
+	): PromptFollowUps | undefined {
+		if (!texts?.length) {
+			for (const id of entryIds ?? []) this.sessionManager.releaseEntryId(id);
+			return undefined;
+		}
+		return new PromptFollowUps(
+			texts,
+			(released, ids) => this.#queueFollowUpTexts(released, ids),
+			entryIds,
+			ids => {
+				for (const id of ids) this.sessionManager.releaseEntryId(id);
+			},
+		);
 	}
 
 	/** The follow-up queue cannot hold extension commands: refuse the batch before any of it is sent. */

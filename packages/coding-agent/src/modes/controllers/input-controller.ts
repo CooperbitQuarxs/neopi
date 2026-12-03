@@ -1500,11 +1500,10 @@ export class InputController {
 					historyText: !deferred && this.ctx.liveCallActive ? undefined : text,
 					images: inputImages,
 					imageLinks: inputImageLinks,
+					live: !deferred && this.ctx.liveCallActive,
 				});
 				if (accepted.length > 0 && !deferred && this.ctx.liveCallActive) {
-					const delivered = accepted.join("\n\n");
-					this.ctx.editor.addToHistory(delivered);
-					this.ctx.shareLiveSubmit(delivered);
+					this.ctx.editor.addToHistory(accepted.join("\n\n"));
 				}
 				return;
 			}
@@ -1659,7 +1658,14 @@ export class InputController {
 					this.ctx.queueCompactionMessage(text, "steer", images);
 					return;
 				}
-				const handled = await this.#invokeSkillCommand(text, "steer", inputImages, inputImageLinks);
+				const handled = await this.#invokeSkillCommand(
+					text,
+					"steer",
+					inputImages,
+					inputImageLinks,
+					false,
+					deferred ? undefined : this.#reserveLiveEntryId(),
+				);
 				if (!isDeferredSubmissionActive()) return;
 				if (handled) {
 					// The dispatch above ran the turn inline without resolving the input
@@ -1798,7 +1804,7 @@ export class InputController {
 			// payloads, so release it once the prompt is on its way.
 			this.ctx.editor.clearSubmittedDraft();
 			// Only the prompt about to reach the main agent, after hooks and the chain.
-			if (!deferred && this.ctx.liveCallActive) this.ctx.shareLiveSubmit(text);
+			const liveEntryId = deferred ? undefined : this.#reserveLiveEntryId();
 
 			// If streaming, use prompt() with steer behavior
 			// This handles extension commands (execute immediately), prompt template expansion, and queueing
@@ -1814,6 +1820,7 @@ export class InputController {
 				// (a user-role `message_start` event) leaves any draft the user has
 				// typed since queuing intact. Same protection as #783, applied to
 				// the streaming/queue path.
+				const live = this.#liveDispatch(liveEntryId);
 				try {
 					const forwarded = await this.ctx.withLocalSubmission(
 						text,
@@ -1822,9 +1829,11 @@ export class InputController {
 								streamingBehavior: "steer",
 								images,
 								...(commandActor && { commandActor }),
+								...live.options,
 							}),
 						{ imageCount: images?.length ?? 0 },
 					);
+					live.settle(forwarded);
 					// An inline `/loop` body arms the loop only after dispatch
 					// confirms it was forwarded: arming before the await would
 					// retain a body whose dispatch rejects, resubmitting a failed
@@ -1832,6 +1841,7 @@ export class InputController {
 					// state untouched, so the previous body (if any) survives.
 					if (submittedMode === "loop" && forwarded) this.ctx.setLoopPrompt(text);
 				} catch (error) {
+					live.settle(false);
 					this.#restoreRejectedPrompt(text, images, inputImageLinks);
 					this.ctx.showError(error instanceof Error ? error.message : String(error));
 				}
@@ -1871,6 +1881,7 @@ export class InputController {
 						images,
 						imageLinks: inputImageLinks,
 						streamingBehavior: "steer",
+						entryId: liveEntryId,
 					},
 					{ clearEditor: false },
 				);
@@ -1890,6 +1901,7 @@ export class InputController {
 				const images = inputImages && inputImages.length > 0 ? [...inputImages] : undefined;
 				this.ctx.editor.pendingImages = [];
 				this.ctx.editor.pendingImageLinks = [];
+				const live = this.#liveDispatch(liveEntryId);
 				try {
 					const forwarded = await this.ctx.withLocalSubmission(
 						text,
@@ -1898,16 +1910,19 @@ export class InputController {
 								streamingBehavior: "steer",
 								images,
 								...(commandActor && { commandActor }),
+								...live.options,
 							}),
 						{
 							imageCount: images?.length ?? 0,
 						},
 					);
+					live.settle(forwarded);
 					// The idle block above already armed this body synchronously.
 					// A locally-consumed dispatch starts no turn: park the armed
 					// loop instead of resubmitting a local action on next idle.
 					if (!forwarded && this.ctx.loopPrompt === text) this.ctx.pauseLoop();
 				} catch (error) {
+					live.settle(false);
 					this.#restoreRejectedPrompt(text, images, inputImageLinks);
 					this.ctx.showError(error instanceof Error ? error.message : String(error));
 					// Dispatch rejected after the body was armed: park it so the
@@ -1932,6 +1947,46 @@ export class InputController {
 		// its speech from it.
 		if (!this.ctx.editor.restoreSubmittedDraft()) this.ctx.editor.setCollapsedText(text);
 		this.ctx.showStatus(translate("overlays.input_controller.voice_handoff_hold"));
+	}
+
+	/** Release a live entry id whose message never reached the session; no-op outside a live call. */
+	#releaseLiveEntryId(entryId: string | undefined): void {
+		if (entryId !== undefined) this.ctx.sessionManager.releaseEntryId(entryId);
+	}
+
+	/**
+	 * Prompt options carrying a reserved live entry id, plus its settlement: the id is released
+	 * unless the session admitted the message and forwarded it. Empty options outside a live call.
+	 */
+	#liveDispatch(entryId: string | undefined): {
+		options: { entryId?: string; onPromptAdmitted?: () => void };
+		settle(forwarded: boolean): void;
+	} {
+		if (entryId === undefined) return { options: {}, settle: () => {} };
+		let admitted = false;
+		return {
+			options: {
+				entryId,
+				onPromptAdmitted: () => {
+					admitted = true;
+				},
+			},
+			settle: forwarded => {
+				if (!admitted || !forwarded) this.#releaseLiveEntryId(entryId);
+			},
+		};
+	}
+
+	/**
+	 * During a live call, reserve the session entry id of a message about to reach the main agent
+	 * and share it with the voice agent, which speaks that message's answer when the destination is
+	 * `both`. Undefined outside a call. Callers release the id if the message is never admitted.
+	 */
+	#reserveLiveEntryId(): string | undefined {
+		if (!this.ctx.liveCallActive) return undefined;
+		const entryId = this.ctx.sessionManager.reserveEntryId();
+		this.ctx.shareLiveSubmit(entryId);
+		return entryId;
 	}
 
 	/** Chain keybinding: submit the composer through the active chain once. */
@@ -2692,8 +2747,12 @@ export class InputController {
 		images?: ImageContent[],
 		imageLinks?: (string | undefined)[],
 		preserveDraft = false,
+		entryId?: string,
 	): Promise<boolean> {
-		if (!isKnownSkillCommand(this.ctx, text)) return false;
+		if (!isKnownSkillCommand(this.ctx, text)) {
+			this.#releaseLiveEntryId(entryId);
+			return false;
+		}
 		const draftImages = images && images.length > 0 ? [...images] : undefined;
 		const draftImageLinks = draftImages && imageLinks && imageLinks.length > 0 ? [...imageLinks] : undefined;
 		const restoreDraft = () => {
@@ -2715,16 +2774,20 @@ export class InputController {
 
 		if (preserveDraft) this.ctx.editor.addToHistory(text);
 		else this.ctx.editor.clearDraft(text);
+		const live = this.#liveDispatch(entryId);
 		try {
 			const dispatched = await invokeSkillCommandFromText(this.ctx, text, streamingBehavior, {
 				images: draftImages,
 				imageLinks: draftImageLinks,
 				optimistic: true,
 				propagateErrors: true,
+				...live.options,
 			});
+			live.settle(true);
 			if (!dispatched) restoreDraft();
 			return dispatched;
 		} catch (error) {
+			live.settle(false);
 			restoreDraft();
 			this.ctx.showError(error instanceof Error ? error.message : String(error));
 			return true;
@@ -2781,6 +2844,8 @@ export class InputController {
 			imageLinks?: (string | undefined)[];
 			/** The submitted draft already left the editor; anything there now is newer. Restored on failure. */
 			detachedText?: string;
+			/** Live call: reserve and share each message's entry id so the voice agent speaks the answers. */
+			live?: boolean;
 		},
 	): Promise<readonly string[]> {
 		// Queue shorthand reaches this helper before the normal guest input gate.
@@ -2836,6 +2901,11 @@ export class InputController {
 			(queue
 				? queue.steering.length + queue.followUp.length + queue.liveSteered === 0
 				: main.queuedMessageCount === 0);
+		// Compaction-queued messages carry no reserved id: they reach the session only after the flush.
+		const entryIds = options.live && !focused ? messages.map(() => this.#reserveLiveEntryId()) : [];
+		const releaseFrom = (index: number) => {
+			for (const id of entryIds.slice(index)) this.#releaseLiveEntryId(id);
+		};
 		let queuedCount = 0;
 		try {
 			if (startImmediately) {
@@ -2843,6 +2913,8 @@ export class InputController {
 				// and hands the whole list back if the first never reaches the agent.
 				const [first = "", ...rest] = messages;
 				const followUps = rest.length > 0 ? rest : undefined;
+				const [firstEntryId, ...restEntryIds] = entryIds;
+				const followUpEntryIds = followUps && restEntryIds.length > 0 ? (restEntryIds as string[]) : undefined;
 				const disposeRest = rest.map(message => this.ctx.recordLocalSubmission(message));
 				if (!focused && this.ctx.onInputCallback) {
 					this.ctx.onInputCallback(
@@ -2852,11 +2924,13 @@ export class InputController {
 							imageLinks,
 							streamingBehavior: "followUp",
 							followUps,
+							...(firstEntryId !== undefined && { entryId: firstEntryId, followUpEntryIds }),
 						}),
 					);
 				} else {
+					let admitted = false;
 					try {
-						await this.ctx.withLocalSubmission(
+						const forwarded = await this.ctx.withLocalSubmission(
 							first,
 							() =>
 								target.prompt(first, {
@@ -2864,10 +2938,23 @@ export class InputController {
 									streamingBehavior: "followUp",
 									followUps,
 									throwOnDrop: true,
+									...(firstEntryId !== undefined && {
+										entryId: firstEntryId,
+										followUpEntryIds,
+										onPromptAdmitted: () => {
+											admitted = true;
+										},
+									}),
 								}),
 							{ imageCount: images?.length ?? 0 },
 						);
+						// A local command consumed the first item: it writes no entry. The session owns
+						// the follow-ups' ids from here (queued, or released on hand-back).
+						if (!forwarded) this.#releaseLiveEntryId(firstEntryId);
+						else if (!admitted) releaseFrom(0);
 					} catch (error) {
+						this.#releaseLiveEntryId(firstEntryId);
+						if (!admitted) releaseFrom(1);
 						for (const dispose of disposeRest) dispose();
 						if (!followUps && !(error instanceof PromptDroppedError)) throw error;
 						// Session owns dropped-prompt/list handback; do not restore it again in the outer catch.
@@ -2881,6 +2968,8 @@ export class InputController {
 			while (queuedCount < messages.length) {
 				const message = messages[queuedCount] ?? "";
 				const queuedImages = queuedCount === 0 ? images : undefined;
+				const entryId = entryIds[queuedCount];
+				let queued = false;
 				await this.ctx.withLocalSubmission(
 					message,
 					async () => {
@@ -2890,15 +2979,24 @@ export class InputController {
 								streamingBehavior: "followUp",
 								runCommands: false,
 							});
+						} else if (entryId !== undefined) {
+							await main.followUp(message, queuedImages, {
+								entryId,
+								onPromptQueued: () => {
+									queued = true;
+								},
+							});
 						} else {
 							await main.followUp(message, queuedImages);
 						}
 					},
 					{ imageCount: queuedImages?.length ?? 0 },
 				);
+				if (!queued) this.#releaseLiveEntryId(entryId);
 				queuedCount++;
 			}
 		} catch (error) {
+			releaseFrom(queuedCount);
 			if (queuedCount === 0) {
 				if (options.detachedText !== undefined) {
 					restoreDetachedDraft(this.ctx.editor, options.detachedText, images, imageLinks);
