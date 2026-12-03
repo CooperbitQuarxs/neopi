@@ -215,6 +215,8 @@ function displayValue(value: unknown): string {
 function triState(value: boolean | undefined, on: string, off: string, unset: string): string {
 	return value === undefined ? unset : value ? on : off;
 }
+/** Widest value a prefs row's action button shows; the focused row's hint carries the rest. */
+const PREFS_VALUE_WIDTH = 32;
 function firstLine(value: string, fallback: string): string {
 	const line = value.trim().split("\n", 1)[0] ?? "";
 	return line ? (line.length > 60 ? `${line.slice(0, 59)}…` : line) : fallback;
@@ -340,16 +342,20 @@ export class AgentDefinitionEditor implements Component {
 				continue;
 			}
 			const field = FIELD_BY_KEY.get(item.value as AgentDefinitionField);
+			const value = item.description || t("overlays.agent_definition_editor.open");
+			// A prefs `action` button draws its label whole; a long value (a prompt, a tool list) would run past the sheet.
+			const label = truncateToWidth(value, PREFS_VALUE_WIDTH);
+			const focused = item.value === selected;
 			section?.rows.push({
 				id: item.value,
 				label: item.label.trim(),
-				hint: field && item.value === selected ? FIELD_HELP[field.key] : undefined,
+				hint: focused
+					? [label === value ? undefined : value, field ? FIELD_HELP[field.key] : undefined]
+							.filter(Boolean)
+							.join("\n") || undefined
+					: undefined,
 				disabled: item.disabled ? item.description || t("overlays.agent_definition_editor.unavailable") : undefined,
-				control: {
-					k: "action",
-					label: item.description || t("overlays.agent_definition_editor.open"),
-					act: "edit",
-				},
+				control: { k: "action", label, act: "edit" },
 			});
 		}
 		return sections;

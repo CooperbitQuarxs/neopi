@@ -556,6 +556,7 @@
 "overlaysModel.hub.action.saveEfforts" = "Guardar esfuerzos"
 "overlaysModel.hub.action.savePreset" = "Guardar configuración predefinida"
 "overlaysModel.hub.action.saveScope" = "Guardar en el ámbito"
+"overlaysModel.hub.action.scopeIs" = "Ámbito: {scope}"
 "overlaysModel.hub.action.search" = "Buscar"
 "overlaysModel.hub.action.select" = "Seleccionar"
 "overlaysModel.hub.action.setCompaction" = "Establecer punto de compactación"

@@ -36,7 +36,15 @@ import { FuzzyCorpus } from "../fuzzy";
 import { formatKeyHint, formatKeyHints } from "../app-keybindings";
 import { boundKeys, editorKey, editorKeys } from "../chrome/keybinding-hints";
 import { col, compact, kbd, md, node, row, span, text } from "../native/describe";
-import { CLOSE_ACTION, type PickerEvent, picker, pickerAction, pickerEvent } from "../native/picker";
+import {
+	CLOSE_ACTION,
+	fitPickerActions,
+	type PickerEvent,
+	picker,
+	pickerAction,
+	pickerEvent,
+	pickerPreviewFor,
+} from "../native/picker";
 import type { DescribeContext, NativeChild, NativeNode, NativeUiEvent } from "../native/node";
 import { hintsRow, type NativeHint } from "../native/overlay";
 import { plainText } from "../native/spans";
@@ -1081,7 +1089,7 @@ export class ModelHubComponent implements Component {
 	#rolesRowStart = 1;
 	/** Bumped on every visible-state change; the described node is rebuilt when it moves. */
 	#nativeVersion = 0;
-	#nativeCache: { version: number; picker: boolean; node: NativeNode } | undefined;
+	#nativeCache: { version: number; picker: boolean; cols: number; node: NativeNode } | undefined;
 	#localizedPickerColumns = localizedPickerColumns();
 	#labelsLocale = getLocale();
 	#syncLabelsLocale(): void {
@@ -5711,10 +5719,11 @@ export class ModelHubComponent implements Component {
 		if (this.#help.open) return this.#help.describe();
 		const usePicker = this.nativeSheet(cx);
 		const cached = this.#nativeCache;
-		if (cached?.version === this.#nativeVersion && cached.picker === usePicker) return cached.node;
+		if (cached?.version === this.#nativeVersion && cached.picker === usePicker && cached.cols === cx.cols)
+			return cached.node;
 		if (usePicker) {
-			const described = this.#describePicker();
-			this.#nativeCache = { version: this.#nativeVersion, picker: true, node: described };
+			const described = this.#describePicker(cx.cols);
+			this.#nativeCache = { version: this.#nativeVersion, picker: true, cols: cx.cols, node: described };
 			return described;
 		}
 		const footer: NativeChild[] = [];
@@ -5729,7 +5738,7 @@ export class ModelHubComponent implements Component {
 			node("col", { gap: "xs" }, footer, "footer"),
 			this.#taskMode ? "error" : undefined,
 		);
-		this.#nativeCache = { version: this.#nativeVersion, picker: false, node: described };
+		this.#nativeCache = { version: this.#nativeVersion, picker: false, cols: cx.cols, node: described };
 		return described;
 	}
 
@@ -6236,23 +6245,23 @@ export class ModelHubComponent implements Component {
 
 	// ─── Picker (data-first `picker` kind, NATIVE_REDESIGN.md §4.7) ─────────
 
-	#describePicker(): NativeNode {
+	#describePicker(cols: number): NativeNode {
 		const entry = this.#activeEntry();
 		const rolesView = entry.kind === "roles" && this.#assigning === null;
 		const lockedView = entry.kind === "provider" && entry.locked === true && this.#assigning === null;
 		const strip = this.#strip;
 		const subtitle = this.#pickerSubtitle(entry, rolesView);
-		const navigation =
-			strip || this.#filterEditing
-				? this.#surfaceFooterHint()
-				: this.#focus === "scope"
-					? this.#footerHint()
-					: t("overlaysModel.hub.footer.searchHelp");
-		const cycleScope = this.#canCycleScope
-			? pickerAction("cycleScope", t("overlaysModel.hub.action.cycleScope"), "ctrl+s")
-			: undefined;
-		const actions = this.#pickerActions(entry, rolesView, lockedView);
-		if (cycleScope) actions.splice(actions.length - 1, 0, cycleScope);
+		const editingScope = this.#settings.editingScope;
+		// The scope leads the bar and names itself, so a narrow sheet that cuts the title still shows it.
+		const cycleScope =
+			this.#canCycleScope && editingScope
+				? pickerAction(
+						"cycleScope",
+						t("overlaysModel.hub.action.scopeIs", { scope: scopeLabel(editingScope) }),
+						"ctrl+s",
+					)
+				: undefined;
+		const actions = compact([cycleScope, ...this.#pickerActions(entry, rolesView, lockedView)]);
 		const queryError = compileMenuRegex(
 			entry.kind === "effort" && this.#assigning === null
 				? this.#effortSearch.value
@@ -6266,13 +6275,12 @@ export class ModelHubComponent implements Component {
 			subtitle: [
 				...(queryError ? [span(queryError, "error")] : []),
 				...(typeof subtitle === "string" ? [span(subtitle)] : (subtitle ?? [])),
-				span(` · ${plainText(navigation)}`, "dim"),
 			],
 			icon: "cpu",
 			noun: rolesView ? t("overlaysModel.hub.noun.roles") : t("overlaysModel.hub.noun.models"),
 			size: "lg",
 			layout: "rows",
-			preview: "side",
+			preview: pickerPreviewFor(cols),
 			query: rolesView
 				? this.#rolesSearch.value || this.#filterEditing
 					? this.#rolesSearch.value
@@ -6282,7 +6290,7 @@ export class ModelHubComponent implements Component {
 			placeholder: rolesView ? t("overlaysModel.hub.search.roles") : t("overlaysModel.hub.search.models"),
 			scopes: this.#pickerScopes(),
 			scope: entry.id,
-			actions,
+			actions: fitPickerActions(actions, cols),
 			strip: strip ? this.#pickerStrip(strip) : null,
 			focus: strip ? "strip" : this.#focus === "scope" ? "scopes" : "list",
 		};
@@ -6315,21 +6323,24 @@ export class ModelHubComponent implements Component {
 					actions:
 						this.#strip || this.#filterEditing
 							? props.actions
-							: compact([
-									this.#effortIndex >= 0
-										? pickerAction("effort:edit", t("overlaysModel.hub.action.editAdd"), "enter", {
-												primary: true,
-											})
-										: undefined,
-									this.#effortIndex >= 0 && this.#effortIndex < rules.length
-										? pickerAction("effort:remove", t("overlaysModel.hub.action.remove"), "x")
-										: undefined,
-									this.#effortSearch.value
-										? pickerAction("clear", t("overlaysModel.hub.action.clearSearch"))
-										: undefined,
-									cycleScope,
-									this.#pickerCancelAction(),
-								]),
+							: fitPickerActions(
+									compact([
+										cycleScope,
+										this.#effortIndex >= 0
+											? pickerAction("effort:edit", t("overlaysModel.hub.action.editAdd"), "enter", {
+													primary: true,
+												})
+											: undefined,
+										this.#effortIndex >= 0 && this.#effortIndex < rules.length
+											? pickerAction("effort:remove", t("overlaysModel.hub.action.remove"), "x")
+											: undefined,
+										this.#effortSearch.value
+											? pickerAction("clear", t("overlaysModel.hub.action.clearSearch"))
+											: undefined,
+										this.#pickerCancelAction(),
+									]),
+									cols,
+								),
 				},
 				[],
 			);

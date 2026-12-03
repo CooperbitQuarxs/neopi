@@ -2287,8 +2287,20 @@ export class AgentsHubComponent implements Component {
 	render(width: number): readonly string[] {
 		this.#syncDefinitionEditor();
 		if (this.#fullEditor && this.#definitionEditor) return this.#definitionEditor.render(width);
+		// The roster lives in the sidebar: widen it to the longest name and its source tag (` ❯ ● name  source`).
+		let sidebarFit = 0;
+		for (const rowDef of this.#rows) {
+			if (rowDef.kind !== "agent") continue;
+			const { agent } = rowDef;
+			sidebarFit = Math.max(
+				sidebarFit,
+				visibleWidth(sanitizeDisplaySingleLine(agent.name)) + SOURCE_LABEL[agent.source].length + 7,
+			);
+		}
 		return this.#help.render(
-			this.#frame.render(width, this.#terminalRows(), this.#entries, this.#renderFooter(width - 4)),
+			this.#frame.render(width, this.#terminalRows(), this.#entries, this.#renderFooter(width - 4), {
+				sidebarFit,
+			}),
 			width,
 		);
 	}

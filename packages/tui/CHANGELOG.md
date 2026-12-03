@@ -73,6 +73,9 @@
 
 ### Fixed
 
+- On Tern, the models hub sheet keeps its editing scope visible as the first action button (`Scope: project`), moves its preview below the list or hides it on narrower panes so the table keeps its columns, and drops whole low-priority action buttons instead of clipping the bar.
+- Agent editor values on Tern's settings sheet (instructions, tool lists) no longer run past the sheet's edge; the focused row's hint shows the whole value. The /agents roster widens to show long agent names.
+- A focused menu search field keeps its typed text and cursor when its key hint does not fit beside it (the /models search showed neither at narrower widths).
 - The exact and pattern fallback effort editors no longer offer Auto for `@effort`; other roles still offer it ([#690](https://github.com/PsychedelicShayna/neopi/issues/690)).
 - The Interaction settings tab shows Language immediately after Input.
 - Untranslated settings retain their current host-provided labels and descriptions in Spanish mode.

@@ -1,4 +1,4 @@
-import { hexToOklch, oklabDistance, oklchToHex, relativeLuminance } from "@oh-my-pi/pi-utils/color";
+import { hexToOklch, mixHex, oklabDistance, oklchToHex, relativeLuminance } from "@oh-my-pi/pi-utils/color";
 import { BG_RESET, FG_RESET } from "../theme/color";
 import type { AnsiColor, ThemeBg, ThemeColor } from "../theme/schema";
 import { getSessionAccentAnsi, getSessionAccentHexAt } from "../theme/session-color";
@@ -179,5 +179,17 @@ export function agentColorHex(theme: Theme, agentId: string): string {
 /** `text` in the foreground colour of `agentId`'s identity under `theme`. */
 export function agentColored(theme: Theme, agentId: string, text: string): string {
 	const ansi = getSessionAccentAnsi(agentColorHex(theme, agentId));
+	return ansi ? `${ansi}${text}${FG_RESET}` : text;
+}
+
+/** Share of an agent's colour blended into the foreground of its message bodies: a hint of identity, not a highlight. */
+const BODY_TINT = 0.25;
+
+/**
+ * `text` in the theme's foreground faintly tinted toward `agentId`'s colour, for
+ * long runs (message bodies) that should read as that agent's without the full hue.
+ */
+export function agentTinted(theme: Theme, agentId: string, text: string): string {
+	const ansi = getSessionAccentAnsi(mixHex(theme.getColorHex("text"), agentColorHex(theme, agentId), BODY_TINT));
 	return ansi ? `${ansi}${text}${FG_RESET}` : text;
 }

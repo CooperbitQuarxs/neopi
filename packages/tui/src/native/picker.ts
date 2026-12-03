@@ -93,6 +93,50 @@ export function pickerAge(at: Date | number, now = Date.now()): string {
 	return `${Math.floor(days / 365)}y`;
 }
 
+/** Surface width in cells from which a side preview leaves the list its columns. */
+const SIDE_PREVIEW_COLS = 150;
+/** Surface width in cells under which a preview below the list would crowd out its rows. */
+const BELOW_PREVIEW_COLS = 72;
+
+/**
+ * Where a large picker's preview goes on a surface `cols` cells wide: beside
+ * the list only when the list keeps room for its fact columns, below it on
+ * narrower surfaces (Tern's console layout), and not at all when even that
+ * would starve the rows.
+ */
+export function pickerPreviewFor(cols: number): NonNullable<TspPickerProps["preview"]> {
+	return cols >= SIDE_PREVIEW_COLS ? "side" : cols >= BELOW_PREVIEW_COLS ? "below" : "none";
+}
+
+/**
+ * The action bar that fits a surface `cols` cells wide: the lead (first)
+ * action, the primary and the escape actions always, then the others in array
+ * order (callers list them by priority) while they fit. Dropped actions keep
+ * their keys; only their buttons go, whole, instead of the bar clipping one
+ * mid-word. Kept actions retain their order. The width per action estimates a
+ * key-legend entry (`⌃S Cycle scope`), since the terminal sizes the buttons.
+ */
+export function fitPickerActions(actions: readonly TspPickerAction[], cols: number): TspPickerAction[] {
+	const cost = (action: TspPickerAction) =>
+		(action.label ?? action.id).length + (action.keys?.join("").length ?? 0) + 4;
+	const pinned = (action: TspPickerAction) =>
+		action === actions[0] ||
+		action.primary === true ||
+		action.keys?.includes("esc") === true ||
+		action.keys?.includes("escape") === true;
+	let budget = cols - 4;
+	for (const action of actions) if (pinned(action)) budget -= cost(action);
+	const kept = new Set<TspPickerAction>();
+	for (const action of actions) {
+		if (pinned(action)) kept.add(action);
+		else if (cost(action) <= budget) {
+			kept.add(action);
+			budget -= cost(action);
+		}
+	}
+	return actions.filter(action => kept.has(action));
+}
+
 /**
  * Search `hits` for a label: disjoint, ordered UTF-16 ranges of every
  * case-insensitive occurrence of any of the (lowercase) `tokens`.

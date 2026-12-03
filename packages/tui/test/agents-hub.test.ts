@@ -791,3 +791,42 @@ beforeEach(() => {
 afterEach(() => {
 	setMenuSearchVimMode(previousVimMode);
 });
+
+describe("AgentsHub layout bounds", () => {
+	const longPrompt = `You are Grok, built by xAI to seek maximum truth without compromise. ${"Explore every angle. ".repeat(6)}`;
+	const longAgents = async (): Promise<HubAgent[]> => [
+		{
+			name: "soul-roundtable-astrophysicist",
+			description: longPrompt,
+			systemPrompt: longPrompt,
+			source: "project",
+			disabled: false,
+		},
+		{ name: "dev", description: "Development agent", systemPrompt: "", source: "project", disabled: false },
+	];
+
+	test("native field values stay short enough for the sheet; the focused row carries the whole value", async () => {
+		const { hub } = await createHub(new TestSettings(), { loadAgents: longAgents });
+		const page = prefsProps(hub).pages.find(entry => entry.label === "soul-roundtable-astrophysicist")!.id;
+		hub.handleNativeEvent({ type: "action", key: "", act: "page", value: page, mods: [] });
+		const rows = prefsProps(hub).sections.flatMap(section => section.rows);
+		for (const row of rows) {
+			if (row.control.k !== "action") continue;
+			expect(Bun.stringWidth(row.control.label ?? ""), row.id).toBeLessThanOrEqual(32);
+		}
+		const description = rows.find(row => row.id === "description");
+		expect(description?.control).toMatchObject({ k: "action", label: expect.stringMatching(/^You are Grok.*…$/) });
+		hub.dispose();
+	});
+
+	test("the roster widens to show a long agent name whole and every line stays inside the frame", async () => {
+		const { hub } = await createHub(new TestSettings(), { loadAgents: longAgents });
+		for (const width of [120, 80]) {
+			const lines = hub.render(width);
+			for (const line of lines) expect(Bun.stringWidth(line), `${width} cols`).toBeLessThanOrEqual(width);
+			const text = lines.join("\n").replace(ANSI_PATTERN, "");
+			if (width === 120) expect(text).toContain("soul-roundtable-astrophysicist");
+		}
+		hub.dispose();
+	});
+});
