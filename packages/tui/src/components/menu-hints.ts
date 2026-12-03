@@ -167,7 +167,11 @@ export class MenuHelp {
 		let contents = explanations.flatMap(line => (line ? wrapTextWithAnsi(line, innerWidth) : [""]));
 		if (this.#viewport) {
 			// Each wrapped visual line is a viewport item, so page motions count rows.
-			const { startIndex, endIndex } = this.#viewport.layout(contents.map(() => 1), 0, lines.length - 2);
+			const { startIndex, endIndex } = this.#viewport.layout(
+				contents.map(() => 1),
+				0,
+				lines.length - 2,
+			);
 			contents = contents.slice(startIndex, endIndex);
 		}
 		const box = [

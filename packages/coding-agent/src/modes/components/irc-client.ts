@@ -155,7 +155,10 @@ export class IrcClientComponent implements Component {
 		getSearchText: item => item.text,
 		isDisabled: item => item.type === "group",
 	});
-	readonly #members = new MenuSelection<IrcClientMember>([], { getKey: member => member.id, getSearchText: member => member.name });
+	readonly #members = new MenuSelection<IrcClientMember>([], {
+		getKey: member => member.id,
+		getSearchText: member => member.name,
+	});
 	readonly #sidebarView = new MenuViewport();
 	readonly #membersView = new MenuViewport();
 	readonly #roster = new MenuSelection<IrcClientConversation & { kind: "room" }>([], {
@@ -195,9 +198,16 @@ export class IrcClientComponent implements Component {
 		this.#invite = new IrcInvitePickerComponent({
 			getRoomRoster: room => ({
 				agents: this.#host.agents(),
-				memberIds: new Set(this.#host.rooms().find(candidate => candidate.name === room)?.members.map(member => member.id)),
+				memberIds: new Set(
+					this.#host
+						.rooms()
+						.find(candidate => candidate.name === room)
+						?.members.map(member => member.id),
+				),
 			}),
-			onConfirm: confirmation => { void this.#act({ kind: "invite", confirmation }); },
+			onConfirm: confirmation => {
+				void this.#act({ kind: "invite", confirmation });
+			},
 			onClose: options.requestRender,
 			maxRows: options.maxRows,
 		});
@@ -272,7 +282,9 @@ export class IrcClientComponent implements Component {
 		const other = otherIrcDmPeer(id, this.#host.operatorId);
 		if (other) return sanitizeDisplaySingleLine(this.#name(other));
 		const { message } = this.#model.entries(id)[0] ?? {};
-		return message ? `${sanitizeDisplaySingleLine(this.#name(message.from))} ↔ ${sanitizeDisplaySingleLine(this.#name(message.to))}` : label("direct");
+		return message
+			? `${sanitizeDisplaySingleLine(this.#name(message.from))} ↔ ${sanitizeDisplaySingleLine(this.#name(message.to))}`
+			: label("direct");
 	}
 
 	#room(id: IrcConversationId): IrcClientRoom | undefined {
@@ -287,7 +299,10 @@ export class IrcClientComponent implements Component {
 
 	#canSend(id: IrcConversationId): boolean {
 		const room = this.#room(id);
-		return this.#host.operatorId !== undefined && (!!otherIrcDmPeer(id, this.#host.operatorId) || (room?.joined === true && room.canSend !== false));
+		return (
+			this.#host.operatorId !== undefined &&
+			(!!otherIrcDmPeer(id, this.#host.operatorId) || (room?.joined === true && room.canSend !== false))
+		);
 	}
 
 	#replyConversation(entry: IrcLogEntry): IrcConversationId | undefined {
@@ -314,16 +329,31 @@ export class IrcClientComponent implements Component {
 		const matchesRoom = (item: (typeof roomItems)[number]) =>
 			match(item.room) || this.#rooms.get(item.room)?.members.some(member => match(member.name)) === true;
 		const matchesDm = (item: (typeof dms)[number]) => match(this.#title(item.id));
-		const asRow = (item: IrcClientConversation): SidebarRow => ({ key: item.id, type: "conversation", conversation: item, text: this.#title(item.id) });
-		const create: SidebarRow[] = this.#host.canCreate ? [{ key: "new_room", type: "shortcut", text: label("new_room") }] : [];
+		const asRow = (item: IrcClientConversation): SidebarRow => ({
+			key: item.id,
+			type: "conversation",
+			conversation: item,
+			text: this.#title(item.id),
+		});
+		const create: SidebarRow[] = this.#host.canCreate
+			? [{ key: "new_room", type: "shortcut", text: label("new_room") }]
+			: [];
 		const quick: SidebarRow[] = [
 			{ key: IRC_TRAFFIC_ID, type: "conversation", text: label("traffic") },
 			{ key: "roster", type: "shortcut", text: label("roster") },
 		];
 		const filteredDms = query && this.#page !== "roster" ? dms.filter(matchesDm) : dms;
 		const filteredRooms = query && this.#page !== "roster" ? roomItems.filter(matchesRoom) : roomItems;
-		const overhead = 1 + quick.length + create.length + 1 + (dms.length ? 1 + Math.min(dms.length, RECENT_DMS) + Number(dms.length > RECENT_DMS) : 0);
-		const roomSlots = Math.max(1, this.#sidebarRows - overhead - Number(filteredRooms.length > this.#sidebarRows - overhead));
+		const overhead =
+			1 +
+			quick.length +
+			create.length +
+			1 +
+			(dms.length ? 1 + Math.min(dms.length, RECENT_DMS) + Number(dms.length > RECENT_DMS) : 0);
+		const roomSlots = Math.max(
+			1,
+			this.#sidebarRows - overhead - Number(filteredRooms.length > this.#sidebarRows - overhead),
+		);
 		const shownRooms = query ? filteredRooms : filteredRooms.slice(0, roomSlots);
 		this.#lastVisibleRoom = shownRooms.at(-1)?.id;
 		if (this.#page === "dms") {
@@ -333,11 +363,13 @@ export class IrcClientComponent implements Component {
 			if (filteredDms.length > 0) {
 				quick.push({ key: "direct", type: "group", text: label("direct") });
 				quick.push(...(query ? filteredDms : filteredDms.slice(0, RECENT_DMS)).map(asRow));
-				if (!query && dms.length > RECENT_DMS) quick.push({ key: "open_dms", type: "shortcut", text: label("open_dms", { count: dms.length }) });
+				if (!query && dms.length > RECENT_DMS)
+					quick.push({ key: "open_dms", type: "shortcut", text: label("open_dms", { count: dms.length }) });
 			}
 			if (filteredRooms.length > 0) {
 				quick.push({ key: "rooms", type: "group", text: label("rooms") }, ...shownRooms.map(asRow));
-				if (shownRooms.length < filteredRooms.length) quick.push({ key: "see_all", type: "shortcut", text: label("see_all") });
+				if (shownRooms.length < filteredRooms.length)
+					quick.push({ key: "see_all", type: "shortcut", text: label("see_all") });
 			}
 			quick.push(...create);
 		}
@@ -353,15 +385,24 @@ export class IrcClientComponent implements Component {
 				if (!matchesRoom(item)) return false;
 				const joined = this.#rooms.get(item.room)?.joined === true;
 				switch (FILTERS[this.#filter]) {
-					case "joined": return joined;
-					case "not_joined": return !joined;
-					case "pinned": return item.pinned;
-					case "unread": return item.unread > 0;
-					default: return true;
+					case "joined":
+						return joined;
+					case "not_joined":
+						return !joined;
+					case "pinned":
+						return item.pinned;
+					case "unread":
+						return item.unread > 0;
+					default:
+						return true;
 				}
 			});
 			if (SORTS[this.#sort] === "name") roster.sort((a, b) => a.room.localeCompare(b.room));
-			else if (SORTS[this.#sort] === "members") roster.sort((a, b) => (this.#rooms.get(b.room)?.members.length ?? 0) - (this.#rooms.get(a.room)?.members.length ?? 0));
+			else if (SORTS[this.#sort] === "members")
+				roster.sort(
+					(a, b) =>
+						(this.#rooms.get(b.room)?.members.length ?? 0) - (this.#rooms.get(a.room)?.members.length ?? 0),
+				);
 			if (this.#roster.setItems(roster)) this.#rosterView.reveal();
 		}
 		const display = this.#displayId();
@@ -370,7 +411,8 @@ export class IrcClientComponent implements Component {
 			this.#previewFeed.reset();
 		}
 		const nextMembers = display && this.#room(display)?.members;
-		if (this.#members.setItems(nextMembers || [], this.#membersFor === display ? this.#members.selectedKey : "")) this.#membersView.reveal();
+		if (this.#members.setItems(nextMembers || [], this.#membersFor === display ? this.#members.selectedKey : ""))
+			this.#membersView.reveal();
 		this.#membersFor = display;
 	}
 
@@ -399,7 +441,10 @@ export class IrcClientComponent implements Component {
 			if (tokenStart !== start) {
 				tokenStart = start;
 				const handles = new Set(["everyone", ...room.members.map(member => member.name)]);
-				candidates = [...handles].map(handle => ({ value: `@${handle}`, label: sanitizeDisplaySingleLine(`@${handle}`) }));
+				candidates = [...handles].map(handle => ({
+					value: `@${handle}`,
+					label: sanitizeDisplaySingleLine(`@${handle}`),
+				}));
 			}
 			const items = candidates.filter(candidate => candidate.value.toLowerCase().startsWith(prefix.toLowerCase()));
 			return items.length ? { items, prefix } : null;
@@ -439,11 +484,18 @@ export class IrcClientComponent implements Component {
 		const room = this.#room(id);
 		if (queryMembership && id.startsWith("room:") && !room?.joined) {
 			const choices: Choice[] = [{ label: label("join.spy"), run: () => this.#activate(id, false, entryId) }];
-			if (room) for (const mode of JOIN_MODES) {
-				if (supports(room, `join-${mode}`)) choices.push({ label: label(`join.${mode}`), run: () => {
-					void this.#act({ kind: "join", room: room.name, mode }, () => this.#activate(id, false, entryId));
-				} });
-			}
+			if (room)
+				for (const mode of JOIN_MODES) {
+					if (supports(room, `join-${mode}`))
+						choices.push({
+							label: label(`join.${mode}`),
+							run: () => {
+								void this.#act({ kind: "join", room: room.name, mode }, () =>
+									this.#activate(id, false, entryId),
+								);
+							},
+						});
+				}
 			this.#choices(this.#title(id), choices);
 			return;
 		}
@@ -470,7 +522,11 @@ export class IrcClientComponent implements Component {
 	#choices(title: string, choices: Choice[], defaultToBack = false): void {
 		const back = label("back");
 		choices.push({ label: back });
-		const list = new MenuSelection(choices, { getKey: choice => choice.label, getSearchText: choice => choice.label }, defaultToBack ? back : undefined);
+		const list = new MenuSelection(
+			choices,
+			{ getKey: choice => choice.label, getSearchText: choice => choice.label },
+			defaultToBack ? back : undefined,
+		);
 		this.#popup = { title, type: "choices", list, viewport: new MenuViewport() };
 		this.#keys.reset();
 	}
@@ -493,18 +549,44 @@ export class IrcClientComponent implements Component {
 		if (id === IRC_TRAFFIC_ID || this.#busy) return;
 		const room = this.#room(id);
 		const pinned = this.#model.conversations().some(item => item.id === id && item.pinned);
-		const choices: Choice[] = [{ label: label(pinned ? "unpin" : "pin"), run: () => this.#model.setPinned(id, !pinned) }];
-		if ((room && supports(room, "notifications")) || otherIrcDmPeer(id, this.#host.operatorId)) choices.push({ label: label("notifications"), run: () => {
-			const current = this.#model.notificationLevel(id);
-			this.#choices(label("notifications"), IRC_NOTIFICATION_LEVELS.map(level => ({
-				label: `${level === current ? "✓ " : ""}${label(`level.${level}`)}`,
-				run: () => { void this.#act({ kind: "notifications", conversationId: id, level }); },
-			})));
-		} });
+		const choices: Choice[] = [
+			{ label: label(pinned ? "unpin" : "pin"), run: () => this.#model.setPinned(id, !pinned) },
+		];
+		if ((room && supports(room, "notifications")) || otherIrcDmPeer(id, this.#host.operatorId))
+			choices.push({
+				label: label("notifications"),
+				run: () => {
+					const current = this.#model.notificationLevel(id);
+					this.#choices(
+						label("notifications"),
+						IRC_NOTIFICATION_LEVELS.map(level => ({
+							label: `${level === current ? "✓ " : ""}${label(`level.${level}`)}`,
+							run: () => {
+								void this.#act({ kind: "notifications", conversationId: id, level });
+							},
+						})),
+					);
+				},
+			});
 		if (room && supports(room, "invite")) choices.push({ label: label("invite"), run: () => this.#inviteRoom(room) });
-		if (room && supports(room, "leave")) choices.push({ label: label("leave"), run: () => {
-			this.#choices(this.#title(id), [{ label: label("leave"), run: () => { void this.#act({ kind: "leave", room: room.name }); } }], true);
-		} });
+		if (room && supports(room, "leave"))
+			choices.push({
+				label: label("leave"),
+				run: () => {
+					this.#choices(
+						this.#title(id),
+						[
+							{
+								label: label("leave"),
+								run: () => {
+									void this.#act({ kind: "leave", room: room.name });
+								},
+							},
+						],
+						true,
+					);
+				},
+			});
 		this.#choices(this.#title(id), choices);
 	}
 
@@ -512,41 +594,73 @@ export class IrcClientComponent implements Component {
 		if (this.#busy) return;
 		const id = ircRoomId(room.name);
 		const choices: Choice[] = [];
-		if (this.#canSend(id)) choices.push({ label: label("mention"), run: () => {
-			this.#activate(id, false);
-			this.#editor(id).insertText(`@${member.name} `);
-		} });
+		if (this.#canSend(id))
+			choices.push({
+				label: label("mention"),
+				run: () => {
+					this.#activate(id, false);
+					this.#editor(id).insertText(`@${member.name} `);
+				},
+			});
 		const operator = this.#host.operatorId;
-		if (operator && operator !== member.id) choices.push({ label: label("direct_message"), run: () => this.#activate(ircDmId(operator, member.id)) });
+		if (operator && operator !== member.id)
+			choices.push({ label: label("direct_message"), run: () => this.#activate(ircDmId(operator, member.id)) });
 		if (member.permissions && supports(room, "permissions")) {
 			choices.push({ label: label("permissions"), run: () => this.#permissions(room, member) });
 		}
-		if (supports(room, "mute")) choices.push({ label: label(member.muted ? "unmute" : "mute"), run: () => this.#toggleMute(room, member) });
-		if (supports(room, "remove")) choices.push({ label: label("remove"), run: () => {
-			this.#choices(sanitizeDisplaySingleLine(member.name), [{ label: label("remove"), run: () => {
-				void this.#act({ kind: "remove", room: room.name, memberId: member.id });
-			} }], true);
-		} });
+		if (supports(room, "mute"))
+			choices.push({ label: label(member.muted ? "unmute" : "mute"), run: () => this.#toggleMute(room, member) });
+		if (supports(room, "remove"))
+			choices.push({
+				label: label("remove"),
+				run: () => {
+					this.#choices(
+						sanitizeDisplaySingleLine(member.name),
+						[
+							{
+								label: label("remove"),
+								run: () => {
+									void this.#act({ kind: "remove", room: room.name, memberId: member.id });
+								},
+							},
+						],
+						true,
+					);
+				},
+			});
 		if (choices.length) this.#choices(sanitizeDisplaySingleLine(member.name), choices);
 	}
 
 	#permissions(room: IrcClientRoom, member: IrcClientMember): void {
 		const permissions = member.permissions;
 		if (!permissions || !supports(room, "permissions")) return;
-		this.#choices(label("permissions"), PERMISSIONS.map(permission => ({
-			label: `${permissions[permission] ? theme.checkbox.checked : theme.checkbox.unchecked} ${label(`permission.${permission}`)}`,
-			run: () => {
-				void this.#act({ kind: "permission", room: room.name, memberId: member.id, permission, enabled: !permissions[permission] }, () => {
-					const current = this.#host.rooms().find(item => item.name === room.name);
-					const updated = current?.members.find(item => item.id === member.id);
-					if (current && updated) this.#permissions(current, updated);
-				});
-			},
-		})));
+		this.#choices(
+			label("permissions"),
+			PERMISSIONS.map(permission => ({
+				label: `${permissions[permission] ? theme.checkbox.checked : theme.checkbox.unchecked} ${label(`permission.${permission}`)}`,
+				run: () => {
+					void this.#act(
+						{
+							kind: "permission",
+							room: room.name,
+							memberId: member.id,
+							permission,
+							enabled: !permissions[permission],
+						},
+						() => {
+							const current = this.#host.rooms().find(item => item.name === room.name);
+							const updated = current?.members.find(item => item.id === member.id);
+							if (current && updated) this.#permissions(current, updated);
+						},
+					);
+				},
+			})),
+		);
 	}
 
 	#toggleMute(room: IrcClientRoom, member: IrcClientMember): void {
-		if (supports(room, "mute")) void this.#act({ kind: "mute", room: room.name, memberId: member.id, muted: !member.muted });
+		if (supports(room, "mute"))
+			void this.#act({ kind: "mute", room: room.name, memberId: member.id, muted: !member.muted });
 	}
 
 	async #act(action: IrcClientAction, onSuccess?: () => void): Promise<boolean> {
@@ -649,12 +763,20 @@ export class IrcClientComponent implements Component {
 			}
 			return;
 		}
-		const editor = this.#page !== "roster" && this.#region === "center" && this.#canSend(this.#model.selected) ? this.#editor(this.#model.selected) : undefined;
+		const editor =
+			this.#page !== "roster" && this.#region === "center" && this.#canSend(this.#model.selected)
+				? this.#editor(this.#model.selected)
+				: undefined;
 		if (action && action !== "pending" && action.kind === "page" && this.#page !== "roster") {
 			(this.#preview() ? this.#previewFeed : this.#feed).page(action.delta);
 			return;
 		}
-		if (action && action !== "pending" && action.kind === "context" && (action.delta < 0 || !editor?.isAutocompleteActive())) {
+		if (
+			action &&
+			action !== "pending" &&
+			action.kind === "context" &&
+			(action.delta < 0 || !editor?.isAutocompleteActive())
+		) {
 			this.#cycle(action.delta);
 			return;
 		}
@@ -692,12 +814,20 @@ export class IrcClientComponent implements Component {
 			return;
 		}
 		if (this.#page === "roster" && this.#region === "center") {
-			if (action && applyMenuMotion(action, this.#roster, this.#rosterView).handled) { this.#refresh(); return; }
+			if (action && applyMenuMotion(action, this.#roster, this.#rosterView).handled) {
+				this.#refresh();
+				return;
+			}
 			if (action?.kind === "confirm" && this.#roster.selectedItem) this.#activate(this.#roster.selectedItem.id);
 			else if (action?.kind === "search") this.#search.focused = true;
-			else if (matchesKey(data, "f")) { this.#filter = (this.#filter + 1) % FILTERS.length; this.#refresh(); }
-			else if (matchesKey(data, "s")) { this.#sort = (this.#sort + 1) % SORTS.length; this.#rosterView.reveal(); this.#refresh(); }
-			else this.#shortcuts(data, target);
+			else if (matchesKey(data, "f")) {
+				this.#filter = (this.#filter + 1) % FILTERS.length;
+				this.#refresh();
+			} else if (matchesKey(data, "s")) {
+				this.#sort = (this.#sort + 1) % SORTS.length;
+				this.#rosterView.reveal();
+				this.#refresh();
+			} else this.#shortcuts(data, target);
 			return;
 		}
 		if (this.#region === "sidebar") {
@@ -711,9 +841,15 @@ export class IrcClientComponent implements Component {
 			else if (action?.kind === "confirm" && selected?.type === "conversation") this.#activate(selected.key);
 			else if (action?.kind === "confirm" && selected?.type === "shortcut") {
 				switch (selected.key) {
-					case "new_room": this.#create(); break;
-					case "roster": this.#openRoster(); break;
-					case "see_all": this.#openRoster(this.#lastVisibleRoom); break;
+					case "new_room":
+						this.#create();
+						break;
+					case "roster":
+						this.#openRoster();
+						break;
+					case "see_all":
+						this.#openRoster(this.#lastVisibleRoom);
+						break;
 					case "open_dms":
 						this.#page = "dms";
 						this.#sidebarView.setTop(undefined);
@@ -725,16 +861,22 @@ export class IrcClientComponent implements Component {
 			return;
 		}
 		const entries = this.#model.entries();
-		if (action?.kind === "move" || action?.kind === "halfPage") this.#feed.move(entries, action.delta * (action.kind === "move" ? 1 : 4));
+		if (action?.kind === "move" || action?.kind === "halfPage")
+			this.#feed.move(entries, action.delta * (action.kind === "move" ? 1 : 4));
 		else if (action?.kind === "scroll") this.#feed.scroll(action.delta);
-		else if (action?.kind === "boundary") this.#feed.select(entries, action.edge === "first" ? 0 : entries.length - 1);
+		else if (action?.kind === "boundary")
+			this.#feed.select(entries, action.edge === "first" ? 0 : entries.length - 1);
 		else if (action?.kind === "confirm" && target === IRC_TRAFFIC_ID) {
 			const entry = this.#feed.selected(entries);
 			if (entry) {
 				const id = ircEntryConversationId(entry);
 				if (id !== IRC_TRAFFIC_ID) {
 					const inConversation = this.#model.entries(id);
-					this.#activate(id, true, ircEntryId(inConversation.at(-1) ?? entry) === ircEntryId(entry) ? undefined : ircEntryId(entry));
+					this.#activate(
+						id,
+						true,
+						ircEntryId(inConversation.at(-1) ?? entry) === ircEntryId(entry) ? undefined : ircEntryId(entry),
+					);
 				}
 			}
 		} else this.#shortcuts(data, target);
@@ -780,14 +922,19 @@ export class IrcClientComponent implements Component {
 			columns.push({
 				region: "center",
 				width: centerWidth,
-				lines: this.#page === "roster"
-					? this.#renderRoster(centerWidth, mainRows)
-					: this.#renderConversation(id, room, centerWidth, mainRows, preview),
+				lines:
+					this.#page === "roster"
+						? this.#renderRoster(centerWidth, mainRows)
+						: this.#renderConversation(id, room, centerWidth, mainRows, preview),
 			});
 		}
 		if (showMembers) {
 			const columnWidth = membersOnly ? inner : membersWidth;
-			columns.push({ region: "members", width: columnWidth, lines: this.#renderMembers(room, columnWidth, mainRows) });
+			columns.push({
+				region: "members",
+				width: columnWidth,
+				lines: this.#renderMembers(room, columnWidth, mainRows),
+			});
 		}
 		// Only the activated conversation at the live edge marks arrivals read.
 		if (!sideOnly && !membersOnly && this.focused && this.#page !== "roster" && !preview && this.#feed.following) {
@@ -809,8 +956,17 @@ export class IrcClientComponent implements Component {
 			}
 			lines.push(line);
 		}
-		const hint = this.#search.focused ? this.#search.render(Math.max(1, inner - 2), SEARCH_THEME) : theme.fg("dim", this.#hints(room));
-		lines.push(row(this.#page !== "roster" && !this.#search.focused && this.#search.value ? `${label("search")}: ${sanitizeDisplaySingleLine(this.#search.value)}  ${hint}` : hint, width));
+		const hint = this.#search.focused
+			? this.#search.render(Math.max(1, inner - 2), SEARCH_THEME)
+			: theme.fg("dim", this.#hints(room));
+		lines.push(
+			row(
+				this.#page !== "roster" && !this.#search.focused && this.#search.value
+					? `${label("search")}: ${sanitizeDisplaySingleLine(this.#search.value)}  ${hint}`
+					: hint,
+				width,
+			),
+		);
 		lines.push(row(this.#error ? theme.fg("error", this.#error) : this.#busy ? label("working") : "", width));
 		lines.push(bottomBorder(width));
 		return lines;
@@ -825,9 +981,11 @@ export class IrcClientComponent implements Component {
 			search: formatKeyHints(kb.getKeys("tui.select.search")),
 			submit: formatKeyHints(kb.getKeys("tui.input.submit")),
 		};
-		if (this.#region === "members") return `${label("hint.members", keys)}${room && supports(room, "invite") ? `  ${label("hint.invite")}` : ""}${room && supports(room, "mute") ? `  ${label("hint.mute")}` : ""}`;
+		if (this.#region === "members")
+			return `${label("hint.members", keys)}${room && supports(room, "invite") ? `  ${label("hint.invite")}` : ""}${room && supports(room, "mute") ? `  ${label("hint.mute")}` : ""}`;
 		if (this.#page === "roster" && this.#region === "center") return label("hint.roster", keys);
-		if (this.#region === "sidebar") return `${label("hint.sidebar", keys)}${this.#host.canCreate ? `  ${label("hint.create")}` : ""}${room && supports(room, "invite") ? `  ${label("hint.invite")}` : ""}`;
+		if (this.#region === "sidebar")
+			return `${label("hint.sidebar", keys)}${this.#host.canCreate ? `  ${label("hint.create")}` : ""}${room && supports(room, "invite") ? `  ${label("hint.invite")}` : ""}`;
 		const id = this.#model.selected;
 		if (this.#canSend(id)) return label("hint.compose", keys);
 		const hint = label(id === IRC_TRAFFIC_ID ? "hint.traffic" : "hint.read_only", keys);
@@ -844,19 +1002,41 @@ export class IrcClientComponent implements Component {
 	#renderSidebar(width: number, height: number): string[] {
 		const lines = [this.#heading(label(this.#page === "dms" ? "open_dms_title" : "conversations"), "sidebar")];
 		const items = this.#sidebar.visibleItems;
-		const window = this.#sidebarView.layout(items.map(() => 1), this.#sidebar.selectedIndex, height - 1);
+		const window = this.#sidebarView.layout(
+			items.map(() => 1),
+			this.#sidebar.selectedIndex,
+			height - 1,
+		);
 		for (let i = window.startIndex; i < window.endIndex; i++) {
 			const item = items[i]!;
-			if (item.type === "group") { lines.push(theme.fg("dim", ` ─ ${item.text}`)); continue; }
+			if (item.type === "group") {
+				lines.push(theme.fg("dim", ` ─ ${item.text}`));
+				continue;
+			}
 			const cursor = this.#region === "sidebar" && i === this.#sidebar.selectedIndex;
 			const active = item.type === "conversation" && item.key === this.#model.selected;
-			const unread = item.type === "conversation" ? item.conversation?.unread ?? (item.key === IRC_TRAFFIC_ID ? this.#model.unread() : 0) : 0;
+			const unread =
+				item.type === "conversation"
+					? (item.conversation?.unread ?? (item.key === IRC_TRAFFIC_ID ? this.#model.unread() : 0))
+					: 0;
 			const pin = item.type === "conversation" && item.conversation?.pinned ? "★ " : "";
 			const envelope = unread && item.type === "conversation" && item.conversation?.kind === "dm" ? "✉ " : "";
-			const quiet = item.type === "conversation" && item.key !== IRC_TRAFFIC_ID && this.#model.notificationLevel(item.key) === "none";
+			const quiet =
+				item.type === "conversation" &&
+				item.key !== IRC_TRAFFIC_ID &&
+				this.#model.notificationLevel(item.key) === "none";
 			const count = unread ? ` ${unread} ` : "";
-			const text = fit(`${cursor ? "›" : active ? "▏" : " "} ${pin}${envelope}${item.text}`, Math.max(0, width - visibleWidth(count)));
-			const title = cursor ? theme.fg("accent", theme.bold(text)) : unread && !quiet ? theme.fg("accent", text) : active ? text : theme.fg("muted", text);
+			const text = fit(
+				`${cursor ? "›" : active ? "▏" : " "} ${pin}${envelope}${item.text}`,
+				Math.max(0, width - visibleWidth(count)),
+			);
+			const title = cursor
+				? theme.fg("accent", theme.bold(text))
+				: unread && !quiet
+					? theme.fg("accent", text)
+					: active
+						? text
+						: theme.fg("muted", text);
 			lines.push(`${title}${quiet ? theme.fg("dim", count) : cursor || unread ? theme.fg("accent", count) : count}`);
 		}
 		if (items.length === 0) lines.push(` ${theme.fg("dim", label("no_dms"))}`);
@@ -869,7 +1049,11 @@ export class IrcClientComponent implements Component {
 			this.#heading(label("roster"), "center"),
 			` ${theme.fg("muted", label("roster_view", { filter: label(`filter.${FILTERS[this.#filter]}`), sort: label(`sort.${SORTS[this.#sort]}`) }))}`,
 		];
-		const window = this.#rosterView.layout(list.map(() => 2), this.#roster.selectedIndex, height - 2);
+		const window = this.#rosterView.layout(
+			list.map(() => 2),
+			this.#roster.selectedIndex,
+			height - 2,
+		);
 		let skip = window.lineOffset;
 		for (let i = window.startIndex; i < window.endIndex; i++) {
 			const item = list[i]!;
@@ -877,11 +1061,22 @@ export class IrcClientComponent implements Component {
 			const cursor = i === this.#roster.selectedIndex;
 			const unread = item.unread ? `  ${label("unread", { count: item.unread })}` : "";
 			const first = `${cursor ? "›" : " "} ${item.pinned ? "★ " : ""}${this.#title(item.id)}`;
-			const count = this.#model.notificationLevel(item.id) === "none" ? theme.fg("dim", unread) : cursor ? theme.fg("accent", unread) : unread;
-			const details = [label("member_count", { count: room?.members.length ?? 0 }), label(room?.joined ? "joined" : "not_joined")];
+			const count =
+				this.#model.notificationLevel(item.id) === "none"
+					? theme.fg("dim", unread)
+					: cursor
+						? theme.fg("accent", unread)
+						: unread;
+			const details = [
+				label("member_count", { count: room?.members.length ?? 0 }),
+				label(room?.joined ? "joined" : "not_joined"),
+			];
 			if (room?.notifications) details.push(label(`level.${room.notifications}`));
 			if (item.lastMessageAt !== undefined) details.push(clockTime(item.lastMessageAt));
-			const itemRows = [`${cursor ? theme.fg("accent", first) : first}${count}`, `   ${theme.fg("muted", details.join(" · "))}`];
+			const itemRows = [
+				`${cursor ? theme.fg("accent", first) : first}${count}`,
+				`   ${theme.fg("muted", details.join(" · "))}`,
+			];
 			rows.push(...itemRows.slice(skip));
 			skip = 0;
 		}
@@ -889,14 +1084,21 @@ export class IrcClientComponent implements Component {
 		return rows.slice(0, height).map(line => truncateToWidth(line, width));
 	}
 
-	#renderConversation(id: IrcConversationId, room: IrcClientRoom | undefined, width: number, height: number, preview: boolean): string[] {
+	#renderConversation(
+		id: IrcConversationId,
+		room: IrcClientRoom | undefined,
+		width: number,
+		height: number,
+		preview: boolean,
+	): string[] {
 		const entries = this.#model.entries(id);
 		const canSend = !preview && this.#canSend(id);
 		const attributes = [];
 		if (preview) attributes.push(label("preview"));
 		if (room) attributes.push(label("member_count", { count: room.members.length }));
 		if (room?.notifications) attributes.push(label(`level.${room.notifications}`));
-		if (otherIrcDmPeer(id, this.#host.operatorId)) attributes.push(label(`level.${this.#model.notificationLevel(id)}`));
+		if (otherIrcDmPeer(id, this.#host.operatorId))
+			attributes.push(label(`level.${this.#model.notificationLevel(id)}`));
 		const heading = `${this.#heading(this.#title(id), "center")}${attributes.length ? theme.fg("dim", `  ${attributes.join(" · ")}`) : ""}`;
 		let composer: readonly string[] = [];
 		if (canSend && height >= 5 && width >= 8) {
@@ -927,7 +1129,11 @@ export class IrcClientComponent implements Component {
 	#renderMembers(room: IrcClientRoom | undefined, width: number, height: number): string[] {
 		const lines = [this.#heading(label("members"), "members")];
 		const members = this.#members.visibleItems;
-		const window = this.#membersView.layout(members.map(() => 3), this.#members.selectedIndex, height - 1);
+		const window = this.#membersView.layout(
+			members.map(() => 3),
+			this.#members.selectedIndex,
+			height - 1,
+		);
 		let skip = window.lineOffset;
 		for (let i = window.startIndex; i < window.endIndex; i++) {
 			const member = members[i]!;
@@ -960,7 +1166,11 @@ export class IrcClientComponent implements Component {
 			lines.push(row(popup.input.render(Math.max(1, width - 4))[0] ?? "", width, color));
 		} else {
 			const items = popup.list.visibleItems;
-			const window = popup.viewport.layout(items.map(() => 1), popup.list.selectedIndex, height - 3);
+			const window = popup.viewport.layout(
+				items.map(() => 1),
+				popup.list.selectedIndex,
+				height - 3,
+			);
 			for (let i = window.startIndex; i < window.endIndex; i++) {
 				const text = `${i === popup.list.selectedIndex ? "›" : " "} ${items[i]!.label}`;
 				lines.push(row(i === popup.list.selectedIndex ? theme.fg("accent", text) : text, width, color));

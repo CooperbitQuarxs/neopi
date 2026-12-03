@@ -85,9 +85,16 @@ it("restricts the actor and all mutation and fanout targets to the current sessi
 		});
 		expect((await rooms.execute("Main", { op: "members", group })).members).toEqual(["Creator", "Reader"]);
 		expect(rooms.filterBroadcastTargets("Reader", ["Creator", "Reader", "OtherRoot"])).toEqual(["Creator", "Reader"]);
-		await rooms.execute("Main", { op: "permit", group: "everyone", members: ["Reader"], permissions: { send: false } });
+		await rooms.execute("Main", {
+			op: "permit",
+			group: "everyone",
+			members: ["Reader"],
+			permissions: { send: false },
+		});
 		expect(rooms.filterBroadcastTargets("Reader", ["Creator"])).toEqual([]);
-		expect(await rooms.execute("Reader", { op: "send", group: "everyone", message: "blocked broadcast" })).toMatchObject({
+		expect(
+			await rooms.execute("Reader", { op: "send", group: "everyone", message: "blocked broadcast" }),
+		).toMatchObject({
 			isError: true,
 			text: expect.stringContaining("Send permission"),
 		});
@@ -272,7 +279,10 @@ it("commits invitations before notifying and reports delivery failure without re
 			{ to: "New", mode: "verbose", persisted: true },
 			{ to: "Unreachable", mode: "next-turn", persisted: true },
 		]);
-		expect(partial).toMatchObject({ affected: ["Unreachable"], receipts: [{ to: "Unreachable", outcome: "failed" }] });
+		expect(partial).toMatchObject({
+			affected: ["Unreachable"],
+			receipts: [{ to: "Unreachable", outcome: "failed" }],
+		});
 		expect((await rooms.execute("Operator", { op: "members", group })).members).toContain("Unreachable");
 	} finally {
 		rooms.dispose();

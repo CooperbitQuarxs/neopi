@@ -33,7 +33,8 @@ export class IrcClientFeed {
 
 	selected(entries: readonly IrcLogEntry[]): IrcLogEntry | undefined {
 		return (
-			(this.#selection && entries.find(entry => ircEntryId(entry) === this.#selection || entry.message.id === this.#selection)) ||
+			(this.#selection &&
+				entries.find(entry => ircEntryId(entry) === this.#selection || entry.message.id === this.#selection)) ||
 			entries.at(-1)
 		);
 	}
@@ -118,9 +119,16 @@ export class IrcClientFeed {
 			if (output.length === 0) this.#anchor = { id: ircEntryId(entry), line };
 			if (line === 0) {
 				const { message, outcome, error } = entry;
-				const to = traffic ? ` → ${sanitizeDisplaySingleLine(message.group ? `#${message.group}` : entry.broadcast ? "all" : name(message.to))}` : "";
+				const to = traffic
+					? ` → ${sanitizeDisplaySingleLine(message.group ? `#${message.group}` : entry.broadcast ? "all" : name(message.to))}`
+					: "";
 				const sender = sanitizeDisplaySingleLine(name(message.from));
-				const state = outcome === "failed" ? `  ${theme.fg("error", t("overlays.irc_client.delivery.failed", { error: sanitizeDisplaySingleLine(error ?? "") }))}` : outcome === "queued" ? `  ${theme.fg("dim", t("overlays.irc_viewer.irc_viewer_queued"))}` : "";
+				const state =
+					outcome === "failed"
+						? `  ${theme.fg("error", t("overlays.irc_client.delivery.failed", { error: sanitizeDisplaySingleLine(error ?? "") }))}`
+						: outcome === "queued"
+							? `  ${theme.fg("dim", t("overlays.irc_viewer.irc_viewer_queued"))}`
+							: "";
 				const gutter = showCursor && entry === selected ? theme.fg("accent", "▍") : " ";
 				output.push(`${gutter}${theme.fg("dim", clockTime(message.ts))}  ${theme.bold(sender)}${to}${state}`);
 			}

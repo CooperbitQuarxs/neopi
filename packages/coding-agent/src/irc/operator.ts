@@ -88,13 +88,19 @@ export function operatorIrcLogSource(session: () => AgentSession): IrcLogSource 
 export type IrcClientOpenRequest = "traffic" | "quickReply" | { messageId: string } | { dm: string };
 
 function isConversationId(value: unknown): value is IrcConversationId {
-	return typeof value === "string" && (value === IRC_TRAFFIC_ID || value.startsWith("room:") || value.startsWith("dm:"));
+	return (
+		typeof value === "string" && (value === IRC_TRAFFIC_ID || value.startsWith("room:") || value.startsWith("dm:"))
+	);
 }
 
 function isNotificationOverride(value: unknown): value is [IrcConversationId, IrcNotificationLevel] {
-	return Array.isArray(value) && value.length === 2 &&
-		isConversationId(value[0]) && value[0] !== IRC_TRAFFIC_ID &&
-		IRC_NOTIFICATION_LEVELS.some(level => level === value[1]);
+	return (
+		Array.isArray(value) &&
+		value.length === 2 &&
+		isConversationId(value[0]) &&
+		value[0] !== IRC_TRAFFIC_ID &&
+		IRC_NOTIFICATION_LEVELS.some(level => level === value[1])
+	);
 }
 
 function readSnapshot(file: string | undefined): IrcClientSnapshot | undefined {
@@ -113,7 +119,9 @@ function readSnapshot(file: string | undefined): IrcClientSnapshot | undefined {
 				lastConversation: data.lastConversation,
 				pinned: data.pinned,
 				read: data.read,
-				notifications: Array.isArray(data.notifications) ? data.notifications.filter(isNotificationOverride) : undefined,
+				notifications: Array.isArray(data.notifications)
+					? data.notifications.filter(isNotificationOverride)
+					: undefined,
 			};
 		}
 	} catch (error) {
@@ -159,17 +167,19 @@ export class OperatorIrcClient {
 		this.model = new IrcClientModel(
 			{
 				entries: () => this.#entries(),
-				subscribe: listener => bus.onHistory(() => {
-					reconcileOverlay();
-					listener();
-				}),
+				subscribe: listener =>
+					bus.onHistory(() => {
+						reconcileOverlay();
+						listener();
+					}),
 			},
 			{
 				operatorId,
 				rootId: root.id,
 				snapshot: readSnapshot(this.#snapshotFile()),
 				onStateChange: snapshot => this.#save(snapshot),
-				roomNotificationDefault: () => session.settings ? cfgIrcOperatorNotifyDefault.get(session.settings) : "mentions",
+				roomNotificationDefault: () =>
+					session.settings ? cfgIrcOperatorNotifyDefault.get(session.settings) : "mentions",
 			},
 		);
 		this.host = {
@@ -177,9 +187,13 @@ export class OperatorIrcClient {
 			operatorName,
 			canCreate: operatorId !== undefined,
 			rooms: () => this.#roomRows(),
-			agents: () => this.#registry.list()
-				.filter(ref => this.#inRoster(ref) && (ref.kind === "sub" || ref.kind === "main") && ref.status !== "aborted")
-				.map(ref => this.#member(ref.id)),
+			agents: () =>
+				this.#registry
+					.list()
+					.filter(
+						ref => this.#inRoster(ref) && (ref.kind === "sub" || ref.kind === "main") && ref.status !== "aborted",
+					)
+					.map(ref => this.#member(ref.id)),
 			act: action => this.#act(action),
 		};
 		this.#unsubscribeRegistry = this.#registry.onChange(({ type, ref }) => {
@@ -224,8 +238,8 @@ export class OperatorIrcClient {
 				? { conversationId }
 				: undefined;
 		}
-		const entry = this.#entries().find(candidate =>
-			candidate.message.id === request.messageId || ircEntryId(candidate) === request.messageId,
+		const entry = this.#entries().find(
+			candidate => candidate.message.id === request.messageId || ircEntryId(candidate) === request.messageId,
 		);
 		return entry && { conversationId: ircEntryConversationId(entry), entryId: ircEntryId(entry) };
 	}
@@ -239,10 +253,12 @@ export class OperatorIrcClient {
 	}
 
 	#isCurrent(): boolean {
-		return !this.#disposed &&
+		return (
+			!this.#disposed &&
 			this.#registry.get(this.root.id) === this.root &&
 			this.root.session === this.session &&
-			this.session.sessionManager.getSessionId() === this.#sessionId;
+			this.session.sessionManager.getSessionId() === this.#sessionId
+		);
 	}
 
 	#entries() {
@@ -268,14 +284,17 @@ export class OperatorIrcClient {
 	}
 
 	#inRoster(ref: AgentRef): boolean {
-		return this.#registry.rootOf(ref.id) === this.root &&
+		return (
+			this.#registry.rootOf(ref.id) === this.root &&
 			isCurrentSessionRosterRef(ref, this.session.sessionManager.getSessionFile()) &&
-			!ref.history?.readOnly;
+			!ref.history?.readOnly
+		);
 	}
 
 	#member(id: string): IrcClientMember {
 		const ref = this.#registry.get(id);
-		const modelSlug = ref?.session?.servingModel?.selector ?? ref?.session?.model?.id ?? ref?.history?.resolvedModel ?? "";
+		const modelSlug =
+			ref?.session?.servingModel?.selector ?? ref?.session?.model?.id ?? ref?.history?.resolvedModel ?? "";
 		return {
 			id,
 			name: id,
@@ -358,7 +377,9 @@ export class OperatorIrcClient {
 					const recipient = this.#registry.get(peer);
 					if (recipient && !this.#inRoster(recipient)) return t("overlays.irc_client.read_only");
 					const receipt = await this.#bus.send({ from: actor, to: peer, body: text, localOnly: true });
-					return receipt.outcome === "failed" ? receipt.error ?? t("overlays.irc_client.send_failed") : undefined;
+					return receipt.outcome === "failed"
+						? (receipt.error ?? t("overlays.irc_client.send_failed"))
+						: undefined;
 				}
 				case "create":
 					request = { op: "create", group: action.room, members: [actor], notice: "silent" };
@@ -373,7 +394,8 @@ export class OperatorIrcClient {
 					const { conversationId } = action;
 					if (conversationId.startsWith("room:")) {
 						const rooms = await this.#bus.roomsForRoot(this.root, actor);
-						if (!this.#isCurrent() || this.#registry.get(actor) !== operator) return t("overlays.irc_client.session_changed");
+						if (!this.#isCurrent() || this.#registry.get(actor) !== operator)
+							return t("overlays.irc_client.session_changed");
 						const room = rooms.find(candidate => candidate.name === conversationId.slice(5));
 						if (!room?.joined) return t("overlays.irc_client.read_only");
 					} else if (!otherIrcDmPeer(conversationId, actor)) {
@@ -385,10 +407,19 @@ export class OperatorIrcClient {
 				case "invite": {
 					const { roomId, agentIds, noticeMode } = action.confirmation;
 					const members = [...new Set(agentIds)];
-					if (members.length === 0 || members.some(id => {
-						const ref = this.#registry.get(id);
-						return !ref || !this.#inRoster(ref) || (ref.kind !== "sub" && ref.kind !== "main") || ref.status === "aborted";
-					})) return t("overlays.irc_client.read_only");
+					if (
+						members.length === 0 ||
+						members.some(id => {
+							const ref = this.#registry.get(id);
+							return (
+								!ref ||
+								!this.#inRoster(ref) ||
+								(ref.kind !== "sub" && ref.kind !== "main") ||
+								ref.status === "aborted"
+							);
+						})
+					)
+						return t("overlays.irc_client.read_only");
 					request = { op: "invite", group: roomId, members, notice: noticeMode };
 					break;
 				}
@@ -410,7 +441,8 @@ export class OperatorIrcClient {
 			if (request.op !== "create") {
 				const { group } = request;
 				const rooms = await this.#bus.roomsForRoot(this.root, actor);
-				if (!this.#isCurrent() || this.#registry.get(actor) !== operator) return t("overlays.irc_client.session_changed");
+				if (!this.#isCurrent() || this.#registry.get(actor) !== operator)
+					return t("overlays.irc_client.session_changed");
 				const room = rooms.find(candidate => candidate.name === group);
 				if (!room || (!room.joined && request.op !== "join")) return t("overlays.irc_client.read_only");
 			}
@@ -418,12 +450,13 @@ export class OperatorIrcClient {
 			if (result.isError) return result.text;
 			const failures = result.receipts?.filter(receipt => receipt.outcome === "failed");
 			if (failures?.length) {
-				const recipients = failures.map(({ to, error }) => error ? `${to}: ${error}` : to).join("; ");
+				const recipients = failures.map(({ to, error }) => (error ? `${to}: ${error}` : to)).join("; ");
 				return t("overlays.irc_client.partial_delivery", { recipients, summary: result.text });
 			}
 			if (request.op === "invite") {
 				const added = new Set(result.affected);
-				const notified = request.notice !== "silent" ? new Set(result.receipts?.map(receipt => receipt.to)) : undefined;
+				const notified =
+					request.notice !== "silent" ? new Set(result.receipts?.map(receipt => receipt.to)) : undefined;
 				if (request.members.some(id => !added.has(id) || (notified && !notified.has(id)))) {
 					return t("overlays.irc_client.partial_invite", { summary: result.text });
 				}

@@ -216,7 +216,11 @@ export class IrcClientModel {
 		for (const id of ids) {
 			if (id === IRC_TRAFFIC_ID) continue;
 			const isPinned = this.#pinned.has(id);
-			const summary = { pinned: isPinned, unread: this.unread(id), lastMessageAt: this.entries(id).at(-1)?.message.ts };
+			const summary = {
+				pinned: isPinned,
+				unread: this.unread(id),
+				lastMessageAt: this.entries(id).at(-1)?.message.ts,
+			};
 			const target = isPinned ? pinned : recent;
 			if (id.startsWith("room:")) {
 				target.push({ ...summary, kind: "room", id: id as IrcRoomId, room: id.slice(5) });
@@ -238,8 +242,10 @@ export class IrcClientModel {
 
 	notificationLevel(id: IrcConversationId): IrcNotificationLevel {
 		if (id === IRC_TRAFFIC_ID) return "none";
-		return this.#notificationLevels.get(id) ??
-			(id.startsWith("dm:") ? "all" : (this.options.roomNotificationDefault?.() ?? "mentions"));
+		return (
+			this.#notificationLevels.get(id) ??
+			(id.startsWith("dm:") ? "all" : (this.options.roomNotificationDefault?.() ?? "mentions"))
+		);
 	}
 
 	setNotificationLevel(id: IrcConversationId, level: IrcNotificationLevel): void {
@@ -258,8 +264,11 @@ export class IrcClientModel {
 		const id = group === undefined ? ircDmId(from, operatorId) : ircRoomId(group);
 		const level = this.notificationLevel(id);
 		if (level !== "mentions") return level === "all";
-		const body = (group === undefined ? message.body : message.groupText ?? message.body)?.toLowerCase();
-		return body !== undefined && (hasMention(body, operatorId) || hasMention(body, "operator") || hasMention(body, "everyone"));
+		const body = (group === undefined ? message.body : (message.groupText ?? message.body))?.toLowerCase();
+		return (
+			body !== undefined &&
+			(hasMention(body, operatorId) || hasMention(body, "operator") || hasMention(body, "everyone"))
+		);
 	}
 
 	snapshot(): IrcClientSnapshot {
@@ -290,7 +299,8 @@ export class IrcClientModel {
 			const leg = entry.message.id;
 			// Remember the policy at arrival time; changing it must not promote old chatter.
 			const notified =
-				before?.notified || this.#rows.get(key)?.notified ||
+				before?.notified ||
+				this.#rows.get(key)?.notified ||
 				(mode !== "hydrate" && !this.#observedLegs.has(leg) && this.notifies(entry));
 			observedLegs.add(leg);
 			if (!before) rows.set(key, { entry, notified });

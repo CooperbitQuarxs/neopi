@@ -262,7 +262,13 @@ export class IrcGroups {
 		const groups: IrcGroupSnapshot["groups"] = [];
 		for (const [name, { members, creator, deadline, policies }] of this.#groups) {
 			if (name !== IRC_EVERYONE) {
-				groups.push({ name, members: [...members], deadline, creator, policies: policies.size ? [...policies] : undefined });
+				groups.push({
+					name,
+					members: [...members],
+					deadline,
+					creator,
+					policies: policies.size ? [...policies] : undefined,
+				});
 			}
 		}
 		persistence.save({
@@ -306,7 +312,11 @@ export class IrcGroups {
 	}
 
 	#permissions(ref: AgentRef, group: Group): Readonly<IrcRoomPermissions> {
-		return effectivePermissions(group.policies.get(ref.id), group.members.has(ref.id), this.#intrinsicAdmin(ref, group));
+		return effectivePermissions(
+			group.policies.get(ref.id),
+			group.members.has(ref.id),
+			this.#intrinsicAdmin(ref, group),
+		);
 	}
 
 	#intrinsicAdmin(ref: AgentRef, group: Group): boolean {
@@ -371,7 +381,8 @@ export class IrcGroups {
 		for (const [name, group] of this.#groups) {
 			if (name === IRC_EVERYONE || name === exclude) continue;
 			if (!group.members.has(a) || !group.members.has(b)) continue;
-			if (group.policies.get(a)?.joinMode === "invisible" || group.policies.get(b)?.joinMode === "invisible") continue;
+			if (group.policies.get(a)?.joinMode === "invisible" || group.policies.get(b)?.joinMode === "invisible")
+				continue;
 			names.push(name);
 		}
 		return names;
@@ -408,7 +419,13 @@ export class IrcGroups {
 					sender: actor.kind === "operator" ? "The operator" : sender,
 					group: name,
 				}).trimEnd();
-				const receipts = await this.#fanout(sender, name, group, `${heading}\n\n${request.message}`, request.message);
+				const receipts = await this.#fanout(
+					sender,
+					name,
+					group,
+					`${heading}\n\n${request.message}`,
+					request.message,
+				);
 				const failed = receipts.filter(receipt => receipt.outcome === "failed");
 				const delivered = receipts.length - failed.length;
 				return {
@@ -507,7 +524,8 @@ export class IrcGroups {
 	}
 
 	async #join(actor: AgentRef, name: string, group: Group, mode: IrcRoomJoinMode): Promise<IrcGroupResult> {
-		if (actor.kind !== "operator") return refused("Only the operator can use room entry modes; use add to join yourself.");
+		if (actor.kind !== "operator")
+			return refused("Only the operator can use room entry modes; use add to join yourself.");
 		if (mode !== "silent" && mode !== "announce" && mode !== "invisible") return refused("Unknown IRC entry mode.");
 		const joined = group.members.has(actor.id);
 		const policy = group.policies.get(actor.id);
@@ -569,7 +587,11 @@ export class IrcGroups {
 			pending.push({ ref, permissions });
 		}
 		if (!pending.length) {
-			return { text: `No new members added to IRC group ${name}.`, affected: [], room: this.#room(actor, name, group) };
+			return {
+				text: `No new members added to IRC group ${name}.`,
+				affected: [],
+				room: this.#room(actor, name, group),
+			};
 		}
 		for (const { ref, permissions } of pending) {
 			this.#addMember(name, group, ref);
@@ -618,8 +640,10 @@ export class IrcGroups {
 		const ids = new Set(members.map(id => id.trim()));
 		const admin = this.#permissions(actor, group).admin;
 		for (const id of ids) {
-			if (id !== actor.id && !admin) return refused(`Admin permission is required to remove others from IRC group ${name}.`);
-			if (!this.#includes(this.registry.get(id))) return refused(`Unknown IRC participant ${JSON.stringify(id)} in this session.`);
+			if (id !== actor.id && !admin)
+				return refused(`Admin permission is required to remove others from IRC group ${name}.`);
+			if (!this.#includes(this.registry.get(id)))
+				return refused(`Unknown IRC participant ${JSON.stringify(id)} in this session.`);
 		}
 		const affected: string[] = [];
 		let visiblyChanged = false;
@@ -664,7 +688,8 @@ export class IrcGroups {
 			if (!this.#includes(ref) || !group.members.has(id) || (policy?.joinMode === "invisible" && id !== actor.id)) {
 				return refused(`Unknown member ${JSON.stringify(id)} in IRC group ${name}.`);
 			}
-			if (this.#intrinsicAdmin(ref, group)) return refused(`${id} is an administrator of IRC group ${name} by role.`);
+			if (this.#intrinsicAdmin(ref, group))
+				return refused(`${id} is an administrator of IRC group ${name} by role.`);
 			const previous = policy?.permissions ?? DEFAULT_PERMISSIONS;
 			const permissions = patchPermissions(previous, patch);
 			if (!samePermissions(previous, permissions)) updates.set(id, { ...policy, permissions });
@@ -673,7 +698,9 @@ export class IrcGroups {
 		if (updates.size) this.#changed();
 		const affected = [...updates.keys()];
 		return {
-			text: affected.length ? `Updated permissions for ${affected.join(", ")} in IRC group ${name}.` : "No permissions changed.",
+			text: affected.length
+				? `Updated permissions for ${affected.join(", ")} in IRC group ${name}.`
+				: "No permissions changed.",
 			affected,
 			room: this.#room(actor, name, group),
 		};
@@ -694,7 +721,11 @@ export class IrcGroups {
 			return refused(`Admin permission is required to ${lift ? "unmute" : "mute"} others in IRC group ${name}.`);
 		}
 		const policy = group.policies.get(id);
-		if (!this.#includes(this.registry.get(id)) || !group.members.has(id) || (policy?.joinMode === "invisible" && !self)) {
+		if (
+			!this.#includes(this.registry.get(id)) ||
+			!group.members.has(id) ||
+			(policy?.joinMode === "invisible" && !self)
+		) {
 			return refused(`Unknown member ${JSON.stringify(id)} in IRC group ${name}.`);
 		}
 		const operator = actor.kind === "operator";
@@ -709,7 +740,11 @@ export class IrcGroups {
 			);
 		}
 		if (lift && !existing) {
-			return { text: `${id} is not muted in IRC group ${name}.`, affected: [], room: this.#room(actor, name, group) };
+			return {
+				text: `${id} is not muted in IRC group ${name}.`,
+				affected: [],
+				room: this.#room(actor, name, group),
+			};
 		}
 		const until = muteDeadline(duration);
 		if (Number.isNaN(until)) return refused("Use a positive mute duration in minutes or hours, such as 30m or 2h.");
@@ -746,11 +781,14 @@ export class IrcGroups {
 			}
 		}
 		if (deadline === Infinity) return;
-		this.#muteTimer = setTimeout(() => {
-			if (!this.#isCurrent()) return;
-			if (this.#clearExpiredMutes()) this.#changed();
-			else this.#scheduleMuteExpiry();
-		}, Math.min(MAX_TIMEOUT_MS, Math.max(0, deadline - Date.now())));
+		this.#muteTimer = setTimeout(
+			() => {
+				if (!this.#isCurrent()) return;
+				if (this.#clearExpiredMutes()) this.#changed();
+				else this.#scheduleMuteExpiry();
+			},
+			Math.min(MAX_TIMEOUT_MS, Math.max(0, deadline - Date.now())),
+		);
 		this.#muteTimer.unref?.();
 	}
 
@@ -777,15 +815,18 @@ export class IrcGroups {
 	#scheduleExpiry(name: string, group: Group, deadline: number): void {
 		clearTimeout(group.timer);
 		group.deadline = deadline;
-		group.timer = setTimeout(() => {
-			if (!this.#isCurrent() || this.#groups.get(name) !== group) return;
-			if (deadline > Date.now()) {
-				this.#scheduleExpiry(name, group, deadline);
-				return;
-			}
-			this.#groups.delete(name);
-			this.#changed();
-		}, Math.min(MAX_TIMEOUT_MS, Math.max(0, deadline - Date.now())));
+		group.timer = setTimeout(
+			() => {
+				if (!this.#isCurrent() || this.#groups.get(name) !== group) return;
+				if (deadline > Date.now()) {
+					this.#scheduleExpiry(name, group, deadline);
+					return;
+				}
+				this.#groups.delete(name);
+				this.#changed();
+			},
+			Math.min(MAX_TIMEOUT_MS, Math.max(0, deadline - Date.now())),
+		);
 		group.timer.unref?.();
 	}
 
@@ -795,7 +836,8 @@ export class IrcGroups {
 				{ from: member, to: member, body, localOnly: true, broadcast: true, group: name },
 				{ suppressRelay: true, groupDelivery: true, noWake: true },
 			);
-			if (receipt.outcome === "failed") logger.debug("IRC group reminder not delivered", { member, error: receipt.error });
+			if (receipt.outcome === "failed")
+				logger.debug("IRC group reminder not delivered", { member, error: receipt.error });
 		} catch (error) {
 			logger.debug("IRC group reminder not delivered", { member, error: String(error) });
 		}

@@ -256,7 +256,12 @@ describe("IRC", () => {
 			await bus.send({ from: "0-A", to: "0-B", body: "sibling note" });
 
 			expect(main.relayed).toHaveLength(1);
-			expect(main.relayed[0]?.details).toEqual({ messageId: expect.any(String), from: "0-A", to: "0-B", body: "sibling note" });
+			expect(main.relayed[0]?.details).toEqual({
+				messageId: expect.any(String),
+				from: "0-A",
+				to: "0-B",
+				body: "sibling note",
+			});
 		});
 
 		it("puts only the operator's own copy on the main screen, never traffic between two other agents", async () => {

@@ -76,10 +76,12 @@ it("pages to an older IRC row and opens the matching message by Enter or click",
 	});
 	Object.defineProperty(mode, "ircClient", { get: () => client });
 	const selected = () =>
-		new Set(term.getViewport().flatMap((line, row) => {
-			const id = line.match(/irc-\d\d/)?.[0];
-			return id && term.getViewportRowBackgroundColumns(row).length > 0 ? [id] : [];
-		}));
+		new Set(
+			term.getViewport().flatMap((line, row) => {
+				const id = line.match(/irc-\d\d/)?.[0];
+				return id && term.getViewportRowBackgroundColumns(row).length > 0 ? [id] : [];
+			}),
+		);
 	const send = async (key: string) => {
 		term.sendInput(key);
 		await scheduler.settle(term);
@@ -107,7 +109,9 @@ it("pages to an older IRC row and opens the matching message by Enter or click",
 		await send("\r");
 		expect(viewerSelection()).toBe(paged);
 		expect(
-			term.getViewport().some((line, row, viewport) => line.includes("▍") && viewport[row + 1]?.includes(`body-${paged}`)),
+			term
+				.getViewport()
+				.some((line, row, viewport) => line.includes("▍") && viewport[row + 1]?.includes(`body-${paged}`)),
 		).toBe(true);
 
 		await send("\x1b");

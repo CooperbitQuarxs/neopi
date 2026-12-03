@@ -70,7 +70,7 @@ type Page =
 			state: number;
 			name: MenuSearchField;
 			slug: MenuSearchField;
-		  }
+	  }
 	| { kind: "confirm"; menu: MenuSelection<ConfirmRow>; viewport: MenuViewport; mode: IrcInviteNoticeMode };
 
 function actionMenu<T extends string>(items: readonly T[], initial?: T): MenuSelection<T> {
@@ -228,7 +228,11 @@ export class IrcInvitePickerComponent implements Component {
 				const matchesSlug = containsMatcher(page.slug.confirmedQuery);
 				this.refresh();
 				for (const agent of this.#agents.items) {
-					if ((status === "any" || agent.status === status) && matchesName(agent.name) && matchesSlug(agent.modelSlug)) {
+					if (
+						(status === "any" || agent.status === status) &&
+						matchesName(agent.name) &&
+						matchesSlug(agent.modelSlug)
+					) {
 						room.marks.add(agent.id);
 					}
 				}
@@ -305,7 +309,10 @@ export class IrcInvitePickerComponent implements Component {
 				remaining--;
 			}
 			if (items.length === 0) {
-				const key = this.#agents.items.length === 0 ? "overlays.irc_invite.no_agents" : "tui.components.search.no_matching_items";
+				const key =
+					this.#agents.items.length === 0
+						? "overlays.irc_invite.no_agents"
+						: "tui.components.search.no_matching_items";
 				put(muted(t(key)));
 			}
 			put(muted(t("overlays.irc_invite.selected", { count: room.marks.size })));
@@ -313,7 +320,11 @@ export class IrcInvitePickerComponent implements Component {
 			put(this.#search.render(columns, SEARCH_THEME));
 		} else {
 			const items = page.menu.visibleItems;
-			const window = page.viewport.layout(items.map(() => 1), page.menu.selectedIndex, budget);
+			const window = page.viewport.layout(
+				items.map(() => 1),
+				page.menu.selectedIndex,
+				budget,
+			);
 			for (let index = window.startIndex; index < window.endIndex; index++) {
 				const item = items[index]!;
 				const selected = index === page.menu.selectedIndex;
