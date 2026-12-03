@@ -50,10 +50,10 @@ env:
    # so a filegroup addition cannot silently skip both.
    NATIVES_X64_TARGETS: natives-linux-x64-baseline natives-linux-x64-modern
    NATIVES_CROSS_TARGETS: natives-darwin-arm64 natives-darwin-x64-baseline natives-linux-arm64 natives-linux-musl-arm64 natives-linux-musl-x64-baseline natives-win32-arm64 natives-win32-x64-baseline
-   # Per-test wall-clock ceiling (seconds) for scripts/ci-test-ts.ts. omp-kata
-   # runners with reclaim_guest_freed_memory (infra/tune-kata-runtime.sh) run
-   # the SQLite/subprocess-heavy coding-agent suites 1.5-2x slower, which put
-   # several cases (model-registry refresh, session fork, credential bridge)
+   # Per-test wall-clock ceiling (seconds) for scripts/ci-test-ts.ts. The
+   # SQLite/subprocess-heavy coding-agent suites run slower on CI runners,
+   # which put several cases (model-registry refresh, session fork, credential
+   # bridge)
    # over the 30 s default; 120 s still catches a real hang.
    OMP_TEST_TIMEOUT: "120"
 
@@ -63,7 +63,7 @@ permissions:
 jobs:
    release_metadata:
       name: Resolve release metadata
-      # Hosted, not omp-kata: this short version probe gates binary builds.
+      # This short version probe gates binary builds.
       runs-on: ubuntu-22.04
       outputs:
          github-release: ${{ steps.fork.outputs.is-release }}
@@ -92,7 +92,7 @@ jobs:
 
    check:
       name: Lint, type check & web build
-      runs-on: ${{ github.event_name == 'pull_request' && 'ubuntu-22.04' || 'omp-kata' }}
+      runs-on: ubuntu-22.04
       steps:
          - uses: actions/checkout@v4
          - uses: ./.github/actions/bun-install
@@ -126,10 +126,9 @@ jobs:
                 cargo install --locked --force cargo-deny --version "$ver"
               fi
               # `--offline` needs every workspace crate already in the registry
-              # cache. PR runs use a fresh GitHub-hosted runner (see runs-on
-              # above) with no prior cargo work, so nothing populates the index
-              # for our own graph and resolution fails. Non-PR events land on
-              # omp-kata, whose Cargo cache is warm. Fetch first.
+              # cache. Every run uses a fresh GitHub-hosted runner with no prior
+              # cargo work, so nothing populates the index for our own graph
+              # and resolution fails without this. Fetch first.
               cargo fetch --locked
               cargo deny --locked --offline check licenses sources
          - name: Check generated clippy config
@@ -361,7 +360,7 @@ jobs:
    rust_validate:
       name: Validate Rust workspace (bazel)
       if: github.event_name != 'pull_request'
-      runs-on: omp-kata
+      runs-on: ubuntu-22.04
       steps:
          - uses: actions/checkout@v4
          - uses: ./.github/actions/bun-install
@@ -414,7 +413,7 @@ jobs:
    # with required checks.
    native_addons:
       name: Build native addons (bazel)
-      runs-on: ${{ github.event_name == 'pull_request' && 'ubuntu-22.04' || 'omp-kata' }}
+      runs-on: ubuntu-22.04
       # actions: write lets main prune superseded addon cache entries.
       permissions:
          contents: read
@@ -645,7 +644,7 @@ jobs:
    native_addons_cross:
       name: Build native addons (bazel, cross targets)
       if: github.event_name != 'pull_request'
-      runs-on: omp-kata
+      runs-on: ubuntu-22.04
       steps:
          - uses: actions/checkout@v4
          - id: cache
@@ -710,22 +709,18 @@ jobs:
 
    test_coding_agent_native:
       name: "Test coding-agent native/unit (TS) ${{ matrix.shard }}"
-      runs-on: ${{ github.event_name == 'pull_request' && 'ubuntu-22.04' || 'omp-kata' }}
+      runs-on: ubuntu-22.04
       needs: [native_addons]
       if: ${{ !cancelled() && needs.native_addons.result == 'success' }}
       timeout-minutes: 25
-      # The longest PR job, so it runs as three shards on hosted PR runners
-      # (two left the slower shard ~25 s behind every other job). Main keeps
-      # one: omp-kata caps at 8 runners and the fan-out already fills it.
-      # Declared first among the test jobs: when the 8-runner pool is full
-      # the longest bucket should not be the one left queued (probe run
-      # 36238796966 queued it 1.9 min behind the shorter buckets).
+      # The longest test job, so it runs as three shards on hosted runners
+      # (two left the slower shard ~25 s behind every other job).
       # No required check keys on this job name (branch protection and
       # rulesets are off for main/omp2), so the per-shard names are safe.
       strategy:
          fail-fast: false
          matrix:
-            shard: ${{ fromJSON(github.event_name == 'pull_request' && '["1/3","2/3","3/3"]' || '["1/1"]') }}
+            shard: ["1/3", "2/3", "3/3"]
       steps:
          - uses: actions/checkout@v4
          - uses: ./.github/actions/bun-install
@@ -741,7 +736,7 @@ jobs:
 
    test_workspace:
       name: Test TS workspace fast
-      runs-on: ${{ github.event_name == 'pull_request' && 'ubuntu-22.04' || 'omp-kata' }}
+      runs-on: ubuntu-22.04
       needs: [native_addons]
       if: ${{ !cancelled() && needs.native_addons.result == 'success' }}
       timeout-minutes: 20
@@ -759,7 +754,7 @@ jobs:
 
    test_coding_agent_singleton:
       name: Test coding-agent singleton/global-state (TS)
-      runs-on: ${{ github.event_name == 'pull_request' && 'ubuntu-22.04' || 'omp-kata' }}
+      runs-on: ubuntu-22.04
       needs: [native_addons]
       if: ${{ !cancelled() && needs.native_addons.result == 'success' }}
       timeout-minutes: 20
@@ -777,7 +772,7 @@ jobs:
 
    test_ts_native:
       name: Test TS native/integration packages
-      runs-on: ${{ github.event_name == 'pull_request' && 'ubuntu-22.04' || 'omp-kata' }}
+      runs-on: ubuntu-22.04
       needs: [native_addons]
       if: ${{ !cancelled() && needs.native_addons.result == 'success' }}
       timeout-minutes: 25
@@ -795,7 +790,7 @@ jobs:
 
    test_coding_agent_ui:
       name: Test coding-agent UI/TUI (TS)
-      runs-on: ${{ github.event_name == 'pull_request' && 'ubuntu-22.04' || 'omp-kata' }}
+      runs-on: ubuntu-22.04
       needs: [native_addons]
       if: ${{ !cancelled() && needs.native_addons.result == 'success' }}
       timeout-minutes: 25
@@ -813,7 +808,7 @@ jobs:
 
    test_coding_agent_runtime:
       name: Test coding-agent runtime/session (TS)
-      runs-on: ${{ github.event_name == 'pull_request' && 'ubuntu-22.04' || 'omp-kata' }}
+      runs-on: ubuntu-22.04
       needs: [native_addons]
       if: ${{ !cancelled() && needs.native_addons.result == 'success' }}
       timeout-minutes: 25
@@ -833,7 +828,7 @@ jobs:
 
    test_smoke:
       name: Test CLI smoke (TS)
-      runs-on: ${{ github.event_name == 'pull_request' && 'ubuntu-22.04' || 'omp-kata' }}
+      runs-on: ubuntu-22.04
       needs: [native_addons]
       if: ${{ !cancelled() && needs.native_addons.result == 'success' }}
       timeout-minutes: 15
@@ -849,7 +844,7 @@ jobs:
 
    install_methods:
       name: Install method smoke tests
-      runs-on: ${{ github.event_name == 'pull_request' && 'ubuntu-22.04' || 'omp-kata' }}
+      runs-on: ubuntu-22.04
       needs: [native_addons]
       if: ${{ !cancelled() && needs.native_addons.result == 'success' }}
       steps:
