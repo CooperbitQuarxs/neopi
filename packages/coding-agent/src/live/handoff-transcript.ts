@@ -7,6 +7,8 @@ interface TranscriptTurn {
 	sequence: number;
 	role: Speaker;
 	text: string;
+	/** A user turn holding its first-observed position until routing settles its final text. */
+	pending?: boolean;
 }
 
 const FIELD_BYTES = 4096;
@@ -28,39 +30,64 @@ export class LiveHandoffTranscript {
 	#sequence = 0;
 	#turns: TranscriptTurn[] = [];
 	#open = new Map<Speaker, TranscriptTurn>();
-	#flushedUserInputs = new Set<string>();
 
-	#append(role: Speaker, text: string): TranscriptTurn {
-		const turn = { sequence: ++this.#sequence, role, text };
+	#append(role: Speaker, text: string, pending = false): TranscriptTurn {
+		const turn: TranscriptTurn = { sequence: ++this.#sequence, role, text, ...(pending ? { pending } : {}) };
 		this.#turns.push(turn);
 		return turn;
+	}
+
+	/** Observed entries; pending user slots stay hidden until their final routing is known. */
+	#visible(): TranscriptTurn[] {
+		return this.#turns.filter(turn => !turn.pending);
 	}
 
 	delta(role: Speaker, text: string): void {
 		if (!text) return;
 		const current = this.#open.get(role);
-		if (current) current.text += text;
-		else this.#open.set(role, this.#append(role, text));
+		if (current) {
+			// User partials only reserve the slot; the authoritative final replaces them.
+			if (role === "assistant") current.text += text;
+		} else this.#open.set(role, this.#append(role, role === "assistant" ? text : "", role === "user"));
 	}
 
-	done(role: Speaker, text: string): void {
-		const current = this.#open.get(role);
+	/** The routed, final text of the open user turn (corrections and contractions included). */
+	userFinal(text: string): void {
+		const current = this.#open.get("user");
+		if (current) {
+			current.text = text;
+			delete current.pending;
+		} else if (text) this.#append("user", text);
+		this.#open.delete("user");
+	}
+
+	/** The open user turn stays out of the backend transcript: blocked, retracted, or already handled. */
+	userDiscard(): void {
+		const current = this.#open.get("user");
+		if (current) this.#turns = this.#turns.filter(turn => turn !== current);
+		this.#open.delete("user");
+	}
+
+	/** The assistant's authoritative turn text; user turns settle through userFinal/userDiscard. */
+	assistantDone(text: string): void {
+		const current = this.#open.get("assistant");
 		if (text) {
-			if (!current) this.#append(role, text);
+			if (!current) this.#append("assistant", text);
 			else if (text.startsWith(current.text)) current.text = text;
 		}
-		this.#open.delete(role);
+		this.#open.delete("assistant");
 	}
 
 	completed(): readonly TranscriptTurn[] {
-		const bytes = this.#turns.reduce((sum, turn) => sum + Buffer.byteLength(turn.role + turn.text) + 3, 0);
+		const visible = this.#visible();
+		const bytes = visible.reduce((sum, turn) => sum + Buffer.byteLength(turn.role + turn.text) + 3, 0);
 		if (bytes <= FIELD_BYTES) return [];
 		const firstOpen = Math.min(...[...this.#open.values()].map(turn => turn.sequence));
-		return this.#turns.filter(turn => turn.sequence < firstOpen);
+		return visible.filter(turn => turn.sequence < firstOpen);
 	}
 
 	tail(): readonly TranscriptTurn[] {
-		return [...this.#turns];
+		return this.#visible();
 	}
 
 	formatContext(entries: readonly TranscriptTurn[], tail: boolean): string {
@@ -72,33 +99,33 @@ export class LiveHandoffTranscript {
 		return entries.map(({ role, text }) => `${role}: ${text}`).join("\n");
 	}
 
-	snapshot(input: string): { through: number; content: string } {
-		const entries = this.#turns.map(({ role, text }) => ({ role, text }));
+	/**
+	 * Handoff content: `input` is the operator's canonical words (claimed or edited turns); the
+	 * voice model's own delegation text, when it adds anything, rides separately as a voice note
+	 * and is never attributed to the operator.
+	 */
+	snapshot(input: string, voiceNote = ""): { through: number; content: string } {
+		// transcript_delta holds only observed events; `input` alone carries the canonical request.
+		const delta = this.#format(this.#visible());
 		const trimmed = input.trim();
-		if (
-			trimmed &&
-			!this.#flushedUserInputs.has(trimmed) &&
-			!entries.some(entry => entry.role === "user" && entry.text.trim() === trimmed)
-		) {
-			entries.push({ role: "user", text: trimmed });
-		}
-		const delta = this.#format(entries);
+		const note = voiceNote.trim();
 		return {
 			through: this.#sequence,
-			content: `<realtime_delegation>\n  <input>${boundedXml(input || delta)}</input>\n${delta ? `  <transcript_delta>${escapeXml(delta)}</transcript_delta>\n` : ""}</realtime_delegation>`,
+			content: `<realtime_delegation>\n  <input>${escapeXml(input || delta)}</input>\n${delta ? `  <transcript_delta>${escapeXml(delta)}</transcript_delta>\n` : ""}${note && note !== trimmed ? `  <voice_note>${boundedXml(note)}</voice_note>\n` : ""}</realtime_delegation>`,
 		};
 	}
 
+	/** The operator sent the composer: everything heard so far is handed off or superseded by an edit. */
+	retireAll(): void {
+		this.accept(this.#sequence);
+	}
+
 	flushed(entries: readonly TranscriptTurn[]): void {
-		for (const entry of entries) {
-			if (entry.role === "user") this.#flushedUserInputs.add(entry.text.trim());
-		}
 		const last = entries.at(-1);
 		if (last) this.#dropThrough(last.sequence);
 	}
 
 	accept(through: number): void {
-		this.#flushedUserInputs.clear();
 		this.#dropThrough(through);
 	}
 

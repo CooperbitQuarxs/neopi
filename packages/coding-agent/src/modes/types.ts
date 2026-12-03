@@ -128,6 +128,10 @@ export type SubmittedUserInput = {
 	streamingBehavior?: "steer" | "followUp";
 	/** Prompts sent after this one, in order, as the session prompt's `followUps`. */
 	followUps?: string[];
+	/** Reserved session entry id for this prompt's message, set when a live call shared it (see `shareLiveSubmit`). */
+	entryId?: string;
+	/** Reserved entry ids for `followUps`, by index. */
+	followUpEntryIds?: string[];
 	/** Set by `submitInteractiveInput` for a custom-message submission: the session took it (started a turn or queued it into one). */
 	dispatched?: boolean;
 	cancelled: boolean;
@@ -554,6 +558,8 @@ export interface InteractiveModeContext {
 			display?: boolean;
 			streamingBehavior?: "steer" | "followUp";
 			followUps?: string[];
+			entryId?: string;
+			followUpEntryIds?: string[];
 		},
 		options?: { preserveDraft?: boolean; clearEditor?: boolean },
 	): SubmittedUserInput;
@@ -684,10 +690,12 @@ export interface InteractiveModeContext {
 	dictationSpaceHold(target: DictationTarget): SpaceHoldHandler;
 	/** True when no speech capture is in flight; gates the space-hold gesture. */
 	readonly sttIdle: boolean;
+	/** A local composer dictation (Ctrl+Space or configured) is recording right now; not starting or transcribing. */
+	readonly composerDictationRecording: boolean;
 	readonly localVoiceActive: boolean;
 	handleLocalVoiceCommand(args?: string): Promise<void>;
 	/** Start or stop the realtime voice session. */
-	handleLiveCommand(mode?: "transcript"): Promise<void>;
+	handleLiveCommand(): Promise<void>;
 	/** Mute or unmute the live voice session microphone; no-op when live mode is off. */
 	handleLiveMute(): Promise<void>;
 	/** Cycle where Enter sends composer text during a live call (primary / voice / both). */
@@ -698,8 +706,8 @@ export interface InteractiveModeContext {
 	readonly liveCallActive: boolean;
 	/** The operator cleared the composer during a live call; its speech must not be handed off. */
 	discardLiveSpeech(): boolean;
-	/** Share text the main agent is about to receive with the voice agent when the destination is `both`. */
-	shareLiveSubmit(text: string): void;
+	/** Tell the voice agent the main agent is about to receive the message reserved as `entryId`; its answer is spoken when the destination is `both`. */
+	shareLiveSubmit(entryId: string): void;
 	/** Report a composer edit to an active live call so voice-triggering context waits for it to settle. */
 	noteLiveComposerActivity(): void;
 	/** Start a live session whose audio runs on an extension's own WebRTC peer (`ctx.startLive`). */

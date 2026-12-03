@@ -573,6 +573,8 @@ export interface PromptOptions {
 	 * prompt before anything is sent.
 	 */
 	followUps?: readonly string[];
+	/** Reserved entry ids for {@link followUps}, by index; released if the follow-ups are handed back. */
+	followUpEntryIds?: readonly string[];
 }
 
 /** Payload for {@link AgentSession.setPromptDropped}: a user prompt cancelled

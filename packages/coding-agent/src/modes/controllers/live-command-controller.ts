@@ -21,12 +21,12 @@ import { theme } from "@oh-my-pi/pi-tui/theme";
 import { chipLabel, chipLabelKind, COMPOSER_TOKEN_REGEX } from "@oh-my-pi/pi-tui/prompt/composer-attachments";
 import type { InteractiveModeContext } from "../types";
 import { createAssistantMessageComponent } from "@oh-my-pi/pi-tui/prompt/interactive-context-helpers";
-import { createLivePersonaFeature, type LivePersonaDefinition, resolveCodexLivePersona } from "../../live/personas";
+import { createLivePersonaFeature } from "../../live/personas";
+import { type LiveCallProfile, resolveLiveCallProfile } from "../../live/call-profile";
 import type { RpcLiveStartOptions } from "../rpc/rpc-live";
 
 import {
 	cfgLiveBlockDelegateKeyword,
-	cfgLiveModel,
 	cfgLiveDelegationDelivery,
 	cfgLiveForceDelegateKeyword,
 	cfgLiveForceUtteranceKeyword,
@@ -35,10 +35,8 @@ import {
 	cfgLiveQuietFloorMs,
 	cfgLiveSubmitKeyword,
 	cfgLiveSubmitSilenceMs,
-	cfgLiveVoice,
 } from "../../live/settings";
 import type { ExtensionLiveSession, ExtensionLiveStartOptions } from "../../extensibility/extensions/types";
-import { resolveLiveVoice } from "../../live/settings";
 
 type LiveSessionFactory = (options: LiveSessionControllerOptions) => LiveSessionController;
 /** A started session, or the connect failure `#finish` has already shown and cleaned up. */
@@ -121,6 +119,8 @@ export class LiveCommandController {
 	#assistantTranscriptStartedAt = 0;
 
 	#keywordSettingsUnsubscribe: Array<() => void> = [];
+	/** Holds the start slot while the call profile loads; stop clears it so that start never opens the call. */
+	#starting: object | undefined;
 
 	constructor(ctx: InteractiveModeContext, createSession?: LiveSessionFactory) {
 		this.#ctx = ctx;
@@ -129,21 +129,42 @@ export class LiveCommandController {
 
 	/** Whether a live session is connected, connecting, or closing. */
 	get active(): boolean {
-		return this.#session !== undefined || this.#settling !== undefined;
+		return this.#session !== undefined || this.#settling !== undefined || this.#starting !== undefined;
 	}
 
-	/** Start live mode, or stop the currently active session. */
-	async handleCommand(mode?: "transcript"): Promise<void> {
-		if (this.#session) {
+	/** Start live mode, or stop the currently active (or still starting) session. */
+	async handleCommand(): Promise<void> {
+		if (this.#session || this.#starting) {
 			await this.stop();
 			return;
 		}
-		const codex = mode === "transcript" ? await resolveCodexLivePersona() : undefined;
-		while (this.#settling) await this.#settling;
-		// Another start may have claimed the slot while the previous session finished closing.
-		if (this.#session) return;
 		// A connect failure was already shown; anything else (factory, mounting) propagates.
-		await this.#start(codex?.voice || resolveLiveVoice(this.#ctx.settings), undefined, codex);
+		await this.#claimAndStart();
+	}
+
+	/**
+	 * Resolve the call profile while holding the start slot, then start in the same continuation:
+	 * `#start` takes `#session` before its first await, so no stop can slip between the two.
+	 * Undefined when stop (or another start) took the slot meanwhile; a stopped call never
+	 * opens the microphone afterwards.
+	 */
+	async #claimAndStart(
+		explicitVoice?: string,
+		remote?: ExtensionLiveStartOptions,
+	): Promise<{ voice: string; outcome: LiveStartOutcome } | undefined> {
+		const token = {};
+		this.#starting = token;
+		let profile: LiveCallProfile;
+		try {
+			profile = await resolveLiveCallProfile(this.#ctx.settings, explicitVoice);
+			while (this.#settling) await this.#settling;
+		} catch (cause) {
+			if (this.#starting === token) this.#starting = undefined;
+			throw cause;
+		}
+		if (this.#starting !== token || this.#session) return undefined;
+		this.#starting = undefined;
+		return { voice: profile.voice, outcome: await this.#start(profile, remote) };
 	}
 
 	/**
@@ -155,9 +176,10 @@ export class LiveCommandController {
 		if (typeof options.sdpOffer !== "string" || !options.sdpOffer.trim()) {
 			throw new Error("startLive requires a non-empty sdpOffer");
 		}
-		while (this.#settling) await this.#settling;
-		const voice = resolveLiveVoice(this.#ctx.settings, options.voice);
-		const outcome = await this.#start(voice, options);
+		if (this.#session || this.#starting) throw new Error("A live session is already active");
+		const started = await this.#claimAndStart(options.voice, options);
+		if (!started) throw new Error("The live session was stopped before it started");
+		const { voice, outcome } = started;
 		if ("error" in outcome) throw outcome.error;
 		const { session } = outcome;
 		const stop = async (): Promise<void> => {
@@ -180,8 +202,12 @@ export class LiveCommandController {
 	/** Start through RPC without toggling an already active TUI call off. */
 	async start(options: RpcLiveStartOptions = {}): Promise<{ voice: string; sdpAnswer?: string }> {
 		if (this.active) throw new Error("A live session is already active");
-		const voice = options.voice?.trim() || cfgLiveVoice.get(this.#ctx.settings);
-		const outcome = await this.#start(voice, options.sdpOffer ? { sdpOffer: options.sdpOffer } : undefined);
+		const started = await this.#claimAndStart(
+			options.voice,
+			options.sdpOffer ? { sdpOffer: options.sdpOffer } : undefined,
+		);
+		if (!started) throw new Error("The live session was stopped before it started");
+		const { voice, outcome } = started;
 		if ("error" in outcome) throw outcome.error;
 		return { voice, sdpAnswer: outcome.session.sdpAnswer };
 	}
@@ -260,15 +286,18 @@ export class LiveCommandController {
 		this.#ctx.ui.requestRender();
 	}
 
-	/** With the destination `both`, tell the voice agent what the main agent is about to receive. */
-	shareSubmit(text: string): void {
-		if (this.#destination !== "both" || !this.#session) return;
-		this.#session.sendOperatorText(text, "both");
-		this.#session.expectOperatorTurn();
+	/**
+	 * A composer submit reserved as `entryId` is heading to the main agent. The voice agent learns
+	 * of every operator message when the session consumes it; with the destination `both` that
+	 * message's answer is spoken too.
+	 */
+	shareSubmit(entryId: string): void {
+		if (this.#destination === "both") this.#session?.expectOperatorTurn(entryId);
 	}
 
 	/** Stop the active live session. */
 	async stop(): Promise<void> {
+		this.#starting = undefined;
 		const session = this.#session;
 		if (!session) {
 			if (this.#settling) await this.#settling;
@@ -285,6 +314,7 @@ export class LiveCommandController {
 
 	/** Release UI resources during synchronous InteractiveMode teardown. */
 	dispose(): void {
+		this.#starting = undefined;
 		const session = this.#session;
 		if (session) {
 			this.#finish(session);
@@ -296,13 +326,10 @@ export class LiveCommandController {
 		}
 	}
 
-	async #start(
-		voice: string = cfgLiveVoice.get(this.#ctx.settings),
-		remote?: ExtensionLiveStartOptions,
-		codex?: LivePersonaDefinition,
-	): Promise<LiveStartOutcome> {
+	async #start(profile: LiveCallProfile, remote?: ExtensionLiveStartOptions): Promise<LiveStartOutcome> {
 		if (this.#session) throw new Error("A live session is already active");
-		this.#model = codex?.model || cfgLiveModel.get(this.#ctx.settings);
+		const { voice, codex } = profile;
+		this.#model = profile.model;
 		this.#assistantTranscriptTurn = 0;
 		this.#assistantTranscriptStartedAt = 0;
 		this.#destination = "primary";
@@ -313,11 +340,15 @@ export class LiveCommandController {
 		this.#assistantCaption = undefined;
 		this.#resumeVocalizer = vocalizer.suspend();
 
-		const settingsSource = new LiveIngestSettingsSource(LIVE_INGEST_DEFAULTS, undefined, codex !== undefined);
+		const settingsSource = new LiveIngestSettingsSource(
+			LIVE_INGEST_DEFAULTS,
+			undefined,
+			codex !== undefined,
+			this.#ctx.settings,
+		);
 		const ingestRef: { current?: LiveIngest } = {};
 		const options: LiveSessionControllerOptions = {
 			session: this.#ctx.session,
-			transcriptHandoffs: codex !== undefined,
 			codexInstructions: codex?.instructions,
 			extractAssistantText: message => this.#ctx.extractAssistantText(message),
 			ircRelayTransform: (message, body) => ingestRef.current?.ircRelayTransform(message, body) ?? body,
@@ -326,6 +357,8 @@ export class LiveCommandController {
 				return message.customType === "irc:relay" ? settings.ircPeers : settings.ircPrimary;
 			},
 			includeVoiceNote: () => settingsSource.get().includeVoiceNote,
+			// The local microphone's dictation owns its words; a caller-owned WebRTC peer has its own audio.
+			...(remote?.sdpOffer ? {} : { dictationRecording: () => this.#ctx.composerDictationRecording }),
 			delegationDelivery: () => cfgLiveDelegationDelivery.get(this.#ctx.settings),
 			delegationKeywords: () => ({
 				suppress: cfgLiveSuppressDelegateKeyword.get(this.#ctx.settings),
@@ -506,7 +539,7 @@ export class LiveCommandController {
 
 	async #maybeNoticeProtocolLines(session: LiveSessionController): Promise<void> {
 		try {
-			const data = await createLivePersonaFeature().data();
+			const data = await createLivePersonaFeature(undefined, this.#ctx.settings).data();
 			const active = data.items.find(item => item.active);
 			if (
 				this.#session === session &&

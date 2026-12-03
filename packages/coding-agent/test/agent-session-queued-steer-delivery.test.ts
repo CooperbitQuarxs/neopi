@@ -636,6 +636,7 @@ describe("AgentSession queued steer delivery", () => {
 			let onLiveEvent: ((event: LiveServerEvent) => void) | undefined;
 			const speech: string[] = [];
 			const voiced: string[] = [];
+			const audible: string[] = [];
 			const controller = new LiveSessionController({
 				session,
 				delegationDelivery: () => mode,
@@ -660,7 +661,10 @@ describe("AgentSession queued steer delivery", () => {
 						async connect() {},
 						async send(message) {
 							if (message.type === "session.context.append" || message.type === "delegation.context.append") {
-								voiced.push(message.content.map(part => part.text).join(""));
+								const text = message.content.map(part => part.text).join("");
+								voiced.push(text);
+								// No channel: the voice model is told to speak it (commentary stays silent).
+								if (message.channel === undefined) audible.push(text);
 							}
 						},
 						async close() {},
@@ -671,8 +675,9 @@ describe("AgentSession queued steer delivery", () => {
 				createRecorder: () => ({ stop() {} }),
 			});
 			await controller.start();
-			controller.expectOperatorTurn();
-			const run = session.prompt("finish existing work");
+			const entryId = session.sessionManager.reserveEntryId();
+			controller.expectOperatorTurn(entryId);
+			const run = session.prompt("finish existing work", { entryId });
 			try {
 				await withTimeout(started.promise, 2_000, "Active work did not start");
 				onLiveEvent?.({ type: "turn.done", turn: { role: "user", transcript: "new spoken request" } });
@@ -701,7 +706,7 @@ describe("AgentSession queued steer delivery", () => {
 			expect(mock.calls).toHaveLength(mode === "followUp" ? 3 : 2);
 			const secondContext = JSON.stringify(mock.calls[1]?.context.messages);
 			expect(secondContext.includes("new spoken request")).toBe(mode === "steer");
-			expect(voiced.join("\n")).toContain("active run finished");
+			expect(audible.join("\n")).toContain("active run finished");
 			if (mode === "followUp") expect(voiced.join("\n")).toContain("follow-up finished");
 			if (mode === "followUp")
 				expect(JSON.stringify(mock.calls[2]?.context.messages)).toContain("new spoken request");

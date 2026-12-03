@@ -69,7 +69,6 @@ const routes: Readonly<Record<string, FocusedCommandRoute>> = Object.fromEntries
 		"repl",
 		"sounds",
 		"language",
-		"live-persona",
 		"personality",
 		"extended-context",
 		"modelpreset",
@@ -100,7 +99,6 @@ const routes: Readonly<Record<string, FocusedCommandRoute>> = Object.fromEntries
 		"moa",
 		"record",
 		"live",
-		"live-transcript",
 		"neoproxy",
 		"stats",
 		"git",
@@ -124,9 +122,11 @@ export function focusedCommandRoute(name: string, args: string): FocusedCommandR
 			return verb === "status" ? HOME : { target: "home", effect: "settings" };
 		case "advisor":
 			return verb === "configure" ? MAIN_SETTINGS : HOME;
+		case "live":
+			return verb === "configure" ? MAIN_SETTINGS : routes.live!;
 		case "persona":
 			if (!verb) return VIEW;
-			return verb === "live" || verb === "clone" || verb === "delete" ? MAIN_SETTINGS : HOME;
+			return verb === "clone" || verb === "delete" ? MAIN_SETTINGS : HOME;
 		case "loadout":
 			return verb ? HOME : VIEW;
 		case "kernel":

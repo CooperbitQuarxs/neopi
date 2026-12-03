@@ -1576,6 +1576,8 @@
 "settings.setting.live.model.description" = "Model requested for the next live call; the service does not report which model answers"
 "settings.setting.live.voice.label" = "Live Voice"
 "settings.setting.live.voice.description" = "Voice of realtime voice sessions; a custom live endpoint may take other names (set in config)"
+"settings.setting.live.persona.label" = "Live Persona"
+"settings.setting.live.persona.description" = "Persona that drives the next /live call; edit personas in /live configure"
 "settings.setting.live.modelCatalogPath.label" = "Live Model Catalog"
 "settings.setting.live.modelCatalogPath.description" = "Path to the operator-editable model catalog JSON used for effort alerts."
 "settings.setting.live.delegationDelivery.label" = "Live Handoff Delivery"

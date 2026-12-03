@@ -4828,6 +4828,8 @@ export class InteractiveMode implements InteractiveModeContext {
 			display?: boolean;
 			streamingBehavior?: "steer" | "followUp";
 			followUps?: string[];
+			entryId?: string;
+			followUpEntryIds?: string[];
 		},
 		options?: { preserveDraft?: boolean; clearEditor?: boolean },
 	): SubmittedUserInput {
@@ -4839,6 +4841,8 @@ export class InteractiveMode implements InteractiveModeContext {
 			display: input.display,
 			streamingBehavior: input.streamingBehavior,
 			followUps: input.followUps,
+			entryId: input.entryId,
+			followUpEntryIds: input.followUpEntryIds,
 			cancelled: false,
 			started: false,
 		};
@@ -10491,6 +10495,10 @@ export class InteractiveMode implements InteractiveModeContext {
 		return !this.#terminalDictationBusy() && !controlHostFor(this.session)?.dictationActive;
 	}
 
+	get composerDictationRecording(): boolean {
+		return this.#sttController?.state === "recording" || this.#xaiSttController?.state === "recording";
+	}
+
 	/** The terminal's own speech-to-text is recording, transcribing or starting. */
 	#terminalDictationBusy(): boolean {
 		return (
@@ -10728,7 +10736,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		return undefined;
 	}
 	/** Start or stop the realtime voice surface. */
-	async handleLiveCommand(mode?: "transcript"): Promise<void> {
+	async handleLiveCommand(): Promise<void> {
 		if (this.localVoiceActive) {
 			this.showWarning(translate("overlays.interactive_mode.disable_voice_for_live"));
 			return;
@@ -10738,7 +10746,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.showWarning(blocker);
 			return;
 		}
-		await this.#liveCommandController.handleCommand(mode);
+		await this.#liveCommandController.handleCommand();
 	}
 
 	async handleLiveMute(): Promise<void> {
@@ -10765,8 +10773,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		return this.#liveCommandController.discardSpeech();
 	}
 
-	shareLiveSubmit(text: string): void {
-		this.#liveCommandController.shareSubmit(text);
+	shareLiveSubmit(entryId: string): void {
+		this.#liveCommandController.shareSubmit(entryId);
 	}
 
 	noteLiveComposerActivity(): void {

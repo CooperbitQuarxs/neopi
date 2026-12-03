@@ -140,6 +140,7 @@ import type { AdvisorConfigDeps } from "@oh-my-pi/pi-tui/overlays/advisor-config
 import { AdvisorScopeOverlayComponent } from "@oh-my-pi/pi-tui/overlays/advisor-scopes";
 import { PersonaConfigOverlayComponent, type PersonaConfigDoc } from "@oh-my-pi/pi-tui/overlays/persona-config";
 import {
+	livePersonaOptions,
 	loadPersonaConfigDoc,
 	newPersonaContent,
 	type PersonaScope,
@@ -715,6 +716,14 @@ export class SelectorController {
 				await this.ctx.settings.recheckSettingsFiles();
 				const scope = initialScope ?? cfgSettingsDefaultScope.get(this.ctx.settings);
 				const settingsHost = createSettingsHost(this.ctx.settings, scope);
+				let livePersonas: readonly { value: string; label: string; description: string }[] = [];
+				try {
+					livePersonas = await livePersonaOptions(this.ctx.settings);
+				} catch (error) {
+					logger.warn("Live persona store unreadable; settings picker shows built-ins only", {
+						error: String(error),
+					});
+				}
 				// Fullscreen settings editor on the alternate screen: the overlay
 				// enables mouse tracking (click/hover/wheel) for its lifetime and
 				// the transcript stays untouched underneath.
@@ -753,6 +762,7 @@ export class SelectorController {
 								description: selectorScopeLabel(entry.scope),
 							})),
 						],
+						livePersonaOptions: livePersonas.length > 0 ? () => livePersonas : undefined,
 						createPersonalityManager: (_current, close) => {
 							queueMicrotask(() => {
 								close();
@@ -1577,9 +1587,13 @@ export class SelectorController {
 				setStatus: (key, text) => this.ctx.setHookStatus(key, text),
 				setWidget: (key, lines) => this.ctx.setHookWidget(key, lines),
 			});
+			// Live personas: the editor's active entry is `live.persona` in the chosen settings scope.
+			let selectionScope: SettingsScope = cfgSettingsDefaultScope.get(this.ctx.settings);
+			const selection = () =>
+				scope === "live" ? { settings: this.ctx.settings, scope: selectionScope } : undefined;
 			let doc: PersonaConfigDoc;
 			try {
-				doc = await loadPersonaConfigDoc(scope, host.sessionId);
+				doc = await loadPersonaConfigDoc(scope, host.sessionId, selection());
 			} catch (error) {
 				if (this.#openMenus.get(menu.kind) !== menu) return;
 				this.#releaseMenu(menu.kind, menu);
@@ -1627,7 +1641,25 @@ export class SelectorController {
 				},
 				doc,
 				{
-					save: next => savePersonaConfigDoc(scope, next, host),
+					save: next => savePersonaConfigDoc(scope, next, host, selection()),
+					...(scope === "live"
+						? {
+								editingScope: () => selectionScope,
+								scopeLabel: () =>
+									["global", "project", "session"]
+										.map(item => (item === selectionScope ? `[${item}]` : item))
+										.join(" / "),
+								cycleScope: async () => {
+									selectionScope =
+										selectionScope === "global"
+											? "project"
+											: selectionScope === "project"
+												? "session"
+												: "global";
+									return loadPersonaConfigDoc(scope, host.sessionId, selection());
+								},
+							}
+						: {}),
 					close: done,
 					requestRender: () => this.ctx.ui.requestRender(),
 				},

@@ -15,6 +15,8 @@ import {
 	type LivePersonaState,
 	validateLivePersonaState,
 } from "../../src/live/personas";
+import { Settings } from "../../src/config/settings";
+import { cfgLivePersona } from "../../src/live/settings";
 
 describe("live ingest persona settings", () => {
 	it("merges defaults deeply without retaining unknown keys or aliases", () => {
@@ -56,15 +58,16 @@ describe("live ingest persona settings", () => {
 		const dir = await mkdtemp(join(tmpdir(), "ingest-persona-"));
 		try {
 			const path = join(dir, "neopi-live-personas.json");
-			const feature = createLivePersonaFeature(new LivePersonaStore(path));
+			const settings = Settings.isolated();
+			const feature = createLivePersonaFeature(new LivePersonaStore(path), settings);
 			await feature.saveAll(
 				{ mira: { instructions: "Mira", ingest: normalizeLiveIngestSettings({ ircPeers: false }) } },
-				"mira",
 				normalizeLiveIngestSettings({ advisorThinking: true }),
 			);
-			expect((await resolveLiveIngestSettings(path)).ircPeers).toBe(false);
+			await feature.use("mira");
+			expect((await resolveLiveIngestSettings(path, false, settings)).ircPeers).toBe(false);
 			await feature.use("default");
-			expect((await resolveLiveIngestSettings(path)).advisorThinking).toBe(true);
+			expect((await resolveLiveIngestSettings(path, false, settings)).advisorThinking).toBe(true);
 			await feature.clone("default", "clone");
 			expect((await feature.data()).items.find(item => item.name === "clone")?.ingest.advisorThinking).toBe(true);
 			await feature.edit("clone", "Updated");
@@ -77,7 +80,10 @@ describe("live ingest persona settings", () => {
 		const dir = await mkdtemp(join(tmpdir(), "ingest-notify-"));
 		const first: string[] = [];
 		try {
-			const feature = createLivePersonaFeature(new LivePersonaStore(join(dir, "personas.json")));
+			const feature = createLivePersonaFeature(
+				new LivePersonaStore(join(dir, "personas.json")),
+				Settings.isolated(),
+			);
 			const bad = onLivePersonaStateChanged(() => {
 				throw new Error("ignored notifier failure");
 			});
@@ -88,7 +94,6 @@ describe("live ingest persona settings", () => {
 				await feature.use("mira");
 				await feature.saveAll(
 					{ mira: { instructions: "Again" } },
-					"mira",
 					normalizeLiveIngestSettings({ advisorThinking: true }),
 				);
 				await feature.delete("mira");
@@ -107,8 +112,10 @@ describe("live ingest persona settings", () => {
 			const path = join(dir, "personas.json");
 			await Bun.write(path, "{broken json");
 			expect(await resolveLiveIngestSettings(path)).toEqual(LIVE_INGEST_DEFAULTS);
-			await Bun.write(path, JSON.stringify({ schemaVersion: 1, personas: {}, active: "gone" }));
-			expect(await resolveLiveIngestSettings(path)).toEqual(LIVE_INGEST_DEFAULTS);
+			const settings = Settings.isolated();
+			settings.writeScopeValue(cfgLivePersona, "gone", "session");
+			await Bun.write(path, JSON.stringify({ schemaVersion: 1, personas: {} }));
+			expect(await resolveLiveIngestSettings(path, false, settings)).toEqual(LIVE_INGEST_DEFAULTS);
 			await Bun.write(
 				path,
 				JSON.stringify({ schemaVersion: 1, personas: {}, defaultIngest: { effortAlerts: false } }),

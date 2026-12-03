@@ -38,7 +38,8 @@ Built-in operator commands added by the fork:
 
 | Command | Purpose |
 | --- | --- |
-| `/persona`, `/persona live` | Edit and switch system-prompt personas and live-voice personas |
+| `/persona` | Edit and switch system-prompt personas |
+| `/live configure` | Edit live voice personas and choose which one `/live` uses |
 | `/loadout` | Switch runtime model loadouts |
 | `/repl`, `/kernel` | Point the composer at a JavaScript, Python, or Bash kernel |
 | `/notice <text>` | Send a literal operator-authored developer notice to the current session |

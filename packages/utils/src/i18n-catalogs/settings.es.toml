@@ -1576,6 +1576,8 @@
 "settings.setting.live.model.description" = "Modelo solicitado para la próxima llamada en vivo; el servicio no informa qué modelo responde"
 "settings.setting.live.voice.label" = "Voz en vivo"
 "settings.setting.live.voice.description" = "Voz de las sesiones de voz en tiempo real; un endpoint en vivo personalizado puede aceptar otros nombres (definidos en la configuración)"
+"settings.setting.live.persona.label" = "Persona en vivo"
+"settings.setting.live.persona.description" = "Persona que dirige la próxima llamada de /live; edita las personas en /live configure"
 "settings.setting.live.modelCatalogPath.label" = "Catálogo de modelos en vivo"
 "settings.setting.live.modelCatalogPath.description" = "Ruta al catálogo de modelos en JSON que puede editar el operador y que se usa para las alertas de esfuerzo."
 "settings.setting.live.delegationDelivery.label" = "Entrega de delegaciones en vivo"

@@ -38,6 +38,23 @@ export const cfgLiveVoice = register({
 	},
 });
 
+/** Selected live persona by name; definitions live in `neopi-live-personas.json` (see `./personas`). */
+export const cfgLivePersona = register({
+	id: "live.persona",
+	type: "string",
+	default: "default",
+	ui: {
+		tab: "providers",
+		group: "Services",
+		label: "Live Persona",
+		description: "Persona that drives the next /live call; edit personas in /live configure",
+		options: [
+			{ value: "default", label: "Default", description: "Built-in live voice instructions" },
+			{ value: "Codex", label: "Codex", description: "Optional built-in persona with its own model and voice" },
+		],
+	},
+});
+
 export const cfgLiveModelCatalogPath = register({
 	id: "live.modelCatalogPath",
 	type: "string",

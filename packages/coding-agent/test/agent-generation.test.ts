@@ -167,7 +167,7 @@ describe("agent field generation harness context", () => {
 				mode: "append",
 				source: { kind: "file", path: "persona.md" },
 			});
-			await createLivePersonaFeature().saveAll({ voice: { instructions: "Voice reference body" } }, undefined);
+			await createLivePersonaFeature().saveAll({ voice: { instructions: "Voice reference body" } });
 			const skillPath = path.join(project, ".omp", "skills", "workflow", "SKILL.md");
 			await Bun.write(skillPath, "---\nname: workflow\ndescription: A workflow\n---\nSkill reference body");
 			const fallback = { ...model, id: "fallback" };
