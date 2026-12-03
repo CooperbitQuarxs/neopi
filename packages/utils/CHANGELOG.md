@@ -14,6 +14,7 @@
 
 - Stop retrying credential-origin, redirect and pinned-certificate verification refusals while retaining transient network retries ([#649](https://github.com/PsychedelicShayna/neopi/issues/649), [#651](https://github.com/PsychedelicShayna/neopi/issues/651)).
 - Fixed ordinary and cooperative file locks allowing simultaneous owners of the same resource ([#256](https://github.com/PsychedelicShayna/neopi/issues/256)).
+- Bash commands no longer receive the launch directory's dotenv-only values after `npi --cwd`, a resume, or a `/move` before the first command; launches from the home directory behave as before ([#21059](https://github.com/can1357/oh-my-pi/pull/21059) by [@Dangerboi](https://github.com/Dangerboi)).
 
 ## [19.0.0] - 2026-11-18
 
