@@ -318,7 +318,12 @@ function createOperatorContext(focusedAgentId?: string) {
 		viewSession: focusedAgentId ? {} : undefined,
 	});
 	const registry = AgentRegistry.global();
-	const root = registry.register({ id: "irc-notification-test-root", displayName: "Main", kind: "main", session: ctx.session });
+	const root = registry.register({
+		id: "irc-notification-test-root",
+		displayName: "Main",
+		kind: "main",
+		session: ctx.session,
+	});
 	const ircClient = new OperatorIrcClient(root, ctx.session, {
 		operatorId: "Operator",
 		operatorName: "Operator",
@@ -404,11 +409,20 @@ describe("EventController IRC notifications to the operator", () => {
 			});
 			await controller.handleEvent({
 				type: "irc_message",
-				message: createOperatorNotice(8, { from: "irc-notification-test-root", body: "already shown in the main tool call" }),
+				message: createOperatorNotice(8, {
+					from: "irc-notification-test-root",
+					body: "already shown in the main tool call",
+				}),
 			});
 			await controller.handleEvent({
 				type: "irc_message",
-				message: createOperatorNotice(3, { body, broadcast: true, group: "council", groupText: text, fanoutId: "f3" }),
+				message: createOperatorNotice(3, {
+					body,
+					broadcast: true,
+					group: "council",
+					groupText: text,
+					fanoutId: "f3",
+				}),
 			});
 			ircClient.model.setNotificationLevel(room, "none");
 			await controller.handleEvent({

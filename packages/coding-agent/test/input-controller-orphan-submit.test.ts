@@ -344,8 +344,18 @@ describe("InputController orphaned submit", () => {
 			expect(reserveEntryId).toHaveBeenCalledTimes(2);
 			expect(ctx.shareLiveSubmit).toHaveBeenNthCalledWith(1, "live-1");
 			expect(ctx.shareLiveSubmit).toHaveBeenNthCalledWith(2, "live-2");
-			expect(followUp).toHaveBeenNthCalledWith(1, "first", undefined, expect.objectContaining({ entryId: "live-1" }));
-			expect(followUp).toHaveBeenNthCalledWith(2, "second", undefined, expect.objectContaining({ entryId: "live-2" }));
+			expect(followUp).toHaveBeenNthCalledWith(
+				1,
+				"first",
+				undefined,
+				expect.objectContaining({ entryId: "live-1" }),
+			);
+			expect(followUp).toHaveBeenNthCalledWith(
+				2,
+				"second",
+				undefined,
+				expect.objectContaining({ entryId: "live-2" }),
+			);
 		});
 	});
 

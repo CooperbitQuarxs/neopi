@@ -106,7 +106,9 @@ describe("operator IRC delivery journal", () => {
 			delayed.resolve("injected");
 			await inFlight;
 			expect(ipc.history()).toEqual([]);
-			expect(ipc.relayed.some(row => typeof row.content === "string" && row.content.includes("A late DM"))).toBe(false);
+			expect(ipc.relayed.some(row => typeof row.content === "string" && row.content.includes("A late DM"))).toBe(
+				false,
+			);
 			await ipc.bus.send({ from: "Peer", to: "Human", body: "B private DM" });
 			expect(ipc.bodies()).toEqual(["B private DM"]);
 			await manager.setSessionFile(fileA);

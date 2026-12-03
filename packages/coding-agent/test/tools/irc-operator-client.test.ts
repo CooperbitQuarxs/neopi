@@ -45,7 +45,9 @@ it("sends operator DMs and restores a private client snapshot without copying it
 		const conversationId = ircDmId("Human", "Peer");
 		expect(client.resolveTarget({ dm: "Peer" })).toEqual({ conversationId });
 		const leaf = manager.getLeafId();
-		expect(await client.host.act({ kind: "send", conversationId, text: "Private from the operator" })).toBeUndefined();
+		expect(
+			await client.host.act({ kind: "send", conversationId, text: "Private from the operator" }),
+		).toBeUndefined();
 		expect(delivered).toHaveLength(1);
 		const [message] = delivered;
 		expect(message).toMatchObject({ from: "Human", to: "Peer", body: "Private from the operator" });
@@ -136,9 +138,13 @@ it("binds operator room controls to the scoped roster and reports incomplete inv
 		const act = host.act;
 		const snapshot = async () => (await bus.roomsForRoot(root, "Human")).find(item => item.name === room);
 		expect((await bus.send({ from: "Peer", to: "Human", body: "DMs disabled" })).outcome).toBe("failed");
-		expect(await act({ kind: "send", conversationId: ircDmId("Human", "Peer"), text: "outbound DM still allowed" })).toBeUndefined();
+		expect(
+			await act({ kind: "send", conversationId: ircDmId("Human", "Peer"), text: "outbound DM still allowed" }),
+		).toBeUndefined();
 		expect(relays).toHaveLength(0);
-		expect((await bus.group("Peer", { op: "create", group: room, members: ["Peer"], notice: "silent" })).isError).not.toBe(true);
+		expect(
+			(await bus.group("Peer", { op: "create", group: room, members: ["Peer"], notice: "silent" })).isError,
+		).not.toBe(true);
 		expect(await act({ kind: "send", conversationId, text: "can't speak while spying" })).toBeDefined();
 		expect(await act({ kind: "mute", room, memberId: "Peer", muted: true })).toBeDefined();
 		expect(await act({ kind: "send", conversationId: ircDmId("Peer", "Quiet"), text: "can't reply" })).toBeDefined();
@@ -147,28 +153,41 @@ it("binds operator room controls to the scoped roster and reports incomplete inv
 		expect((await snapshot())?.members.map(member => member.id)).not.toContain("Human");
 		expect(model.notificationLevel(conversationId)).toBe("all");
 		expect(await act({ kind: "notifications", conversationId, level: "none" })).toBeUndefined();
-		expect(await act({ kind: "invite", confirmation: { roomId: room, agentIds: ["OtherRoot"], noticeMode: "silent" } })).toBeDefined();
+		expect(
+			await act({ kind: "invite", confirmation: { roomId: room, agentIds: ["OtherRoot"], noticeMode: "silent" } }),
+		).toBeDefined();
 		await bus.group("Peer", { op: "send", group: room, message: "room delivery still works" });
 		expect(model.entries(conversationId).at(-1)?.message.to).toBe("Human");
 		expect(relays).toHaveLength(1);
 		expect(client.relayNotifies({ from: "Peer", to: "Human", group: room, groupText: "@Human quiet" })).toBe(false);
 
 		const beforeInvite = delivered.length;
-		expect(await act({ kind: "invite", confirmation: { roomId: room, agentIds: ["Quiet"], noticeMode: "silent" } })).toBeUndefined();
+		expect(
+			await act({ kind: "invite", confirmation: { roomId: room, agentIds: ["Quiet"], noticeMode: "silent" } }),
+		).toBeUndefined();
 		expect(delivered).toHaveLength(beforeInvite);
-		expect(await act({ kind: "invite", confirmation: { roomId: room, agentIds: ["Quiet", "Unavailable"], noticeMode: "next-turn" } })).toContain("Unavailable");
+		expect(
+			await act({
+				kind: "invite",
+				confirmation: { roomId: room, agentIds: ["Quiet", "Unavailable"], noticeMode: "next-turn" },
+			}),
+		).toContain("Unavailable");
 		for (const [id, mode, noWake] of [
 			["Later", "next-turn", true],
 			["Wake", "wake-now", false],
 			["Verbose", "verbose", true],
 		] as const) {
-			expect(await act({ kind: "invite", confirmation: { roomId: room, agentIds: [id], noticeMode: mode } })).toBeUndefined();
+			expect(
+				await act({ kind: "invite", confirmation: { roomId: room, agentIds: [id], noticeMode: mode } }),
+			).toBeUndefined();
 			const notice = delivered.at(-1);
 			expect(notice).toMatchObject({ from: "Human", to: id, group: room });
 			expect(notice?.noWake === true).toBe(noWake);
 		}
 		expect((await snapshot())?.members.map(member => member.id)).toContain("Unavailable");
-		expect(await act({ kind: "permission", room, memberId: "Quiet", permission: "send", enabled: false })).toBeUndefined();
+		expect(
+			await act({ kind: "permission", room, memberId: "Quiet", permission: "send", enabled: false }),
+		).toBeUndefined();
 		expect(await act({ kind: "mute", room, memberId: "Quiet", muted: true })).toBeUndefined();
 		client.setActive(true);
 		await rendered.promise;
@@ -176,9 +195,13 @@ it("binds operator room controls to the scoped roster and reports incomplete inv
 			joined: true,
 			canSend: true,
 			notifications: "none",
-			members: expect.arrayContaining([expect.objectContaining({
-				id: "Quiet", muted: true, permissions: expect.objectContaining({ send: false }),
-			})]),
+			members: expect.arrayContaining([
+				expect.objectContaining({
+					id: "Quiet",
+					muted: true,
+					permissions: expect.objectContaining({ send: false }),
+				}),
+			]),
 		});
 		expect(await act({ kind: "mute", room, memberId: "Quiet", muted: false })).toBeUndefined();
 		expect(await act({ kind: "remove", room, memberId: "Unavailable" })).toBeUndefined();

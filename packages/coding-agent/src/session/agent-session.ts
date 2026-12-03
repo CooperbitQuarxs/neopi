@@ -10834,7 +10834,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		},
 		options?: Pick<
 			PromptOptions,
-			"streamingBehavior" | "toolChoice" | "entryId" | "runOwner" | "onPromptAdmitted" | "followUps" | "followUpEntryIds"
+			| "streamingBehavior"
+			| "toolChoice"
+			| "entryId"
+			| "runOwner"
+			| "onPromptAdmitted"
+			| "followUps"
+			| "followUpEntryIds"
 		> & {
 			queueChipText?: string;
 			queueOnly?: boolean;
@@ -10909,7 +10915,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			origin?: MessageOrigin;
 		},
 		options:
-			| (Pick<PromptOptions, "streamingBehavior" | "toolChoice" | "entryId" | "onPromptAdmitted" | "followUps" | "followUpEntryIds"> & {
+			| (Pick<
+					PromptOptions,
+					"streamingBehavior" | "toolChoice" | "entryId" | "onPromptAdmitted" | "followUps" | "followUpEntryIds"
+			  > & {
 					queueChipText?: string;
 					queueOnly?: boolean;
 					onPromptQueued?: PromptOptions["onPromptQueued"];

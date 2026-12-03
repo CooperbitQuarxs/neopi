@@ -51,13 +51,15 @@ describe("IRC client", () => {
 				operatorId: "Shayna",
 				operatorName: "Shayna",
 				canCreate: true,
-				rooms: () => [{
-					name: "council",
-					joined: true,
-					canSend: roomCanSend,
-					members: [member],
-					capabilities: ["invite"],
-				}],
+				rooms: () => [
+					{
+						name: "council",
+						joined: true,
+						canSend: roomCanSend,
+						members: [member],
+						capabilities: ["invite"],
+					},
+				],
 				agents: () => [member, candidate],
 				act,
 			},
@@ -68,7 +70,12 @@ describe("IRC client", () => {
 		});
 		const press = (key: string) => client.handleInput(key);
 		return {
-			bus, client, model, act, close, press,
+			bus,
+			client,
+			model,
+			act,
+			close,
+			press,
 			dispose() {
 				client.dispose();
 				model.dispose();
@@ -181,7 +188,11 @@ describe("IRC client", () => {
 			expect(view.close).toHaveBeenCalledTimes(1);
 			view.client.open("quickReply");
 			view.press("\r");
-			expect(view.act).toHaveBeenCalledWith({ kind: "send", conversationId: ircDmId("Shayna", "A"), text: "my draft" });
+			expect(view.act).toHaveBeenCalledWith({
+				kind: "send",
+				conversationId: ircDmId("Shayna", "A"),
+				text: "my draft",
+			});
 		} finally {
 			view.dispose();
 		}
@@ -226,14 +237,25 @@ describe("IRC client", () => {
 	it("opens the selected group's composer rather than the newest Traffic message", async () => {
 		const view = mount();
 		try {
-			await view.bus.send({ from: "A", to: "Shayna", body: "@Shayna question", group: "council", broadcast: true, localOnly: true });
+			await view.bus.send({
+				from: "A",
+				to: "Shayna",
+				body: "@Shayna question",
+				group: "council",
+				broadcast: true,
+				localOnly: true,
+			});
 			await send(view.bus, "B", "Shayna", "more recent DM");
 			view.client.open("traffic");
 			view.press("\x1b[A");
 			view.press("\x1br");
 			view.press("room reply");
 			view.press("\r");
-			expect(view.act).toHaveBeenCalledWith({ kind: "send", conversationId: ircRoomId("council"), text: "room reply" });
+			expect(view.act).toHaveBeenCalledWith({
+				kind: "send",
+				conversationId: ircRoomId("council"),
+				text: "room reply",
+			});
 		} finally {
 			view.dispose();
 		}
@@ -247,7 +269,11 @@ describe("IRC client", () => {
 			view.press("\x1br");
 			view.press("private reply");
 			view.press("\r");
-			expect(view.act).toHaveBeenCalledWith({ kind: "send", conversationId: ircDmId("Shayna", "A"), text: "private reply" });
+			expect(view.act).toHaveBeenCalledWith({
+				kind: "send",
+				conversationId: ircDmId("Shayna", "A"),
+				text: "private reply",
+			});
 		} finally {
 			view.dispose();
 		}
@@ -359,7 +385,9 @@ describe("IRC conversation client model", () => {
 			const traffic = client.entries(IRC_TRAFFIC_ID).at(-1)!;
 			expect(ircEntryConversationId(traffic)).toBe(room);
 			expect(ircEntryId(traffic)).toBe(ircEntryId(client.entries(room).at(-1)!));
-			expect(bodies(client, room).filter(body => body.endsWith("second line"))).toEqual(["(@Shayna) hello\nsecond line"]);
+			expect(bodies(client, room).filter(body => body.endsWith("second line"))).toEqual([
+				"(@Shayna) hello\nsecond line",
+			]);
 			expect(client.open()).toBe(room);
 			client.close();
 			client.setPinned(room, true);
