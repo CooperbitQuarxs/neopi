@@ -24,7 +24,10 @@ export async function resolveSpawnAdvisorConfig(
 	if (!match)
 		throw new Error(`Unknown advisor '${definition.ref}'${definition.scope ? ` in ${definition.scope}` : ""}`);
 	const config = structuredClone(match.config);
-	return [{ ...config, scope: "all" }];
+	// Naming an advisor is the opt-in: a catalog entry disabled for ordinary
+	// sessions still runs for the agent that references it (an active role's
+	// advisor set still decides, as it does for every roster entry).
+	return [{ ...config, scope: "all", enabled: true }];
 }
 
 export function agentAdvisorDeliveryOverrides(
@@ -45,6 +48,9 @@ export interface AgentAdvisorSpawnConfig {
 	persistedAdvisor?: string;
 }
 
+/** Persisted `advisor` value for a child advised only through its roles' advisor sets. */
+export const ROLE_SELECTED_ADVISOR = "role";
+
 /** Build the advisor portion of a child launch, without creating or registering a session. */
 export async function buildAgentAdvisorSpawnConfig(options: {
 	advisor?: AgentAdvisor;
@@ -53,12 +59,21 @@ export async function buildAgentAdvisorSpawnConfig(options: {
 	cwd: string;
 	agentDir?: string;
 	sessionDir?: string;
+	/** One of the child's model roles assigns a non-empty `advisor.activationSet`. */
+	roleActivation?: boolean;
 }): Promise<AgentAdvisorSpawnConfig> {
 	const selection = resolveAgentAdvisorSelection({
 		agentAdvisor: options.advisor,
 		settingsOverride: options.settingsOverride,
 	});
-	if (!selection) return { settingsOverrides: {} };
+	if (!selection) {
+		// An explicit "off" (`task.agentAdvisor`, or the definition's `advisor: false`) vetoes role-assigned advisors too.
+		const override = options.settingsOverride?.trim().toLowerCase();
+		const vetoed = override === "off" || override === "false" || (!override && options.advisor === false);
+		if (!options.roleActivation || vetoed) return { settingsOverrides: {} };
+		// The discovered roster stays authoritative; the child's active role selects from it.
+		return { persistedAdvisor: ROLE_SELECTED_ADVISOR, settingsOverrides: { "advisor.enabled": true } };
+	}
 	const rolePattern = selection.model ? resolveAgentAdvisorRolePattern(selection.model, options.settings) : undefined;
 	const advisorConfigs = await resolveSpawnAdvisorConfig(selection, options.cwd, options.agentDir, options.sessionDir);
 	return {

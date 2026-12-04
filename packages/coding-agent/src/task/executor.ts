@@ -1,4 +1,4 @@
-import { buildAgentAdvisorSpawnConfig } from "./agent-advisor";
+import { buildAgentAdvisorSpawnConfig, ROLE_SELECTED_ADVISOR } from "./agent-advisor";
 /**
  * Subagent execution.
  *
@@ -112,6 +112,11 @@ import { SKILL_PROMPT_MESSAGE_TYPE, usageContextTokens } from "../session/messag
 import type { CompletionJournal } from "../session/model-usage-journal";
 import { getPrewalkPatterns, resolvePrewalkCrewSelection } from "../session/prewalk-crew";
 import { hasConversationalHistory, PendingSessionManager, SessionManager } from "../session/session-manager";
+import {
+	EPHEMERAL_MODEL_CHANGE_ROLE,
+	PREWALK_MODEL_CHANGE_ROLE,
+	TEMPORARY_MODEL_CHANGE_ROLE,
+} from "../session/session-entries";
 import { truncateTail } from "@oh-my-pi/pi-tui/tools/streaming-output";
 import {
 	AUTO_THINKING,
@@ -197,7 +202,10 @@ import {
 	cfgTierOpenai,
 	cfgRetryFallbackChains,
 	cfgDefaultThinkingLevel,
+	cfgPrewalkExecution,
+	cfgPrewalkPlanner,
 } from "../session/settings";
+import { cfgAdvisorActivationSet } from "../advisor/settings";
 import { cfgDisabledProviders } from "../config/model-settings";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import { getRetryFallbackRole, installRetryFallbackRole } from "../session/retry-fallback-chains";
@@ -4695,6 +4703,27 @@ function trackSubagentSettings(session: AgentSession, capture: WarmReviveCapture
 }
 
 /**
+ * The role a revived subagent resumes as, from its newest model change (retry
+ * fallback hops skipped): its prewalk handoff role once the handoff happened,
+ * none after a manual session-only switch, else the role it started as.
+ */
+export function revivedSubagentActiveRole(
+	sessionManager: SessionManager,
+	startRole: string | null | undefined,
+	handoffRole: string | null | undefined,
+): string | null | undefined {
+	const branch = sessionManager.getBranch();
+	for (let index = branch.length - 1; index >= 0; index--) {
+		const entry = branch[index];
+		if (entry.type !== "model_change" || entry.role === EPHEMERAL_MODEL_CHANGE_ROLE) continue;
+		if (entry.role === PREWALK_MODEL_CHANGE_ROLE) return handoffRole === undefined ? startRole : handoffRole;
+		if (entry.role === TEMPORARY_MODEL_CHANGE_ROLE) return null;
+		return startRole;
+	}
+	return startRole;
+}
+
+/**
  * Persisted control edits outrank the spawn selector's effort suffix on every revival. A level a
  * retry-fallback hop applied ends with that hop, as `buildSessionContext` reports it.
  */
@@ -4781,6 +4810,7 @@ function createWarmSubagentReviver(capture: WarmReviveCapture): AgentReviver {
 				({ session: revived } = await createAgentSession({
 					...options,
 					...restoredSubagentThinkingOptions(reopened),
+					activeRole: revivedSubagentActiveRole(reopened, options.activeRole, options.prewalk?.role),
 					...(sessionLocalModel
 						? {
 								model: undefined,
@@ -5072,12 +5102,46 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 	}
 
 	const settings = options.settings ?? Settings.isolated();
+	// Prewalk selection is pure settings/agent data; resolve it before the child's
+	// advisor opt-in so a role-assigned advisor set can enable advisors for this spawn.
+	const agentPrewalk = resolveAgentPrewalkDefault(agent, cfgTaskPrewalk.get(settings));
+	const settingsPrewalk = options.prewalkOverride ?? cfgTaskAgentPrewalk.get(settings)[agent.name]?.trim();
+	// Approved per-call workers never switch into either prewalk crew.
+	const prewalkPattern = options.perCallModelGrants
+		? undefined
+		: resolveAgentPrewalkPattern({
+				settingsOverride: settingsPrewalk,
+				agentPrewalk,
+			});
+	// Boolean enablement uses the configured crew. Explicit agent/settings
+	// strings replace only its execution selector, keeping its fallbacks.
+	const executionOverride =
+		settingsPrewalk && !["on", "true"].includes(settingsPrewalk.toLowerCase())
+			? settingsPrewalk
+			: typeof agentPrewalk === "string"
+				? agentPrewalk.trim() || undefined
+				: undefined;
+	const explicitPrewalk = options.prewalkOverride === "on" ? undefined : options.prewalkOverride;
+	// The roles this child runs as: its spawn role (or the planner crew's role) and,
+	// after a prewalk handoff, the execution crew's role. Role-scoped settings such as
+	// `advisor.activationSet` follow whichever is active.
+	const ordinaryRole = modelRole ?? resolveExplicitModelRole(modelOverride ?? agent.model, settings);
+	const plannerRole =
+		prewalkPattern && !options.confirmedModel && getPrewalkPatterns(settings, "planner").length > 0
+			? resolveExplicitModelRole(cfgPrewalkPlanner.get(settings), settings)
+			: undefined;
+	const executionRole = prewalkPattern
+		? resolveExplicitModelRole(explicitPrewalk ?? executionOverride ?? cfgPrewalkExecution.get(settings), settings)
+		: undefined;
 	const advisorSpawn = await buildAgentAdvisorSpawnConfig({
 		advisor: agent.advisor,
 		settingsOverride: options.advisorOverride ?? cfgTaskAgentAdvisor.get(settings)[agent.name],
 		settings,
 		cwd,
 		sessionDir: options.artifactsDir,
+		roleActivation: [ordinaryRole, plannerRole, executionRole].some(
+			role => role !== undefined && (settings.getRoleSetting(role, cfgAdvisorActivationSet)?.length ?? 0) > 0,
+		),
 	});
 	const advisorConfigs = advisorSpawn.advisorConfigs;
 	const subagentSettings = createSubagentSettings(
@@ -5350,28 +5414,13 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				});
 			}
 			const perCallModelGrants = options.perCallModelGrants;
-			const agentPrewalk = resolveAgentPrewalkDefault(agent, cfgTaskPrewalk.get(settings));
-			const settingsPrewalk = options.prewalkOverride ?? cfgTaskAgentPrewalk.get(settings)[agent.name]?.trim();
-			// Approved per-call workers never switch into either prewalk crew.
-			const prewalkPattern = perCallModelGrants
-				? undefined
-				: resolveAgentPrewalkPattern({
-						settingsOverride: settingsPrewalk,
-						agentPrewalk,
-					});
 			let prewalk: Prewalk | undefined;
 			let planner: Prewalk | undefined;
 			if (prewalkPattern) {
 				await awaitAbortable(modelRegistry.awaitBackgroundRefresh());
 				// Boolean enablement uses the configured crew. Explicit agent/settings
 				// strings replace only its execution selector, keeping its fallbacks.
-				const executionOverride =
-					settingsPrewalk && !["on", "true"].includes(settingsPrewalk.toLowerCase())
-						? settingsPrewalk
-						: typeof agentPrewalk === "string"
-							? agentPrewalk.trim() || undefined
-							: undefined;
-				const explicit = options.prewalkOverride === "on" ? undefined : options.prewalkOverride;
+				const explicit = explicitPrewalk;
 				const execution = explicit
 					? resolveModelOverride([explicit], modelRegistry, settings, { exactOnly: true })
 					: undefined;
@@ -5392,11 +5441,20 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 						pattern: prewalkPattern,
 					});
 				} else {
-					prewalk = executionCrew;
+					// A literal execution model has no role: clear the planning role at the handoff.
+					prewalk = { ...executionCrew, role: executionRole ?? null };
 					planner = resolvedPlanner;
 					if (planner) model = planner.target;
 				}
 			}
+			// The role the child starts as. An auth fallback onto the parent's model, or a
+			// planner crew picked by literal model, is explicitly roleless (`null`); a
+			// literal spawn model keeps the transcript restoration it always had.
+			const startRole: string | null | undefined = planner
+				? (plannerRole ?? null)
+				: authFallbackUsed
+					? null
+					: ordinaryRole;
 			const prewalkContextCap =
 				prewalk && options.prewalkContextCap !== undefined
 					? { model: formatModelStringWithRouting(prewalk.target), tokens: options.prewalkContextCap }
@@ -5686,6 +5744,8 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					oauthAccountPools: options.oauthAccountPools,
 					inheritedSessionAgents: options.inheritedSessionAgents,
 					advisorConfigs,
+					advisorRoleSelectedOnly: advisorSpawn.persistedAdvisor === ROLE_SELECTED_ADVISOR,
+					activeRole: startRole,
 					model,
 					contextCap: options.contextCap,
 					prewalkContextCap,
@@ -5990,6 +6050,8 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				spawns: spawnsEnv,
 				readSummarize: agent.readSummarize,
 				advisor: advisorSpawn.persistedAdvisor,
+				startRole,
+				handoffRole: prewalk?.role,
 				advisorConfigs,
 				compactionThreshold: options.compactionThresholdOverride,
 				contextCap: options.contextCap,

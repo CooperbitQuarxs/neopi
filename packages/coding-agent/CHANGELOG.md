@@ -208,6 +208,7 @@
 - Eval `completion()` accepts `provider/model[:effort]` and `@role[:effort]` selectors in addition to the `smol`, `default` and `slow` tiers; bad selectors fail before any request ([#230](https://github.com/PsychedelicShayna/neopi/issues/230)).
 ### Fixed
 
+- Advisors assigned to a model role through role settings (`advisor.activationSet`) now run in spawned subagents using that role, and switch to the execution role's advisors at a prewalk handoff, including after a parked subagent revives. A subagent that names a catalog advisor in its definition gets it even when that advisor is disabled for ordinary sessions; `advisor: false` or `task.agentAdvisor: off` keeps a subagent unadvised.
 - Sessions without an agent id no longer see other agents' evicted background-job records ([#21268](https://github.com/can1357/oh-my-pi/pull/21268) by [@eggpeat](https://github.com/eggpeat)).
 - `edit` in `apply_patch` and `patch` modes accepts CRLF payloads without writing carriage returns into added lines or file names; CRLF target files keep their line endings ([#21251](https://github.com/can1357/oh-my-pi/pull/21251) by [@eggpeat](https://github.com/eggpeat)).
 - `npi --smoke-test` on Windows no longer fails with `EBUSY` or leaves an orphaned daemon running: it waits for its private daemon to exit before removing that daemon's runtime directory.

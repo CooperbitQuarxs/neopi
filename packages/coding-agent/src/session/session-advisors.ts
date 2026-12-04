@@ -139,7 +139,9 @@ import { buildSessionMetadata } from "./session-metadata";
 import type { YieldQueue } from "./yield-queue";
 
 import {
+	type AdvisorActivation,
 	cfgAdvisorActivation,
+	cfgAdvisorActivationSet,
 	advisorVisibleToActivationSet,
 	advisorDeliveryTiming,
 	cfgAdvisorContinueSeverity,
@@ -511,6 +513,12 @@ export interface SessionAdvisorsOptions {
 	/** Active memory backend's developer instructions, wrapped for advisors. */
 	memoryPrompt?: string;
 	configs?: AdvisorConfig[];
+	/**
+	 * Advisors run only when the active role selects them: a role without an
+	 * `advisor.activationSet` runs none, instead of every enabled roster entry.
+	 * Set for subagents whose only advisor opt-in is a role-assigned set.
+	 */
+	roleSelectedOnly?: boolean;
 	/** WATCHDOG.yml problems found during discovery; surfaced once as a warning. */
 	configWarnings?: string[];
 	streamFn?: StreamFn;
@@ -629,6 +637,7 @@ export class SessionAdvisors {
 	#createTransformProviderContext: (() => (context: Context, model: Model) => Context | Promise<Context>) | undefined;
 	#advisors: ActiveAdvisor[] = [];
 	#advisorConfigs: AdvisorConfig[] | undefined;
+	readonly #roleSelectedOnly: boolean;
 	#launcherLegacyConfig: AdvisorConfig | undefined;
 	readonly #operatorAdvisors = new WeakMap<AdvisorConfig, number | undefined>();
 	#advisorConfigWarnings: string[];
@@ -701,6 +710,7 @@ export class SessionAdvisors {
 		this.#advisorContextPrompt = options.contextPrompt;
 		this.#advisorMemoryPrompt = options.memoryPrompt;
 		this.#advisorConfigs = options.configs;
+		this.#roleSelectedOnly = options.roleSelectedOnly === true;
 		this.#advisorConfigWarnings = options.configWarnings ?? [];
 		this.#advisorStreamFn = options.streamFn;
 		this.#createTransformProviderContext = options.createTransformProviderContext;
@@ -1224,9 +1234,27 @@ export class SessionAdvisors {
 		this.#host.dropPendingAdvisorCards();
 	}
 
+	/**
+	 * The activation that decides which advisors run. Role-selected-only sessions
+	 * read the active role's own set: no role, or a role without a set, selects none,
+	 * never a set inherited from the ordinary settings layers.
+	 */
+	#effectiveActivation(): AdvisorActivation {
+		const activation = cfgAdvisorActivation.get(this.#host.settings);
+		if (!this.#roleSelectedOnly) return activation;
+		const role = activation.role;
+		const ids = role === undefined ? undefined : this.#host.settings.getRoleSetting(role, cfgAdvisorActivationSet);
+		if (ids === undefined || role === undefined) return { ids: [], role, scope: activation.scope };
+		return {
+			ids,
+			role,
+			scope: this.#host.settings.getRoleSettingSourceScope(role, cfgAdvisorActivationSet) ?? activation.scope,
+		};
+	}
+
 	#resolveAdvisorRuntimeDescriptors(emitWarnings: boolean): AdvisorRuntimeDescriptor[] {
 		const legacy = this.#advisorConfigs === undefined;
-		const activation = cfgAdvisorActivation.get(this.#host.settings);
+		const activation = this.#effectiveActivation();
 		const selected = activation.ids === null ? undefined : new Set(activation.ids);
 		const roster: AdvisorConfig[] =
 			legacy && selected === undefined ? [{ name: "default" }] : (this.#advisorConfigs ?? []);
@@ -3558,7 +3586,7 @@ export class SessionAdvisors {
 	}
 
 	#formatAdvisorActivationStatus(): string {
-		const activation = cfgAdvisorActivation.get(this.#host.settings);
+		const activation = this.#effectiveActivation();
 		const precedence = "Advisor precedence: global switch > role activation set > per-advisor enabled flags.";
 		const role = activation.role ? `Role "${activation.role}"` : "No active role";
 		if (!this.#advisorEnabled) return `${precedence}\n${role}: global advisor switch is off, so no advisors run.`;
@@ -3578,7 +3606,7 @@ export class SessionAdvisors {
 		const stats = this.getAdvisorStats();
 		if (!stats.configured) return "Advisor is disabled.";
 		if (!stats.active && stats.advisors.length === 0) {
-			if (stats.configured && cfgAdvisorActivation.get(this.#host.settings).ids !== null) {
+			if (stats.configured && this.#effectiveActivation().ids !== null) {
 				return "No advisors selected.";
 			}
 			return stats.configured

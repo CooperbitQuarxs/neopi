@@ -3949,6 +3949,8 @@ export class SessionManager {
 		spawns?: string;
 		readSummarize?: boolean;
 		advisor?: string;
+		startRole?: string | null;
+		handoffRole?: string | null;
 		advisorConfigs?: readonly InlineAgentAdvisor[];
 		compactionThreshold?: { thresholdPercent: number; thresholdTokens: number };
 		contextCap?: SessionInitEntry["contextCap"];
@@ -5108,6 +5110,8 @@ export interface PersistedSessionInit {
 	spawns?: string;
 	readSummarize?: boolean;
 	advisor?: string;
+	startRole?: string | null;
+	handoffRole?: string | null;
 	advisorConfigs?: readonly InlineAgentAdvisor[];
 	compactionThreshold?: { thresholdPercent: number; thresholdTokens: number };
 	contextCap?: SessionInitEntry["contextCap"];
@@ -5145,6 +5149,8 @@ export function extractSessionInit(entries: readonly FileEntry[]): PersistedSess
 			readSummarize: entry.readSummarize,
 			spawns: entry.spawns,
 			advisor: entry.advisor,
+			...(entry.startRole !== undefined ? { startRole: entry.startRole } : undefined),
+			...(entry.handoffRole !== undefined ? { handoffRole: entry.handoffRole } : undefined),
 			advisorConfigs: entry.advisorConfigs,
 			isolated: entry.isolated,
 			...(entry.compactionThreshold !== undefined ? { compactionThreshold: entry.compactionThreshold } : undefined),

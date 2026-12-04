@@ -150,6 +150,11 @@ export type { ShakeMode, ShakeResult } from "./shake-types";
 export interface Prewalk {
 	target: Model;
 	thinkingLevel?: ConfiguredThinkingLevel;
+	/**
+	 * Model role the session runs as after the handoff, so role-scoped settings (advisor
+	 * sets among them) follow it. `null` clears the role; absent leaves it untouched.
+	 */
+	role?: string | null;
 }
 
 /** Persisted planning output supplied to the execution model without hidden reasoning. */
@@ -247,6 +252,8 @@ export interface AgentSessionConfig {
 	autoSelection?: EffortSelection;
 	/** Hard ceiling on the session's thinking effort (e.g. a task spawn's `task.maxEffort`-capped hint); every later change, including retry-fallback recovery, is re-clamped to it. */
 	thinkingLevelCeiling?: Effort;
+	/** Model role this session starts as; `null` starts roleless; absent restores the transcript's last recorded role. */
+	activeRole?: string | null;
 	/**
 	 * Disable retry fallback, context promotion and usage-aware fallback: the turn retries on, or fails
 	 * with, its own model instead. Startup model selection, and the return to the primary after a
@@ -472,6 +479,8 @@ export interface AgentSessionConfig {
 	advisorMemoryPrompt?: string;
 	/** Advisors discovered from WATCHDOG.yml. */
 	advisorConfigs?: AdvisorConfig[];
+	/** Run only advisors the active role's `advisor.activationSet` selects; a role without one runs none. */
+	advisorRoleSelectedOnly?: boolean;
 	/** Config problems collected during WATCHDOG.yml discovery. */
 	advisorConfigWarnings?: string[];
 	/** Disconnect the MCP manager owned by this session during disposal. */
