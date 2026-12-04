@@ -2067,7 +2067,7 @@ export async function compact(
 					}
 					nativeInput.push(item);
 				}
-				remoteHistory = stripOpenAIResponsesOutputOnlyStatusesForReplay(nativeInput);
+				remoteHistory = stripOpenAIResponsesOutputOnlyStatusesForReplay(nativeInput, { keepItemStatus: true });
 				codexBody.input = remoteHistory;
 				for (const message of userMessages) {
 					const userBody = await buildTransformedCodexRequestBody(

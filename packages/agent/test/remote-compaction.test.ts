@@ -1843,8 +1843,10 @@ describe("Responses Lite remote compaction", () => {
 		async responsesLite => {
 			const model = makeCodexLiteModel({ useResponsesLite: responsesLite });
 			const systemPrompt = ["base instructions", "workspace instructions"];
-			const messages: UserMessage[] = [
+			const messages: Array<UserMessage | AssistantMessage | ToolResultMessage> = [
 				{ role: "user", content: "first user request", timestamp: 1 },
+				{ ...codexAssistant([{ callId: "call_status" }], true), api: model.api, model: model.id },
+				toolResultFor("call_status"),
 				{ role: "user", content: "second user request", timestamp: 2 },
 			];
 			const normalBody = await buildTransformedCodexRequestBody(
@@ -1856,7 +1858,7 @@ describe("Responses Lite remote compaction", () => {
 				firstKeptEntryId: "kept-1",
 				messagesToSummarize: [messages[0]],
 				turnPrefixMessages: [],
-				recentMessages: [messages[1]],
+				recentMessages: messages.slice(1),
 				isSplitTurn: false,
 				tokensBefore: 100_000,
 				fileOps: snapcompact.createFileOps(),
@@ -1878,6 +1880,9 @@ describe("Responses Lite remote compaction", () => {
 				thinkingLevel: ThinkingLevel.Off,
 			});
 
+			expect(captured?.body.input).toContainEqual(
+				expect.objectContaining({ type: "function_call", status: "completed" }),
+			);
 			expect(JSON.stringify(captured?.body.input?.slice(0, -1))).toBe(JSON.stringify(normalBody.input));
 			expect(captured?.body.instructions).toEqual(normalBody.instructions);
 			expect(captured?.body.reasoning).toEqual(normalBody.reasoning);
