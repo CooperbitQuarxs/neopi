@@ -16,7 +16,7 @@ import type { Component } from "./tui";
 
 /** Effective keybinding operations used to render the hotkey reference. */
 export interface HotkeysMarkdownBindings {
-	keybindings: Pick<KeybindingsManager, "getDisplayString" | "getKeys" | "matchesCanonical">;
+	keybindings: Pick<KeybindingsManager, "getDisplayString" | "getKeys" | "getBindingKeys" | "matchesCanonical">;
 }
 
 /**
@@ -62,7 +62,7 @@ function hotkeyGroups(bindings: HotkeysMarkdownBindings): HotkeyGroup[] {
 	const isMac = keyHintPlatform() === "darwin";
 	// An action's effective keys, one keycap each; `Disabled` when unbound.
 	const act = (action: Keybinding): HotkeyPart => {
-		const keys = bindings.keybindings.getKeys(action);
+		const keys = bindings.keybindings.getBindingKeys(action);
 		if (keys.length > 0) return { keys: keys.map(formatKeyHint), ids: keys, action };
 		return { keys: [bindings.keybindings.getDisplayString(action) || "Disabled"], ids: [], action };
 	};
@@ -125,6 +125,10 @@ function hotkeyGroups(bindings: HotkeysMarkdownBindings): HotkeyGroup[] {
 				{
 					keys: [act("app.links.hint")],
 					action: "Pick an extension link on screen by its tag; press again to browse the whole transcript",
+				},
+				{
+					keys: [act("app.transcript.copyMode")],
+					action: "Copy mode over the whole transcript (composer in Vim Normal mode; `q` leaves)",
 				},
 				{ keys: [act("app.ask.hide")], action: "Hide/show a pending ask question" },
 				{ keys: [act("app.ask.cancel")], action: "Cancel a pending ask question (also Cancel active work)" },
@@ -213,7 +217,11 @@ function keySpans(parts: readonly HotkeyPart[]): TspSpan[] {
 		else {
 			for (const [index, id] of part.ids.entries()) {
 				if (index > 0) spans.push(span(" ", "dim"));
-				spans.push(span(id, "key"));
+				// A sequence (`ctrl+\ ctrl+n`) is its keys one after the other, a keycap each.
+				for (const [step, key] of id.split(" ").entries()) {
+					if (step > 0) spans.push(span(" ", "dim"));
+					spans.push(span(key, "key"));
+				}
 			}
 		}
 	}

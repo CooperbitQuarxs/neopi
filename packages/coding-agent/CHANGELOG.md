@@ -15,6 +15,7 @@
 
 ### Added
 
+- Copy mode: with Vim editing on, press `Ctrl+\` then `Ctrl+N` in Normal mode to read the whole transcript fullscreen with a cursor, search, Visual selections and transcript jumps, and copy text through the usual clipboard path (OSC 52 included). The draft is left untouched.
 - Choose the live persona for `/live` in `/settings` (**Live Persona**) or `/live configure`, per user, project, or session; the previous selection carries over to your user settings. `/live configure` replaces `/persona live` and `/live-persona`.
 - Alt+I opens the IRC client for rooms, DMs and pinned conversations; Alt+Shift+I jumps to Traffic. Persisted sessions resume their recent IRC history in the same NeoPi profile ([#926](https://github.com/PsychedelicShayna/neopi/issues/926)).
 - Choose which messages in each IRC room or DM show a card and draw Alt+I there, without losing unread counts. You can also turn off incoming DMs in Settings ([#930](https://github.com/PsychedelicShayna/neopi/issues/930)).

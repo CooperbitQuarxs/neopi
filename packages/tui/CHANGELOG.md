@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Keybindings accept an ordered two-key sequence as one alternative, written space-separated (`"ctrl+\\ ctrl+n"`); hints and `/hotkeys` show both keys.
+
 ### Changed
 
 - Retry the last failed turn with Ctrl+Alt+R instead of F5 or Alt+R.

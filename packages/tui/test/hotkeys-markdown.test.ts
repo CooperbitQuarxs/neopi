@@ -13,7 +13,7 @@ beforeEach(() => {
 afterEach(() => setMenuSearchVimMode(previousVimMode));
 
 /** Stub bindings for tests that only exercise display strings. */
-const noForwardDelete = { getKeys: () => [], matchesCanonical: () => false };
+const noForwardDelete = { getKeys: () => [], getBindingKeys: () => [], matchesCanonical: () => false };
 
 function scrollOffset(sheet: HotkeysSheetComponent): number {
 	const snapshot = sheet.navigationSnapshot();

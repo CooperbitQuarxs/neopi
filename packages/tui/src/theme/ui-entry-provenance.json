@@ -49,7 +49,7 @@
 			"features": []
 		},
 		"nightly": {
-			"keybindings": ["app.agent.menu", "app.chain.skipStep", "app.irc.quickReply", "app.irc.traffic", "app.navigation.dismiss", "tui.editor.redo"],
+			"keybindings": ["app.agent.menu", "app.chain.skipStep", "app.irc.quickReply", "app.irc.traffic", "app.navigation.dismiss", "app.transcript.copyMode", "tui.editor.redo"],
 			"statusSegments": [],
 			"roles": [],
 			"composerShapes": [],
@@ -60,7 +60,8 @@
 				"model-variants",
 				"new-models",
 				"side-panel-filters",
-				"spawn-screen"
+				"spawn-screen",
+				"transcript-copy-mode"
 			]
 		}
 	},

@@ -22,6 +22,8 @@ export interface TranscriptBrowserBody {
 	 */
 	lines: readonly string[];
 	anchor?: ScrollRangeAnchor;
+	/** First body row to show, for controllers that own the scroll (copy mode's cursor). */
+	scrollOffset?: number;
 }
 
 /** One complete browser frame. Header and footer rows are inset by one column. */
@@ -283,6 +285,7 @@ export class TranscriptBrowser implements Component {
 			this.#scrollView.setLines(frame.body.lines);
 		}
 		this.#scrollView.setHeight(bodyHeight);
+		if (frame.body.scrollOffset !== undefined) this.#scrollView.setScrollOffset(frame.body.scrollOffset);
 		if (frame.body.anchor && this.#scrollView.revealRange(frame.body.anchor, context.contentWidth)) {
 			this.#followBottom = false;
 			this.#scrollView.setFollowTail(false);
