@@ -1083,14 +1083,53 @@ jobs:
 
    release_github:
       name: Publish GitHub release
+      # Hosted macOS arm64 capacity runs out often enough that its smoke job is
+      # sometimes never assigned a runner and ends cancelled with no steps. On
+      # nightly only, that one case is waived and the binary ships marked
+      # untested. A smoke that ran and failed, any other target, and every
+      # stable release still block. The first step below decides from the job list.
       if: ${{ needs.release_metadata.outputs.github-release == 'true' && !cancelled() &&
          needs.release_binary.result == 'success' &&
-         needs.release_smoke.result == 'success' }}
+         needs.release_smoke.result != 'skipped' }}
       needs: [release_metadata, release_binary, release_smoke]
       runs-on: ubuntu-22.04
       permissions:
          contents: write
+         actions: read
       steps:
+         - name: Require every smoke to pass (nightly waives an unassigned darwin-arm64)
+           id: smoke
+           shell: bash
+           env:
+              GH_TOKEN: ${{ github.token }}
+              RELEASE_CHANNEL: ${{ needs.release_metadata.outputs.github-channel }}
+           run: |
+              set -euo pipefail
+              # filter=latest: each job's newest attempt, so a single-job rerun
+              # still sees the earlier attempt's successful siblings.
+              jobs=$(gh api --paginate \
+                "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?filter=latest&per_page=100" \
+                --jq '.jobs[] | select(.name | startswith("Smoke release binary: ")) |
+                      [(.name | sub("^Smoke release binary: "; "")), .conclusion // "none", ((.steps // []) | length), (.runner_id // 0)] | @tsv')
+              [ -n "$jobs" ] || { echo "::error::no smoke jobs found in this run"; exit 1; }
+              untested=()
+              while IFS=$'\t' read -r target conclusion steps runner; do
+                if [ "$conclusion" = success ]; then continue; fi
+                if [[ $RELEASE_CHANNEL == nightly && $target == darwin-arm64 && $conclusion == cancelled && $steps == 0 && $runner == 0 ]]; then
+                  echo "::warning::smoke $target never got a runner; shipping it marked untested"
+                  untested+=("$target")
+                  continue
+                fi
+                echo "::error::smoke $target ended $conclusion (steps=$steps, runner=$runner)"
+                exit 1
+              done <<< "$jobs"
+              {
+                printf 'notes<<EOF\n'
+                if [ ${#untested[@]} -gt 0 ]; then
+                  printf '> [!WARNING]\n> Not smoke-tested (GitHub assigned no runner): %s\n\n' "${untested[*]}"
+                fi
+                printf 'EOF\n'
+              } >> "$GITHUB_OUTPUT"
          - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
          - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
          - name: Download release binaries
@@ -1124,6 +1163,7 @@ jobs:
               GH_TOKEN: ${{ github.token }}
               RELEASE_TAG: ${{ needs.release_metadata.outputs.github-tag }}
               RELEASE_CHANNEL: ${{ needs.release_metadata.outputs.github-channel }}
+              UNTESTED_NOTES: ${{ steps.smoke.outputs.notes }}
            run: |
               set -euo pipefail
               existing=$(git ls-remote --tags origin "refs/tags/$RELEASE_TAG")
@@ -1132,6 +1172,8 @@ jobs:
                 exit 1
               fi
               args=(--target "$GITHUB_SHA" --title "NeoPi $RELEASE_TAG" --generate-notes)
+              # --notes is prepended to the generated notes.
+              if [[ -n "$UNTESTED_NOTES" ]]; then args+=(--notes "$UNTESTED_NOTES"); fi
               if [[ "$RELEASE_CHANNEL" == nightly ]]; then
                 args+=(--prerelease --latest=false)
               else
