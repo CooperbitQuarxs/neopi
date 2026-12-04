@@ -643,7 +643,7 @@ jobs:
               name: natives-linux-x64
               path: ci-natives/natives-linux-x64-*/*.node
               if-no-files-found: error
-              retention-days: 1
+              retention-days: 7
 
    # Collects the cross legs into the single `native-addons` artifact the
    # release jobs and deck_platforms download, after checking that it holds
@@ -709,7 +709,7 @@ jobs:
               name: native-addons
               path: ci-natives/natives-*/*.node
               if-no-files-found: error
-              retention-days: 1
+              retention-days: 7
 
    test_coding_agent_native:
       name: "Test coding-agent native/unit (TS) ${{ matrix.shard }}"
