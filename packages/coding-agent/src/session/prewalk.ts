@@ -478,6 +478,8 @@ export class PrewalkCoordinator {
 		// A newer arm (a re-run `/prewalk`) survives; otherwise this switch consumes its arm.
 		const replaced = this.#prewalk !== undefined && this.#prewalk !== prewalk;
 		if (!replaced) this.#clearPrewalkState();
+		// The execution crew's role owns role-scoped settings (its advisor set among them) from here on.
+		if (switched && prewalk.role !== undefined) this.#host.settings.setActiveRole(prewalk.role ?? undefined);
 		if (!switched) {
 			// `disarm()` already reported its cancellation, and a newer arm owns what comes next.
 			if (disarmed || replaced) return;

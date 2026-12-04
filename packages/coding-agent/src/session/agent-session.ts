@@ -2752,6 +2752,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			thinkingOrigin: config.thinkingOrigin,
 			autoSelection: config.autoSelection,
 			thinkingLevelCeiling: config.thinkingLevelCeiling,
+			activeRole: config.activeRole,
 			serviceTierByFamily: config.serviceTierByFamily,
 		});
 
@@ -3416,6 +3417,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			contextPrompt: config.advisorContextPrompt,
 			memoryPrompt: config.advisorMemoryPrompt,
 			configs: config.advisorConfigs,
+			roleSelectedOnly: config.advisorRoleSelectedOnly,
 			configWarnings: config.advisorConfigWarnings,
 			streamFn: config.advisorStreamFn,
 			createTransformProviderContext:

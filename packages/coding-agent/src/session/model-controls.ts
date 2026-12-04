@@ -187,10 +187,13 @@ export class ModelControls {
 			thinkingOrigin?: EffortOrigin;
 			autoSelection?: EffortSelection;
 			serviceTierByFamily?: ServiceTierByFamily;
+			/** Role to start as; `null` starts roleless; absent restores the transcript's last recorded role. */
+			activeRole?: string | null;
 		},
 	) {
 		this.#host = host;
-		this.restoreActiveRole();
+		if (options.activeRole !== undefined) this.#host.settings.setActiveRole(options.activeRole ?? undefined);
+		else this.restoreActiveRole();
 		this.#scopedModels = options.scopedModels ?? [];
 		this.#serviceTierByFamily = options.serviceTierByFamily ?? {};
 		this.#thinkingLevelCeiling = options.thinkingLevelCeiling;

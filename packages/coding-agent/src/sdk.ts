@@ -727,6 +727,14 @@ export interface CreateAgentSessionOptions extends ModelContextCaps {
 	/** Role whose alias selected {@link model} (CLI `--model pi/<role>`); retries walk that role's fallback chain. */
 	modelRole?: string;
 	/**
+	 * Model role the new session runs as, installed before its advisors start so
+	 * role-scoped settings (`advisor.activationSet`, sampling, tiers) apply from the
+	 * first turn. `null` starts roleless; absent restores the role the transcript last recorded.
+	 */
+	activeRole?: string | null;
+	/** Run only advisors the active role's `advisor.activationSet` selects; a role without one runs none. */
+	advisorRoleSelectedOnly?: boolean;
+	/**
 	 * Allow an explicit {@link model} to be rebound to its same-selector registry
 	 * entry after initial background discovery. The CLI enables this for models
 	 * it resolved from the registry; SDK-supplied model objects default to false
@@ -6073,6 +6081,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					? advisorRosterForRuntime(discoveredAdvisors)
 					: [...options.advisorConfigs],
 			advisorConfigWarnings: useDiscoveredAdvisorRoster ? discoveredAdvisors.warnings : [],
+			activeRole: options.activeRole,
+			advisorRoleSelectedOnly: options.advisorRoleSelectedOnly,
 			agent,
 			thinkingLevel,
 			thinkingOrigin,

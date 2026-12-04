@@ -1,4 +1,4 @@
-import { agentAdvisorDeliveryOverrides } from "./agent-advisor";
+import { agentAdvisorDeliveryOverrides, ROLE_SELECTED_ADVISOR } from "./agent-advisor";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { logger } from "@oh-my-pi/pi-utils";
@@ -45,6 +45,7 @@ import {
 	createSubagentSettings,
 	followMCPTools,
 	restoredSubagentThinkingOptions,
+	revivedSubagentActiveRole,
 	replayRevivedAgentStart,
 	softRequestBudgetFor,
 	subagentLspWritethroughSettings,
@@ -357,7 +358,7 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 		...(init.advisor
 			? {
 					"advisor.enabled": true,
-					...(init.advisor !== "on"
+					...(init.advisor !== "on" && init.advisor !== ROLE_SELECTED_ADVISOR
 						? {
 								modelRoles: {
 									...spec.settings.getModelRoles(),
@@ -427,6 +428,8 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 			settings: subagentSettings,
 			sessionManager: reopened,
 			advisorConfigs: init.advisorConfigs,
+			advisorRoleSelectedOnly: init.advisor === ROLE_SELECTED_ADVISOR,
+			activeRole: revivedSubagentActiveRole(reopened, init.startRole, init.handoffRole),
 			contextCap: init.contextCap,
 			prewalkContextCap: init.prewalkContextCap,
 			agentId: ref.id,

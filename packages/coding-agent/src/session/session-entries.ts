@@ -379,8 +379,12 @@ export interface SessionInitEntry extends SessionEntryBase, ModelContextCaps {
 	spawns?: string;
 	/** The agent's `readSummarize` setting (`false` = read summarization disabled); absent uses the session default. */
 	readSummarize?: boolean;
-	/** Effective advisor for this subagent: `"on"` = advisor-role model, else an explicit model pattern; absent = unadvised. */
+	/** Effective advisor for this subagent: `"on"` = advisor-role model, `"role"` = only its roles' advisor sets, else an explicit model pattern; absent = unadvised. */
 	advisor?: string;
+	/** Model role the subagent started as (its planner crew's role under prewalk); `null` = explicitly roleless; absent = transcript restore. */
+	startRole?: string | null;
+	/** Role a prewalk handoff switches to: a role, `null` (literal model, clears it), or absent (no prewalk). */
+	handoffRole?: string | null;
 	/** Resolved private roster; survives revival without mutating catalog entries. */
 	advisorConfigs?: readonly InlineAgentAdvisor[];
 	/** Effective thresholds for a child with an explicit compaction override. */
