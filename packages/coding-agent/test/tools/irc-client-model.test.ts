@@ -1,4 +1,5 @@
 import { beforeAll, describe, expect, it, vi } from "bun:test";
+import { setMenuSearchVimMode } from "@oh-my-pi/pi-tui";
 import { initTheme, theme } from "@oh-my-pi/pi-tui/theme";
 import { IrcBus } from "../../src/irc/bus";
 import {
@@ -38,7 +39,7 @@ describe("IRC client", () => {
 		await initTheme();
 	});
 
-	function mount(roomCanSend = true) {
+	function mount(roomCanSend = true, joined = true) {
 		const { bus, source } = fixture();
 		const model = new IrcClientModel(source, { operatorId: "Shayna" });
 		const act = vi.fn((_action: IrcClientAction) => undefined);
@@ -54,8 +55,8 @@ describe("IRC client", () => {
 				rooms: () => [
 					{
 						name: "council",
-						joined: true,
-						canSend: roomCanSend,
+						joined,
+						canSend: joined && roomCanSend,
 						members: [member],
 						capabilities: ["invite"],
 					},
@@ -185,6 +186,8 @@ describe("IRC client", () => {
 			view.client.open("quickReply");
 			view.press("my draft");
 			view.press("\x1b");
+			expect(view.close).not.toHaveBeenCalled();
+			view.press("q");
 			expect(view.close).toHaveBeenCalledTimes(1);
 			view.client.open("quickReply");
 			view.press("\r");
@@ -205,6 +208,8 @@ describe("IRC client", () => {
 			view.client.open("quickReply");
 			expect(view.model.selected).toBe(IRC_TRAFFIC_ID);
 			view.press("\x1b");
+			expect(view.close).not.toHaveBeenCalled();
+			view.press("q");
 			expect(view.close).toHaveBeenCalledTimes(1);
 		} finally {
 			view.dispose();
@@ -275,6 +280,88 @@ describe("IRC client", () => {
 				text: "private reply",
 			});
 		} finally {
+			view.dispose();
+		}
+	});
+
+	it("leaves the composer for the message list on Escape, keeps the draft through every motion, and never closes", async () => {
+		const view = mount();
+		setMenuSearchVimMode(true);
+		try {
+			await send(view.bus, "A", "Shayna", "needs a reply");
+			view.client.open("quickReply");
+			view.press("my draft");
+			view.press("\x1b");
+			// j, k, Ctrl+D, Ctrl+U, g, G, then a printable key with no meaning here.
+			for (const key of ["j", "k", "\x04", "\x15", "g", "G", "x"]) view.press(key);
+			view.press("\x1b");
+			expect(view.close).not.toHaveBeenCalled();
+			expect(view.act).not.toHaveBeenCalled();
+			view.press("i");
+			view.press("\r");
+			expect(view.act).toHaveBeenCalledWith({
+				kind: "send",
+				conversationId: ircDmId("Shayna", "A"),
+				text: "my draft",
+			});
+		} finally {
+			setMenuSearchVimMode(false);
+			view.dispose();
+		}
+	});
+
+	it("moves the selection through a watched room without sending, composing or closing", async () => {
+		const view = mount(true, false);
+		setMenuSearchVimMode(true);
+		try {
+			// Alternating senders, so every message is its own group and keeps a header.
+			for (let index = 1; index <= 30; index++) {
+				await view.bus.send({
+					from: index % 2 ? "A" : "B",
+					to: "Shayna",
+					body: `message ${index}`,
+					group: "council",
+					broadcast: true,
+					localOnly: true,
+				});
+			}
+			view.client.open("resume");
+			view.press("\x1b");
+			view.press("/");
+			view.press("council");
+			view.press("\r");
+			view.press("\r");
+			// Unjoined: Enter offers Spy first, which watches without joining.
+			view.press("\r");
+			const selected = () => {
+				const lines = view.client.render(120).filter(line => line.includes(theme.getBgAnsi("selectedBg")));
+				return Number(/message (\d+)/.exec(Bun.stripANSI(lines.join("\n")))?.[1]);
+			};
+			expect(view.client.render(120).join("\n")).toContain("Watching");
+			expect(selected()).toBe(30);
+			view.press("k");
+			expect(selected()).toBe(29);
+			view.press("\x15");
+			const halfUp = selected();
+			expect(halfUp).toBeLessThan(28);
+			view.press("\x04");
+			expect(selected()).toBeGreaterThan(halfUp);
+			view.press("g");
+			expect(selected()).toBe(1);
+			view.press("k");
+			expect(selected()).toBe(1);
+			view.press("G");
+			view.press("j");
+			expect(selected()).toBe(30);
+			view.press("i");
+			expect(Bun.stripANSI(view.client.render(120).join("\n"))).toContain("join it to write");
+			view.press("typed");
+			view.press("\r");
+			view.press("\x1b");
+			expect(view.act).not.toHaveBeenCalled();
+			expect(view.close).not.toHaveBeenCalled();
+		} finally {
+			setMenuSearchVimMode(false);
 			view.dispose();
 		}
 	});
