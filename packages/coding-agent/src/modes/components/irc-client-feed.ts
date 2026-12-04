@@ -1,10 +1,14 @@
 import { wrapTextWithAnsi } from "@oh-my-pi/pi-tui";
+import { agentColored, agentTinted } from "@oh-my-pi/pi-tui/overlays/agent-identity";
 import { clockTime } from "@oh-my-pi/pi-tui/overlays/irc-viewer";
 import { sanitizeDisplaySingleLine, sanitizeDisplayText } from "@oh-my-pi/pi-tui/overlays/extensions/display-text";
 import { theme } from "@oh-my-pi/pi-tui/theme";
 import type { IrcLogEntry } from "@oh-my-pi/pi-tui/tools/irc";
 import { t } from "@oh-my-pi/pi-utils/i18n";
 import { ircEntryId } from "../../irc/client-model";
+
+/** The sender's colour bar down the left of each message. */
+const RAIL = "▎";
 
 /** Full message rows, with a stable scroll anchor independent of delivery settlement and cursor movement. */
 export class IrcClientFeed {
@@ -78,14 +82,15 @@ export class IrcClientFeed {
 		}
 		this.#height = height;
 		const starts = [0];
-		const bodies = entries.map(entry => {
+		const bodies = entries.map((entry, index) => {
 			let body = this.#cache.get(entry);
 			if (!body) {
 				const text = sanitizeDisplayText(entry.message.groupText ?? entry.message.body);
 				body = text.split("\n").flatMap(line => (line ? wrapTextWithAnsi(line, Math.max(1, width - 2)) : [""]));
 				this.#cache.set(entry, body);
 			}
-			starts.push(starts[starts.length - 1]! + 1 + body.length);
+			// A blank line separates each message from the next.
+			starts.push(starts[starts.length - 1]! + 1 + body.length + (index < entries.length - 1 ? 1 : 0));
 			return body;
 		});
 		const maxTop = Math.max(0, starts.at(-1)! - height);
@@ -129,13 +134,17 @@ export class IrcClientFeed {
 						: outcome === "queued"
 							? `  ${theme.fg("dim", t("overlays.irc_viewer.irc_viewer_queued"))}`
 							: "";
-				const gutter = showCursor && entry === selected ? theme.fg("accent", "▍") : " ";
-				output.push(`${gutter}${theme.fg("dim", clockTime(message.ts))}  ${theme.bold(sender)}${to}${state}`);
+				// The selected header is lit: an accent gutter alone would match Main's accent-coloured rail.
+				const chosen = showCursor && entry === selected;
+				const header = `${chosen ? theme.fg("accent", "▍") : agentColored(theme, message.from, RAIL)}${theme.fg("dim", clockTime(message.ts))}  ${agentColored(theme, message.from, theme.bold(sender))}${to}${state}`;
+				output.push(chosen ? theme.bg("selectedBg", header) : header);
 			}
 			const body = bodies[index]!;
+			const rail = agentColored(theme, entry.message.from, RAIL);
 			for (let bodyLine = Math.max(0, line - 1); bodyLine < body.length && output.length < height; bodyLine++) {
-				output.push(`  ${body[bodyLine]}`);
+				output.push(`${rail} ${agentTinted(theme, entry.message.from, body[bodyLine]!)}`);
 			}
+			if (index < entries.length - 1 && output.length < height) output.push("");
 		}
 		return output;
 	}

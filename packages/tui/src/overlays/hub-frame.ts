@@ -10,6 +10,9 @@ import type { NativeChild, NativeNode } from "../native/node";
 import { overlayCard } from "../native/overlay";
 import { plainText } from "../native/spans";
 
+/** Largest share of the frame a sidebar may take to fit its own rows. */
+const SIDEBAR_FIT_SHARE = 0.34;
+
 /** A scope row shared by fullscreen hubs, with hub-specific kinds and metadata. */
 export interface SidebarEntry<TKind extends string> {
 	id: string;
@@ -370,18 +373,25 @@ export class HubFrame {
 		};
 	}
 
-	/** Paint a complete fullscreen hub with its title, width bounds, and contextual footer. */
+	/**
+	 * Paint a complete fullscreen hub with its title, width bounds, and contextual footer.
+	 * `sidebarFit` is the width the hub's own sidebar rows (a roster under the scopes) want:
+	 * the sidebar grows past its usual maximum for them, up to a share of the frame.
+	 */
 	render(
 		width: number,
 		height: number,
 		entries: readonly SidebarEntry<string>[],
 		footer: string | readonly string[],
-		chrome?: { title?: string; borderColor?: "error" },
+		chrome?: { title?: string; borderColor?: "error"; sidebarFit?: number },
 	): readonly string[] {
 		this.#borderColor = chrome?.borderColor;
 		const footerLines = typeof footer === "string" ? [footer] : footer;
 		const contentRows = Math.max(1, height - 3 - footerLines.length);
-		const sidebarWidth = this.sidebarWidth(entries);
+		const sidebarWidth = Math.max(
+			this.sidebarWidth(entries),
+			Math.min(chrome?.sidebarFit ?? 0, Math.floor(width * SIDEBAR_FIT_SHARE)),
+		);
 		this.#split.setLeftSize({
 			fixed: sidebarWidth,
 			min: this.#preserveSidebar ? this.#sidebarBounds.min : undefined,

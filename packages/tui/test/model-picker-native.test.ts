@@ -180,7 +180,8 @@ test("the model hub describes a data-first picker when the terminal has the kind
 
 	const root = hub.describe(withPicker);
 	const p = props(root);
-	expect(p).toMatchObject({ size: "lg", layout: "rows", preview: "side", icon: "cpu", title: "Models", scope: "all" });
+	// A 120-cell surface (Tern's console layout) gives the list the width: the preview sits below it.
+	expect(p).toMatchObject({ size: "lg", layout: "rows", preview: "below", icon: "cpu", title: "Models", scope: "all" });
 	expect(p.scopes).toEqual(
 		expect.arrayContaining([
 			expect.objectContaining({ id: "roles", count: 2 }),

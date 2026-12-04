@@ -556,6 +556,7 @@
 "overlaysModel.hub.action.saveEfforts" = "Save efforts"
 "overlaysModel.hub.action.savePreset" = "Save preset"
 "overlaysModel.hub.action.saveScope" = "Save to scope"
+"overlaysModel.hub.action.scopeIs" = "Scope: {scope}"
 "overlaysModel.hub.action.search" = "Search"
 "overlaysModel.hub.action.select" = "Select"
 "overlaysModel.hub.action.setCompaction" = "Set compaction point"

@@ -144,6 +144,9 @@ export function getMenuSearchVimMode(): boolean {
 	return menuSearchVimMode;
 }
 
+/** Cells a focused search field keeps for its text and cursor before its key hint is shown. */
+const MIN_SEARCH_FIELD = 12;
+
 /**
  * Transactional search composer shared by menus. `query` is the last valid
  * live preview; `confirmedQuery` changes only on Enter. Blur or Normal-mode
@@ -276,11 +279,16 @@ export class MenuSearchField {
 						),
 					})
 				: t("tui.components.search.idle_hint");
-		const fieldWidth = Math.max(0, columns - visibleWidth(prefix) - visibleWidth(hint));
+		// The field (its text and cursor) comes first; a hint that does not fit whole beside it is dropped,
+		// an invalid-regex error is cut instead, since it explains why nothing matches.
+		const room = Math.max(0, columns - visibleWidth(prefix));
+		const wanted = Math.min(room, Math.max(MIN_SEARCH_FIELD, visibleWidth(replaceTabs(this.value)) + 1));
+		const shownHint = error || visibleWidth(hint) <= room - wanted ? hint : "";
+		const fieldWidth = error ? wanted : room - visibleWidth(shownHint);
 		const value = this.focused
 			? (this.#input.render(fieldWidth)[0] ?? "")
 			: truncateToWidth(replaceTabs(this.value), fieldWidth);
-		return theme.muted(truncateToWidth(`${prefix}${replaceTabs(value)}${hint}`, columns));
+		return theme.muted(truncateToWidth(`${prefix}${replaceTabs(value)}${shownHint}`, columns));
 	}
 
 	navigationSnapshot(): MenuSearchState {
