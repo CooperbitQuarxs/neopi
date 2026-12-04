@@ -192,19 +192,30 @@ rust_shared_library(
         # -adhoc_codesign: linkers sign arm64 ad hoc by default but not
         # x86_64; every shipped darwin addon carries a signature.
         # -install_name: otherwise the addon's id is its sandbox output path.
-        # --version-script (linux): export only the N-API entry point. zig cc
-        # keeps the last version script it is given, so :exports_map replaces
-        # the one rustc writes; every other symbol (src/bundled_libc.rs, the
-        # wasm C API) becomes local and binds within the addon.
+        # The linux export map is a separate select below: it depends on the
+        # linker, not on the OS.
         "@platforms//os:macos": [
             "-Clink-arg=-Wl,-undefined,dynamic_lookup",
             "-Clink-arg=-Wl,-adhoc_codesign",
             "-Clink-arg=-Wl,-install_name,@rpath/libpi_natives.dylib",
         ],
-        "@platforms//os:linux": [
-            "-Clink-arg=-Wl,-z,nodelete",
-            "-Clink-arg=-Wl,--version-script=$(execpath :exports_map)",
-        ],
+        "@platforms//os:linux": ["-Clink-arg=-Wl,-z,nodelete"],
+        "//conditions:default": [],
+    }) + select({
+        # --version-script (zig-linked linux addons): export only the N-API
+        # entry point. zig cc keeps the last version script it is given, so
+        # :exports_map replaces the one rustc writes; every other symbol
+        # (src/bundled_libc.rs, the wasm C API) becomes local and binds within
+        # the addon. Host-toolchain links (`bazel test //crates/...`, clippy)
+        # must not get it: rustc's own script already assigns
+        # napi_register_module_v1, GNU ld rejects a second anonymous script,
+        # and gold fails the duplicate assignment as "symbol not defined".
+        # They bind the addon's own exports with -Bsymbolic instead, as
+        # build.rs does for cargo links.
+        "@zig_sdk//libc:gnu.2.17": ["-Clink-arg=-Wl,--version-script=$(execpath :exports_map)"],
+        "@zig_sdk//libc:musl": ["-Clink-arg=-Wl,--version-script=$(execpath :exports_map)"],
+        "//bazel/triples:_linux-x86_64-libc-default": ["-Clink-arg=-Wl,-Bsymbolic"],
+        "//bazel/triples:_linux-aarch64-libc-default": ["-Clink-arg=-Wl,-Bsymbolic"],
         "//conditions:default": [],
     }) + select({
         # musl defaults to +crt-static, under which rustc silently emits no
