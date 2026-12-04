@@ -61,13 +61,59 @@ describe("IRC client feed", () => {
 		});
 	}
 
-	it("counts the separator rows when following the live edge", () => {
+	it("groups one sender's consecutive messages under one header and separates the next sender", () => {
 		setThemeInstance(createTheme(getBuiltinThemes().dark!, { mode: "truecolor" }));
-		const many = Array.from({ length: 6 }, (_, index) => entry(`m${index}`, "alpha", `body ${index}`, index));
+		const run = [
+			...Array.from({ length: 3 }, (_, index) => entry(`a${index}`, "alpha", `alpha ${index}`, index)),
+			entry("b0", "beta", "beta 0", 3),
+			// Past the grouping window, the same sender starts a new group.
+			entry("b1", "beta", "beta 1", 3 + 10 * 60_000),
+		];
+		const plain = new IrcClientFeed().render(run, 40, 30, false, id => id, false).map(line => Bun.stripANSI(line));
+		expect(plain.filter(line => line.includes("alpha") && !/alpha \d/.test(line))).toHaveLength(1);
+		expect(plain.slice(0, 4).map(line => line.replace(/\s+\d\d:\d\d$/, ""))).toEqual([
+			"▎alpha",
+			"▎ alpha 0",
+			"▎ alpha 1",
+			"▎ alpha 2",
+		]);
+		expect(plain[4]).toBe("");
+		expect(plain.filter(line => /^▎beta\s/.test(line))).toHaveLength(2);
+	});
+
+	it("counts group separators when following the live edge", () => {
+		setThemeInstance(createTheme(getBuiltinThemes().dark!, { mode: "truecolor" }));
+		const many = Array.from({ length: 6 }, (_, index) =>
+			entry(`m${index}`, index % 2 ? "beta" : "alpha", `body ${index}`, index),
+		);
 		const lines = new IrcClientFeed().render(many, 40, 5, false, id => id, false);
 		const plain = lines.map(line => Bun.stripANSI(line));
 		expect(plain).toHaveLength(5);
 		expect(plain.at(-1)).toContain("body 5");
 		expect(plain.at(-3)).toBe("");
+	});
+
+	it("keeps Traffic groups to one route, and half-page motion lands on the rows Traffic draws", () => {
+		setThemeInstance(createTheme(getBuiltinThemes().dark!, { mode: "truecolor" }));
+		// One sender alternating between a room and a DM: each message is its own group in Traffic.
+		const mixed = Array.from({ length: 12 }, (_, index) => ({
+			...entry(`m${index}`, "alpha", `body ${index}`, index),
+			message: {
+				id: `m${index}`,
+				from: "alpha",
+				to: "Main",
+				body: `body ${index}`,
+				ts: index,
+				group: index % 2 ? undefined : "everyone",
+			},
+		})) as IrcLogEntry[];
+		const feed = new IrcClientFeed();
+		const plain = feed.render(mixed, 40, 9, true, id => id, true).map(line => Bun.stripANSI(line));
+		expect(plain.filter(line => line.startsWith("▍alpha") || line.startsWith("▎alpha"))).not.toHaveLength(0);
+		expect(feed.position).toEqual({ index: 12, total: 12, below: 0 });
+		// Each message takes header + body + gap = 3 rows; half of 9 rows is 4, so one step moves two messages.
+		feed.halfPage(mixed, -1);
+		feed.render(mixed, 40, 9, true, id => id, true);
+		expect(feed.position.index).toBe(10);
 	});
 });

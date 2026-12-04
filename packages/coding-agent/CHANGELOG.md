@@ -15,6 +15,7 @@
 
 ### Added
 
+- IRC viewer (Alt+I): the message list has its own normal mode. With Vim navigation on, `j`/`k`, `Ctrl+D`/`Ctrl+U` and `g`/`G` move a highlighted selection in joined and watched rooms alike (arrows and Home/End otherwise; PgUp/PgDn scroll), and none of them touch the draft. `i` or Enter writes, Esc returns to the messages without closing the viewer, and `q` closes it. Consecutive messages from one sender share a header, day changes get a rule, the header shows Watching/Joined, the mode and the members, and a footer line shows the position and how many messages are below.
 - Copy mode: with Vim editing on, press `Ctrl+\` then `Ctrl+N` in Normal mode to read the whole transcript fullscreen with a cursor, search, Visual selections and transcript jumps, and copy text through the usual clipboard path (OSC 52 included). The draft is left untouched.
 - Choose the live persona for `/live` in `/settings` (**Live Persona**) or `/live configure`, per user, project, or session; the previous selection carries over to your user settings. `/live configure` replaces `/persona live` and `/live-persona`.
 - Alt+I opens the IRC client for rooms, DMs and pinned conversations; Alt+Shift+I jumps to Traffic. Persisted sessions resume their recent IRC history in the same NeoPi profile ([#926](https://github.com/PsychedelicShayna/neopi/issues/926)).

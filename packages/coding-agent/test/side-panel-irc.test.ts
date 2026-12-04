@@ -114,7 +114,10 @@ it("pages to an older IRC row and opens the matching message by Enter or click",
 				.some((line, row, viewport) => line.includes("▍") && viewport[row + 1]?.includes(`body-${paged}`)),
 		).toBe(true);
 
+		// Esc only leaves to the message list; q closes the viewer.
 		await send("\x1b");
+		expect(viewerSelection()).toBe(paged);
+		await send("q");
 		const panel = composer.sidePanelGeometry()?.panelRect;
 		if (!panel) throw new Error("Expected the IRC side panel to be docked");
 		const neighbor = entries.at(-page)!.message.id;
@@ -125,7 +128,7 @@ it("pages to an older IRC row and opens the matching message by Enter or click",
 		expect(mode.sidePanel.routeInlineMouse(click)).toBe(true);
 		await scheduler.settle(term);
 		expect(viewerSelection()).toBe(neighbor);
-		await send("\x1b");
+		await send("q");
 	} finally {
 		mode.stop();
 		client.dispose();
