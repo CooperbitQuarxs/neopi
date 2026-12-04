@@ -140,7 +140,9 @@ runs:
            # bazel-natives.ts --source expects; a lone file would lose it.
            path: ci-natives
            if-no-files-found: error
-           retention-days: 1
+           # Kept past one day: "Re-run failed jobs" rebuilds only the failed
+           # legs, and the assemblers still need every successful sibling's leg.
+           retention-days: 7
 
       # ---- miss: save for later runs ----
       # Only the two long-lived branches save: an entry saved on any other
