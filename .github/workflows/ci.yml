@@ -1090,7 +1090,8 @@ jobs:
       # stable release still block. The first step below decides from the job list.
       if: ${{ needs.release_metadata.outputs.github-release == 'true' && !cancelled() &&
          needs.release_binary.result == 'success' &&
-         needs.release_smoke.result != 'skipped' }}
+         (needs.release_smoke.result == 'success' ||
+          (needs.release_metadata.outputs.github-channel == 'nightly' && needs.release_smoke.result != 'skipped')) }}
       needs: [release_metadata, release_binary, release_smoke]
       runs-on: ubuntu-22.04
       permissions:
@@ -1103,33 +1104,44 @@ jobs:
            env:
               GH_TOKEN: ${{ github.token }}
               RELEASE_CHANNEL: ${{ needs.release_metadata.outputs.github-channel }}
+              SMOKE_RESULT: ${{ needs.release_smoke.result }}
+              # Must list exactly the release_smoke matrix's target_id values.
+              EXPECTED_TARGETS: linux-x64 linux-arm64 linux-musl-x64 linux-musl-arm64 darwin-x64 darwin-arm64 win32-x64 win32-arm64
            run: |
               set -euo pipefail
+              echo 'notes<<EOF' >> "$GITHUB_OUTPUT"
+              if [ "$SMOKE_RESULT" = success ]; then echo 'EOF' >> "$GITHUB_OUTPUT"; exit 0; fi
+              # Only nightly reaches here with a non-green aggregate (see the job's if).
+              [ "$RELEASE_CHANNEL" = nightly ] || { echo "::error::smoke result $SMOKE_RESULT on $RELEASE_CHANNEL"; exit 1; }
               # filter=latest: each job's newest attempt, so a single-job rerun
               # still sees the earlier attempt's successful siblings.
               jobs=$(gh api --paginate \
                 "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?filter=latest&per_page=100" \
                 --jq '.jobs[] | select(.name | startswith("Smoke release binary: ")) |
                       [(.name | sub("^Smoke release binary: "; "")), .conclusion // "none", ((.steps // []) | length), (.runner_id // 0)] | @tsv')
-              [ -n "$jobs" ] || { echo "::error::no smoke jobs found in this run"; exit 1; }
-              untested=()
+              declare -A seen=()
               while IFS=$'\t' read -r target conclusion steps runner; do
-                if [ "$conclusion" = success ]; then continue; fi
-                if [[ $RELEASE_CHANNEL == nightly && $target == darwin-arm64 && $conclusion == cancelled && $steps == 0 && $runner == 0 ]]; then
+                [ -n "$target" ] || continue
+                [ -z "${seen[$target]:-}" ] || { echo "::error::duplicate smoke result for $target"; exit 1; }
+                seen[$target]="$conclusion $steps $runner"
+              done <<< "$jobs"
+              waived=""
+              for target in $EXPECTED_TARGETS; do
+                [ -n "${seen[$target]:-}" ] || { echo "::error::no smoke result for $target"; exit 1; }
+                read -r conclusion steps runner <<< "${seen[$target]}"
+                [ "$conclusion" = success ] && continue
+                if [[ $target == darwin-arm64 && $conclusion == cancelled && $steps == 0 && $runner == 0 ]]; then
                   echo "::warning::smoke $target never got a runner; shipping it marked untested"
-                  untested+=("$target")
+                  waived=$target
                   continue
                 fi
                 echo "::error::smoke $target ended $conclusion (steps=$steps, runner=$runner)"
                 exit 1
-              done <<< "$jobs"
-              {
-                printf 'notes<<EOF\n'
-                if [ ${#untested[@]} -gt 0 ]; then
-                  printf '> [!WARNING]\n> Not smoke-tested (GitHub assigned no runner): %s\n\n' "${untested[*]}"
-                fi
-                printf 'EOF\n'
-              } >> "$GITHUB_OUTPUT"
+              done
+              [ "${#seen[@]}" -eq "$(wc -w <<< "$EXPECTED_TARGETS")" ] || { echo "::error::unexpected smoke jobs: ${!seen[*]}"; exit 1; }
+              [ -n "$waived" ] || { echo "::error::smoke result $SMOKE_RESULT but every target passed"; exit 1; }
+              printf '> [!WARNING]\n> Not smoke-tested (GitHub assigned no runner): %s\n\n' "$waived" >> "$GITHUB_OUTPUT"
+              echo 'EOF' >> "$GITHUB_OUTPUT"
          - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
          - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
          - name: Download release binaries
