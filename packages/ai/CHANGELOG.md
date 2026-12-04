@@ -22,6 +22,9 @@
 - Fixed switch provider-fragment connections, state-relative backups, organization-only meter matching, and bounded dashboard event replay; invalid catalog Plans and incomplete model additions now fail before serving ([#329](https://github.com/PsychedelicShayna/neopi/issues/329)).
 - Preserved text-only developer-message roles in OpenAI Chat Completions and Responses requests when the configured provider supports them; image-bearing turns retain their previous user-role representation ([#221](https://github.com/PsychedelicShayna/neopi/issues/221)).
 - Codex V2 compaction retains authored developer turns without duplicating them as synthetic user prompts ([#221](https://github.com/PsychedelicShayna/neopi/issues/221)).
+- Fixed thinking detection so a failed check of one request style no longer ignores another style that already worked, and the next request no longer repeats a style the server already refused ([#19758](https://github.com/can1357/oh-my-pi/pull/19758) by [@eggpeat](https://github.com/eggpeat)).
+- Unverified models whose thinking probe fails transiently on one effort tier now cache the tiers that worked for 30 minutes, instead of re-running all probes before every turn ([#21457](https://github.com/can1357/oh-my-pi/issues/21457)).
+- xAI speech-to-text now honours the requested language: the audio part is sent last, since xAI ignores fields that follow it ([#19184](https://github.com/can1357/oh-my-pi/pull/19184) by [@Xytronix](https://github.com/Xytronix)).
 
 ## [19.0.0] - 2026-11-18
 

@@ -1107,6 +1107,19 @@ describe("InputController escape behavior", () => {
 		expect(spies.abort).not.toHaveBeenCalled();
 	});
 
+	it("leaves a waiting ask pending on Esc with an idle, empty composer (#818, upstream #21273 not ported)", () => {
+		const { ctx, editor } = createContext();
+		const cancelAsk = ctx.cancelAsk as Spy;
+		cancelAsk.mockReturnValue(true);
+		const controller = new InputController(ctx);
+
+		controller.setupKeyHandlers();
+		editor.onEscape?.();
+
+		expect(cancelAsk).not.toHaveBeenCalled();
+		expect(editor.getText()).toBe("");
+	});
+
 	it("does not treat the Esc after a text-preserving Esc as a double-Esc", () => {
 		const { ctx, editor } = createContext();
 		const controller = new InputController(ctx);

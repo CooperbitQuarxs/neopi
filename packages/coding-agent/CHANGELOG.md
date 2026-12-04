@@ -207,6 +207,8 @@
 - Eval `completion()` accepts `provider/model[:effort]` and `@role[:effort]` selectors in addition to the `smol`, `default` and `slow` tiers; bad selectors fail before any request ([#230](https://github.com/PsychedelicShayna/neopi/issues/230)).
 ### Fixed
 
+- Sessions without an agent id no longer see other agents' evicted background-job records ([#21268](https://github.com/can1357/oh-my-pi/pull/21268) by [@eggpeat](https://github.com/eggpeat)).
+- `edit` in `apply_patch` and `patch` modes accepts CRLF payloads without writing carriage returns into added lines or file names; CRLF target files keep their line endings ([#21251](https://github.com/can1357/oh-my-pi/pull/21251) by [@eggpeat](https://github.com/eggpeat)).
 - `npi --smoke-test` on Windows no longer fails with `EBUSY` or leaves an orphaned daemon running: it waits for its private daemon to exit before removing that daemon's runtime directory.
 - Main’s outgoing IRC DMs show their full text in the transcript, including after `--continue` ([#926](https://github.com/PsychedelicShayna/neopi/issues/926)).
 - Sending `/irc` to a subagent while Main is idle no longer freezes the terminal ([#898](https://github.com/PsychedelicShayna/neopi/issues/898)).
