@@ -1,7 +1,12 @@
 import type { MouseRoutable, SgrMouseEvent } from "@oh-my-pi/pi-tui";
 import type { PanelSelectionTarget, SidePanelPointerAware } from "@oh-my-pi/pi-tui/chrome";
 import { type MenuKeyReader, MenuViewport } from "@oh-my-pi/pi-tui/components/menu-navigation";
-import { modelChip, statusGlyph } from "@oh-my-pi/pi-tui/overlays/agent-hub-renderer";
+import {
+	modelChip,
+	type ShortModelSlugs,
+	shortModelSlugsFor,
+	statusGlyph,
+} from "@oh-my-pi/pi-tui/overlays/agent-hub-renderer";
 import type { AgentRecordLike, AgentStatus } from "@oh-my-pi/pi-tui/overlays/agent-hub-types";
 import { agentColored } from "@oh-my-pi/pi-tui/overlays/agent-identity";
 import { sanitizeDisplaySingleLine } from "@oh-my-pi/pi-tui/overlays/extensions/display-text";
@@ -299,6 +304,7 @@ class AgentsContent implements MouseRoutable, SidePanelPointerAware {
 			return [theme.fg("muted", truncateToWidth(t("overlays.side_panel.no_agents_match"), width))];
 		}
 		const focused = this.#host.focusedAgentId();
+		const short = shortModelSlugsFor(agents.map(({ ref }) => ({ ref, observed: this.#host.observed(ref.id) })));
 		const now = Date.now();
 		const lines: string[] = [];
 		let newest: StatusChange | undefined;
@@ -307,7 +313,7 @@ class AgentsContent implements MouseRoutable, SidePanelPointerAware {
 			const top = lines.length;
 			const running = ref.status === "running";
 			live ||= running;
-			this.#appendAgent(lines, ref, change, now, width, ref.id === focused);
+			this.#appendAgent(lines, ref, change, now, width, ref.id === focused, short);
 			for (let row = top; row < lines.length; row++) ids.push(ref.id);
 			if (this.selection.add(ref.id, top, lines.length)) {
 				for (let row = top; row < lines.length; row++) lines[row] = selectedRow(lines[row]!, width);
@@ -347,6 +353,7 @@ class AgentsContent implements MouseRoutable, SidePanelPointerAware {
 		now: number,
 		width: number,
 		focused: boolean,
+		short: ShortModelSlugs,
 	): void {
 		const observed = this.#host.observed(ref.id);
 		const progress = observed?.progress;
@@ -361,7 +368,7 @@ class AgentsContent implements MouseRoutable, SidePanelPointerAware {
 				: now - change.at
 			: (progress?.durationMs ?? ref.history?.metrics?.durationMs ?? change.at - ref.createdAt);
 		const name = agentColored(theme, ref.id, sanitizeDisplaySingleLine(ref.id));
-		const slug = modelChip(ref, observed)?.text;
+		const slug = modelChip(ref, observed, short)?.text;
 		const gutter = focused ? theme.fg("accent", "▍") : " ";
 		const model = slug ? theme.fg("muted", ` ${slug}`) : "";
 		const advisor =

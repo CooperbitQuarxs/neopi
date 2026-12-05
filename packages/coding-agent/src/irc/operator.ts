@@ -7,6 +7,7 @@
  */
 import * as fs from "node:fs";
 import type { IrcLogSource } from "@oh-my-pi/pi-tui/tools/irc";
+import { shortModelSlugs } from "@oh-my-pi/pi-tui/render/model-slug";
 import { isEnoent, isRecord, logger } from "@oh-my-pi/pi-utils";
 import { t } from "@oh-my-pi/pi-utils/i18n";
 import type {
@@ -16,6 +17,7 @@ import type {
 	IrcClientRoom,
 	IrcClientTarget,
 } from "../modes/components/irc-client";
+import { cfgDisplayShortModelSlugs } from "../modes/settings";
 import { AgentRegistry, type AgentRef, type AgentRegistryApi } from "../registry/agent-registry";
 import { isCurrentSessionRosterRef } from "../registry/persisted-agents";
 import type { AgentSession } from "../session/agent-session";
@@ -291,14 +293,36 @@ export class OperatorIrcClient {
 		);
 	}
 
-	#member(id: string): IrcClientMember {
+	/** The model `id` runs on: full selector, or the bare id of a session that has not served a turn. */
+	#modelSlug(id: string): string {
 		const ref = this.#registry.get(id);
-		const modelSlug =
-			ref?.session?.servingModel?.selector ?? ref?.session?.model?.id ?? ref?.history?.resolvedModel ?? "";
+		return ref?.session?.servingModel?.selector ?? ref?.session?.model?.id ?? ref?.history?.resolvedModel ?? "";
+	}
+
+	/** {@link #modelSlug} with its provider, the form `display.shortModelSlugs` shortens. */
+	#modelSelector(id: string): string {
+		const session = this.#registry.get(id)?.session;
+		const model = session?.servingModel ? undefined : session?.model;
+		return model ? `${model.provider}/${model.id}` : this.#modelSlug(id);
+	}
+
+	/** Short slugs of one member list, keyed by selector; undefined while `display.shortModelSlugs` is off. */
+	#shortSlugs(ids: readonly string[]): Map<string, string> | undefined {
+		const { settings, modelRegistry } = this.session;
+		if (!settings || !cfgDisplayShortModelSlugs.get(settings)) return undefined;
+		return shortModelSlugs(
+			ids.map(id => this.#modelSelector(id)),
+			provider => modelRegistry.chatModelIdPrefix(provider),
+		);
+	}
+
+	#member(id: string, short?: ReadonlyMap<string, string>): IrcClientMember {
+		const ref = this.#registry.get(id);
 		return {
 			id,
 			name: id,
-			modelSlug,
+			modelSlug: this.#modelSlug(id),
+			displayModelSlug: short?.get(this.#modelSelector(id)),
 			status: ref?.status ?? "parked",
 			statusEnteredAt: ref && (this.#statusEnteredAt.get(ref) ?? ref.session?.runStartedAt),
 			agentType: ref?.history?.agent ?? ref?.kind,
@@ -319,13 +343,14 @@ export class OperatorIrcClient {
 					if (permissions.admin) capabilities.push("mute", "remove", "permissions");
 				}
 			}
+			const short = this.#shortSlugs(room.members.map(member => member.id));
 			return {
 				name,
 				joined,
 				canSend: joined && permissions.send && !mute,
 				notifications: joined ? this.model.notificationLevel(ircRoomId(name)) : undefined,
 				members: room.members.map(member => ({
-					...this.#member(member.id),
+					...this.#member(member.id, short),
 					muted: member.mute !== undefined,
 					permissions: member.permissions,
 				})),

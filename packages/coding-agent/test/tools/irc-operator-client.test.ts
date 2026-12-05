@@ -8,6 +8,7 @@ import { IrcBus } from "../../src/irc/bus";
 import { IRC_TRAFFIC_ID, ircDmId, ircRoomId } from "../../src/irc/client-model";
 import { OperatorIrcClient, registerIrcOperator } from "../../src/irc/operator";
 import { ircOperatorStatePath } from "../../src/irc/operator-storage";
+import { cfgDisplayShortModelSlugs } from "../../src/modes/settings";
 import { AgentRegistry } from "../../src/registry/agent-registry";
 import type { AgentSession } from "../../src/session/agent-session";
 import { SessionManager } from "../../src/session/session-manager";
@@ -209,6 +210,86 @@ it("binds operator room controls to the scoped roster and reports incomplete inv
 		expect((await snapshot())?.joined).toBe(false);
 	} finally {
 		client?.dispose();
+		busGlobal.mockRestore();
+		registryGlobal.mockRestore();
+		await manager.close();
+	}
+});
+
+it("gives room members a short model slug only while display.shortModelSlugs is on", async () => {
+	using temp = TempDir.createSync("irc-short-slugs-");
+	const manager = SessionManager.create(temp.path(), temp.path());
+	const registry = new AgentRegistry();
+	const bus = new IrcBus(registry, undefined, temp.path());
+	const registryGlobal = vi.spyOn(AgentRegistry, "global").mockReturnValue(registry);
+	const busGlobal = vi.spyOn(IrcBus, "global").mockReturnValue(bus);
+	const clients: OperatorIrcClient[] = [];
+	try {
+		await manager.ensureOnDisk();
+		const settings = Settings.isolated({ "display.shortModelSlugs": true });
+		const prefixes: Record<string, string> = { anthropic: "claude-", "openai-codex": "gpt-" };
+		const session = {
+			sessionManager: manager,
+			settings,
+			modelRegistry: { chatModelIdPrefix: (provider: string) => prefixes[provider] ?? "" },
+			activeToolExecutionUpdates: () => [],
+		} as unknown as AgentSession;
+		const root = registry.register({ id: "Root", displayName: "Root", kind: "main", session });
+		registerIrcOperator(registry, "Human", root.id);
+		const member = (id: string, model: object) =>
+			registry.register({
+				id,
+				displayName: id,
+				kind: "sub",
+				parentId: root.id,
+				status: "idle",
+				session: { ...model, deliverIrcMessage: async () => "injected" } as unknown as AgentSession,
+			});
+		// No turn served yet: only the session's model is known, and its slug is the bare id.
+		member("Fable", { model: { provider: "anthropic", id: "claude-fable-5-2" } });
+		member("Astra", { servingModel: { selector: "openai-codex/gpt-6.2-astra:high", isFallback: false } });
+		member("Mirror", { servingModel: { selector: "mirror/6.2-astra:high", isFallback: false } });
+		const room = "council";
+		expect(
+			(await bus.group("Fable", { op: "create", group: room, members: ["Fable", "Astra"], notice: "silent" }))
+				.isError,
+		).not.toBe(true);
+		const slugs = async () => {
+			const rendered = Promise.withResolvers<void>();
+			const client = new OperatorIrcClient(root, session, {
+				operatorId: "Human",
+				operatorName: "Human",
+				agentDir: temp.path(),
+				requestRender: rendered.resolve,
+				reconcileOverlay() {},
+			});
+			clients.push(client);
+			client.setActive(true);
+			await rendered.promise;
+			const members = client.host.rooms().find(item => item.name === room)!.members;
+			return Object.fromEntries(members.map(item => [item.id, [item.modelSlug, item.displayModelSlug]]));
+		};
+		expect(await slugs()).toEqual({
+			Fable: ["claude-fable-5-2", "fable-5-2"],
+			Astra: ["openai-codex/gpt-6.2-astra:high", "6.2-astra:high"],
+		});
+
+		// Two providers that would read the same in one room both keep their provider.
+		expect((await bus.group("Fable", { op: "add", group: room, members: ["Mirror"], notice: "silent" })).isError).not.toBe(
+			true,
+		);
+		expect(await slugs()).toMatchObject({
+			Astra: ["openai-codex/gpt-6.2-astra:high", "openai-codex/6.2-astra:high"],
+			Mirror: ["mirror/6.2-astra:high", "mirror/6.2-astra:high"],
+		});
+
+		cfgDisplayShortModelSlugs.set(settings, false);
+		expect(await slugs()).toMatchObject({
+			Fable: ["claude-fable-5-2", undefined],
+			Astra: ["openai-codex/gpt-6.2-astra:high", undefined],
+		});
+	} finally {
+		for (const client of clients) client.dispose();
 		busGlobal.mockRestore();
 		registryGlobal.mockRestore();
 		await manager.close();

@@ -277,6 +277,11 @@ import {
 import { vocalizer } from "../tts/vocalizer";
 import { applyFileLinkSetting, applyHyperlinkSetting, fileHyperlink } from "@oh-my-pi/pi-tui/render/hyperlink";
 import {
+	activeShortModelSlugs,
+	setModelIdPrefixSource,
+	shortModelSlugOf,
+} from "@oh-my-pi/pi-tui/render/model-slug";
+import {
 	extensionLinkClicksAvailable,
 	extensionLinksRouted,
 	extensionLinksVersion,
@@ -502,6 +507,7 @@ import {
 	cfgDisplayShellVisualization,
 	cfgDisplayShowTokenUsage,
 	cfgDisplayShowTurnTime,
+	cfgDisplayShortModelSlugs,
 	cfgDisplaySubagentLivePreview,
 	cfgGitEnabled,
 	cfgLoopConditionTimeoutMs,
@@ -616,6 +622,7 @@ const cfgLiveUiSettings = combine({
 	"sidebar.agents.filters": cfgSidebarAgentFilters,
 	"sidebar.agents.order": cfgSidebarAgentOrder,
 	"display.subagentLivePreview": cfgDisplaySubagentLivePreview,
+	"display.shortModelSlugs": cfgDisplayShortModelSlugs,
 	"compaction.idleEnabled": cfgCompactionIdleEnabled,
 	"compaction.idleThresholdTokens": cfgCompactionIdleThresholdTokens,
 	"compaction.idleTimeoutSeconds": cfgCompactionIdleTimeoutSeconds,
@@ -1448,6 +1455,9 @@ export function renderSubagentHudLines(
 	const dot = formatStatusIcon("running", theme);
 	const items = running.slice(0, layout.itemRows);
 	const showModelBadge = isFeedModelBadgeEnabled();
+	const modelIdentity = (session: ObservableSession): string | undefined =>
+		session.progress?.resolvedModelIdentity ?? session.progress?.resolvedModel;
+	const shortSlugs = showModelBadge ? activeShortModelSlugs(items.map(modelIdentity)) : undefined;
 	const outerIndent = " ";
 	const itemLineCounts = new Map<ObservableSession, number>();
 	const rows = renderTreeList(
@@ -1468,7 +1478,7 @@ export function renderSubagentHudLines(
 				const titleBudget = Math.max(0, rowWidth - visibleWidth(`${dot} ${displayId}${badge}`));
 				const modelBadge = showModelBadge
 					? formatFeedModelBadge(
-							session.progress?.resolvedModelIdentity ?? session.progress?.resolvedModel,
+							shortModelSlugOf(shortSlugs, modelIdentity(session)),
 							session.progress?.resolvedThinkingLevel,
 							session.progress?.advisor,
 							theme,
@@ -3325,6 +3335,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		// Let the transient todo tool result light up pending todos executed by a
 		// live subagent, matching the sticky HUD's active set (#5873).
 		setActiveTodoDescriptionsProvider(() => this.#getActiveSubagentDescriptions());
+		setModelIdPrefixSource(provider => this.session.modelRegistry.chatModelIdPrefix(provider));
 
 		// Load initial todos
 		await logger.time("InteractiveMode.init:todos", () => this.#loadTodoList());
@@ -5123,8 +5134,9 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.#sidePanelController.applySettings();
 		}
 		if (any("sidebar.agents.autoscroll", "sidebar.agents.filters", "sidebar.agents.order")) this.ui.requestRender();
-		if (any("display.subagentLivePreview")) {
+		if (any("display.subagentLivePreview", "display.shortModelSlugs")) {
 			this.#renderSubagentList();
+			if (any("display.shortModelSlugs") && this.#trayShown()) this.#tray.refresh();
 			this.ui.requestRender();
 		}
 		const composerPrediction = this.#eventController.composerPrediction;

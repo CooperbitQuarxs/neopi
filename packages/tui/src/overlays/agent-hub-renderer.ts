@@ -10,6 +10,7 @@ import { formatDuration, formatNumber } from "@oh-my-pi/pi-utils";
 import type { ThemeColor } from "../theme/theme";
 import { type AgentRecordLike, type AgentStatus, MAIN_AGENT_ID } from "./agent-hub-types";
 import { parseThinkingLevel } from "../thinking";
+import { activeShortModelSlugs } from "../render/model-slug";
 import { TRUNCATE_LENGTHS, truncateToWidth } from "../render/render-utils";
 import { sanitizeDisplaySingleLine } from "./extensions/display-text";
 import type { ObservableSession } from "./session-observer-registry";
@@ -160,6 +161,8 @@ export function roleBadgeSpan(role: string, info: AgentRoleDisplay): TspSpan {
 /** Model label and reasoning level a hub row reports; `fallback` marks a fallback model serving. */
 interface ResolvedModelBadge {
 	model: string;
+	/** `provider/id` behind {@link model}, the key `display.shortModelSlugs` shortens; a fallback keeps its full label. */
+	selector?: string;
 	level: ThinkingLevel | undefined;
 	fallback: boolean;
 }
@@ -177,8 +180,8 @@ function resolveSelectorBadge(
 	const colon = cleanResolved.lastIndexOf(":");
 	const explicitLevel = colon >= 0 ? parseThinkingLevel(cleanResolved.slice(colon + 1)) : undefined;
 	const selector = explicitLevel !== undefined ? cleanResolved.slice(0, colon) : cleanResolved;
-	const label = preserveProvider ? selector : selector.slice(selector.indexOf("/") + 1);
-	return { model: label, level: explicitLevel ?? fallbackLevel, fallback };
+	if (preserveProvider) return { model: selector, level: explicitLevel ?? fallbackLevel, fallback };
+	return { model: selector.slice(selector.indexOf("/") + 1), selector, level: explicitLevel ?? fallbackLevel, fallback };
 }
 
 /**
@@ -207,13 +210,38 @@ function resolveModelBadge(
 	if (resolvedModel) return resolveSelectorBadge(resolvedModel, false, false, liveThinkingLevel);
 	const model = ref.session?.model;
 	if (!model) return undefined;
-	return { model: model.id, level: model.thinking ? liveThinkingLevel : undefined, fallback: false };
+	return {
+		model: model.id,
+		selector: `${model.provider}/${model.id}`,
+		level: model.thinking ? liveThinkingLevel : undefined,
+		fallback: false,
+	};
 }
 
-export function modelBadge(ref: AgentRecordLike, observed: ObservableSession | undefined): string | undefined {
+/** Short model labels of one list of rows, keyed by selector; `undefined` while `display.shortModelSlugs` is off. */
+export type ShortModelSlugs = ReadonlyMap<string, string> | undefined;
+
+/** {@link ShortModelSlugs} for the rows of one list, so equal labels of different providers keep their provider. */
+export function shortModelSlugsFor(
+	rows: Iterable<{ ref: AgentRecordLike; observed: ObservableSession | undefined }>,
+): ShortModelSlugs {
+	const selectors: (string | undefined)[] = [];
+	for (const { ref, observed } of rows) selectors.push(resolveModelBadge(ref, observed)?.selector);
+	return activeShortModelSlugs(selectors);
+}
+
+function modelLabel(badge: ResolvedModelBadge, short: ShortModelSlugs): string {
+	return (badge.selector !== undefined && short?.get(badge.selector)) || badge.model;
+}
+
+export function modelBadge(
+	ref: AgentRecordLike,
+	observed: ObservableSession | undefined,
+	short?: ShortModelSlugs,
+): string | undefined {
 	const badge = resolveModelBadge(ref, observed);
 	if (!badge) return undefined;
-	const text = formatModelBadge(badge.model, badge.level);
+	const text = formatModelBadge(modelLabel(badge, short), badge.level);
 	return badge.fallback ? `${theme.fg("warning", t("overlays.agent_hub_renderer.fallback_badge"))} ${text}` : text;
 }
 
@@ -228,11 +256,15 @@ export interface ModelChip {
 }
 
 /** Structured {@link modelBadge} for picker chips. */
-export function modelChip(ref: AgentRecordLike, observed: ObservableSession | undefined): ModelChip | undefined {
+export function modelChip(
+	ref: AgentRecordLike,
+	observed: ObservableSession | undefined,
+	short?: ShortModelSlugs,
+): ModelChip | undefined {
 	const badge = resolveModelBadge(ref, observed);
 	if (!badge) return undefined;
 	return {
-		text: sanitizeDisplaySingleLine(badge.model),
+		text: sanitizeDisplaySingleLine(modelLabel(badge, short)),
 		level: showsThinkingLevel(badge.level) ? badge.level : undefined,
 		dot: showsThinkingLevel(badge.level) ? thinkingToken(badge.level) : undefined,
 		fallback: badge.fallback,
@@ -240,12 +272,16 @@ export function modelChip(ref: AgentRecordLike, observed: ObservableSession | un
 }
 
 /** Native spans of {@link modelBadge}. */
-export function modelBadgeSpans(ref: AgentRecordLike, observed: ObservableSession | undefined): TspSpan[] | undefined {
+export function modelBadgeSpans(
+	ref: AgentRecordLike,
+	observed: ObservableSession | undefined,
+	short?: ShortModelSlugs,
+): TspSpan[] | undefined {
 	const badge = resolveModelBadge(ref, observed);
 	if (!badge) return undefined;
 	const spans: TspSpan[] = [];
 	if (badge.fallback) spans.push(span(t("overlays.agent_hub_renderer.fallback_span"), "warning"));
-	spans.push(span(sanitizeDisplaySingleLine(badge.model), "muted"));
+	spans.push(span(sanitizeDisplaySingleLine(modelLabel(badge, short)), "muted"));
 	if (showsThinkingLevel(badge.level)) {
 		spans.push(span(` ${theme.thinking[badge.level] ?? badge.level}`, thinkingToken(badge.level)));
 	}

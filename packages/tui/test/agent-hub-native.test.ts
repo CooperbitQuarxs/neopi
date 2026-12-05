@@ -11,6 +11,7 @@ import {
 	TASK_SUBAGENT_LIFECYCLE_CHANNEL,
 	TASK_SUBAGENT_PROGRESS_CHANNEL,
 } from "../src/overlays/session-observer-registry";
+import { setModelIdPrefixSource, setShortModelSlugsEnabled } from "../src/render/model-slug";
 import { initTheme } from "../src/theme";
 
 const pickerCx: DescribeContext = {
@@ -515,6 +516,29 @@ test("hub native close respects focused search before closing its root", () => {
 		expect(onDone).toHaveBeenCalledTimes(1);
 	} finally {
 		hub.dispose();
+	}
+});
+
+test("an open hub follows display.shortModelSlugs and a later change of a provider's shared prefix", () => {
+	const prefixes: Record<string, string> = { anthropic: "claude-", "openai-codex": "gpt-" };
+	setModelIdPrefixSource(provider => prefixes[provider] ?? "");
+	const hub = createHub([
+		agent("Fable", 2_000, { history: { resolvedModel: "anthropic/claude-fable-5-2:high" } }),
+		agent("Astra", 1_000, { history: { resolvedModel: "openai-codex/gpt-6.2-astra" } }),
+	]);
+	const chips = () =>
+		Object.fromEntries((pickerProps(hub).items ?? []).map(item => [item.id, item.chips?.map(chip => chip.text)]));
+	try {
+		expect(chips()).toEqual({ Fable: ["claude-fable-5-2"], Astra: ["gpt-6.2-astra"] });
+		setShortModelSlugsEnabled(true);
+		expect(chips()).toEqual({ Fable: ["fable-5-2"], Astra: ["6.2-astra"] });
+		// The provider gained a chat model outside the shared prefix; no agent or observer event fires.
+		prefixes.anthropic = "";
+		expect(chips()).toEqual({ Fable: ["claude-fable-5-2"], Astra: ["6.2-astra"] });
+	} finally {
+		hub.dispose();
+		setShortModelSlugsEnabled(false);
+		setModelIdPrefixSource(undefined);
 	}
 });
 
