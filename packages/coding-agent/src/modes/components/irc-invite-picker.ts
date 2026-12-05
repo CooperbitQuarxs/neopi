@@ -16,12 +16,16 @@ import {
 	visibleWidth,
 } from "@oh-my-pi/pi-tui";
 import { bottomBorder, row, topBorder } from "@oh-my-pi/pi-tui/chrome/overlay-box";
-import { formatKeyHints } from "@oh-my-pi/pi-tui/key-hint-format";
+import { formatKeyHints, type KeyName } from "@oh-my-pi/pi-tui/key-hint-format";
 import { compileMenuRegex } from "@oh-my-pi/pi-tui/menu-search";
+import { EMPTY_NODE, item, node, span, stableKey } from "@oh-my-pi/pi-tui/native/describe";
+import { Memo } from "@oh-my-pi/pi-tui/native/memo";
+import type { DescribeContext, NativeNode, NativeUiEvent } from "@oh-my-pi/pi-tui/native/node";
+import { hintsRow, type NativeHint, overlayCard, selectList } from "@oh-my-pi/pi-tui/native/overlay";
 import type { AgentStatus } from "@oh-my-pi/pi-tui/overlays/agent-hub-types";
 import { sanitizeDisplaySingleLine } from "@oh-my-pi/pi-tui/overlays/extensions/display-text";
 import { theme } from "@oh-my-pi/pi-tui/theme";
-import { t } from "@oh-my-pi/pi-utils/i18n";
+import { getLocale, t } from "@oh-my-pi/pi-utils/i18n";
 
 const GROUP_ORDER: Record<AgentStatus, number> = { parked: 0, aborted: 1, idle: 2, running: 3 };
 const STATES = ["any", "running", "idle", "parked"] as const;
@@ -59,6 +63,8 @@ export interface IrcInvitePickerOptions {
 	onClose(): void;
 	/** Available popup height including borders. */
 	maxRows?(): number;
+	/** Called after a pointer action changed what the picker shows. */
+	requestRender?(): void;
 }
 
 type Page =
@@ -72,6 +78,13 @@ type Page =
 			slug: MenuSearchField;
 	  }
 	| { kind: "confirm"; menu: MenuSelection<ConfirmRow>; viewport: MenuViewport; mode: IrcInviteNoticeMode };
+type ConfirmPage = Extract<Page, { kind: "confirm" }>;
+
+interface Room {
+	id: string;
+	name: string;
+	marks: Set<string>;
+}
 
 function actionMenu<T extends string>(items: readonly T[], initial?: T): MenuSelection<T> {
 	return new MenuSelection(items, { getKey: item => item, getSearchText: item => item }, initial);
@@ -82,6 +95,35 @@ function containsMatcher(pattern: string): (text: string) => boolean {
 	if (regex) return text => regex.regex?.test(text) ?? false;
 	const needle = pattern.toLowerCase();
 	return text => text.toLowerCase().includes(needle);
+}
+
+/**
+ * A search field's nodes: an `input` keyed `key` while it is edited, then what `MenuSearchField.render`
+ * puts beside the text: the invalid-regex error, else the keys the field owns while it is edited.
+ */
+function fieldNodes(field: MenuSearchField, editing: boolean, prompt: string, key: string, vim: boolean): NativeNode[] {
+	const nodes: NativeNode[] = [];
+	if (editing) {
+		nodes.push(
+			node("input", { text: field.value, cursor: field.cursor, prompt: [span(prompt, "muted")] }, undefined, key),
+		);
+	}
+	const error = compileMenuRegex(field.value)?.error;
+	if (error) {
+		const message = t("tui.components.search.invalid_regex", { error });
+		nodes.push(node("text", { spans: [span(message, "error")] }, undefined, `${key}-error`));
+	} else if (editing) {
+		const insert = field.vimMode === "insert";
+		const keys = t("tui.components.search.focused_hint", {
+			vim: vim ? `${insert ? "I" : "N"} · ` : "",
+			escape: t(vim && insert ? "tui.components.search.normal" : "tui.components.search.cancel"),
+		});
+		// The catalog entry continues a line; here it stands alone.
+		nodes.push(
+			node("text", { spans: [span(keys.replace(/^\s*·\s*/, ""), "muted")] }, undefined, `${key}-keys`),
+		);
+	}
+	return nodes;
 }
 
 /** Keep one instance for the lifetime of the IRC client, not one per popup. */
@@ -99,7 +141,9 @@ export class IrcInvitePickerComponent implements Component {
 			return agents.filter(agent => query.match(agent.name).matches || query.match(agent.modelSlug).matches);
 		},
 	});
-	#room: { id: string; name: string; marks: Set<string> } | undefined;
+	readonly #native = new Memo();
+	readonly #hints = new Memo();
+	#room: Room | undefined;
 	#page: Page = { kind: "list" };
 
 	constructor(options: IrcInvitePickerOptions) {
@@ -188,10 +232,8 @@ export class IrcInvitePickerComponent implements Component {
 		if (page.kind === "list") {
 			if (action && applyMenuMotion(action, this.#agents, this.#viewport).handled) return;
 			if (action?.kind === "search") this.#search.focused = true;
-			else if (action?.kind === "toggle") {
-				const agent = this.#agents.selectedItem;
-				if (agent && !room.marks.delete(agent.id)) room.marks.add(agent.id);
-			} else if (action?.kind === "confirm") {
+			else if (action?.kind === "toggle") this.#toggleSelectedAgent(room);
+			else if (action?.kind === "confirm") {
 				this.refresh();
 				if (room.marks.size > 0) {
 					this.#page = {
@@ -246,19 +288,195 @@ export class IrcInvitePickerComponent implements Component {
 			return;
 		}
 
-		if (action.kind !== "confirm" && action.kind !== "toggle") return;
-		const choice = page.menu.selectedItem;
-		if (!choice) return;
-		if (choice === "back") this.#page = { kind: "list" };
-		else if (choice !== "add") page.mode = choice;
-		else if (action.kind === "confirm") {
-			this.refresh();
-			if (this.#page !== page || room.marks.size === 0) return;
-			const agentIds = this.#agents.items.filter(agent => room.marks.has(agent.id)).map(agent => agent.id);
-			this.#marks.delete(room.id);
-			this.#dismiss();
-			this.#options.onConfirm({ roomId: room.id, agentIds, noticeMode: page.mode });
+		if (action.kind === "confirm" || action.kind === "toggle") {
+			this.#runConfirmRow(room, page, action.kind === "confirm");
 		}
+	}
+
+	/** The picker as native nodes; the caller returns this as its own root while the picker is open. */
+	describe(_cx: DescribeContext, focused = true): NativeNode {
+		const room = this.#room;
+		if (!room) return EMPTY_NODE;
+		const page = this.#page;
+		const vim = getMenuSearchVimMode();
+		const hints = this.#describeHints(page.kind, vim);
+		const { checked, unchecked } = theme.checkbox;
+		const mark = (on: boolean) => span(`${on ? checked : unchecked} `, on ? "success" : "dim");
+		const muted = (content: string, key: string) =>
+			node("text", { spans: [span(content, "muted")] }, undefined, key);
+		// The room stays in the head on every page; a sub-page names its step in the body.
+		const card = (children: readonly NativeNode[]) =>
+			overlayCard(
+				"omp.overlay.ircInvite",
+				t("overlays.irc_invite.title", { room: sanitizeDisplaySingleLine(room.name) }),
+				page.kind === "list"
+					? children
+					: [
+							node(
+								"text",
+								{ spans: [span(t(`overlays.irc_invite.${page.kind}_title`), "strong")] },
+								undefined,
+								"step",
+							),
+							...children,
+						],
+			);
+
+		if (page.kind === "list") {
+			const agents = this.#agents.visibleItems;
+			const search = this.#search;
+			const editing = focused && search.focused;
+			const noCandidates = this.#agents.items.length === 0;
+			const deps: unknown[] = [
+				page.kind,
+				hints,
+				getLocale(),
+				checked,
+				unchecked,
+				room.name,
+				room.marks.size,
+				this.#agents.selectedKey,
+				noCandidates,
+				editing,
+				search.value,
+				search.cursor,
+				search.vimMode,
+			];
+			for (const agent of agents) {
+				deps.push(agent.id, agent.name, agent.modelSlug, agent.status, room.marks.has(agent.id));
+			}
+			return this.#native.get(deps, () => {
+				const rows: NativeNode[] = [];
+				let group: AgentStatus | undefined;
+				for (const agent of agents) {
+					if (agent.status !== group) {
+						group = agent.status;
+						rows.push(muted(t(`overlays.irc_invite.state.${group}`), `group-${group}`));
+					}
+					rows.push(
+						item(stableKey(agent.id), {
+							label: [mark(room.marks.has(agent.id)), span(sanitizeDisplaySingleLine(agent.name))],
+							value: [span(sanitizeDisplaySingleLine(agent.modelSlug), "muted")],
+						}),
+					);
+				}
+				const selected = this.#agents.selectedItem;
+				const empty = noCandidates ? "overlays.irc_invite.no_agents" : "tui.components.search.no_matching_items";
+				const prefix = t("tui.components.search.prefix");
+				const children: NativeNode[] = [
+					selectList("agents", rows, {
+						selected: selected ? stableKey(selected.id) : null,
+						virtual: true,
+						empty: [span(t(empty), "muted")],
+						grow: 1,
+					}),
+					muted(t("overlays.irc_invite.selected", { count: room.marks.size }), "count"),
+				];
+				if (!editing) {
+					children.push(
+						search.value
+							? node(
+									"text",
+									{ spans: [span(prefix, "muted"), span(replaceTabs(search.value), "accent")] },
+									undefined,
+									"search",
+								)
+							: muted(t("tui.components.search.placeholder"), "search"),
+					);
+				}
+				children.push(...fieldNodes(search, editing, prefix, "search", vim), hints);
+				return card(children);
+			});
+		}
+
+		if (page.kind === "matching") {
+			const field = page.name.focused ? "name" : page.slug.focused ? "slug" : undefined;
+			const editing = focused && field !== undefined;
+			const deps = [
+				page.kind,
+				hints,
+				getLocale(),
+				room.name,
+				page.menu.selectedKey,
+				page.state,
+				page.name.confirmedQuery,
+				page.slug.confirmedQuery,
+				field ? page[field].value : undefined,
+				field,
+				editing,
+				field ? page[field].cursor : 0,
+				field ? page[field].vimMode : undefined,
+			];
+			return this.#native.get(deps, () => {
+				// A row shows the pattern Enter would apply; the draft being typed is in the input below.
+				const rows = page.menu.visibleItems.map(condition => {
+					const value =
+						condition === "state"
+							? t(`overlays.irc_invite.state.${STATES[page.state]}`)
+							: sanitizeDisplaySingleLine(page[condition].confirmedQuery);
+					return item(condition, {
+						label: t(`overlays.irc_invite.condition.${condition}`),
+						value: value ? [span(value, "muted")] : undefined,
+					});
+				});
+				const children: NativeNode[] = [
+					selectList("conditions", rows, { selected: page.menu.selectedKey ?? null }),
+				];
+				if (field) {
+					const prompt = `${t(`overlays.irc_invite.condition.${field}`)}: `;
+					children.push(...fieldNodes(page[field], editing, prompt, "field", vim));
+				}
+				children.push(hints);
+				return card(children);
+			});
+		}
+
+		const deps = [
+			page.kind,
+			hints,
+			getLocale(),
+			room.name,
+			checked,
+			unchecked,
+			page.menu.selectedKey,
+			page.mode,
+			room.marks.size,
+		];
+		return this.#native.get(deps, () => {
+			const rows = page.menu.visibleItems.map(choice =>
+				choice === "back" || choice === "add"
+					? item(choice, { label: t(`overlays.irc_invite.${choice}`, { count: room.marks.size }) })
+					: item(choice, {
+							label: [mark(page.mode === choice), span(t(`overlays.irc_invite.notice.${choice}`))],
+						}),
+			);
+			return card([selectList("confirm", rows, { selected: page.menu.selectedKey ?? null }), hints]);
+		});
+	}
+
+	/** Pointer actions on the described picker; `event.key` is relative to the node `describe` returned. */
+	handleNativeEvent(event: NativeUiEvent): void {
+		const room = this.#room;
+		if (!room || (event.type !== "select" && event.type !== "activate")) return;
+		const page = this.#page;
+		const activate = event.type === "activate";
+		if (page.kind === "list") {
+			if (event.key !== "agents") return;
+			const agent = this.#agents.visibleItems.find(candidate => stableKey(candidate.id) === event.item);
+			if (!agent) return;
+			const moved = this.#agents.setSelectedKey(agent.id);
+			if (moved) this.#viewport.reveal();
+			if (activate) this.#toggleSelectedAgent(room);
+			if (moved || activate) this.#options.requestRender?.();
+			return;
+		}
+		if (event.key !== (page.kind === "matching" ? "conditions" : "confirm")) return;
+		const moved = page.menu.setSelectedKey(event.item);
+		if (page.menu.selectedKey !== event.item) return;
+		if (moved) page.viewport.reveal();
+		if (activate && page.kind === "confirm") this.#runConfirmRow(room, page, true);
+		else if (!moved) return;
+		this.#options.requestRender?.();
 	}
 
 	render(width: number, focused = true): readonly string[] {
@@ -357,6 +575,65 @@ export class IrcInvitePickerComponent implements Component {
 	#renderChoice(fit: (text: string) => string, text: string, selected: boolean): string {
 		const fitted = fit(`${selected ? "> " : "  "}${text}`);
 		return selected ? theme.fg("accent", fitted) : fitted;
+	}
+
+	/** Space on the agent list: flip the mark of the agent under the cursor. */
+	#toggleSelectedAgent(room: Room): void {
+		const agent = this.#agents.selectedItem;
+		if (agent && !room.marks.delete(agent.id)) room.marks.add(agent.id);
+	}
+
+	/** Run the confirmation row under the cursor; only `confirm` (Enter), never Space, sends the batch. */
+	#runConfirmRow(room: Room, page: ConfirmPage, confirm: boolean): void {
+		const choice = page.menu.selectedItem;
+		if (!choice) return;
+		if (choice === "back") this.#page = { kind: "list" };
+		else if (choice !== "add") page.mode = choice;
+		else if (confirm) {
+			this.refresh();
+			if (this.#page !== page || room.marks.size === 0) return;
+			const agentIds = this.#agents.items.filter(agent => room.marks.has(agent.id)).map(agent => agent.id);
+			this.#marks.delete(room.id);
+			this.#dismiss();
+			this.#options.onConfirm({ roomId: room.id, agentIds, noticeMode: page.mode });
+		}
+	}
+
+	/**
+	 * The page's hint line as keycaps. It is the line `render` shows, read as ` · `-separated
+	 * `<key> <label>` parts, where the key is a placeholder of the catalog entry or a literal key.
+	 */
+	#describeHints(kind: Page["kind"], vim: boolean): NativeNode {
+		const kb = getKeybindings();
+		const template = t(`overlays.irc_invite.${kind}_hint`);
+		const toggle = kb.getKeys("tui.select.toggle");
+		const search = kb.getKeys("tui.select.search");
+		const confirm = kb.getKeys("tui.select.confirm");
+		const cancel = kb.getKeys("tui.select.cancel");
+		const deps = [template, vim, toggle.join(" "), search.join(" "), confirm.join(" "), cancel.join(" ")];
+		return this.#hints.get(deps, () => {
+			const bound: Record<string, readonly KeyName[]> = {
+				move: vim ? ["up", "down", "j", "k"] : ["up", "down"],
+				horizontal: vim ? ["left", "right", "h", "l"] : ["left", "right"],
+				toggle,
+				search,
+				confirm,
+				cancel,
+			};
+			const hints: NativeHint[] = [];
+			for (const part of template.split(" · ")) {
+				const match = /^(?:\{(\w+)\}|(\S+)) (.+)$/.exec(part);
+				if (!match) {
+					hints.push({ keys: [], label: part });
+					continue;
+				}
+				const [, placeholder, literal, label = ""] = match;
+				const keys = placeholder === undefined ? [literal as KeyName] : (bound[placeholder] ?? []);
+				// An unbound action has no key to show, so its hint is dropped like `actionHint` does.
+				if (keys.length > 0) hints.push({ keys, label });
+			}
+			return hintsRow(hints);
+		});
 	}
 
 	#dismiss(): void {
