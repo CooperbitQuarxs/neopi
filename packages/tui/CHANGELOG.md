@@ -5,6 +5,7 @@
 ### Added
 
 - Keybindings accept an ordered two-key sequence as one alternative, written space-separated (`"ctrl+\\ ctrl+n"`); hints and `/hotkeys` show both keys.
+- Status-line segments `irc_unread`, `irc_unread_k` and `irc_unread_hex` show a host-supplied IRC unread count as decimal, thousands or hex, each with an editable template ([#932](https://github.com/PsychedelicShayna/neopi/issues/932)).
 
 ### Changed
 

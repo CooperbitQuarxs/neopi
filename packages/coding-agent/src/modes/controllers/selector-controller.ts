@@ -1295,6 +1295,7 @@ export class SelectorController {
 				rightSegments: restore.rightSegments,
 				usageTemplates: {
 					...restore.segmentOptions.usageBars?.templates,
+					...restore.segmentOptions.ircUnread?.templates,
 					...(restore.segmentOptions.liveMeter?.template
 						? { live_meter: restore.segmentOptions.liveMeter.template }
 						: {}),

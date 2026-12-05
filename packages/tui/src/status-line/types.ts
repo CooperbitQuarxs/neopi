@@ -45,6 +45,8 @@ export interface StatusLineSegmentOptions {
 	/** Per-widget text templates for `usage:<provider>:<window>[:<tier>]` bars, keyed by segment id. */
 	usageBars?: { templates?: Record<string, string> };
 	liveMeter?: { template?: string };
+	/** Text templates of the `irc_unread*` segments, keyed by segment id. */
+	ircUnread?: { templates?: Record<string, string> };
 }
 
 export interface StatusLineSettings {
@@ -228,6 +230,23 @@ export interface SegmentContext {
 	} | null;
 	/** What the next request finds in the prompt cache; read only when the `cache` segment is configured. */
 	promptCache?: PromptCacheStatus;
+	/** Unviewed IRC traffic; read only while an `irc_unread*` segment is configured, null without a counting host. */
+	ircUnread?: IrcUnreadStatus | null;
+}
+
+/** What the `irc_unread*` segments show. */
+export interface IrcUnreadStatus {
+	/** Messages from others not yet viewed in their own conversation. */
+	count: number;
+	/** A message arrived since the IRC client was last opened. */
+	fresh: boolean;
+}
+
+/** The host's counter behind the `irc_unread*` segments. */
+export interface IrcUnreadSource {
+	/** Called when the effective layout starts or stops showing the count; the host counts only in between. */
+	track(enabled: boolean): void;
+	read(): IrcUnreadStatus | null;
 }
 
 /** How close an account's saved resets are to expiring, when it is worth a warning. */

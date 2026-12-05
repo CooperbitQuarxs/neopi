@@ -1245,6 +1245,20 @@ The `cache` segment (in the `full` and `nerd` presets) shows before you send whe
 
 The `live_meter` segment shows microphone and playback levels during live calls. Built-in presets include it; for an explicit custom layout, add **Live audio meter** in `/statusline`. Press Tab on it to edit the template, stored at `statusLine.segmentOptions.liveMeter.template`. `{mic}` and `{output}` each expand to a six-cell bar. `{{` and `}}` produce literal braces. An empty template restores `Mic {mic}  Out {output}`.
 
+#### IRC unread counter
+
+Three segments show how many IRC messages from others you have not yet viewed in their own conversation, messages between other agents included. None is in a built-in preset; add one in `/statusline`:
+
+| Segment          | Picker entry             | Default template | 65535 shows as |
+| ---------------- | ------------------------ | ---------------- | -------------- |
+| `irc_unread`     | IRC unread               | `{n}`            | `65535`        |
+| `irc_unread_k`   | IRC unread (thousands)   | `{k1}k`          | `65.5k`        |
+| `irc_unread_hex` | IRC unread (hex)         | `0x{hex}`        | `0xFFFF`       |
+
+Press Tab on one to edit its template, stored at `statusLine.segmentOptions.ircUnread.templates` under the segment's name. Any of the three accepts `{n}` (decimal), `{k1}` and `{k2}` (thousands rounded to one or two decimals) and `{hex}` (uppercase hex); other text is kept as typed, and `{{` and `}}` produce literal braces. An empty template restores the default.
+
+The number falls when you view a room or DM; reading a message in Traffic does not lower it. The segment takes the unread colour when a message arrives while the IRC client is closed. Opening the client (Alt+I) resets the colour and leaves the rest of the number alone: only the conversation it opens on counts as viewed, which is the room or DM that notified you, or the one you were last in. It is hidden when nothing is unviewed. Messages are counted only while one of these segments is in the status line: adding one starts from the recent IRC history, and removing the last one discards the count.
+
 ### Interaction
 
 | Key                    | Type    | Default         | Values                                                                                                  |

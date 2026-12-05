@@ -45,7 +45,7 @@ import { canReuseCachedPr, createPrCacheContext, isSamePrCacheContext, type PrCa
 import { summarizeUsageResetCredits } from "../overlays/usage-display";
 import { getPreset } from "./presets";
 import { describeSegment, renderSegment, type SegmentContext } from "./segments";
-import { parseUsageBarSegmentId } from "./schema";
+import { isIrcUnreadSegmentId, parseUsageBarSegmentId } from "./schema";
 import { promptCacheBrief } from "./prompt-cache";
 import type { TspMeterMark, TspProps } from "@oh-my-pi/pi-wire";
 import type { NativeNode, NativeUiEvent } from "../native/node";
@@ -61,6 +61,8 @@ import type {
 	ComposerFacts,
 	ComposerFactsSource,
 	EffectiveStatusLineSettings,
+	IrcUnreadSource,
+	IrcUnreadStatus,
 	SegmentView,
 	SeparatorDef,
 	StatusLineSegmentId,
@@ -756,6 +758,11 @@ export class StatusLineComponent<TSession extends StatusLineSession = StatusLine
 	#subagentCount: number = 0;
 	#runningSubagentIds = new Set<string>();
 	#subagentTreeCost = 0;
+	#ircUnreadSource: IrcUnreadSource | undefined;
+	/** An `irc_unread*` segment is in the effective layout, and the source was told so. */
+	#ircUnreadTracked = false;
+	/** What the last segment context or change probe read; undefined before either. */
+	#ircUnreadShown: IrcUnreadStatus | null | undefined;
 	#pinnedSessionIds = new Set<string>();
 	/**
 	 * Active-processing accounting for the `time_spent` segment, keyed per
@@ -1012,6 +1019,7 @@ export class StatusLineComponent<TSession extends StatusLineSession = StatusLine
 	updateSettings(settings: StatusLineSettings): void {
 		this.#settings = settings;
 		this.#effectiveSettings = undefined;
+		this.#syncIrcUnreadTracking();
 		this.#invalidateStatusLineRenderCache();
 		if (this.#onBranchChange) this.#setupGitWatcher();
 		this.#syncPricingTimer();
@@ -1054,6 +1062,36 @@ export class StatusLineComponent<TSession extends StatusLineSession = StatusLine
 		this.#subagentTreeCost = next;
 		this.#invalidateStatusLineRenderCache();
 		return true;
+	}
+
+	/** The host counter behind the `irc_unread*` segments; it counts only while one of them is configured. */
+	setIrcUnreadSource(source: IrcUnreadSource | undefined): void {
+		this.#ircUnreadSource = source;
+		this.#ircUnreadShown = undefined;
+		this.#ircUnreadTracked = false;
+		this.#syncIrcUnreadTracking();
+		this.#invalidateStatusLineRenderCache();
+	}
+
+	/** The host's IRC traffic or read state moved. True when a configured segment now shows something else. */
+	ircUnreadChanged(): boolean {
+		if (!this.#ircUnreadTracked) return false;
+		const next = this.#ircUnreadSource?.read() ?? null;
+		const shown = this.#ircUnreadShown;
+		if (shown !== undefined && next?.count === shown?.count && next?.fresh === shown?.fresh) return false;
+		this.#ircUnreadShown = next;
+		this.#invalidateStatusLineRenderCache();
+		return true;
+	}
+
+	/** Tell the source when the effective layout (a preview included) starts or stops showing the count. */
+	#syncIrcUnreadTracking(): void {
+		const { leftSegments, rightSegments } = this.#resolveSettings();
+		const shows = leftSegments.some(isIrcUnreadSegmentId) || rightSegments.some(isIrcUnreadSegmentId);
+		if (shows === this.#ircUnreadTracked) return;
+		this.#ircUnreadTracked = shows;
+		this.#ircUnreadShown = undefined;
+		this.#ircUnreadSource?.track(shows);
 	}
 
 	/**
@@ -2817,6 +2855,7 @@ export class StatusLineComponent<TSession extends StatusLineSession = StatusLine
 				return !identity || this.host.limitMatchesActiveAccount(report, limit, identity);
 			},
 			promptCache,
+			ircUnread: this.#ircUnreadTracked ? (this.#ircUnreadShown = this.#ircUnreadSource?.read() ?? null) : undefined,
 		};
 	}
 
