@@ -20,7 +20,17 @@ import { bottomBorder, row, topBorder } from "@oh-my-pi/pi-tui/chrome/overlay-bo
 import { formatKeyHints } from "@oh-my-pi/pi-tui/key-hint-format";
 import { compileMenuRegex } from "@oh-my-pi/pi-tui/menu-search";
 import { agentColored } from "@oh-my-pi/pi-tui/overlays/agent-identity";
-import { statusGlyph } from "@oh-my-pi/pi-tui/overlays/agent-hub-renderer";
+import { statusGlyph, statusGlyphSpan } from "@oh-my-pi/pi-tui/overlays/agent-hub-renderer";
+import { col, compact, item, keyed, list, node, span, stableKey, text } from "@oh-my-pi/pi-tui/native/describe";
+import {
+	type DescribeContext,
+	leafKey,
+	type NativeChild,
+	type NativeNode,
+	type NativeScreen,
+	type NativeUiEvent,
+} from "@oh-my-pi/pi-tui/native/node";
+import { escCloseButton } from "@oh-my-pi/pi-tui/native/overlay";
 import { sanitizeDisplaySingleLine } from "@oh-my-pi/pi-tui/overlays/extensions/display-text";
 import { clockTime } from "@oh-my-pi/pi-tui/overlays/irc-viewer";
 import type { IrcLogEntry } from "@oh-my-pi/pi-tui/tools/irc";
@@ -777,7 +787,10 @@ export class IrcClientComponent implements Component {
 		// Only insert mode hands keys to the composer; in normal mode nothing reaches the draft.
 		const editor = this.#insert ? this.#editor(this.#model.selected) : undefined;
 		if (action && action !== "pending" && action.kind === "page" && this.#page !== "roster") {
-			(this.#preview() ? this.#previewFeed : this.#feed).page(action.delta);
+			// The message list pages its selection; a sidebar preview or an unfocused list just scrolls.
+			if (this.#preview()) this.#previewFeed.scrollPage(action.delta);
+			else if (listFocused) this.#feed.page(this.#model.entries(), action.delta);
+			else this.#feed.scrollPage(action.delta);
 			return;
 		}
 		if (
@@ -864,26 +877,8 @@ export class IrcClientComponent implements Component {
 			}
 			const selected = this.#sidebar.selectedItem;
 			if (action?.kind === "search") this.#search.focused = true;
-			else if (action?.kind === "confirm" && selected?.type === "conversation") this.#activate(selected.key);
-			else if (action?.kind === "confirm" && selected?.type === "shortcut") {
-				switch (selected.key) {
-					case "new_room":
-						this.#create();
-						break;
-					case "roster":
-						this.#openRoster();
-						break;
-					case "see_all":
-						this.#openRoster(this.#lastVisibleRoom);
-						break;
-					case "open_dms":
-						this.#page = "dms";
-						this.#sidebarView.setTop(undefined);
-						this.#refresh();
-						this.#previewEnabled = true;
-						break;
-				}
-			} else this.#shortcuts(data, selected?.type === "conversation" ? selected.key : target);
+			else if (action?.kind === "confirm") this.#confirmSidebar();
+			else this.#shortcuts(data, selected?.type === "conversation" ? selected.key : target);
 			return;
 		}
 		const entries = this.#model.entries();
@@ -906,20 +901,48 @@ export class IrcClientComponent implements Component {
 		else if (action?.kind === "scroll") this.#feed.scroll(action.delta);
 		else if (action?.kind === "boundary")
 			this.#feed.select(entries, action.edge === "first" ? 0 : entries.length - 1);
-		else if (action?.kind === "confirm" && target === IRC_TRAFFIC_ID) {
-			const entry = this.#feed.selected(entries);
-			if (entry) {
-				const id = ircEntryConversationId(entry);
-				if (id !== IRC_TRAFFIC_ID) {
-					const inConversation = this.#model.entries(id);
-					this.#activate(
-						id,
-						true,
-						ircEntryId(inConversation.at(-1) ?? entry) === ircEntryId(entry) ? undefined : ircEntryId(entry),
-					);
-				}
+		else if (action?.kind === "confirm" && target === IRC_TRAFFIC_ID) this.#openTrafficEntry();
+		else this.#shortcuts(data, target);
+	}
+
+	/** Enter on the sidebar row under the cursor: open a conversation, or run a shortcut row. */
+	#confirmSidebar(): void {
+		const selected = this.#sidebar.selectedItem;
+		if (selected?.type === "conversation") this.#activate(selected.key);
+		else if (selected?.type === "shortcut") {
+			switch (selected.key) {
+				case "new_room":
+					this.#create();
+					break;
+				case "roster":
+					this.#openRoster();
+					break;
+				case "see_all":
+					this.#openRoster(this.#lastVisibleRoom);
+					break;
+				case "open_dms":
+					this.#page = "dms";
+					this.#sidebarView.setTop(undefined);
+					this.#refresh();
+					this.#previewEnabled = true;
+					break;
 			}
-		} else this.#shortcuts(data, target);
+		}
+	}
+
+	/** Enter on a Traffic message: open the conversation it belongs to, at that message. */
+	#openTrafficEntry(): void {
+		const entries = this.#model.entries();
+		const entry = this.#feed.selected(entries);
+		if (!entry) return;
+		const id = ircEntryConversationId(entry);
+		if (id === IRC_TRAFFIC_ID) return;
+		const inConversation = this.#model.entries(id);
+		this.#activate(
+			id,
+			true,
+			ircEntryId(inConversation.at(-1) ?? entry) === ircEntryId(entry) ? undefined : ircEntryId(entry),
+		);
 	}
 
 	#shortcuts(data: string, id: IrcConversationId): void {
@@ -1017,6 +1040,371 @@ export class IrcClientComponent implements Component {
 		lines.push(row(status, width));
 		lines.push(bottomBorder(width));
 		return lines;
+	}
+
+	// ========================================================================
+	// Native: the client as a Tern page
+	// ========================================================================
+
+	/** The client fills a screen surface of its own while open. */
+	describeScreen(_cx: DescribeContext): NativeScreen {
+		return { role: "omp.irc", main: [this], dock: [] };
+	}
+
+	/**
+	 * The three panes as native nodes: conversations, the open conversation (heading, message list, composer)
+	 * and the room's members, with the same state and keys as {@link render}. Every pointer action routes to
+	 * the code path of the key it mirrors (see {@link handleNativeEvent}).
+	 */
+	describe(cx: DescribeContext): NativeNode | null {
+		if (!this.#open) return null;
+		// The invite picker keeps its terminal rows until it describes itself.
+		if (this.#invite.isOpen) return null;
+		this.#sidebarRows = Math.max(1, this.options.maxRows() - 4);
+		this.#refresh();
+		if (this.#popup) return this.#describePopup(this.#popup);
+		const id = this.#displayId() ?? this.#model.selected;
+		const room = this.#room(id);
+		const preview = this.#preview() !== undefined;
+		const showSidebar = cx.cols >= 2 * MIN_PANE_WIDTH + 1 || this.#region === "sidebar";
+		const showMembers =
+			(cx.cols >= 3 * MIN_PANE_WIDTH + 2 && (room?.members.length ?? 0) > 0) || this.#region === "members";
+		const center =
+			this.#page === "roster"
+				? this.#describeRoster()
+				: this.#describeConversation(id, room, preview, cx, showSidebar, showMembers);
+		const panes = compact([
+			showSidebar && this.#describeSidebar(),
+			keyed(col([center], { grow: 1, basis: 0, role: "omp.irc.center", gap: "sm" }), "center"),
+			showMembers && this.#describeMembers(room),
+		]);
+		if (this.focused && this.#page !== "roster" && !preview && this.#feed.following) this.#model.markRead();
+		const status = this.#error ?? (this.#busy ? label("working") : this.#notice);
+		return node("col", { role: "omp.irc.client", gap: "sm", grow: 1 }, [
+			node("row", { justify: "between", align: "center" }, [text([span("IRC", "title")]), escCloseButton()], "head"),
+			node("row", { gap: "lg", align: "stretch", grow: 1, role: "omp.irc.panes" }, panes, "panes"),
+			...compact([
+				this.#page !== "roster" && !this.#search.focused && this.#search.value
+					? keyed(
+							text([span(`${label("search")}: ${sanitizeDisplaySingleLine(this.#search.value)}`, "accent")]),
+							"query",
+						)
+					: undefined,
+				this.#search.focused
+					? node(
+							"input",
+							{ text: this.#search.value, cursor: this.#search.cursor, prompt: [span("/", "muted")] },
+							undefined,
+							"search",
+						)
+					: undefined,
+				status
+					? keyed(
+							text([span(status, this.#error ? "error" : this.#notice ? "warning" : "muted")], { wrap: "word" }),
+							"status",
+						)
+					: undefined,
+			]),
+			keyed(text([span(this.#hints(room), "muted")], { wrap: "word" }), "hints"),
+		]);
+	}
+
+	#paneHeading(title: string, region: Region): NativeNode {
+		const focused = this.focused && this.#region === region;
+		return text([
+			span(focused ? `${theme.nav.selected} ${title}` : title, focused ? "accent strong" : "muted strong"),
+		]);
+	}
+
+	#describeSidebar(): NativeNode {
+		const items = this.#sidebar.visibleItems;
+		const cursor = this.#region === "sidebar" ? this.#sidebar.selectedKey : undefined;
+		const active = this.#model.selected;
+		const rows = items.map(row => {
+			const key = `s${stableKey(row.key)}`;
+			if (row.type === "group") return item(key, { label: [span(`─ ${row.text}`, "dim")], disabled: true });
+			const conversation = row.type === "conversation" ? row.conversation : undefined;
+			const unread =
+				row.type === "conversation"
+					? (conversation?.unread ?? (row.key === IRC_TRAFFIC_ID ? this.#model.unread() : 0))
+					: 0;
+			const quiet =
+				row.type === "conversation" &&
+				row.key !== IRC_TRAFFIC_ID &&
+				this.#model.notificationLevel(row.key) === "none";
+			const lead = `${conversation?.pinned ? "★ " : ""}${unread && conversation?.kind === "dm" ? "✉ " : ""}`;
+			const tone = unread && !quiet ? "accent" : row.key === active ? undefined : "muted";
+			return item(key, {
+				label: [span(`${lead}${row.text}`, row.key === active ? `strong${tone ? ` ${tone}` : ""}` : tone)],
+				value: unread ? [span(String(unread), quiet ? "dim" : "accent")] : undefined,
+			});
+		});
+		const selected = cursor ?? (items.some(row => row.key === active) ? active : undefined);
+		const children: NativeChild[] = [
+			this.#paneHeading(label(this.#page === "dms" ? "open_dms_title" : "conversations"), "sidebar"),
+			list(
+				rows,
+				{
+					selected: selected ? `s${stableKey(selected)}` : null,
+					empty: [span(label("no_dms"), "dim")],
+					actions: { click: "select", dblclick: "activate" },
+					grow: 1,
+				},
+				"sidebar",
+			),
+		];
+		return keyed(
+			col(children, { gap: "xs", min: { w: "22ch" }, max: { w: "30ch" }, role: "omp.irc.sidebar" }),
+			"side",
+		);
+	}
+
+	#describeRoster(): NativeNode {
+		const items = this.#roster.visibleItems.map(entry => {
+			const room = this.#rooms.get(entry.room);
+			const details = [
+				label("member_count", { count: room?.members.length ?? 0 }),
+				label(room?.joined ? "joined" : "not_joined"),
+			];
+			if (room?.notifications) details.push(label(`level.${room.notifications}`));
+			if (entry.lastMessageAt !== undefined) details.push(clockTime(entry.lastMessageAt));
+			const quiet = this.#model.notificationLevel(entry.id) === "none";
+			return item(`r${stableKey(entry.id)}`, {
+				label: [span(`${entry.pinned ? "★ " : ""}${this.#title(entry.id)}`, "strong")],
+				detail: [span(details.join(" · "), "muted")],
+				value: entry.unread
+					? [span(label("unread", { count: entry.unread }), quiet ? "dim" : "accent")]
+					: undefined,
+			});
+		});
+		const selected = this.#roster.selectedKey;
+		return col(
+			[
+				this.#paneHeading(label("roster"), "center"),
+				text([
+					span(
+						label("roster_view", {
+							filter: label(`filter.${FILTERS[this.#filter]}`),
+							sort: label(`sort.${SORTS[this.#sort]}`),
+						}),
+						"muted",
+					),
+				]),
+				list(
+					items,
+					{
+						selected: selected ? `r${stableKey(selected)}` : null,
+						empty: [span(label("no_rooms"), "dim")],
+						actions: { click: "select", dblclick: "activate" },
+						grow: 1,
+					},
+					"roster",
+				),
+			],
+			{ gap: "xs", grow: 1 },
+		);
+	}
+
+	#describeConversation(
+		id: IrcConversationId,
+		room: IrcClientRoom | undefined,
+		preview: boolean,
+		cx: DescribeContext,
+		showSidebar: boolean,
+		showMembers: boolean,
+	): NativeNode {
+		const entries = this.#model.entries(id);
+		const canSend = !preview && this.#canSend(id);
+		const traffic = id === IRC_TRAFFIC_ID;
+		const listFocused = this.focused && this.#region === "center" && !preview;
+		const head: NativeChild[] = [this.#paneHeading(this.#title(id), "center")];
+		const badge = (value: string, tone: "accent" | "success" | "warning" | "muted", key: string) =>
+			node("badge", { text: value, tone }, undefined, key);
+		if (preview) head.push(badge(label("preview"), "muted", "preview"));
+		else if (room)
+			head.push(
+				room.joined ? badge(label("joined"), "success", "room") : badge(label("watching"), "warning", "room"),
+			);
+		if (canSend)
+			head.push(
+				this.#insert
+					? badge(t("status.vim.insert"), "success", "mode")
+					: badge(t("status.vim.normal"), "accent", "mode"),
+			);
+		const attributes: string[] = [];
+		if (room?.members.length) {
+			const names = room.members.map(member => sanitizeDisplaySingleLine(member.name)).join(", ");
+			attributes.push(`${label("member_count", { count: room.members.length })}: ${names}`);
+		}
+		if (room?.notifications) attributes.push(label(`level.${room.notifications}`));
+		if (otherIrcDmPeer(id, this.#host.operatorId))
+			attributes.push(label(`level.${this.#model.notificationLevel(id)}`));
+		if (attributes.length) head.push(text([span(attributes.join(" · "), "dim")], { truncate: "end" }));
+		const feed = preview ? this.#previewFeed : this.#feed;
+		// Motions measure pages against the share of the window the list may take.
+		const sides = Number(showSidebar) * 30 + Number(showMembers) * 32;
+		feed.measure(Math.max(MIN_PANE_WIDTH, cx.cols - sides), Math.floor(this.options.maxRows() * 0.66));
+		const messages = feed.describe(
+			entries,
+			listFocused && !this.#insert,
+			name => this.#name(name),
+			traffic,
+			label("no_messages"),
+		);
+		const { index, total } = feed.position;
+		const children: NativeChild[] = [
+			node("row", { gap: "sm", align: "center", wrap: true }, head, "heading"),
+			messages,
+			...compact([total ? keyed(text([span(label("position", { index, total }), "dim")]), "position") : undefined]),
+		];
+		if (canSend) {
+			const editor = this.#editor(id);
+			editor.focused = listFocused && this.#insert;
+			editor.setVimMode(getMenuSearchVimMode());
+			children.push(editor);
+		} else if (!traffic) {
+			const notice =
+				!preview && this.#quickReply && id.startsWith("room:")
+					? label("room_send_unavailable", { room: this.#title(id) })
+					: label(preview ? "preview_only" : "read_only");
+			children.push(keyed(text([span(notice, "dim")]), "composer"));
+		}
+		return col(children, { gap: "sm", grow: 1 });
+	}
+
+	#describeMembers(room: IrcClientRoom | undefined): NativeNode {
+		const members = this.#members.visibleItems.map(member => {
+			const tags: string[] = [];
+			if (member.muted) tags.push(label("badge.muted"));
+			if (member.permissions?.send === false) tags.push(label("badge.read_only"));
+			if (member.permissions?.admin) tags.push(label("badge.admin"));
+			const details = [member.agentType, member.displayModelSlug ?? member.modelSlug].filter(Boolean).join(" · ");
+			return item(`p${stableKey(member.id)}`, {
+				label: [
+					statusGlyphSpan(member.status),
+					span(` ${sanitizeDisplaySingleLine(member.name)}`, "strong"),
+					...(tags.length ? [span(` ${tags.join(" ")}`, "muted")] : []),
+				],
+				detail: [span(sanitizeDisplaySingleLine([details, member.activity].filter(Boolean).join(" · ")), "muted")],
+			});
+		});
+		const selected = this.#region === "members" ? this.#members.selectedKey : undefined;
+		return keyed(
+			col(
+				[
+					this.#paneHeading(label("members"), "members"),
+					list(
+						members,
+						{
+							selected: selected ? `p${stableKey(selected)}` : null,
+							empty: [span(label(room ? "no_members" : "no_room_selected"), "dim")],
+							actions: { click: "select", dblclick: "activate" },
+							grow: 1,
+						},
+						"members",
+					),
+				],
+				{ gap: "xs", min: { w: "24ch" }, max: { w: "34ch" }, role: "omp.irc.members" },
+			),
+			"members",
+		);
+	}
+
+	#describePopup(popup: Popup): NativeNode {
+		const status = this.#error
+			? text([span(this.#error, "error")])
+			: this.#busy
+				? text([span(label("working"), "muted")])
+				: undefined;
+		const body: NativeChild[] =
+			popup.type === "create"
+				? [popup.input]
+				: [
+						list(
+							popup.list.visibleItems.map((choice, index) => item(`c${index}`, { label: choice.label })),
+							{ selected: `c${popup.list.selectedIndex}`, actions: { click: "select", dblclick: "activate" } },
+							"choices",
+						),
+					];
+		return node("card", { head: popup.title, role: "omp.irc.popup", max: { w: "60ch" } }, compact([...body, status]));
+	}
+
+	/** Pointer actions on the described client; each runs the code path of the key it mirrors. */
+	handleNativeEvent(event: NativeUiEvent): void {
+		if (!this.#open) return;
+		try {
+			this.#handleNativeEvent(event);
+		} finally {
+			this.options.requestRender();
+		}
+	}
+
+	#handleNativeEvent(event: NativeUiEvent): void {
+		this.#notice = undefined;
+		if (event.type === "action") {
+			if (event.act === "close") this.options.onClose();
+			else if (event.act === "pick" || event.act === "open")
+				this.#pickMessage(leafKey(event.key), event.act === "open");
+			return;
+		}
+		if (event.type !== "select" && event.type !== "activate") return;
+		const activate = event.type === "activate" && !this.#busy;
+		const popup = this.#popup;
+		switch (leafKey(event.key)) {
+			case "choices": {
+				if (popup?.type !== "choices") return;
+				const index = Number(event.item.slice(1));
+				if (!Number.isInteger(index) || !popup.list.visibleItems[index]) return;
+				// False only when it is already selected: the second half of a double-click.
+				popup.list.setSelectedIndex(index);
+				if (activate) {
+					const choice = popup.list.selectedItem;
+					this.#popup = undefined;
+					choice?.run?.();
+				}
+				return;
+			}
+			case "sidebar": {
+				const row = this.#sidebar.visibleItems.find(candidate => `s${stableKey(candidate.key)}` === event.item);
+				if (!row || row.type === "group") return;
+				this.#sidebar.setSelectedKey(row.key);
+				this.#region = "sidebar";
+				this.#insert = false;
+				this.#previewEnabled = true;
+				this.#refresh();
+				if (activate) this.#confirmSidebar();
+				return;
+			}
+			case "roster": {
+				const entry = this.#roster.visibleItems.find(candidate => `r${stableKey(candidate.id)}` === event.item);
+				if (!entry) return;
+				this.#roster.setSelectedKey(entry.id);
+				this.#region = "center";
+				this.#refresh();
+				if (activate) this.#activate(entry.id);
+				return;
+			}
+			case "members": {
+				const member = this.#members.visibleItems.find(candidate => `p${stableKey(candidate.id)}` === event.item);
+				if (!member) return;
+				this.#members.setSelectedKey(member.id);
+				this.#region = "members";
+				this.#insert = false;
+				const room = this.#room(this.#displayId() ?? this.#model.selected);
+				if (activate && room) this.#memberMenu(room, member);
+				return;
+			}
+		}
+	}
+
+	/** A click on a message selects it as `j`/`k` would; a double-click then opens it as Enter does. */
+	#pickMessage(key: string, open: boolean): void {
+		if (this.#page === "roster" || this.#preview()) return;
+		const entries = this.#model.entries();
+		if (!this.#feed.selectNodeKey(entries, key)) return;
+		this.#region = "center";
+		this.#insert = false;
+		if (open && this.#model.selected === IRC_TRAFFIC_ID) this.#openTrafficEntry();
 	}
 
 	#hints(room: IrcClientRoom | undefined): string {

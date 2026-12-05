@@ -11,6 +11,8 @@ import {
 	ircRoomId,
 	otherIrcDmPeer,
 } from "../../src/irc/client-model";
+import type { DescribeContext, NativeChild, NativeNode } from "@oh-my-pi/pi-tui/native/node";
+import { ircFeedNodeKey } from "../../src/modes/components/irc-client-feed";
 import { type IrcClientAction, IrcClientComponent } from "../../src/modes/components/irc-client";
 import { AgentRegistry } from "../../src/registry/agent-registry";
 
@@ -353,6 +355,19 @@ describe("IRC client", () => {
 			view.press("G");
 			view.press("j");
 			expect(selected()).toBe(30);
+			// PageUp/PageDown move the selection a full page of rows, further than a half page, and stop at the ends.
+			view.press("\x15");
+			const halfPage = 30 - selected();
+			view.press("G");
+			view.press("\x1b[5~");
+			const pageUp = selected();
+			expect(30 - pageUp).toBeGreaterThan(halfPage);
+			view.press("\x1b[5~");
+			expect(selected()).toBeLessThan(pageUp);
+			view.press("\x1b[6~");
+			expect(selected()).toBe(pageUp);
+			for (let press = 0; press < 10; press++) view.press("\x1b[6~");
+			expect(selected()).toBe(30);
 			view.press("i");
 			expect(Bun.stripANSI(view.client.render(120).join("\n"))).toContain("join it to write");
 			view.press("typed");
@@ -364,6 +379,116 @@ describe("IRC client", () => {
 			setMenuSearchVimMode(false);
 			view.dispose();
 		}
+	});
+
+	describe("native description", () => {
+		const cx: DescribeContext = {
+			cols: 160,
+			reduceMotion: false,
+			dark: true,
+			supports: () => true,
+			feature: () => true,
+		};
+		/** Depth-first search of a described tree, with each match's keypath. */
+		function find(
+			root: NativeNode,
+			test: (node: NativeNode) => boolean,
+			path = "",
+		): [NativeNode, string] | undefined {
+			if (test(root)) return [root, path];
+			for (const [index, child] of (root.c ?? []).entries()) {
+				if (!("k" in child)) continue;
+				const found = find(child, test, `${path}${path ? "/" : ""}${child.key ?? index}`);
+				if (found) return found;
+			}
+			return undefined;
+		}
+		const feedOf = (client: IrcClientComponent) => find(client.describe(cx)!, node => node.key === "feed")!;
+		const isComponent = (child: NativeChild): child is IrcClientComponent => !("k" in child);
+
+		async function councilView() {
+			const view = mount();
+			for (let index = 1; index <= 30; index++) {
+				await view.bus.send({
+					from: index % 2 ? "A" : "B",
+					to: "Shayna",
+					body: `message ${index}`,
+					group: "council",
+					broadcast: true,
+					localOnly: true,
+				});
+			}
+			view.client.open("resume", { conversationId: ircRoomId("council") });
+			return view;
+		}
+
+		it("describes three panes, keeps the message cursor in view, and moves it with keys and PageUp alone", async () => {
+			const view = await councilView();
+			try {
+				const entries = view.model.entries(ircRoomId("council"));
+				const root = view.client.describe(cx)!;
+				expect(view.client.describeScreen(cx).main.some(isComponent)).toBe(true);
+				for (const key of ["side", "center", "members"]) expect(find(root, node => node.key === key)).toBeDefined();
+				const [feed] = feedOf(view.client);
+				expect(feed.k).toBe("list");
+				expect(feed.p).toMatchObject({ selected: ircFeedNodeKey(entries[29]!) });
+				// Each sender alternates, so every message is a headed card of its own.
+				expect(feed.c?.filter(child => "k" in child && child.k === "card")).toHaveLength(30);
+				// An unchanged client hands Tern the same node, so the reconciler skips it.
+				expect(feedOf(view.client)[0]).toBe(feed);
+				view.press("\x1b[A");
+				expect(feedOf(view.client)[0].p).toMatchObject({ selected: ircFeedNodeKey(entries[28]!) });
+				// No rows were rendered: PageUp measures its page from the window, and still moves the selection.
+				view.press("\x1b[5~");
+				const paged = feedOf(view.client)[0].p as { selected: string };
+				const pagedIndex = entries.findIndex(entry => ircFeedNodeKey(entry) === paged.selected);
+				expect(pagedIndex).toBeLessThan(27);
+				expect(pagedIndex).toBeGreaterThanOrEqual(0);
+			} finally {
+				view.dispose();
+			}
+		});
+
+		it("routes clicks on messages, conversations and members through the keys' code paths", async () => {
+			const view = await councilView();
+			try {
+				const entries = view.model.entries(ircRoomId("council"));
+				const [, feedPath] = feedOf(view.client);
+				view.client.handleNativeEvent({
+					type: "action",
+					key: `${feedPath}/${ircFeedNodeKey(entries[3]!)}`,
+					act: "pick",
+					mods: [],
+				});
+				expect(feedOf(view.client)[0].p).toMatchObject({ selected: ircFeedNodeKey(entries[3]!) });
+
+				// A click on Traffic in the sidebar previews it; a double-click opens it as Enter does.
+				const [sidebar, sidebarPath] = find(view.client.describe(cx)!, node => node.key === "sidebar")!;
+				const traffic = sidebar.c?.find(child => "k" in child && JSON.stringify(child.p).includes("Traffic"));
+				if (!traffic || !("k" in traffic) || !traffic.key) throw new Error("Expected a Traffic row");
+				view.client.handleNativeEvent({ type: "select", key: sidebarPath, item: traffic.key });
+				expect(view.model.selected).toBe(ircRoomId("council"));
+				view.client.handleNativeEvent({ type: "activate", key: sidebarPath, item: traffic.key });
+				expect(view.model.selected).toBe(IRC_TRAFFIC_ID);
+
+				// Back in the room, a double-click on a member opens the member menu (a choices popup).
+				view.client.open("resume", { conversationId: ircRoomId("council") });
+				const [members, membersPath] = find(
+					view.client.describe(cx)!,
+					node => node.key === "members" && node.k === "list",
+				)!;
+				const member = members.c?.[0];
+				if (!member || !("k" in member) || !member.key) throw new Error("Expected a member row");
+				view.client.handleNativeEvent({ type: "activate", key: membersPath, item: member.key });
+				const popup = find(view.client.describe(cx)!, node => node.key === "choices");
+				expect(popup?.[0].c?.length).toBeGreaterThan(1);
+				// The close button closes the client, as `q` does.
+				view.client.handleNativeEvent({ type: "action", key: "head/esc-close", act: "close", mods: [] });
+				expect(view.close).toHaveBeenCalled();
+			} finally {
+				view.dispose();
+			}
+		});
 	});
 });
 
