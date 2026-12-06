@@ -223,6 +223,7 @@ export class IrcClientComponent implements Component {
 				void this.#act({ kind: "invite", confirmation });
 			},
 			onClose: options.requestRender,
+			requestRender: options.requestRender,
 			maxRows: options.maxRows,
 		});
 		this.#unsubscribe = this.#model.subscribe(() => {
@@ -1058,8 +1059,7 @@ export class IrcClientComponent implements Component {
 	 */
 	describe(cx: DescribeContext): NativeNode | null {
 		if (!this.#open) return null;
-		// The invite picker keeps its terminal rows until it describes itself.
-		if (this.#invite.isOpen) return null;
+		if (this.#invite.isOpen) return keyed(this.#invite.describe(cx, this.focused), "invite");
 		this.#sidebarRows = Math.max(1, this.options.maxRows() - 4);
 		this.#refresh();
 		if (this.#popup) return this.#describePopup(this.#popup);
@@ -1341,6 +1341,12 @@ export class IrcClientComponent implements Component {
 
 	#handleNativeEvent(event: NativeUiEvent): void {
 		this.#notice = undefined;
+		if (this.#invite.isOpen) {
+			// The picker's keys are relative to its own card, which this client keys `invite`.
+			const key = event.key === "invite" ? "" : event.key.replace(/^invite\//, "");
+			this.#invite.handleNativeEvent({ ...event, key });
+			return;
+		}
 		if (event.type === "action") {
 			if (event.act === "close") this.options.onClose();
 			else if (event.act === "pick" || event.act === "open")
