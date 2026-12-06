@@ -618,6 +618,8 @@ export interface DroppedPrompt {
 
 /** Options for AgentSession.followUp(). */
 export interface FollowUpOptions {
+	/** Whether a leading slash may be rejected as an extension command instead of queued literal text (default true). */
+	runCommands?: boolean;
 	/** Enqueue as a hidden developer message instead of a user follow-up. */
 	synthetic?: boolean;
 	/** Whether to expand file-based prompt templates (default: true). */
@@ -638,6 +640,10 @@ export interface FollowUpOptions {
 
 /** Options for AgentSession.steer(). */
 export interface SteerOptions {
+	/** Whether a leading slash may be rejected as an extension command instead of queued literal text (default true). */
+	runCommands?: boolean;
+	/** Whether to expand file-based prompt templates (default: true). */
+	expandPromptTemplates?: boolean;
 	/** Explicit billing/initiator attribution. */
 	attribution?: MessageAttribution;
 	/** Reserved session entry id for the queued user message; see {@link PromptOptions.entryId}. */

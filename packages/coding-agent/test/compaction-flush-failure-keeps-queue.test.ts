@@ -10,6 +10,10 @@ import { Agent } from "@oh-my-pi/pi-agent-core";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import type { PromptTemplate } from "@oh-my-pi/pi-coding-agent/config/prompt-templates";
+import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
+import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
+import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { Skill } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
 import type { CompactionQueuedMessage } from "@oh-my-pi/pi-coding-agent/modes/types";
@@ -45,7 +49,10 @@ describe("flushCompactionQueue failure", () => {
 	});
 
 	/** A session whose first turn is still streaming (a 60 s mock delay the abort cancels). */
-	async function startStreamingSession(): Promise<{ live: AgentSession; running: Promise<boolean> }> {
+	async function startStreamingSession(options?: {
+		promptTemplates?: PromptTemplate[];
+		registerLitCommand?: boolean;
+	}): Promise<{ live: AgentSession; running: Promise<boolean> }> {
 		const started = Promise.withResolvers<void>();
 		const mock = createMockModel({
 			responses: [
@@ -64,11 +71,29 @@ describe("flushCompactionQueue failure", () => {
 		const authStorage = await AuthStorage.create(":memory:");
 		authStorages.push(authStorage);
 		authStorage.keys.setRuntime("anthropic", "test-key");
+		const sessionManager = SessionManager.inMemory();
+		const modelRegistry = new ModelRegistry(authStorage, tempDir.join("models.yml"));
+		let extensionRunner: ExtensionRunner | undefined;
+		if (options?.registerLitCommand) {
+			const runtime = new ExtensionRuntime();
+			const extension = await loadExtensionFromFactory(
+				pi => {
+					pi.registerCommand("litcmd", { description: "test", handler: async () => {} });
+				},
+				process.cwd(),
+				new EventBus(),
+				runtime,
+				"literal-admission-test",
+			);
+			extensionRunner = new ExtensionRunner([extension], runtime, process.cwd(), sessionManager, modelRegistry);
+		}
 		const live = new AgentSession({
 			agent,
-			sessionManager: SessionManager.inMemory(),
+			sessionManager,
 			settings: Settings.isolated({ "compaction.enabled": false, "retry.enabled": false }),
-			modelRegistry: new ModelRegistry(authStorage, tempDir.join("models.yml")),
+			modelRegistry,
+			promptTemplates: options?.promptTemplates ?? [],
+			extensionRunner,
 		});
 		session = live;
 		const running = live.prompt("first task");
@@ -491,6 +516,29 @@ describe("flushCompactionQueue failure", () => {
 		await new UiHelpers(ctx).flushCompactionQueue({ willRetry: true });
 		expect(shutdown).not.toHaveBeenCalled();
 		expect(live.getQueuedMessages().followUp).toEqual(["/quit"]);
+		await live.abort();
+		await running.catch(() => {});
+	});
+	it("admits literal held rest items without template expansion or extension-command rejection", async () => {
+		const { live, running } = await startStreamingSession({
+			promptTemplates: [{ name: "greet", description: "t", content: "EXPANDED TEMPLATE", source: "test" }],
+			registerLitCommand: true,
+		});
+		// Normal admission retains its behavior.
+		await expect(live.followUp("/litcmd normal")).rejects.toThrow("cannot be queued");
+		await live.followUp("/prompts:greet");
+		expect(live.getQueuedMessages().followUp.join(" ")).toContain("EXPANDED TEMPLATE");
+		live.clearQueue();
+
+		const typed: CompactionQueuedMessage[] = [
+			{ text: "first", mode: "steer" },
+			{ text: "/prompts:greet", mode: "followUp", literalPayload: true },
+			{ text: "/litcmd hello", mode: "steer", literalPayload: true },
+		];
+		const ctx = flushContext(live, typed, () => {});
+		await new UiHelpers(ctx).flushCompactionQueue({ willRetry: false });
+		expect(live.getQueuedMessages().followUp).toEqual(["/prompts:greet"]);
+		expect(live.getQueuedMessages().steering).toContain("/litcmd hello");
 		await live.abort();
 		await running.catch(() => {});
 	});

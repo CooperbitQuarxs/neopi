@@ -1461,10 +1461,12 @@ export class UiHelpers {
 			() =>
 				message.mode === "followUp"
 					? this.ctx.session.followUp(message.text, message.images, {
+							...(message.literalPayload && { runCommands: false, expandPromptTemplates: false }),
 							onPromptQueued: confirmQueued,
 							excludeFileMentions: message.excludeFileMentions,
 						})
 					: this.ctx.session.steer(message.text, message.images, {
+							...(message.literalPayload && { runCommands: false, expandPromptTemplates: false }),
 							onPromptQueued: confirmQueued,
 							excludeFileMentions: message.excludeFileMentions,
 						}),

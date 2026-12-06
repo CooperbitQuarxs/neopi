@@ -11828,11 +11828,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Queue a steering message to interrupt the agent mid-run.
 	 */
 	async steer(text: string, images?: ImageContent[], options?: SteerOptions): Promise<void> {
-		if (text.startsWith("/")) {
+		if (options?.runCommands !== false && text.startsWith("/")) {
 			this.#throwIfExtensionCommand(text);
 		}
 
-		const expandedText = expandPromptTemplate(text, [...this.#promptTemplates]);
+		const expandedText =
+			options?.expandPromptTemplates === false ? text : expandPromptTemplate(text, [...this.#promptTemplates]);
 		// Stamp before image preprocessing so a queued image steer measures from
 		// the operator's submission, not after the vision-model description.
 		const submittedAt = Date.now();
@@ -11857,7 +11858,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	async followUp(text: string, images?: ImageContent[], options?: FollowUpOptions): Promise<void> {
 		if (!isDeferredSubmissionActive()) return;
-		if (text.startsWith("/")) {
+		if (options?.runCommands !== false && text.startsWith("/")) {
 			this.#throwIfExtensionCommand(text);
 		}
 
@@ -11959,7 +11960,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// and be reported `injected`. Refuse instead — the host keeps its
 		// content and resubmits through session/prompt.
 		if (this.#clientPromptInFlightCount === 0) return false;
-		if (text.startsWith("/")) {
+		if (options?.runCommands !== false && text.startsWith("/")) {
 			this.#throwIfExtensionCommand(text);
 		}
 		// Park-until-live: a steer that lands while the owning prompt is
