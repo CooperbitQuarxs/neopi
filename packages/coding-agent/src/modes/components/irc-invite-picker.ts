@@ -454,7 +454,26 @@ export class IrcInvitePickerComponent implements Component {
 	/** Pointer actions on the described picker; `event.key` is relative to the node `describe` returned. */
 	handleNativeEvent(event: NativeUiEvent): void {
 		const room = this.#room;
-		if (!room || (event.type !== "select" && event.type !== "activate")) return;
+		if (!room) return;
+		if (event.type === "edit" || event.type === "undo") {
+			// Forward terminal edits only to the field currently being edited, keyed as in `describe`.
+			const page = this.#page;
+			if (page.kind === "list" && event.key === "search" && this.#search.focused) {
+				this.#search.input.handleNativeEvent(event);
+				if (this.#search.query !== this.#agents.query) {
+					this.#agents.setQuery(this.#search.query);
+					this.#viewport.reveal();
+				}
+				this.#options.requestRender?.();
+			} else if (page.kind === "matching" && event.key === "field") {
+				const field = page.name.focused ? page.name : page.slug.focused ? page.slug : undefined;
+				if (!field) return;
+				field.input.handleNativeEvent(event);
+				this.#options.requestRender?.();
+			}
+			return;
+		}
+		if (event.type !== "select" && event.type !== "activate") return;
 		const page = this.#page;
 		const activate = event.type === "activate";
 		if (page.kind === "list") {

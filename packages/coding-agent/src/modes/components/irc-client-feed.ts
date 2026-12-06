@@ -158,6 +158,9 @@ export class IrcClientFeed {
 		if (this.#page < 0) this.#follow = false;
 		this.#page = 0;
 		this.#traffic = traffic;
+		// After an explicit upward scroll, pin the selection to the newest message seen so far:
+		// left unpinned it resolves to the latest entry each frame and a new arrival jumps the feed.
+		if (!this.#follow && !this.#selection && entries.length) this.#selection = ircEntryId(entries.at(-1)!);
 		const selected = this.selected(entries);
 		this.#position = { index: selected ? entries.indexOf(selected) + 1 : 0, total: entries.length, below: 0 };
 		const selectedKey = selected ? ircFeedNodeKey(selected) : null;

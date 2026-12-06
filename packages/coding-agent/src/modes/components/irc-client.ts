@@ -329,10 +329,12 @@ export class IrcClientComponent implements Component {
 	async #editDraft(editor: CustomEditor): Promise<void> {
 		if (this.#busy || this.#editingDraft || !this.options.editDraft) return;
 		this.#editingDraft = true;
+		this.#syncEditorSubmit();
 		try {
 			await this.options.editDraft(editor);
 		} finally {
 			this.#editingDraft = false;
+			this.#syncEditorSubmit();
 			if (this.#open) this.options.requestRender();
 		}
 	}
@@ -724,10 +726,19 @@ export class IrcClientComponent implements Component {
 			void this.#act({ kind: "mute", room: room.name, memberId: member.id, muted: !member.muted });
 	}
 
+	/** Keep every composer unsubmittable while an action or external edit is in flight, at the
+	 * editor boundary itself: a native Send that reaches the editor before the next repaint
+	 * would otherwise replace the in-flight submission's recovery snapshot. */
+	#syncEditorSubmit(): void {
+		const blocked = this.#busy || this.#editingDraft;
+		for (const editor of this.#editors.values()) editor.disableSubmit = blocked;
+	}
+
 	async #act(action: IrcClientAction, onSuccess?: () => void): Promise<boolean> {
 		if (this.#busy) return false;
 		const opening = this.#opening;
 		this.#busy = true;
+		this.#syncEditorSubmit();
 		this.#error = undefined;
 		this.options.requestRender();
 		let error: string | undefined;
@@ -737,6 +748,7 @@ export class IrcClientComponent implements Component {
 			error = cause instanceof Error ? cause.message : String(cause);
 		} finally {
 			this.#busy = false;
+			this.#syncEditorSubmit();
 		}
 		if (this.#disposed) return false;
 		this.#error = error === undefined ? undefined : sanitizeDisplaySingleLine(error || label("action_failed"));
@@ -1367,6 +1379,7 @@ export class IrcClientComponent implements Component {
 		if (canSend) {
 			const editor = this.#editor(id);
 			editor.focused = listFocused && this.#insert;
+			editor.disableSubmit = this.#busy || this.#editingDraft;
 			editor.nativeKeyPassthrough = !editor.focused;
 			editor.setVimMode(getMenuSearchVimMode());
 			children.push(editor);
@@ -1513,10 +1526,12 @@ export class IrcClientComponent implements Component {
 			case "members": {
 				const member = this.#members.visibleItems.find(candidate => `p${stableKey(candidate.id)}` === event.item);
 				if (!member) return;
+				// Resolve the room while the sidebar preview still names it; switching region first
+				// would resolve the active room and offer its moderation for this member.
+				const room = this.#room(this.#displayId() ?? this.#model.selected);
 				this.#members.setSelectedKey(member.id);
 				this.#region = "members";
 				this.#insert = false;
-				const room = this.#room(this.#displayId() ?? this.#model.selected);
 				if (activate && room) this.#memberMenu(room, member);
 				return;
 			}

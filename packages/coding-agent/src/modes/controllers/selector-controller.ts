@@ -4561,7 +4561,7 @@ export class SelectorController {
 						await withExternalEditor(
 							this.ctx,
 							async command => {
-								const draft = await openInEditor(command, editor.getText(), { extension: ".md", env });
+								const draft = await openInEditor(command, editor.getExpandedText(), { extension: ".md", env });
 								if (draft !== null) editor.setText(draft);
 							},
 							env,
