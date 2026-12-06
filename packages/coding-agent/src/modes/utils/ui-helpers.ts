@@ -1410,8 +1410,6 @@ export class UiHelpers {
 		const builtin = await executeBuiltinSlashCommand(message.text, {
 			ctx: this.ctx,
 			input: message.images ? { images: message.images } : undefined,
-			// Held intent stays on the message; replayed text never authorizes a mention.
-			queueDispatched: () => onPlainQueued?.(message, []),
 		});
 		if (builtin === true) {
 			this.#parkLoopOnLocalConsume(message.text, false);
