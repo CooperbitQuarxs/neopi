@@ -15,6 +15,8 @@
 
 ### Added
 
+- `npi usage` and `/usage` show NanoGPT subscription and trial quotas per key ([#968](https://github.com/PsychedelicShayna/neopi/issues/968)).
+
 - Added **Short Model Slugs** (`display.shortModelSlugs`, off by default): the IRC client's members pane, the Agents side panel, the Agent Hub and the live subagent rows show a model without its provider and the prefix every chat model of that provider shares, such as `fable-5-2` for `anthropic/claude-fable-5-2` ([#931](https://github.com/PsychedelicShayna/neopi/issues/931)).
 - IRC viewer (Alt+I): the message list has its own normal mode. With Vim navigation on, `j`/`k`, `Ctrl+D`/`Ctrl+U` and `g`/`G` move a highlighted selection in joined and watched rooms alike (arrows and Home/End otherwise; PgUp/PgDn scroll), and none of them touch the draft. `i` or Enter writes, Esc returns to the messages without closing the viewer, and `q` closes it. Consecutive messages from one sender share a header, day changes get a rule, the header shows Watching/Joined, the mode and the members, and a footer line shows the position and how many messages are below.
 - Copy mode: with Vim editing on, press `Ctrl+\` then `Ctrl+N` in Normal mode to read the whole transcript fullscreen with a cursor, search, Visual selections and transcript jumps, and copy text through the usual clipboard path (OSC 52 included). The draft is left untouched.

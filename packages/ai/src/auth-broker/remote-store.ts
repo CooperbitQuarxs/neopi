@@ -350,7 +350,11 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 	#brokerUsageProviderByCredentialId = new Map<number, Provider>();
 	#brokerUsageAccountCounts = new Map<Provider, number>();
 	/** Per-snapshot lookup of oauth credentials by provider; rebuilt when `#snapshot` is replaced. */
-	#usageFilterLookup?: { snapshot: SnapshotResponse; byProvider: Map<Provider, OAuthCredential[]> };
+	#usageFilterLookup?: {
+		snapshot: SnapshotResponse;
+		byProvider: Map<Provider, OAuthCredential[]>;
+		visibleRowsById: Map<number, SnapshotResponse["credentials"][number]>;
+	};
 	/** Memoized `#filterUsageReports` output, keyed on (input identity, lookup identity). */
 	#usageFilterResult?: { input: UsageReport[]; byProvider: Map<Provider, OAuthCredential[]>; output: UsageReport[] };
 	#closed = false;
@@ -1412,24 +1416,32 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 		let lookup = this.#usageFilterLookup;
 		if (!lookup || lookup.snapshot !== this.#snapshot) {
 			const byProvider = new Map<Provider, OAuthCredential[]>();
+			const visibleRowsById = new Map<number, SnapshotResponse["credentials"][number]>();
 			for (const entry of this.#snapshot.credentials) {
+				if (!isCredentialInAccountPool(entry, accountPool)) continue;
+				if (entry.provider === "nanogpt" && entry.credential.type === "api_key") {
+					visibleRowsById.set(entry.id, entry);
+				}
 				if (entry.credential.type !== "oauth") continue;
 				const list = byProvider.get(entry.provider);
 				if (list) list.push(entry.credential);
 				else byProvider.set(entry.provider, [entry.credential]);
 			}
-			lookup = { snapshot: this.#snapshot, byProvider };
+			lookup = { snapshot: this.#snapshot, byProvider, visibleRowsById };
 			this.#usageFilterLookup = lookup;
 		}
 		const memo = this.#usageFilterResult;
 		if (memo && memo.input === reports && memo.byProvider === lookup.byProvider) return memo.output;
 		const byProvider = lookup.byProvider;
+		const visibleRowsById = lookup.visibleRowsById;
 		const output = reports.filter(report => {
-			// Unrestricted for this provider: every report stays. Otherwise a
-			// report must belong to a visible OAuth credential, so reports from
-			// hidden accounts or API keys fail closed.
+			// Restricted pools require affirmative attribution to a visible row.
 			const rule = providerPoolRule(accountPool, report.provider);
 			if (!rule || (rule.accounts === undefined && rule.apiKeys)) return true;
+			if (report.provider === "nanogpt") {
+				const id = report.metadata?.credentialId;
+				return typeof id === "number" && visibleRowsById.has(id);
+			}
 			const credentials = byProvider.get(report.provider);
 			if (!credentials) return false;
 			return credentials.some(credential => usageReportMatchesCredential(report, credential));

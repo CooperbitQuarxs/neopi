@@ -115,7 +115,11 @@ import {
 	formatLimitTitle,
 	summarizeUsageResetCredits,
 } from "@oh-my-pi/pi-tui/overlays/usage-display";
-import { formatRemainingOnlyTotal, isUsedOnlyAbsoluteAmount } from "@oh-my-pi/pi-tui/prompt/usage-amounts";
+import {
+	formatQuotaCounts,
+	formatRemainingOnlyTotal,
+	isUsedOnlyAbsoluteAmount,
+} from "@oh-my-pi/pi-tui/prompt/usage-amounts";
 import type { UnavailableUsageAccount } from "@oh-my-pi/pi-tui/overlays/usage-dashboard";
 
 import { cfgTerminalShowImages } from "../settings";
@@ -2696,7 +2700,7 @@ function formatAccountHeaderRow(
 		const reset = formatResetShort(limit, nowMs);
 		const report = reports[index];
 		const active = report !== undefined && limitMatchesActiveAccount(report, limit, activeAccount);
-		const label = formatAccountLabel(limit, report, peers, index);
+		const label = formatAccountLabel(limit, report, peers, report ? peers.indexOf(report) : index);
 		return {
 			label: active ? `● ${label}` : label,
 			suffix: reset ? `(${reset})` : "",
@@ -3129,6 +3133,16 @@ export function renderUsageReports(
 				padColumn(renderUsageBar(limit, uiTheme, sectionBarWidth), sectionColumnWidth),
 			);
 			lines.push(`  ${bars.join(" ")} ${amountText}`.trimEnd());
+			for (const [index, limit] of sortedLimits.entries()) {
+				const amount = formatQuotaCounts(limit);
+				if (amount === undefined) continue;
+				const report = sortedReports[index]!;
+				const label = formatAccountLabel(limit, report, providerReports, providerReports.indexOf(report));
+				const suffix = `: ${amount}`;
+				const budget = availableWidth - 2 - visibleWidth(suffix);
+				const count = budget > 0 ? `${truncateToWidth(label, budget)}${suffix}` : amount;
+				lines.push(`  ${truncateToWidth(count, Math.max(0, availableWidth - 2))}`);
+			}
 			const resetText = sortedLimits.length <= 1 ? resolveResetRange(sortedLimits, nowMs) : null;
 			if (resetText) {
 				lines.push(`  ${uiTheme.fg("dim", resetText)}`.trimEnd());
@@ -3142,12 +3156,19 @@ export function renderUsageReports(
 		}
 
 		// Render accounts with no rate limits (e.g. business/enterprise plans).
-		const unlimitedReports = providerReports.filter(report => report.limits.length === 0);
-		for (const report of unlimitedReports) {
-			const label = formatUnlimitedReportLabel(report, providerReports, 0);
+		for (const [index, report] of providerReports.entries()) {
+			if (report.limits.length > 0) continue;
+			const label = formatUnlimitedReportLabel(report, providerReports, index);
 			const tier = report.provider === "openai-codex" ? undefined : report.metadata?.planType;
 			const tierSuffix = typeof tier === "string" && tier ? ` ${uiTheme.fg("dim", `(${tier})`)}` : "";
 			const daybreakSuffix = report.metadata?.daybreak === true ? uiTheme.fg("success", " daybreak") : "";
+			if (typeof report.metadata?.subscriptionActive === "boolean") {
+				const status = report.metadata.subscriptionActive
+					? "No subscription quotas reported"
+					: "Subscription inactive";
+				lines.push(`  ${label}: ${uiTheme.fg("dim", status)}`);
+				continue;
+			}
 			lines.push(
 				`${uiTheme.fg("success", uiTheme.status.success)} ${label}${daybreakSuffix}${tierSuffix} ${uiTheme.fg("dim", t("commands.controller.noLimits"))}`,
 			);

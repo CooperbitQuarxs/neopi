@@ -483,6 +483,49 @@ describe("RemoteAuthCredentialStore SSE integration", () => {
 		expect(remote.snapshot.credentials[0]?.identityKey).toBe(allowed.identityKey);
 	});
 
+	test("shows tagged usage for visible NanoGPT API keys without admitting unattributed reports", async () => {
+		await storage!.credentials.upsert("nanogpt", { type: "api_key", key: "fixture-nanogpt-key" });
+		const client = new AuthBrokerClient({ url: handle!.url, token });
+		const initialResult = await client.fetchSnapshot();
+		if (initialResult.status !== 200) throw new Error("expected initial snapshot");
+		const entry = initialResult.snapshot.credentials.find(row => row.provider === "nanogpt");
+		const oauth = initialResult.snapshot.credentials.find(row => row.provider === "anthropic");
+		if (!oauth?.identityKey || oauth.credential.type !== "oauth") throw new Error("expected OAuth row");
+		if (!entry) throw new Error("expected API-key row");
+		const base = { provider: "nanogpt", fetchedAt: Date.now(), limits: [] };
+		const visible = { ...base, metadata: { credentialId: entry.id, paidSpendAllowed: false } };
+		const matchingOAuth = {
+			provider: "anthropic",
+			fetchedAt: Date.now(),
+			limits: [],
+			metadata: { email: oauth.credential.email, accountId: oauth.credential.accountId, credentialId: entry.id },
+		};
+		const mock = vi.spyOn(client, "fetchUsage").mockResolvedValue({
+			generatedAt: Date.now(),
+			reports: [
+				visible,
+				{ ...base, metadata: { credentialId: -1 } },
+				base,
+				matchingOAuth,
+				{ ...matchingOAuth, metadata: { email: "outside-pool@example.test", credentialId: oauth.id } },
+			],
+		});
+		try {
+			remote = new RemoteAuthCredentialStore({
+				client,
+				initialSnapshot: initialResult.snapshot,
+				streamSnapshots: false,
+				accountPool: new Map([
+					["nanogpt", new Set<string>()],
+					["anthropic", new Set([oauth.identityKey])],
+				]),
+			});
+			expect(await remote.fetchUsageReports()).toEqual([visible, matchingOAuth]);
+		} finally {
+			mock.mockRestore();
+		}
+	});
+
 	test("treats a missing provider as unrestricted and an empty provider pool as OAuth-disabled", async () => {
 		await storage!.credentials.upsert("openai-codex", mintOAuthCredential("codex", Date.now() + 120_000));
 		const client = new AuthBrokerClient({ url: handle!.url, token });

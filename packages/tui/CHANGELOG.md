@@ -4,6 +4,8 @@
 
 ### Added
 
+- Usage details show the reported quota counts and ceilings alongside percentages, including NanoGPT image quotas ([#968](https://github.com/PsychedelicShayna/neopi/issues/968)).
+
 - Keybindings accept an ordered two-key sequence as one alternative, written space-separated (`"ctrl+\\ ctrl+n"`); hints and `/hotkeys` show both keys.
 
 ### Changed

@@ -256,6 +256,8 @@ function unitSuffix(unit: UsageUnit): string {
 	switch (unit) {
 		case "tokens":
 			return " tokens";
+		case "images":
+			return " images";
 		case "requests":
 			return t("cli.commands.usage.unit.requests");
 		case "credits":
@@ -277,6 +279,21 @@ function describeAmount(limit: UsageLimit): string {
 	if (absoluteUnit && amount.used !== undefined && amount.limit !== undefined) {
 		parts.push(
 			`${formatUnitValue(amount.used, amount.unit)} / ${formatUnitValue(amount.limit, amount.unit)}${unitSuffix(amount.unit)}`,
+		);
+	} else if (absoluteUnit && amount.limit !== undefined && amount.used === undefined) {
+		parts.push(`unknown / ${formatUnitValue(amount.limit, amount.unit)}${unitSuffix(amount.unit)}`);
+		if (amount.remaining !== undefined) {
+			parts.push(
+				t("cli.commands.usage.remainingAmount", {
+					amount: formatUnitValue(amount.remaining, amount.unit) + unitSuffix(amount.unit),
+				}),
+			);
+		}
+	} else if (absoluteUnit && amount.used !== undefined && amount.remaining !== undefined) {
+		const suffix = unitSuffix(amount.unit);
+		parts.push(
+			t("cli.commands.usage.usedAmount", { amount: formatUnitValue(amount.used, amount.unit) + suffix }),
+			t("cli.commands.usage.remainingAmount", { amount: formatUnitValue(amount.remaining, amount.unit) + suffix }),
 		);
 	} else if (absoluteUnit && amount.remaining !== undefined) {
 		parts.push(
@@ -550,6 +567,7 @@ function meterForLimit(report: UsageReport, limit: UsageLimit): string | undefin
 export function computeProviderWindowStats(reports: UsageReport[]): ProviderWindowStat[] {
 	const buckets = new Map<string, { window: string; durationMs?: number; meter?: string; fractions: number[] }>();
 	for (const report of reports) {
+		if (report.provider === "nanogpt") continue; // Key reports do not identify distinct subscription pools.
 		const accountMax = new Map<string, number>();
 		for (const limit of report.limits) {
 			const fraction = resolveUsedFraction(limit);
@@ -979,6 +997,10 @@ export function formatUsageBreakdown(
 				lines.push(
 					`      ${chalk.dim(formatPolicyLine(computePolicyDiagnostics(provider, usageReportIdentity(report), report.limits, policyOptions), report.limits))}`,
 				);
+			}
+			if (report.metadata?.subscriptionActive === false) {
+				lines.push(`      ${chalk.dim("Subscription inactive")}`);
+				return;
 			}
 			if (report.limits.length === 0) {
 				lines.push(`      ${chalk.dim(t("cli.commands.usage.noLimits"))}`);

@@ -6,6 +6,7 @@ import { collapseSharedUsageReports, summarizeUsageResetCredits } from "@oh-my-p
 import type { SlashCommandRuntime } from "../types";
 import { formatCodexUsageReportLabel, reportMatchesActiveAccount } from "./active-oauth-account";
 import { formatCoarseDuration, formatProviderName, renderAsciiBar } from "@oh-my-pi/pi-tui/chrome/format";
+import { formatQuotaCounts } from "@oh-my-pi/pi-tui/prompt/usage-amounts";
 
 function formatWindowSuffix(label: string, windowLabel: string | undefined): string {
 	if (!windowLabel) return "";
@@ -16,8 +17,12 @@ function formatWindowSuffix(label: string, windowLabel: string | undefined): str
 }
 
 function formatUsageAmount(limit: UsageLimit): string {
+	const counts = formatQuotaCounts(limit);
+	if (counts !== undefined) return counts;
 	const amount = limit.amount;
-	const used = amount.used ?? (amount.usedFraction !== undefined ? amount.usedFraction * 100 : undefined);
+	const used =
+		amount.used ??
+		(amount.unit === "percent" && amount.usedFraction !== undefined ? amount.usedFraction * 100 : undefined);
 	const remainingFraction =
 		amount.remainingFraction ??
 		(amount.usedFraction !== undefined ? Math.max(0, 1 - amount.usedFraction) : undefined);
@@ -91,7 +96,7 @@ function renderUsageReports(
 		const providerNotes = [...new Set(providerReports.flatMap(report => report.notes ?? []))];
 		for (const note of providerNotes)
 			lines.push(`  ${sanitizeText(note.replace(/[\r\n]+/g, " ").replace(/\t/g, "  "))}`);
-		for (const report of providerReports) {
+		for (const [accountIndex, report] of providerReports.entries()) {
 			const inUse = reportMatchesActiveAccount(report, activeAccount);
 			const resets = summarizeUsageResetCredits(report.resetCredits, nowMs);
 			if (resets && resets.bankedCount > 0) {
@@ -147,14 +152,17 @@ function renderUsageReports(
 				const email =
 					typeof report.metadata?.email === "string"
 						? report.metadata.email
-						: t("commands.controller.accountLabel");
+						: t("commands.controller.accountNumber", { number: accountIndex + 1 });
 				const label =
 					report.provider === "openai-codex" ? formatCodexUsageReportLabel(report, providerReports, email) : email;
+				if (report.metadata?.subscriptionActive === false) {
+					lines.push(`  ${label}: Subscription inactive`);
+					continue;
+				}
 				lines.push(t("commands.usage.noLimits", { label }));
 				continue;
 			}
-			for (let index = 0; index < report.limits.length; index++) {
-				const limit = report.limits[index]!;
+			for (const limit of report.limits) {
 				const window = limit.window?.label ?? limit.scope.windowId;
 				// Skip the tier suffix when the label already names it (e.g. Anthropic's
 				// "Claude 7 Day (Fable)" with scope.tier "fable") — mirrors limitTitle in usage-cli.
@@ -164,7 +172,7 @@ function renderUsageReports(
 						: "";
 				lines.push(`- ${limit.label}${tier}${formatWindowSuffix(limit.label, window)}`);
 				lines.push(
-					`  ${formatUsageReportAccount(report, providerReports, limit, index)}: ${formatUsageAmount(limit)}${inUse ? t("commands.usage.inUse") : ""}`,
+					`  ${formatUsageReportAccount(report, providerReports, limit, accountIndex)}: ${formatUsageAmount(limit)}${inUse ? t("commands.usage.inUse") : ""}`,
 				);
 				lines.push(`  ${renderAsciiBar(limit.amount.usedFraction)}`);
 				if (limit.window?.resetsAt && limit.window.resetsAt > nowMs) {

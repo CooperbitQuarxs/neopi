@@ -392,7 +392,9 @@ export class UsageService implements UsageApi {
 
 		const failure = this.#deps.cache.get<null>(failureKey);
 		if (failure && failure.expiresAt > now) {
-			return this.#deps.cache.lastGood(cacheKey);
+			return this.providerFor(request.provider)?.retainLastGoodOnFailure === false
+				? null
+				: this.#deps.cache.lastGood(cacheKey);
 		}
 
 		// Invalidation must not fork an already-running credential probe. Share it;
@@ -761,9 +763,12 @@ export class UsageService implements UsageApi {
 				const extensionUsageKeyConfig = this.#runtimeUsageProviderOverrides.get(provider)?.apiKey,
 					extensionUsageKey = extensionUsageKeyConfig
 						? await this.#deps.overrides.resolve(extensionUsageKeyConfig)
-						: undefined,
-					envKey = getEnvApiKey(providerId);
-				const apiKey = runtimeKey ?? extensionUsageKey ?? envKey;
+						: undefined;
+				const config = provider === "nanogpt" ? this.#deps.overrides.configKey(provider) : undefined;
+				const apiKey =
+					runtimeKey ??
+					extensionUsageKey ??
+					(config !== undefined ? await this.#deps.overrides.resolve(config) : getEnvApiKey(providerId));
 				if (!apiKey) continue;
 				const request = usageRequest(provider, { type: "api_key", apiKey }, baseUrl);
 				if (providerImpl.supports && !providerImpl.supports(request)) continue;

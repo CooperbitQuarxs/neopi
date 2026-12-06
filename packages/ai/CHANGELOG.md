@@ -6,6 +6,7 @@
 
 - `formatAuthGatewayLink` / `parseAuthGatewayLink` define the `neopi-gateway://` connection-link format, with LAN-address selection for gateways bound to every interface.
 - Share individual broker-backed accounts with NeoProxy through an authenticated, secret-free account catalogue and credential-pinned inference that refreshes the selected account without rotating to siblings.
+- NanoGPT subscription usage shows daily and weekly input-token quotas, daily image quotas, and token trials ([#968](https://github.com/PsychedelicShayna/neopi/issues/968)).
 
 ### Fixed
 
