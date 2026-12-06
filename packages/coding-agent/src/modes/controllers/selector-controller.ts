@@ -1329,6 +1329,7 @@ export class SelectorController {
 								segmentOptions: withUsageTemplates(restore.segmentOptions, layout.usageTemplates),
 							}
 						: restore,
+					layout !== undefined,
 				);
 				this.ctx.syncComposerShape(layout?.composerShape ?? cfgComposerShape.get(settings));
 				this.ctx.ui.requestRender();

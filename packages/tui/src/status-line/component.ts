@@ -761,6 +761,10 @@ export class StatusLineComponent<TSession extends StatusLineSession = StatusLine
 	#ircUnreadSource: IrcUnreadSource | undefined;
 	/** An `irc_unread*` segment is in the effective layout, and the source was told so. */
 	#ircUnreadTracked = false;
+	/** The effective layout is an unapplied preview, so it must not stop applied tracking. */
+	#ircUnreadPreviewing = false;
+	/** The applied (non-preview) layout shows an `irc_unread*` segment. */
+	#ircUnreadAppliedShows = false;
 	/** What the last segment context or change probe read; undefined before either. */
 	#ircUnreadShown: IrcUnreadStatus | null | undefined;
 	#pinnedSessionIds = new Set<string>();
@@ -1016,7 +1020,13 @@ export class StatusLineComponent<TSession extends StatusLineSession = StatusLine
 		meter.dropWindow();
 	}
 
-	updateSettings(settings: StatusLineSettings): void {
+	updateSettings(settings: StatusLineSettings, preview = false): void {
+		if (preview && !this.#ircUnreadPreviewing) {
+			const { leftSegments, rightSegments } = this.#resolveSettings();
+			this.#ircUnreadAppliedShows =
+				leftSegments.some(isIrcUnreadSegmentId) || rightSegments.some(isIrcUnreadSegmentId);
+		}
+		this.#ircUnreadPreviewing = preview;
 		this.#settings = settings;
 		this.#effectiveSettings = undefined;
 		this.#syncIrcUnreadTracking();
@@ -1084,14 +1094,20 @@ export class StatusLineComponent<TSession extends StatusLineSession = StatusLine
 		return true;
 	}
 
-	/** Tell the source when the effective layout (a preview included) starts or stops showing the count. */
+	/**
+	 * Tell the source when showing the count starts or stops. A preview may
+	 * start it, but only the applied layout may stop it: stopping discards
+	 * the count and fresh flag, which cancelling a preview cannot restore.
+	 */
 	#syncIrcUnreadTracking(): void {
 		const { leftSegments, rightSegments } = this.#resolveSettings();
 		const shows = leftSegments.some(isIrcUnreadSegmentId) || rightSegments.some(isIrcUnreadSegmentId);
-		if (shows === this.#ircUnreadTracked) return;
-		this.#ircUnreadTracked = shows;
+		if (!this.#ircUnreadPreviewing) this.#ircUnreadAppliedShows = shows;
+		const tracked = this.#ircUnreadPreviewing ? this.#ircUnreadAppliedShows || shows : shows;
+		if (tracked === this.#ircUnreadTracked) return;
+		this.#ircUnreadTracked = tracked;
 		this.#ircUnreadShown = undefined;
-		this.#ircUnreadSource?.track(shows);
+		this.#ircUnreadSource?.track(tracked);
 	}
 
 	/**

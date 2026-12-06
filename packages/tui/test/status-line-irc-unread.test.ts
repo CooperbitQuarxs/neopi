@@ -207,6 +207,35 @@ describe("status line IRC unread source", () => {
 		}
 	});
 
+	it("keeps applied tracking through a preview that hides the last widget, and stops it on committed removal", () => {
+		const line = statusLine(["irc_unread"]);
+		try {
+			const tracking: boolean[] = [];
+			line.setIrcUnreadSource({
+				track: enabled => tracking.push(enabled),
+				read: () => ({ count: 300, fresh: true }),
+			});
+			expect(tracking).toEqual([true]);
+
+			const custom: StatusLineSettings = { preset: "custom", leftSegments: [], separator: "none" };
+			// Preview hiding the segment must not tell the source to discard its count/fresh flag.
+			line.updateSettings({ ...custom, rightSegments: ["time"] }, true);
+			expect(tracking).toEqual([true]);
+			expect(Bun.stripANSI(line.getTopBorder(120).content)).not.toContain("300");
+
+			// Cancelling restores the applied layout without a stop/start cycle.
+			line.updateSettings({ ...custom, rightSegments: ["irc_unread"] });
+			expect(tracking).toEqual([true]);
+			expect(Bun.stripANSI(line.getTopBorder(120).content)).toContain("300");
+
+			// A committed removal still stops tracking.
+			line.updateSettings({ ...custom, rightSegments: ["time"] });
+			expect(tracking).toEqual([true, false]);
+		} finally {
+			line.dispose();
+		}
+	});
+
 	it("starts a newly attached host counting when a segment already shows the number", () => {
 		const line = statusLine(["irc_unread"]);
 		try {
