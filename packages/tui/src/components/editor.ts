@@ -1,6 +1,6 @@
 import { t } from "@oh-my-pi/pi-utils/i18n";
 import { getProjectDir } from "@oh-my-pi/pi-utils/dirs";
-import { quotedFileReferenceRanges } from "../prompt/agent-mention-syntax";
+import { insideQuotedFileReference, quotedFileReferenceRanges } from "../prompt/agent-mention-syntax";
 import * as logger from "@oh-my-pi/pi-utils/logger";
 import {
 	type AutocompleteItem,
@@ -5612,7 +5612,10 @@ export class Editor implements Component, Focusable {
 		}
 
 		if (this.#autocompletePrefix.startsWith("@")) {
-			return extractAtFilePrefix(currentTextBeforeCursor) !== null;
+			if (extractAtFilePrefix(currentTextBeforeCursor) === null) return false;
+			const selected = this.#autocompleteList?.getSelectedItem() as AutocompleteItem | null | undefined;
+			if (selected?.agentMention && insideQuotedFileReference(currentTextBeforeCursor)) return false;
+			return true;
 		}
 
 		if (this.#autocompletePrefix.startsWith("^")) {
@@ -6094,6 +6097,7 @@ export class Editor implements Component, Focusable {
 			this.#state.cursorCol,
 		);
 		if (agents) list.setItems([...agents, ...list.items.filter(item => !(item as AutocompleteItem).agentMention)]);
+		else if (agents === null) list.setItems(list.items.filter(item => !(item as AutocompleteItem).agentMention));
 		list.setFilter(token);
 	}
 

@@ -1020,6 +1020,16 @@ describe("composer @ agent mentions", () => {
 			expect(h.prompt.mock.calls[0]?.[1]?.excludeFileMentions).toEqual(["Worker"]);
 		});
 
+		it(`${label} queue shorthand does not DM a recipient an input hook added`, async () => {
+			const h = await createHarness(pi => {
+				pi.on("input", event => (event.text === "-> summarize" ? { text: "-> summarize @Scout" } : undefined));
+			});
+			const send = withMentions(h);
+			h.editor.setText("-> summarize");
+			await h.pressSubmit(key);
+			expect(send).not.toHaveBeenCalled();
+		});
+
 		it(`${label} queue shorthand DMs a mentioned agent once queued`, async () => {
 			const h = await createHarness(() => {});
 			const send = withMentions(h);

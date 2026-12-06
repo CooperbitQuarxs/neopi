@@ -1420,7 +1420,8 @@ export class UiHelpers {
 				streamingBehavior: message.mode,
 				images: message.images,
 				onPromptQueued: onQueued,
-				onPromptDispatched: message.onDispatched,
+				// Same commit decision as a plain queued item: a later rollback can drop this prompt.
+				onPromptDispatched: () => onPlainQueued?.(message),
 				excludeFileMentions: message.excludeFileMentions,
 			});
 			this.#parkLoopOnLocalConsume(message.text, forwarded);
