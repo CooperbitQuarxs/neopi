@@ -4,8 +4,9 @@ import * as path from "node:path";
 // addon (file-lock), and key-hint formatting runs on addon-free CLI paths
 // (`omp --version`, help) through cli/command-help.ts.
 import { getActiveProfile, getAgentDir, getProfileRootDir } from "@oh-my-pi/pi-utils/dirs";
-import { isEnoent } from "@oh-my-pi/pi-utils/fs-error";
+import { isEnoent, isEnotdir } from "@oh-my-pi/pi-utils/fs-error";
 import * as logger from "@oh-my-pi/pi-utils/logger";
+import { parseSettingsToml, patchSettingsToml, tomlSiblingPath } from "@oh-my-pi/pi-utils/settings-toml";
 import { stringifyYamlConfig } from "@oh-my-pi/pi-utils/yaml-config";
 import { JSONC, YAML } from "bun";
 import { formatKeyHints } from "./key-hint-format";
@@ -596,11 +597,15 @@ export interface KeybindingsCreateOptions {
 
 /**
  * Load raw config from a file synchronously.
- * Returns parsed JSON/YAML or null if file doesn't exist or is invalid.
+ * Returns parsed TOML, YAML, or JSON, or null if the file is missing or invalid.
  */
 function loadRawConfig(filePath: string): unknown {
+	const isToml = filePath.endsWith(".toml");
 	try {
 		const content = fs.readFileSync(filePath, "utf-8");
+		if (isToml) {
+			return parseSettingsToml(content, filePath);
+		}
 		if (filePath.endsWith(".json")) {
 			return JSONC.parse(content);
 		}
@@ -609,7 +614,7 @@ function loadRawConfig(filePath: string): unknown {
 		}
 		throw new Error(`Unsupported keybindings config extension: ${filePath}`);
 	} catch (error) {
-		if (isEnoent(error)) {
+		if (!isToml && isEnoent(error)) {
 			return null;
 		}
 		logger.warn("Failed to parse keybindings config", { path: filePath, error: String(error) });
@@ -617,9 +622,19 @@ function loadRawConfig(filePath: string): unknown {
 	}
 }
 
-export function writeKeybindingsConfig(filePath: string, config: KeybindingsConfig): boolean {
+export function writeKeybindingsConfig(
+	filePath: string,
+	config: KeybindingsConfig,
+	tomlMode: "replace" | "merge" = "replace",
+): boolean {
 	try {
-		fs.writeFileSync(filePath, stringifyYamlConfig(config), "utf-8");
+		if (filePath.endsWith(".toml")) {
+			const source = fs.readFileSync(filePath, "utf-8");
+			const next = tomlMode === "merge" ? { ...parseSettingsToml(source, filePath), ...config } : config;
+			fs.writeFileSync(filePath, patchSettingsToml(source, next), "utf-8");
+		} else {
+			fs.writeFileSync(filePath, stringifyYamlConfig(config), "utf-8");
+		}
 		logger.debug("Migrated keybindings config", { path: filePath });
 		return true;
 	} catch (error) {
@@ -630,6 +645,19 @@ export function writeKeybindingsConfig(filePath: string, config: KeybindingsConf
 
 function resolveKeybindingsConfigPaths(agentDir: string): KeybindingsConfigPaths {
 	const ymlPath = path.join(agentDir, KEYBINDINGS_YML);
+	const tomlPath = tomlSiblingPath(ymlPath);
+	try {
+		// Check the entry itself so an unreadable target (including a broken symlink)
+		// cannot silently reactivate YAML bindings.
+		if (fs.lstatSync(tomlPath, { throwIfNoEntry: false })) {
+			return { readPath: tomlPath, writeBackPath: tomlPath };
+		}
+	} catch (error) {
+		if (!isEnoent(error) && !isEnotdir(error)) {
+			return { readPath: tomlPath, writeBackPath: tomlPath };
+		}
+	}
+
 	if (fs.existsSync(ymlPath)) {
 		return { readPath: ymlPath, writeBackPath: ymlPath };
 	}
@@ -780,8 +808,8 @@ export class KeybindingsManager extends TuiKeybindingsManager {
 	}
 
 	/**
-	 * Create from config files at agentDir/keybindings.yml and the default profile.
-	 * Legacy keybindings.json is migrated to keybindings.yml on load.
+	 * Create from config files in the profile and default agent directories.
+	 * A TOML sibling replaces YAML and legacy JSON at its location.
 	 */
 	static create(agentDir: string = getAgentDir(), options: KeybindingsCreateOptions = {}): KeybindingsManager {
 		const { config: userBindings, profilePath, inheritedPath } = loadMergedKeybindingsConfig(agentDir, options);
@@ -813,8 +841,13 @@ export class KeybindingsManager extends TuiKeybindingsManager {
 	/** Write one action's chords into the profile file and reload. */
 	setPersisted(actionId: string, keys: string[]): boolean {
 		if (!this.#configPath) return false;
-		const next = { ...this.#userBindings, [actionId]: keys } as KeybindingsConfig;
-		if (!writeKeybindingsConfig(this.#configPath, next)) return false;
+		if (this.#configPath.endsWith(".toml")) {
+			if (!writeKeybindingsConfig(this.#configPath, { [actionId]: keys } as KeybindingsConfig, "merge"))
+				return false;
+		} else {
+			const next = { ...this.#userBindings, [actionId]: keys } as KeybindingsConfig;
+			if (!writeKeybindingsConfig(this.#configPath, next)) return false;
+		}
 		this.reload();
 		return true;
 	}

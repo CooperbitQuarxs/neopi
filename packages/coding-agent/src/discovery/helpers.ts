@@ -12,6 +12,7 @@ import {
 	logger,
 	normalizePathForComparison,
 	parseFrontmatter,
+	parseFrontmatterFile,
 	PRODUCT_NAME,
 	pathIsWithin,
 	tryParseJson,
@@ -221,6 +222,8 @@ export function parseArrayOrCSV(value: unknown): string[] | undefined {
 interface RuleMarkdownOptions {
 	ruleName?: string;
 	stripNamePattern?: RegExp;
+	/** Content is not read from `filePath`; never consult a TOML sidecar there. */
+	ignoreSidecar?: boolean;
 }
 
 function buildRule(
@@ -275,7 +278,10 @@ export function buildRuleFromMarkdown(
 	source: SourceMeta,
 	options?: RuleMarkdownOptions,
 ): Rule {
-	const { frontmatter, body } = parseFrontmatter(content, { source: filePath });
+	// Assembled content at a virtual path (OMFG preview) must not read a TOML file that happens to sit there.
+	const { frontmatter, body } = options?.ignoreSidecar
+		? parseFrontmatter(content, { source: filePath })
+		: parseFrontmatterFile(filePath, content, { source: filePath });
 	return buildRule(name, body, frontmatter as RuleFrontmatter, filePath, source, options);
 }
 
@@ -287,7 +293,7 @@ export function discoverRuleFromMarkdown(
 	source: SourceMeta,
 	options?: RuleMarkdownOptions,
 ): Rule | null {
-	const { frontmatter, body } = parseFrontmatter(content, { source: filePath });
+	const { frontmatter, body } = parseFrontmatterFile(filePath, content, { source: filePath });
 	if (frontmatter.enabled === false) return null;
 	return buildRule(name, body, frontmatter as RuleFrontmatter, filePath, source, options);
 }
@@ -507,7 +513,7 @@ export async function scanSkillsFromDir(
 		try {
 			const content = await readFile(skillPath);
 			if (!content) return;
-			const { frontmatter, body } = parseFrontmatter(content, { source: skillPath });
+			const { frontmatter, body } = parseFrontmatterFile(skillPath, content, { source: skillPath });
 			if (frontmatter.enabled === false) {
 				return;
 			}

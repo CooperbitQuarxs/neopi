@@ -5,6 +5,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { getAgentDir, isEnoent, logger } from "@oh-my-pi/pi-utils";
+import { tomlSiblingPath } from "@oh-my-pi/pi-utils/settings-toml";
 import { expandAtImports } from "../discovery/at-imports";
 import activeRepoWatchdogTemplate from "../prompts/advisor/active-repo-watchdog.md" with { type: "text" };
 import contextFilesTemplate from "../prompts/advisor/context-files.md" with { type: "text" };
@@ -152,6 +153,8 @@ export interface CollectConfigOptions {
 	onRejected?(filePath: string, rejection: ConfigRejection): void;
 	/** An existing candidate could not be read; live reloads must retain the previous roster. */
 	onReadError?(filePath: string, error: unknown): void;
+	/** A candidate this returns true for is never opened or reported. */
+	skip?(filePath: string): boolean;
 }
 
 /**
@@ -177,6 +180,7 @@ export async function collectConfigCandidates(
 		const ownerDir = baseName === ".omp" ? path.dirname(parent) : parent;
 		const ownerBaseName = ownerDir.split(path.sep).pop() ?? "";
 		if (!isUser && ownerBaseName.startsWith(".") && baseName !== ".omp") continue;
+		if (options.skip?.(candidate)) continue;
 		try {
 			const read = await readBoundedText(candidate, options.maxBytes);
 			if ("rejected" in read) {
@@ -203,6 +207,56 @@ export async function collectConfigCandidates(
 	});
 
 	return items;
+}
+
+/** Whether a roster path names the TOML sibling rather than a YAML file. */
+export function isTomlConfigPath(filePath: string): boolean {
+	return path.extname(filePath).toLowerCase() === ".toml";
+}
+
+/**
+ * {@link collectConfigCandidates} for a YAML roster with an optional TOML
+ * sibling. At each directory `<stem>.toml` replaces every YAML file and takes
+ * the first YAML filename's place in load order, so cross-directory precedence
+ * is unchanged. A TOML file that exists but cannot be read still hides its
+ * directory's YAML: it is reported through the callbacks, never bypassed.
+ */
+export async function collectRosterCandidates(
+	cwd: string,
+	agentDir: string | undefined,
+	yamlFilenames: string[],
+	options: CollectConfigOptions = {},
+): Promise<ConfigCandidate[]> {
+	const tomlFilename = tomlSiblingPath(yamlFilenames[0]);
+	// Any present TOML file, readable or not, shadows its directory's YAML, which is then never opened.
+	const tomlDirectories = new Set<string>();
+	const tomlItems = await collectConfigCandidates(cwd, agentDir, [tomlFilename], {
+		maxBytes: options.maxBytes,
+		onRejected: (filePath, rejection) => {
+			tomlDirectories.add(path.dirname(filePath));
+			if (options.onRejected) options.onRejected(filePath, rejection);
+			else logger.warn("Skipped config candidate", { path: filePath, ...rejection });
+		},
+		onReadError: (filePath, error) => {
+			tomlDirectories.add(path.dirname(filePath));
+			options.onReadError?.(filePath, error);
+		},
+	});
+	for (const item of tomlItems) tomlDirectories.add(path.dirname(item.path));
+	const yamlItems = await collectConfigCandidates(cwd, agentDir, yamlFilenames, {
+		...options,
+		skip: filePath => tomlDirectories.has(path.dirname(filePath)),
+	});
+	// Within one depth the YAML order is `.omp/<F>` then `<F>`, filename by filename.
+	const slot = (item: ConfigCandidate): number => {
+		const filename = path.basename(item.path);
+		const filenameRank = filename === tomlFilename ? 0 : yamlFilenames.indexOf(filename);
+		return filenameRank * 2 + (path.basename(path.dirname(item.path)) === ".omp" ? 0 : 1);
+	};
+	return [...tomlItems, ...yamlItems].sort((a, b) => {
+		if (a.level !== b.level) return a.level === "user" ? -1 : 1;
+		return b.depth - a.depth || slot(a) - slot(b);
+	});
 }
 
 /**

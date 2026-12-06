@@ -78,8 +78,11 @@ import {
 	overlaySettingsToml,
 	parseSettingsToml,
 	patchSettingsToml,
+	readTomlSibling,
 	settingsTomlSource,
 	SETTINGS_TOML,
+	tomlSiblingPath,
+	type TomlSibling,
 } from "./settings-toml";
 
 export interface RuntimeModelOverrides {
@@ -158,6 +161,61 @@ async function checkSettingsFile(filePath: string): Promise<SettingsFileCheck> {
 		if (isEnoent(error)) return { stamp: null };
 		throw error;
 	}
+}
+
+/** Session sidecar `settings.yml` plus its optional `settings.toml` sibling. */
+type SessionSettingsFiles = {
+	stamp: SettingsFileStamp;
+	yamlStamp: SettingsFileStamp;
+	yaml?: Buffer;
+	toml?: Buffer;
+};
+
+/** Without a TOML sibling the stamp is the YAML stamp, unchanged from YAML-only sessions. */
+function sessionSettingsStamp(yaml: SettingsFileStamp, toml: SettingsFileStamp): SettingsFileStamp {
+	return toml === null ? yaml : Bun.hash.xxHash64(`${yaml ?? ""}\0${toml}`);
+}
+
+async function checkSessionSettingsFiles(yamlPath: string): Promise<SessionSettingsFiles> {
+	const [yaml, toml] = await Promise.all([checkSettingsFile(yamlPath), checkSettingsFile(tomlSiblingPath(yamlPath))]);
+	return {
+		stamp: sessionSettingsStamp(yaml.stamp, toml.stamp),
+		yamlStamp: yaml.stamp,
+		yaml: yaml.content,
+		toml: toml.content,
+	};
+}
+
+/** Parse both session layers; invalid TOML throws and never falls back to the YAML. */
+function parseSessionSettingsLayers(
+	filePath: string | undefined,
+	files: { yaml?: Buffer; toml?: Buffer },
+): { yaml: RawSettings; toml?: RawSettings } {
+	let yaml: RawSettings = {};
+	if (files.yaml !== undefined) {
+		const parsed: unknown = YAML.parse(files.yaml.toString("utf8"));
+		if (!isRecord(parsed)) throw new Error(`Session settings must be a mapping: ${filePath}`);
+		yaml = parsed;
+	}
+	if (files.toml === undefined || filePath === undefined) return { yaml };
+	return { yaml, toml: parseSettingsToml(files.toml.toString("utf8"), tomlSiblingPath(filePath)) };
+}
+
+/**
+ * Next TOML layer whose per-top-level overlay over the untouched YAML yields `next`:
+ * changed keys are copied whole, and a key removed while YAML still has it is masked with null.
+ */
+function sessionTomlOverlay(yaml: RawSettings, toml: RawSettings, next: RawSettings): RawSettings {
+	const overlay = { ...toml };
+	for (const key of new Set([...Object.keys(yaml), ...Object.keys(toml), ...Object.keys(next)])) {
+		const effective = Object.hasOwn(toml, key) ? toml[key] : yaml[key];
+		const value = next[key];
+		if (settingValuesEqual(effective ?? undefined, value)) continue;
+		if (value !== undefined) overlay[key] = structuredClone(value);
+		else if (Object.hasOwn(yaml, key)) overlay[key] = null;
+		else delete overlay[key];
+	}
+	return overlay;
 }
 
 async function checkSettingsFiles(paths: Iterable<string>, previous: SettingsFileStamps): Promise<SettingsFileStamps> {
@@ -1643,8 +1701,10 @@ export class Settings {
 			: undefined;
 		if (nextPath === this.#sessionSettingsPath) return;
 		await this.saveSessionSettings();
-		const file = nextPath ? await checkSettingsFile(nextPath) : { stamp: null };
-		this.#replaceSessionLayer(nextPath, this.#readSessionSettings(nextPath, file.content), file.stamp);
+		const file: { stamp: SettingsFileStamp; yaml?: Buffer; toml?: Buffer } = nextPath
+			? await checkSessionSettingsFiles(nextPath)
+			: { stamp: null };
+		this.#replaceSessionLayer(nextPath, this.#readSessionSettings(nextPath, file), file.stamp);
 	}
 
 	/** Reload the bound sidecar after editing it. Save pending session settings before opening the editor. */
@@ -1652,8 +1712,8 @@ export class Settings {
 		if (this.#mirror) throw new Error("Session settings must be reloaded on the owning instance.");
 		const filePath = this.#sessionSettingsPath;
 		if (!filePath) return;
-		const file = await checkSettingsFile(filePath);
-		const loaded = this.#readSessionSettings(filePath, file.content);
+		const file = await checkSessionSettingsFiles(filePath);
+		const loaded = this.#readSessionSettings(filePath, file);
 		if (filePath !== this.#sessionSettingsPath) return;
 		if (this.#sessionDirty) throw new Error("Cannot reload session settings with unsaved changes.");
 		this.#replaceSessionLayer(filePath, loaded, file.stamp);
@@ -1688,11 +1748,11 @@ export class Settings {
 		if (!filePath) return;
 		try {
 			const baseline = this.#sessionFileStamp;
-			const file = await checkSettingsFile(filePath);
+			const file = await checkSessionSettingsFiles(filePath);
 			if (filePath !== this.#sessionSettingsPath || baseline !== this.#sessionFileStamp || file.stamp === baseline) {
 				return;
 			}
-			const external = this.#readSessionSettings(filePath, file.content);
+			const external = this.#readSessionSettings(filePath, file);
 			if (this.#sessionDirty) this.#reconcileSessionSettings(filePath, external, file.stamp, "recheck");
 			else this.#replaceSessionLayer(filePath, external, file.stamp);
 		} catch (error) {
@@ -1703,10 +1763,19 @@ export class Settings {
 		}
 	}
 
-	#readSessionSettings(filePath: string | undefined, content: Buffer | undefined): RawSettings {
-		if (content === undefined) return {};
-		const parsed: unknown = YAML.parse(content.toString("utf8"));
-		if (!isRecord(parsed)) throw new Error(`Session settings must be a mapping: ${filePath}`);
+	/** `settings.toml` beside the sidecar replaces its YAML per top-level key; a TOML root null clears the key. */
+	#readSessionSettings(filePath: string | undefined, files: { yaml?: Buffer; toml?: Buffer }): RawSettings {
+		if (files.yaml === undefined && files.toml === undefined) return {};
+		const layers = parseSessionSettingsLayers(filePath, files);
+		const toml = layers.toml;
+		// Only an explicit TOML null masks a YAML key; YAML nulls still reach validation.
+		const parsed = toml
+			? Object.fromEntries(
+					Object.entries(overlaySettingsToml(layers.yaml, toml)).filter(
+						([key, value]) => !(value === null && Object.hasOwn(toml, key) && toml[key] === null),
+					),
+				)
+			: layers.yaml;
 		assertKnownSettingPaths(parsed);
 		for (const setting of allSettings()) {
 			const value = getByPath(parsed, setting.segments);
@@ -1779,20 +1848,30 @@ export class Settings {
 		const filePath = this.#sessionSettingsPath;
 		if (!this.#sessionDirty || !filePath) return;
 		const baseline = this.#sessionFileStamp;
-		const file = await checkSettingsFile(filePath);
+		const file = await checkSessionSettingsFiles(filePath);
 		if (filePath !== this.#sessionSettingsPath || !this.#sessionDirty) return;
 		if (file.stamp !== baseline || this.#sessionFileConflicts) {
-			const external =
-				file.stamp === baseline ? this.#sessionFileBase : this.#readSessionSettings(filePath, file.content);
+			const external = file.stamp === baseline ? this.#sessionFileBase : this.#readSessionSettings(filePath, file);
 			this.#reconcileSessionSettings(filePath, external, file.stamp, "save");
 			if (!this.#sessionDirty) return;
 		}
 		const snapshot = this.#session;
-		const content = stringifyYamlConfig(snapshot);
-		await writeFileAtomically(filePath, content);
+		let stamp: SettingsFileStamp;
+		if (file.toml === undefined) {
+			const content = stringifyYamlConfig(snapshot);
+			await writeFileAtomically(filePath, content);
+			stamp = Bun.hash.xxHash64(content);
+		} else {
+			// The TOML sibling owns saves; settings.yml bytes stay untouched.
+			const tomlSource = file.toml.toString("utf8");
+			const layers = parseSessionSettingsLayers(filePath, file);
+			const content = patchSettingsToml(tomlSource, sessionTomlOverlay(layers.yaml, layers.toml ?? {}, snapshot));
+			if (content !== tomlSource) await writeFileAtomically(tomlSiblingPath(filePath), content);
+			stamp = sessionSettingsStamp(file.yamlStamp, Bun.hash.xxHash64(content));
+		}
 		if (filePath !== this.#sessionSettingsPath) return;
 		this.#sessionFileBase = snapshot;
-		this.#sessionFileStamp = Bun.hash.xxHash64(content);
+		this.#sessionFileStamp = stamp;
 		this.#sessionFileConflicts = undefined;
 		if (snapshot === this.#session) {
 			this.#sessionDirty = false;
@@ -2238,7 +2317,11 @@ export class Settings {
 		addFile(path.join(projectConfigDir, "settings.json"));
 		addFile(path.join(projectCwd, ".claude", "settings.json"));
 		for (const file of this.#projectSourcePaths) addFile(file);
-		for (const file of this.#configFiles) addFile(file);
+		for (const file of this.#configFiles) {
+			addFile(file);
+			const sibling = tomlSiblingPath(file);
+			if (sibling !== file) addFile(sibling);
+		}
 		return targets;
 	}
 	/** Poll metadata, not config contents: reload only when a source changed or a watch was rearmed. */
@@ -4318,17 +4401,29 @@ export class Settings {
 					: `Failed to read config overlay ${filePath}: ${String(error)}`,
 			);
 		}
+		const isToml = path.extname(filePath).toLowerCase() === ".toml";
 		let parsed: unknown;
 		try {
-			parsed = YAML.parse(content);
+			parsed = isToml ? parseSettingsToml(content) : YAML.parse(content);
 		} catch (error) {
 			throw new Error(`Failed to parse config overlay ${filePath}: ${String(error)}`);
 		}
-		if (parsed === null || parsed === undefined) return {};
+		if (parsed === null || parsed === undefined) parsed = {};
 		if (typeof parsed !== "object" || Array.isArray(parsed)) {
 			throw new Error(`Config overlay must be a YAML mapping: ${filePath}`);
 		}
-		return this.#migrateRawSettings(parsed as RawSettings, captureLegacyChangelogVersion);
+		let overlay = parsed as RawSettings;
+		if (!isToml && tomlSiblingPath(filePath) !== filePath) {
+			// `X.toml` beside `X.yml`/`X.yaml` replaces it per top-level key; invalid TOML is a hard error.
+			let sibling: TomlSibling | undefined;
+			try {
+				sibling = await readTomlSibling(filePath);
+			} catch (error) {
+				throw new Error(`Failed to parse config overlay ${tomlSiblingPath(filePath)}: ${String(error)}`);
+			}
+			if (sibling) overlay = overlaySettingsToml(overlay, sibling.value);
+		}
+		return this.#migrateRawSettings(overlay, captureLegacyChangelogVersion);
 	}
 
 	async #migrateFromLegacy(): Promise<void> {

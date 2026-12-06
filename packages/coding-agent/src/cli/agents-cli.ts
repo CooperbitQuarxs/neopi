@@ -5,7 +5,7 @@
  */
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { getAgentDir, getProjectDir, isEnoent } from "@oh-my-pi/pi-utils";
+import { getAgentDir, getProjectDir, isEnoent, saveFrontmatterFile } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
 import { t } from "@oh-my-pi/pi-utils/i18n";
 import { YAML } from "bun";
@@ -98,7 +98,12 @@ async function unpackBundledAgents(flags: AgentsCommandArgs["flags"]): Promise<U
 			}
 		}
 
-		await Bun.write(filePath, serializeAgent(agent));
+		// With --force over a file that has a TOML sidecar, the sidecar receives the metadata.
+		await saveFrontmatterFile(filePath, {
+			frontmatter: toFrontmatter(agent),
+			body: agent.systemPrompt,
+			document: serializeAgent(agent),
+		});
 		written.push(filePath);
 	}
 
