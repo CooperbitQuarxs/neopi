@@ -180,6 +180,16 @@ export function sessionModelAvailability(
 				auth.keys.runtimeIdentity?.(provider),
 				auth.keys.configIdentity?.(provider, currentSessionId),
 				key && apiKeyAccountKey({ key }),
+				// A stored row can point at its own env reference and rotate without
+				// any other auth signal changing; its opaque identity must invalidate.
+				auth.credentials
+					.list(provider)
+					.map(row => [
+						row.id,
+						row.disabledCause,
+						auth.sessions.permits(provider, currentSessionId, row.id),
+						auth.keys.storedIdentity?.(provider, row.id),
+					]),
 			]);
 		}
 		let catalogChanged = false;

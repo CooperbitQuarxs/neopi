@@ -44,7 +44,8 @@ export type UsageRequestDescriptor = {
 	 * row-id changes.
 	 */
 	credentialId?: number;
-	localSource?: { source: LocalUsageSource; current: () => boolean };
+	/** Every local credential source this one probe answers for, each with its own currentness check. */
+	localSources?: { source: LocalUsageSource; current: () => boolean }[];
 };
 /** Forced-refresh markers active for one reports pass; used by UsageService. */
 export type ForcedUsageRefresh = { all: boolean; providers: Set<Provider> };
