@@ -11,7 +11,6 @@ import { provenanceColor, uiProvenance, uiProvenanceSuffix } from "../theme/prov
  */
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { Model } from "@oh-my-pi/pi-ai";
-import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import {
 	getEffectiveTokenCost,
 	getFactoryDroidCreditRate,
@@ -188,6 +187,17 @@ export interface ModelCompactionPoint {
 	limit?: string;
 }
 
+/** Informational picker annotation. It never disables selection. */
+export interface ModelAvailability {
+	readonly source: "catalog" | "credential" | "observed";
+	readonly reason: string;
+}
+
+/** Replace the snapshot when its evidence changes. */
+export interface ModelAvailabilitySnapshot {
+	availabilityFor(model: Model): ModelAvailability | undefined;
+}
+
 /** Host-provided preferences and model-role resolution for the browser. */
 export interface ModelBrowserSource extends ModelRoleLookup {
 	/**
@@ -213,6 +223,7 @@ export interface ModelBrowserSource extends ModelRoleLookup {
 	compactionPointFor?(model: Model): ModelCompactionPoint | undefined;
 	/** Resolved maintenance budget; the catalog capability stays available in the preview. */
 	effectiveContextWindowFor?(model: Model): number;
+	readonly modelAvailability?: ModelAvailabilitySnapshot;
 }
 
 /** Read-only catalog surface consumed by model browsers. */
@@ -1216,6 +1227,29 @@ interface MetricCells {
  * stays stable across renders.
  */
 export class ModelBrowser implements Component {
+	#availability: ModelAvailabilitySnapshot | undefined;
+	#availabilityReasons = new WeakMap<ModelBrowserItem, string | undefined>();
+	#baseItems: ModelBrowserItem[] = [];
+
+	#syncAvailability(): void {
+		const snapshot = this.#settings.modelAvailability;
+		if (snapshot === this.#availability) return;
+		this.#availability = snapshot;
+		this.#availabilityReasons = new WeakMap();
+		this.#bumpPickerEpoch();
+		const key = this.getSelected()?.selector;
+		this.#menu.setItems(this.#insertSeparator(this.#baseItems), key);
+	}
+
+	#availabilityReason(item: ModelBrowserItem): string | undefined {
+		if (!this.#availability) return undefined;
+		if (!item.provider || item.discovery || this.#isDisabled(item)) return undefined;
+		if (this.#availabilityReasons.has(item)) return this.#availabilityReasons.get(item);
+		const reason = this.#availability?.availabilityFor(item.model)?.reason;
+		const text = reason && formatDescription(reason);
+		this.#availabilityReasons.set(item, text || undefined);
+		return text || undefined;
+	}
 	#settings: ModelBrowserSource;
 	#search = new MenuSearchField();
 	#keys = new MenuKeyReader();
@@ -1337,6 +1371,8 @@ export class ModelBrowser implements Component {
 
 	/** Replace the scope's base items; the live query re-applies and selection is pinned by selector. */
 	setItems(items: ModelBrowserItem[]): void {
+		this.#syncAvailability();
+		this.#baseItems = items;
 		for (const item of items) this.#noteCreditChange(item.model);
 		const selectedKey = this.getSelected()?.selector;
 		this.#menu.setItems(this.#insertSeparator(items), selectedKey);
@@ -1555,7 +1591,7 @@ export class ModelBrowser implements Component {
 		if (items[0]?.discovery) {
 			return matches.slice().sort((a, b) => b.discovery!.timestamp - a.discovery!.timestamp);
 		}
-		return this.#insertSeparator(matches);
+		return this.#availability ? matches : this.#insertSeparator(matches);
 	}
 
 	/** True when `item`'s context window is smaller than the live session token count (grayed row; hosts compact before switching). */
@@ -1602,28 +1638,36 @@ export class ModelBrowser implements Component {
 	#insertSeparator(items: ModelBrowserItem[]): ModelBrowserItem[] {
 		if (items[0]?.discovery) return items;
 		const filtered = items.filter(item => item.id !== "separator");
+		if (this.#availability && filtered[0]?.provider) {
+			const recent: ModelBrowserItem[] = [];
+			const ordinary: ModelBrowserItem[] = [];
+			const restricted: ModelBrowserItem[] = [];
+			for (const item of filtered) {
+				if (this.#isRecentOrRole(item)) recent.push(item);
+				else if (this.#availabilityReason(item)) restricted.push(item);
+				else ordinary.push(item);
+			}
+			const result = recent;
+			if (ordinary.length) {
+				if (result.length) result.push(this.#separator("models", ordinary[0]!));
+				result.push(...ordinary);
+			}
+			if (restricted.length) {
+				if (result.length) result.push(this.#separator("unavailable", restricted[0]!));
+				result.push(...restricted);
+			}
+			return result;
+		}
 		const firstNonRecentIndex = filtered.findIndex(item => !this.#isRecentOrRole(item));
 		if (firstNonRecentIndex > 0 && firstNonRecentIndex < filtered.length) {
-			const separatorItem: ModelBrowserItem = {
-				id: "separator",
-				provider: "",
-				selector: "separator",
-				model: buildModel({
-					id: "separator",
-					name: "separator",
-					api: "ollama-chat",
-					provider: "",
-					baseUrl: "",
-					reasoning: false,
-					input: ["text"],
-					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-					contextWindow: 0,
-					maxTokens: 0,
-				}),
-			};
-			return [...filtered.slice(0, firstNonRecentIndex), separatorItem, ...filtered.slice(firstNonRecentIndex)];
+			const separator = this.#separator("models", filtered[firstNonRecentIndex]!);
+			return [...filtered.slice(0, firstNonRecentIndex), separator, ...filtered.slice(firstNonRecentIndex)];
 		}
 		return filtered;
+	}
+
+	#separator(section: string, next: ModelBrowserItem): ModelBrowserItem {
+		return { id: "separator", provider: "", selector: `separator:${section}`, model: next.model };
 	}
 
 	/** Whether the new result list keeps every selectable choice through the previous selection unchanged. */
@@ -1655,10 +1699,9 @@ export class ModelBrowser implements Component {
 		if (!query.trim()) {
 			// The menu passes items through unfiltered on a blank query, so
 			// re-seat the separator on the fresh base order here.
-			const base = this.#menu.items.filter(item => !this.#isDisabled(item));
 			this.#menu.setQuery("", false);
 			this.#menu.setItems(
-				this.#insertSeparator(base),
+				this.#insertSeparator(this.#baseItems),
 				selection === "clamp" ? previousSelected?.selector : undefined,
 			);
 		} else if (selection === "reset-changed-prefix") {
@@ -1824,14 +1867,20 @@ export class ModelBrowser implements Component {
 		intelligenceWidth: number,
 		perfWidth: number,
 		discoveryWidth: number,
-		metrics: MetricCells,
+		metrics: MetricCells | undefined,
 		perfCell: string,
 	): string {
 		if (item.id === "separator") {
+			const label = this.#availabilitySectionLabel(item);
+			if (label) {
+				const title = truncateToWidth(`  ─ ${label} `, width);
+				return theme.fg("muted", title + "─".repeat(Math.max(0, width - visibleWidth(title))));
+			}
 			const dashCount = Math.max(0, width - 4);
 			const line = theme.fg("muted", "─".repeat(dashCount));
 			return `  ${line}  `;
 		}
+		if (!metrics) return "";
 		const overContext = this.isOverContext(item);
 		const prefix = selected && this.#focused ? `${theme.fg("accent", theme.nav.cursor)} ` : "  ";
 		const providerPrefix = this.#showProvider ? theme.fg("dim", `${item.provider}/`) : "";
@@ -1863,13 +1912,17 @@ export class ModelBrowser implements Component {
 		left = truncateToWidth(left, available);
 		const gap = Math.max(0, available - visibleWidth(left));
 
-		let line = cols.length > 0 ? `${left}${" ".repeat(gap)} ${cols.join("  ")}` : `${left}${" ".repeat(gap)}`;
+		const reason = this.#availabilityReason(item);
+		const room = gap - 4;
+		const clipped = reason && room >= 3 ? truncateToWidth(reason, room) : "";
 		if (overContext) {
-			// Gray the whole row but keep the selection cursor visible: over-context
-			// models stay selectable (the host compacts before switching).
-			const plainPrefix = Bun.stripANSI(prefix);
-			line = `${prefix}${star}${theme.fg("dim", Bun.stripANSI(line).slice(plainPrefix.length + Bun.stripANSI(star).length))}`;
+			// Keep the cursor and availability reason visible while dimming model facts.
+			left = `${prefix}${star}${theme.fg("dim", Bun.stripANSI(left).slice(Bun.stripANSI(prefix + star).length))}`;
 		}
+		const middle = clipped
+			? `  ${theme.fg("error", clipped)}${" ".repeat(gap - 2 - visibleWidth(clipped))}`
+			: " ".repeat(gap);
+		let line = cols.length > 0 ? `${left}${middle} ${cols.join("  ")}` : `${left}${middle}`;
 		// The bg band is reserved for the mouse: it marks hover, nothing else.
 		// Keyboard selection is the cursor glyph + accent name.
 		if (hovered) {
@@ -1941,16 +1994,19 @@ export class ModelBrowser implements Component {
 	}
 
 	render(width: number): string[] {
+		this.#syncAvailability();
 		this.#syncLabelsLocale();
 		this.#syncContextRevision();
 		this.#syncCreditClock();
 		const lines: string[] = [];
 
 		lines.push(this.#search.render(width, { muted: value => theme.fg("muted", value) }));
-		lines.push("");
+		const window = this.#layoutWindow();
+		const first = this.#menu.visibleItems[window.startIndex];
+		const firstSection = first?.provider ? this.#availabilitySectionLabel(first) : undefined;
+		lines.push(firstSection ? truncateToWidth(theme.fg("muted", `  ${firstSection}`), width) : "");
 
 		const total = this.#menu.visibleItems.length;
-		const window = this.#layoutWindow();
 		const startIndex = this.#windowStart;
 		const endIndex = startIndex + this.#windowCount;
 
@@ -1975,6 +2031,7 @@ export class ModelBrowser implements Component {
 			for (let i = startIndex; i < endIndex; i++) {
 				const item = visible[i];
 				if (!item) continue;
+				if (this.#isDisabled(item)) continue;
 				const metrics = this.#metricCellsFor(item);
 				const perfCell = this.#perfCell(item, perfMode);
 				windowMetrics[i - startIndex] = metrics;
@@ -2013,8 +2070,8 @@ export class ModelBrowser implements Component {
 						intelligenceWidth,
 						perfWidth,
 						discoveryWidth,
-						windowMetrics[i - startIndex]!,
-						windowPerf[i - startIndex]!,
+						windowMetrics[i - startIndex],
+						windowPerf[i - startIndex] ?? "",
 					),
 				);
 			}
@@ -2104,6 +2161,7 @@ export class ModelBrowser implements Component {
 	 * scrolls), and the selection's facts and role chips.
 	 */
 	describe(): NativeNode {
+		this.#syncAvailability();
 		this.#syncLabelsLocale();
 		this.#syncContextRevision();
 		this.#syncCreditClock();
@@ -2137,7 +2195,10 @@ export class ModelBrowser implements Component {
 		const items = this.#menu.visibleItems;
 		let cached = this.#nativeList;
 		if (cached?.items !== items || cached.epoch !== this.#nativeEpoch) {
-			cached = { items, epoch: this.#nativeEpoch, children: items.map(item => this.#describeItem(item)) };
+			const children = items.map(item => this.#describeItem(item));
+			const heading = this.#availabilitySectionLabel(items[0]);
+			if (heading) children.unshift(node("text", { spans: [span(heading, "muted")] }, undefined, "section:heading"));
+			cached = { items, epoch: this.#nativeEpoch, children };
 			this.#nativeList = cached;
 		}
 		const selected = this.getSelected()?.selector ?? null;
@@ -2175,8 +2236,25 @@ export class ModelBrowser implements Component {
 		return listNode;
 	}
 
+	#availabilitySectionLabel(item: ModelBrowserItem | undefined): string | undefined {
+		if (!this.#availability || this.query.trim() || !item || item.discovery) return undefined;
+		if (this.#isDisabled(item)) {
+			return item.selector === "separator:unavailable"
+				? t("overlaysModel.browser.unavailableOrRecentlyFailed")
+				: t("overlaysModel.browser.models");
+		}
+		if (!item.provider) return undefined;
+		if (this.#isRecentOrRole(item)) return t("overlaysModel.browser.recent");
+		return this.#availabilityReason(item)
+			? t("overlaysModel.browser.unavailableOrRecentlyFailed")
+			: t("overlaysModel.browser.models");
+	}
+
 	#describeItem(item: ModelBrowserItem): NativeNode {
-		if (item.id === "separator") return node("rule", undefined, undefined, "separator");
+		if (item.id === "separator") {
+			const label = this.#availabilitySectionLabel(item);
+			return node("rule", label ? { label } : undefined, undefined, item.selector);
+		}
 		const cached = this.#itemNodes.get(item.selector);
 		if (cached?.item === item) return cached.node;
 		this.#noteCreditChange(item.model);
@@ -2195,22 +2273,29 @@ export class ModelBrowser implements Component {
 			item.discovery?.date,
 		].filter(Boolean);
 		const overContext = this.isOverContext(item);
+		const reason = this.#availabilityReason(item);
 		const itemNode = node(
 			"item",
 			{
 				label,
 				value: [span(metrics.join("  "), "dim")],
-				detail: overContext
-					? [
-							span(
-								t("overlaysModel.browser.warning.row", {
-									icon: theme.status.disabled,
-									limit: formatNumber(item.model.contextWindow ?? 0).toLowerCase(),
-								}),
-								"warning",
-							),
-						]
-					: undefined,
+				detail:
+					reason || overContext
+						? [
+								...(overContext
+									? [
+											span(
+												t("overlaysModel.browser.warning.row", {
+													icon: theme.status.disabled,
+													limit: formatNumber(item.model.contextWindow ?? 0).toLowerCase(),
+												}),
+												"warning",
+											),
+										]
+									: []),
+								...(reason ? [span(reason, "error")] : []),
+							]
+						: undefined,
 				tone: overContext ? "muted" : undefined,
 			},
 			undefined,
@@ -2338,6 +2423,7 @@ export class ModelBrowser implements Component {
 	 * role moving) keeps the last whole `items` and patches it.
 	 */
 	pickerItems(catalogue: readonly ModelBrowserItem[]): ModelPickerCatalogue {
+		this.#syncAvailability();
 		this.#syncLabelsLocale();
 		this.#syncContextRevision();
 		this.#syncCreditClock();
@@ -2438,6 +2524,7 @@ export class ModelBrowser implements Component {
 		});
 		// Quick-role rows (`@role`) name the role and trail the model they apply.
 		const quickRole = item.provider === "" && item.id.startsWith("@");
+		const reason = this.#availabilityReason(item);
 		const value: TspPickerItem = {
 			id: item.selector,
 			label: item.discovery
@@ -2445,7 +2532,11 @@ export class ModelBrowser implements Component {
 				: this.#pickerLabel(item),
 			mark: providerMark(item.model.provider),
 			mono: true,
-			...(quickRole ? { detail: `${item.model.provider}/${item.model.id}` } : {}),
+			...(quickRole
+				? { detail: `${item.model.provider}/${item.model.id}` }
+				: reason
+					? { detail: [span(reason, "error")] }
+					: {}),
 			facts,
 			...(badges.length > 0 ? { badges: badges.slice(0, 3) } : {}),
 			...(chips.length > 0 ? { chips } : {}),
@@ -2488,6 +2579,7 @@ export class ModelBrowser implements Component {
 	 * result list and query, so selection moves reuse it.
 	 */
 	pickerOrder(grouping: ModelPickerGrouping): ModelPickerOrder {
+		this.#syncAvailability();
 		this.#syncLabelsLocale();
 		const visible = this.#menu.visibleItems;
 		const query = this.query.trim();
@@ -2505,8 +2597,26 @@ export class ModelBrowser implements Component {
 				count++;
 			}
 		};
-		const recent = split > 0 ? visible.slice(0, split) : [];
-		const rest = split > 0 ? visible.slice(split + 1) : visible;
+		const recent =
+			this.#availability && !query && grouping.rest !== null
+				? visible.filter(item => !this.#isDisabled(item) && this.#isRecentOrRole(item))
+				: split > 0
+					? visible.slice(0, split)
+					: [];
+		const rest =
+			this.#availability && !query && grouping.rest !== null
+				? visible.filter(
+						item => !this.#isDisabled(item) && !this.#isRecentOrRole(item) && !this.#availabilityReason(item),
+					)
+				: split > 0
+					? visible.slice(split + 1)
+					: visible;
+		const restricted =
+			this.#availability && !query && grouping.rest !== null
+				? visible.filter(
+						item => !this.#isDisabled(item) && !this.#isRecentOrRole(item) && this.#availabilityReason(item),
+					)
+				: [];
 		if (grouping.rest === null) {
 			pushRows(visible);
 		} else {
@@ -2516,10 +2626,21 @@ export class ModelBrowser implements Component {
 			}
 			if (grouping.providers) this.#pushProviderGroups(order, rest, pushRows);
 			else {
-				if (recent.length > 0 && rest.length > 0) {
+				if (
+					rest.length > 0 &&
+					(recent.length > 0 || restricted.length > 0 || grouping.rest === t("overlaysModel.browser.models"))
+				) {
 					order.push({ group: "rest", label: grouping.rest, count: rest.length });
 				}
 				pushRows(rest);
+			}
+			if (restricted.length) {
+				order.push({
+					group: "unavailable",
+					label: t("overlaysModel.browser.unavailableOrRecentlyFailed"),
+					count: restricted.length,
+				});
+				pushRows(restricted);
 			}
 		}
 

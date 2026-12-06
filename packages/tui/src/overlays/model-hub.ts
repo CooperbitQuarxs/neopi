@@ -5714,8 +5714,15 @@ export class ModelHubComponent implements Component {
 		return cx.supports("picker") && !this.#activeConfigPanel();
 	}
 
+	#nativeAvailability: ModelHubSource["modelAvailability"];
+
 	describe(cx: DescribeContext): NativeNode {
 		this.#syncLabelsLocale();
+		const availability = this.#settings.modelAvailability;
+		if (availability !== this.#nativeAvailability) {
+			this.#nativeAvailability = availability;
+			this.#nativeCache = undefined;
+		}
 		if (this.#help.open) return this.#help.describe();
 		const usePicker = this.nativeSheet(cx);
 		const cached = this.#nativeCache;
@@ -6399,7 +6406,9 @@ export class ModelHubComponent implements Component {
 				entry.kind === "newModels"
 					? null
 					: entry.kind === "provider" || entry.kind === "folder"
-						? entry.label
+						? query
+							? t("overlaysModel.hub.search.matches")
+							: t("overlaysModel.browser.models")
 						: query
 							? t("overlaysModel.hub.search.matches")
 							: t("overlaysModel.hub.sidebar.allModels"),

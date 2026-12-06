@@ -1123,7 +1123,10 @@ export interface KeysApi {
 	 * failure backoff, and process hardening even when AuthStorage was created
 	 * independently and later attached to a registry.
 	 */
-	setResolver(resolver: (config: string) => Promise<string | undefined>): void;
+	setResolver(
+		resolver: (config: string) => Promise<string | undefined>,
+		peek?: (config: string) => string | undefined,
+	): void;
 	/**
 	 * Build an {@link ApiKeyResolver} backed by this storage, implementing the
 	 * central a/b/c auth-retry policy:

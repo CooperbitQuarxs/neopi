@@ -6,6 +6,7 @@
  * session router actually serves from instead of merging sibling accounts.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import { isCurrentLocalUsageReport } from "@oh-my-pi/pi-ai";
 import {
 	type AuthCredential,
 	type AuthCredentialStore,
@@ -14,6 +15,7 @@ import {
 } from "@oh-my-pi/pi-ai/auth-storage";
 import type { UsageLimit, UsageProvider, UsageReport } from "@oh-my-pi/pi-ai/usage";
 import * as claudeUsage from "@oh-my-pi/pi-ai/usage/claude";
+import { withEnv } from "./helpers";
 
 interface CacheEntry {
 	value: string;
@@ -88,6 +90,103 @@ function apiReport(account: string, provider: UsageReport["provider"] = "anthrop
 		metadata: { accountId: account },
 	};
 }
+
+it("attaches local usage evidence only to the selected external credential while it remains current", async () => {
+	const provider = "nanogpt";
+	const keys: (string | undefined)[] = [];
+	const adapter: UsageProvider = {
+		id: provider,
+		async fetchUsage({ credential }) {
+			keys.push(credential.apiKey);
+			return apiReport("fixture", provider);
+		},
+	};
+	const storage = new AuthStorage(makeStore([]), {
+		usageProviderResolver: id => (id === provider ? adapter : undefined),
+	});
+	try {
+		await withEnv({ NANO_GPT_API_KEY: "fixture-env", NPI_FIXTURE_CONFIG_KEY: "fixture-config" }, async () => {
+			const [env] = (await storage.usage.reports({ provider })) ?? [];
+			expect(isCurrentLocalUsageReport(env!, "env")).toBe(true);
+			expect(isCurrentLocalUsageReport({ ...env! }, "env")).toBe(false);
+			await withEnv({ NANO_GPT_API_KEY: "fixture-new-env" }, async () => {
+				expect(isCurrentLocalUsageReport(env!, "env")).toBe(false);
+			});
+			storage.keys.setConfig(provider, "NPI_FIXTURE_CONFIG_KEY");
+			const [configured] = (await storage.usage.reports({ provider })) ?? [];
+			expect(isCurrentLocalUsageReport(configured!, "env")).toBe(false);
+			expect(isCurrentLocalUsageReport(configured!, "config")).toBe(true);
+			await withEnv({ NPI_FIXTURE_CONFIG_KEY: "fixture-rotated-config" }, async () => {
+				expect(isCurrentLocalUsageReport(configured!, "config")).toBe(false);
+			});
+			storage.keys.setConfig(provider, "fixture-new-config");
+			expect(isCurrentLocalUsageReport(configured!, "config")).toBe(false);
+			storage.usage.setProvider(provider, adapter, "fixture-extension");
+			const [extension] = (await storage.usage.reports({ provider })) ?? [];
+			expect(isCurrentLocalUsageReport(extension!, "env")).toBe(false);
+			expect(isCurrentLocalUsageReport(extension!, "config")).toBe(false);
+			storage.keys.setRuntime(provider, "fixture-runtime");
+			const [runtime] = (await storage.usage.reports({ provider })) ?? [];
+			expect(isCurrentLocalUsageReport(runtime!, "env")).toBe(false);
+			expect(isCurrentLocalUsageReport(runtime!, "runtime")).toBe(true);
+			storage.keys.setRuntime(provider, "fixture-new-runtime");
+			expect(isCurrentLocalUsageReport(runtime!, "runtime")).toBe(false);
+			expect(keys).toEqual(["fixture-env", "fixture-config", "fixture-extension", "fixture-runtime"]);
+		});
+	} finally {
+		storage.close();
+	}
+});
+
+it("a stored key reference cannot retain usage attribution after its bearer changes", async () => {
+	const provider = "nanogpt";
+	const storage = new AuthStorage(makeStore([apiKeyRow(2, "NPI_FIXTURE_STORED_KEY", provider)]), {
+		usageProviderResolver: id =>
+			id === provider ? { id, fetchUsage: async () => apiReport("fixture", provider) } : undefined,
+	});
+	try {
+		await storage.credentials.reload();
+		await withEnv({ NPI_FIXTURE_STORED_KEY: "fixture-stored" }, async () => {
+			const [report] = (await storage.usage.reports({ provider })) ?? [];
+			expect(report?.metadata?.credentialId).toBe(2);
+			expect(isCurrentLocalUsageReport(report!, 2)).toBe(true);
+			await withEnv({ NPI_FIXTURE_STORED_KEY: "fixture-rotated-stored" }, async () => {
+				expect(isCurrentLocalUsageReport(report!, 2)).toBe(false);
+			});
+		});
+	} finally {
+		storage.close();
+	}
+});
+
+it("a command-backed config policy is current only while its resolved bearer is inspectable", async () => {
+	const provider = "nanogpt";
+	const storage = new AuthStorage(makeStore([]), {
+		usageProviderResolver: id =>
+			id === provider ? { id, fetchUsage: async () => apiReport("fixture", provider) } : undefined,
+	});
+	try {
+		let inspected: string | undefined = "fixture-command-bearer";
+		let resolutions = 0;
+		storage.keys.setResolver(
+			async () => {
+				resolutions++;
+				return "fixture-command-bearer";
+			},
+			() => inspected,
+		);
+		storage.keys.setConfig(provider, "!fixture-command");
+		const [report] = (await storage.usage.reports({ provider })) ?? [];
+		expect(isCurrentLocalUsageReport(report!, "config")).toBe(true);
+		inspected = undefined;
+		expect(isCurrentLocalUsageReport(report!, "config")).toBe(false);
+		inspected = "fixture-other-bearer";
+		expect(isCurrentLocalUsageReport(report!, "config")).toBe(false);
+		expect(resolutions).toBe(1);
+	} finally {
+		storage.close();
+	}
+});
 
 describe("usage reports carry the probing credential's row id", () => {
 	let storage: AuthStorage;

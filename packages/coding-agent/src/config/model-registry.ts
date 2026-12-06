@@ -95,6 +95,7 @@ import {
 	invalidateCommandConfig,
 	isCommandConfigValue,
 	resolveConfigHeaders,
+	peekConfigValue,
 	resolveConfigValue,
 } from "./resolve-config-value";
 import {
@@ -882,7 +883,7 @@ export class ModelRegistry {
 		this.#cacheDbPath =
 			options?.cacheDbPath ?? (modelsPath ? path.join(path.dirname(modelsPath), "models.db") : undefined);
 		this.#trackModelSightings = !this.#owner && (!isBunTestRuntime() || this.#cacheDbPath !== undefined);
-		if (!this.#owner) this.authStorage.keys.setResolver(resolveConfigValue);
+		if (!this.#owner) this.authStorage.keys.setResolver(resolveConfigValue, peekConfigValue);
 		// Load config and cache-backed layers synchronously in the constructor.
 		this.#loadModels();
 		if (this.#trackModelSightings) {
@@ -2364,6 +2365,10 @@ export class ModelRegistry {
 							provider: customModel.provider,
 							api: customModel.api,
 							baseUrl: customModel.baseUrl,
+							catalogAvailability:
+								customModel.baseUrl === existingModel.baseUrl && customModel.api === existingModel.api
+									? existingModel.catalogAvailability
+									: undefined,
 						},
 						customModel,
 						"replace",

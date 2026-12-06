@@ -1,5 +1,6 @@
 import { type Model, resolveModelServiceTier, type ServiceTier, shouldSendServiceTier } from "@oh-my-pi/pi-ai";
 import type { ModelHubSource } from "@oh-my-pi/pi-tui/overlays/model-hub";
+import type { ModelAvailabilitySnapshot } from "@oh-my-pi/pi-tui/overlays/model-browser";
 import { SETTINGS_FILE_SCOPES } from "@oh-my-pi/pi-tui/overlays/settings-defs";
 import { findActiveModelPreset, getModelPresetNames } from "../config/model-presets";
 import { formatModelStringWithRouting, resolveModelRoleValue, rolePriorityDefaults } from "../config/model-resolver";
@@ -49,6 +50,7 @@ export function createModelBrowserSource(
 	sessionServiceTier?: (model: Model) => ServiceTier | undefined,
 	initialEditingScope?: SettingsScope,
 	variantRegistry?: Pick<ModelRegistry, "find">,
+	modelAvailability?: () => ModelAvailabilitySnapshot | undefined,
 ): ModelHubSource {
 	let editingScope = initialEditingScope;
 	const readVariants = (scope: SettingsScope): ModelVariantDefinition[] =>
@@ -62,6 +64,9 @@ export function createModelBrowserSource(
 	const resolveFolders = () =>
 		settings.resolveFileScopeValue(cfgModelFolders, editingScope === "global" ? "global" : "project");
 	return {
+		get modelAvailability() {
+			return modelAvailability?.();
+		},
 		get editingScope() {
 			return editingScope;
 		},

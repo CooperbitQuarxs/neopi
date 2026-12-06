@@ -118,6 +118,8 @@ export interface FetchOpenAICompatibleModelsOptions<TApi extends Api> {
 	timeoutMs?: number;
 	/** Optional fetch implementation override for testing/custom runtimes. */
 	fetch?: FetchImpl;
+	/** Redirect policy for discovery, when a caller pins the request to one origin. */
+	redirect?: RequestInit["redirect"];
 	/**
 	 * Optional post-normalization filter.
 	 * Return false to skip a model.
@@ -164,6 +166,7 @@ export async function fetchOpenAICompatibleModels<TApi extends Api>(
 			response = await fetchImpl(`${baseUrl}${MODELS_PATH}${query}`, {
 				method: "GET",
 				headers: requestHeaders,
+				...(options.redirect && { redirect: options.redirect }),
 				signal,
 			});
 		} catch {

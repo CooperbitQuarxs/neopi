@@ -18,6 +18,7 @@ import {
 	ModelHubComponent,
 	type ModelHubOptions,
 	type ModelHubRegistry,
+	type ModelHubSource,
 } from "@oh-my-pi/pi-tui/overlays/model-hub";
 import { getThemeByName, setThemeInstance, theme } from "@oh-my-pi/pi-tui/theme";
 import { AUTO_THINKING } from "@oh-my-pi/pi-tui/thinking";
@@ -153,6 +154,7 @@ function createHub(options: {
 	hub?: ModelHubOptions;
 	callbacks?: Partial<ModelHubCallbacks>;
 	terminalRows?: number;
+	modelAvailability?: () => ModelHubSource["modelAvailability"];
 }): HubHarness {
 	installTestTheme();
 	const modelsFn = typeof options.models === "function" ? options.models : () => options.models as Model[];
@@ -191,7 +193,7 @@ function createHub(options: {
 	);
 	const hub = new ModelHubComponent(
 		ui,
-		createModelBrowserSource(settings, undefined, options.scope),
+		createModelBrowserSource(settings, undefined, options.scope, undefined, options.modelAvailability),
 		registry,
 		options.scoped ? modelsFn().map(model => ({ model })) : [],
 		{
@@ -638,6 +640,44 @@ describe("ModelHub", () => {
 		hub.handleInput("\x1bd");
 		expect(open).not.toHaveBeenCalled();
 		expect(facts).not.toHaveBeenCalled();
+	});
+
+	test("an open provider picker updates both its groups and reasons without changing the stats", () => {
+		const model = makeModel("test", "blocked-model");
+		const ordinary = makeModel("test", "aaa-ordinary-model");
+		let availability: ModelHubSource["modelAvailability"];
+		const { hub } = createHub({
+			models: [ordinary, model],
+			settings: Settings.isolated({ modelRoles: { default: "test/aaa-ordinary-model" } }),
+			scoped: true,
+			hub: { initialProviderId: "test" },
+			modelAvailability: () => availability,
+		});
+		const cx = { cols: 220, reduceMotion: false, dark: true, supports: () => true, feature: () => true };
+		const before = hub.describe(cx);
+		if (before.k !== "picker" || !before.p) throw new Error("Expected provider picker");
+		const id = "test/blocked-model";
+		const facts = before.p.items?.find(row => row.id === id)?.facts;
+		expect(facts).toBeDefined();
+		availability = {
+			availabilityFor: row =>
+				row.id === model.id ? { source: "catalog", reason: "Unavailable at provider" } : undefined,
+		};
+		const after = hub.describe(cx);
+		if (after.k !== "picker" || !after.p) throw new Error("Expected provider picker");
+		const row = (after.p.itemsAdd ?? after.p.items)?.find(item => item.id === id);
+		expect(row?.facts).toEqual(facts);
+		expect(row?.detail).toEqual([{ t: "Unavailable at provider", s: "error" }]);
+		expect(row?.disabled).toBeUndefined();
+		expect(after.p.order?.slice(-2)).toEqual([
+			{ group: "unavailable", label: "Unavailable or recently failed", count: 1 },
+			id,
+		]);
+		availability = undefined;
+		const restored = hub.describe(cx);
+		if (restored.k !== "picker" || !restored.p) throw new Error("Expected provider picker");
+		expect(restored.p.order).toEqual(before.p.order);
+		expect((restored.p.itemsAdd ?? restored.p.items)?.find(item => item.id === id)?.detail).toBeUndefined();
 	});
 
 	test.each(["roles", "effort", "context", "all"])(

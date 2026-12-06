@@ -1620,6 +1620,22 @@ export interface ModelVariant {
 	readonly request: Readonly<ModelVariantRequestOverrides>;
 }
 
+/**
+ * Explicit availability facts a provider catalog reported for one model.
+ * Absent fields are unknown: neither `available` nor `subscriptionIncluded`
+ * may be inferred from omission, price, or a failed catalog lookup.
+ */
+export interface ModelCatalogAvailability {
+	/** The catalog explicitly marks the model callable (`true`) or not callable (`false`). */
+	available?: boolean;
+	/** The catalog explicitly includes or excludes the model from subscription billing. */
+	subscriptionIncluded?: boolean;
+	/** Bounded, sanitized provider reason code for an explicit unavailability; display layers localize known codes. */
+	unavailableReason?: string;
+	/** Base URL of the catalog that reported these facts. */
+	baseUrl?: string;
+}
+
 // Model interface for the unified model system
 export interface Model<TApi extends Api = Api> {
 	/** Discovery supplied a text-only placeholder rather than reported input modalities. */
@@ -1871,6 +1887,8 @@ export interface Model<TApi extends Api = Api> {
 	 * publishes no per-model tier list.
 	 */
 	serviceTiers?: readonly string[];
+	/** Explicit availability facts reported by the provider catalog that supplied this row; absent means unknown. */
+	catalogAvailability?: ModelCatalogAvailability;
 	/** Preferred model to switch to when context promotion is triggered (model id or provider/id). */
 	contextPromotionTarget?: string;
 	/** Preferred model to use only for compaction (model id or provider/id); the active session model is unchanged. */

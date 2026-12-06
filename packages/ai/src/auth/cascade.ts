@@ -28,9 +28,13 @@ type OAuthKeyEncoder = NonNullable<ProviderDefinition["getApiKey"]>;
  * Default config value resolver that checks env vars and treats as literal.
  * Does NOT support "!command" syntax (that requires omp-natives).
  */
-async function defaultConfigValueResolver(config: string): Promise<string | undefined> {
+function defaultConfigValue(config: string): string {
 	const envValue = $envExact(config);
 	return envValue || config;
+}
+
+async function defaultConfigValueResolver(config: string): Promise<string | undefined> {
+	return defaultConfigValue(config);
 }
 
 /** Runtime (--api-key) and config (models.yml) key overrides plus the config-value resolver. */
@@ -39,9 +43,11 @@ export class KeyOverrides {
 	#configOverrides: Map<string, string> = new Map();
 	#configFallbacks: Map<string, string> = new Map();
 	#configValueResolver: (config: string) => Promise<string | undefined>;
+	#peekConfigValue: ((config: string) => string | undefined) | undefined;
 
 	constructor(resolver?: (config: string) => Promise<string | undefined>) {
 		this.#configValueResolver = resolver ?? defaultConfigValueResolver;
+		this.#peekConfigValue = resolver ? undefined : defaultConfigValue;
 	}
 
 	has(provider: string): boolean {
@@ -75,6 +81,11 @@ export class KeyOverrides {
 	/** Resolve a config value (env var name, "!command", literal) to the secret. */
 	resolve(config: string): Promise<string | undefined> {
 		return this.#configValueResolver(config);
+	}
+
+	/** Inspect the current resolved value without running a command or refreshing auth. */
+	peekConfigValue(config: string): string | undefined {
+		return this.#peekConfigValue?.(config);
 	}
 
 	/**
@@ -140,8 +151,12 @@ export class KeyOverrides {
 	 * failure backoff, and process hardening even when AuthStorage was created
 	 * independently and later attached to a registry.
 	 */
-	setResolver(resolver: (config: string) => Promise<string | undefined>): void {
+	setResolver(
+		resolver: (config: string) => Promise<string | undefined>,
+		peek?: (config: string) => string | undefined,
+	): void {
 		this.#configValueResolver = resolver;
+		this.#peekConfigValue = peek;
 	}
 }
 
@@ -738,7 +753,10 @@ export class KeyCascade implements KeysApi {
 		this.#deps.overrides.clearConfig();
 	}
 
-	setResolver(resolver: (config: string) => Promise<string | undefined>): void {
-		this.#deps.overrides.setResolver(resolver);
+	setResolver(
+		resolver: (config: string) => Promise<string | undefined>,
+		peek?: (config: string) => string | undefined,
+	): void {
+		this.#deps.overrides.setResolver(resolver, peek);
 	}
 }

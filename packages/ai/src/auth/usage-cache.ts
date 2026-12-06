@@ -29,6 +29,8 @@ const USAGE_FORCE_REFRESH_TTL_MS = 5 * 60_000;
 /** Default usage fetch timeout; used by the AuthStorage facade. */
 export const DEFAULT_USAGE_REQUEST_TIMEOUT_MS = 10_000;
 
+export type LocalUsageSource = "env" | "runtime" | "config" | number;
+
 /** A single usage fetch target; used by usage probes and the cache. */
 export type UsageRequestDescriptor = {
 	provider: Provider;
@@ -42,6 +44,7 @@ export type UsageRequestDescriptor = {
 	 * row-id changes.
 	 */
 	credentialId?: number;
+	localSource?: { source: LocalUsageSource; current: () => boolean };
 };
 /** Forced-refresh markers active for one reports pass; used by UsageService. */
 export type ForcedUsageRefresh = { all: boolean; providers: Set<Provider> };

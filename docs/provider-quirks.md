@@ -1582,6 +1582,10 @@ Provider-specific overrides in `packages/catalog/src/compat/rules/providers/moon
 
 NanoGPT is a pay-per-token API gateway exposing diverse open-weights and commercial language models via an OpenAI-compatible interface. It executes requests using the OpenAI Chat Completions transport (`openai-completions`) with a default base URL of `https://nano-gpt.com/api/v1`.
 
+The model picker keeps restricted models searchable and selectable. It shows a reason when the detailed catalog explicitly marks a model unavailable, or when the catalog explicitly excludes it from subscriptions and every eligible key explicitly disallows paid balance spending. Missing or failed lookups do not establish a restriction. This display does not change which credentials or billing modes requests use.
+
+On an official NanoGPT API host, NeoPi also reads the anonymous detailed catalog. This supplies explicit facts for models already displayed when NanoGPT filters paid models out of the authenticated catalog. It adds no rows, does not replace authenticated pricing or capabilities, and falls back to authenticated facts if the public lookup fails.
+
 ### Special casings
 
 Provider-specific overrides in `packages/catalog/src/compat/rules/providers/nanogpt.kdl` (more-specific selectors override provider defaults):

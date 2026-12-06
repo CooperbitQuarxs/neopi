@@ -62,6 +62,61 @@ function makeBrowser(
 	return browser;
 }
 
+test("availability changes browse group order but not selection, search, or picker stats", async () => {
+	await initTheme(false);
+	const models = ["recent", "blocked", "ordinary"].map(id => makeModel("demo", id));
+	const items = buildBrowserItems(models);
+	const makeSnapshot = (denied: boolean) => ({
+		availabilityFor: (model: Model) =>
+			denied && model.id !== "ordinary"
+				? { source: "catalog" as const, reason: "Unavailable at provider" }
+				: undefined,
+	});
+	let snapshot = makeSnapshot(false);
+	const source = createModelBrowserSource(Settings.isolated(), undefined, undefined, undefined, () => snapshot);
+	const browser = new ModelBrowser(source);
+	browser.setMruOrder(["demo/recent"]);
+	browser.setItems(items);
+	browser.selectSelector("demo/blocked");
+	const grouping = { providers: false, rest: "Models" };
+	const facts = browser.pickerItems(items).items.find(row => row.id === "demo/blocked")?.facts;
+	snapshot = makeSnapshot(true);
+	expect(browser.pickerOrder(grouping).order).toEqual([
+		{ group: "recent", label: "Recent", count: 1 },
+		"demo/recent",
+		{ group: "rest", label: "Models", count: 1 },
+		"demo/ordinary",
+		{ group: "unavailable", label: "Unavailable or recently failed", count: 1 },
+		"demo/blocked",
+	]);
+	const fallback = JSON.stringify(browser.describe());
+	expect(fallback).toContain('"key":"section:heading"');
+	expect(fallback).toContain('"label":"Models"');
+	expect(fallback).toContain('"label":"Unavailable or recently failed"');
+	const catalogue = browser.pickerItems(items);
+	const denied = (catalogue.itemsAdd ?? catalogue.items).find(row => row.id === "demo/blocked");
+	expect(denied?.facts).toEqual(facts);
+	expect(denied?.detail).toEqual([{ t: "Unavailable at provider", s: "error" }]);
+	expect(denied?.disabled).toBeUndefined();
+	expect(browser.getSelected()?.selector).toBe("demo/blocked");
+	browser.setQuery("blocked");
+	expect(browser.pickerOrder(grouping).order).toContain("demo/blocked");
+	expect(browser.render(100).join("\n")).toContain("Unavailable at provider");
+	expect(browser.render(24).join("\n")).not.toContain("Unavailable at provider");
+	browser.setQuery("");
+	snapshot = makeSnapshot(false);
+	expect(browser.pickerOrder(grouping).order.filter(row => typeof row === "string")).toEqual(
+		items.map(item => item.selector),
+	);
+	browser.setMruOrder([]);
+	snapshot = makeSnapshot(true);
+	browser.setItems([items[1]!]);
+	const onlyRestricted = browser.render(24).map(line => Bun.stripANSI(line));
+	expect(onlyRestricted[1]).toContain("Unavailable");
+	expect(onlyRestricted[2]).toContain("demo/blocked");
+	expect(JSON.stringify(browser.describe())).toContain('"t":"Unavailable or recently failed"');
+});
+
 describe("resolveRoleAssignments", () => {
 	test("rejects configured models that do not match the role's accepted kind", () => {
 		const chat = makeModel("demo", "chat");
