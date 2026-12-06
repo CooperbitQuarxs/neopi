@@ -62,6 +62,7 @@ import { compileSelectorRegex, isGlobSelectorPattern, isRegexSelectorPattern } f
 import type { Settings } from "./settings";
 
 import { cfgDisabledProviders, cfgEnabledModels, cfgModelProviderOrder } from "./model-settings";
+import { isModelVariantId } from "./model-variant-settings";
 import { cfgRetryFallbackChains } from "../session/settings";
 
 function isKnownProvider(provider: string): provider is KnownProvider {
@@ -385,7 +386,7 @@ type ModelsWithProviderIndex = readonly Model<Api>[] & {
  * `gpt-4-1`). Only digit-bounded dots are separators; anything else stays
  * verbatim so unrelated punctuation never coalesces.
  */
-function revisionSpellingKey(id: string): string {
+export function revisionSpellingKey(id: string): string {
 	return id.toLowerCase().replace(/(?<=\d)\.(?=\d)/g, "-");
 }
 
@@ -458,6 +459,7 @@ function getProviderWireRouteIndex(availableModels: readonly Model<Api>[]): Map<
 	if (cached) return cached;
 	const index = new Map<string, Model<Api> | null>();
 	for (const m of availableModels) {
+		if (m.variant) continue; // Upstream wire ids still select the ordinary base model.
 		const routing = m.thinking?.effortRouting;
 		if (routing === undefined) continue;
 		const providerKey = m.provider.toLowerCase();
@@ -501,6 +503,12 @@ export function resolveProviderModelReference(
 	}
 	if (exact !== undefined) {
 		return exact;
+	}
+
+	// A user variant's generated id never changes, even if its base moves to
+	// a new provider. Older qualified assignments continue to name that variant.
+	if (isModelVariantId(normalizedModelId)) {
+		return availableModels.find(model => model.variant && model.id.toLowerCase() === normalizedModelId);
 	}
 
 	// Retired effort-tier variant ids resolve to their collapsed logical
@@ -846,6 +854,8 @@ function matchModel(
 		}
 		return undefined;
 	}
+	const variants = availableModels.filter(model => model.variant && model.name.toLowerCase() === lowerPattern);
+	if (variants.length > 0) return pickPreferredModel(variants, context);
 
 	const bedrockInferenceProfile = resolveBedrockInferenceProfileModelId(modelPattern, availableModels);
 	if (bedrockInferenceProfile) {
@@ -1516,7 +1526,10 @@ export function resolveAgentAdvisorSelection(
 	if (override) {
 		const lowered = override.toLowerCase();
 		if (lowered === "off" || lowered === "false") return undefined;
-		if (lowered === "on" || lowered === "true") return typeof options.agentAdvisor === "object" ? { definition: options.agentAdvisor } : { model: agentPattern };
+		if (lowered === "on" || lowered === "true")
+			return typeof options.agentAdvisor === "object"
+				? { definition: options.agentAdvisor }
+				: { model: agentPattern };
 		return { model: override };
 	}
 	if (options.agentAdvisor === true) return {};
@@ -1906,7 +1919,7 @@ export async function resolveModelOverrideWithAuthFallback(
 	modelRegistry: ModelLookupRegistry & Pick<ModelRegistry, "getApiKey">,
 	settings?: Settings,
 	sessionId?: string,
-	options?: { exactOnly?: boolean },
+	options?: { exactOnly?: boolean; allowedProvider?: string | null },
 ): Promise<{
 	model?: Model<Api>;
 	thinkingLevel?: ConfiguredThinkingLevel;
@@ -1917,11 +1930,21 @@ export async function resolveModelOverrideWithAuthFallback(
 }> {
 	const disabledProviders = disabledProviderIds(settings);
 	let lookupRegistry: ModelLookupRegistry = modelRegistry;
-	if (disabledProviders.size > 0) {
-		const enabledModels = modelRegistry.getAvailable().filter(model => !disabledProviders.has(model.provider));
+	if (disabledProviders.size > 0 || options?.allowedProvider !== undefined) {
+		const enabledModels = modelRegistry
+			.getAvailable()
+			.filter(
+				model =>
+					!disabledProviders.has(model.provider) &&
+					(options?.allowedProvider === undefined || model.provider === options.allowedProvider),
+			);
 		lookupRegistry = { getAvailable: () => enabledModels };
 	}
 	const primary = resolveModelOverride(modelPatterns, lookupRegistry, settings, options);
+	if (!primary.model && options?.allowedProvider !== undefined && parentActiveModelPattern && !options.exactOnly) {
+		const fallback = resolveModelOverride([parentActiveModelPattern], lookupRegistry, settings);
+		if (fallback.model) return { ...fallback, authFallbackUsed: true };
+	}
 	if (!primary.model || !parentActiveModelPattern) {
 		return { ...primary, authFallbackUsed: false };
 	}
@@ -2311,7 +2334,9 @@ function findExactCliModel(
 	// (isProviderLockedCrossMatch); it stays provider-locked and fails instead.
 	const lower = selector.toLowerCase();
 	const isFlatMatch = (model: Model<Api>) =>
-		model.id.toLowerCase() === lower || formatModelString(model).toLowerCase() === lower;
+		model.id.toLowerCase() === lower ||
+		formatModelString(model).toLowerCase() === lower ||
+		(model.variant !== undefined && model.name.toLowerCase() === lower);
 	const preferred = availableModels.filter(m => isFlatMatch(m) && !isProviderLockedCrossMatch(selector, m));
 	if (preferred.length > 0) return pickPreferredModel(preferred, buildPreferenceContext(availableModels, preferences));
 	// The unauthenticated catalog fallback is a weak match: a bare id like

@@ -2,13 +2,16 @@ import { bottomBorder, dividerSplit, PanelRows, row, topBorderSplit } from "../c
 import { SplitPane } from "../components/layout/split-pane";
 import { Stack } from "../components/layout/stack";
 import { matchesKey } from "../keys";
-import { theme } from "../theme/theme";
+import { type ThemeColor, theme } from "../theme/theme";
 import { truncateToWidth, visibleWidth } from "../utils";
 import type { TspText } from "@oh-my-pi/pi-wire";
 import { node, span, text } from "../native/describe";
 import type { NativeChild, NativeNode } from "../native/node";
 import { overlayCard } from "../native/overlay";
 import { plainText } from "../native/spans";
+
+/** Largest share of the frame a sidebar may take to fit its own rows. */
+const SIDEBAR_FIT_SHARE = 0.34;
 
 /** A scope row shared by fullscreen hubs, with hub-specific kinds and metadata. */
 export interface SidebarEntry<TKind extends string> {
@@ -45,6 +48,8 @@ export interface SidebarStyle {
 	muted?: boolean;
 	hovered?: boolean;
 	padTruncated?: boolean;
+	labelColor?: ThemeColor;
+	labelSuffix?: string;
 }
 
 /** Cycle a strip's selection for directional and tab input, returning whether it handled the key. */
@@ -99,27 +104,33 @@ export function renderHubChips(
 export function describeHubSidebar<TEntry extends SidebarEntry<string>>(
 	entries: readonly TEntry[],
 	selectedId: string,
-	style: (entry: TEntry, index: number) => Pick<SidebarStyle, "icon" | "annotation" | "muted">,
+	style: (
+		entry: TEntry,
+		index: number,
+	) => Pick<SidebarStyle, "icon" | "annotation" | "muted" | "labelColor" | "labelSuffix">,
 	key = "sidebar",
 ): NativeNode {
 	const items: NativeNode[] = [];
 	for (let i = 0; i < entries.length; i++) {
 		const entry = entries[i]!;
 		if (entry.kind === "separator") {
-			items.push(node("rule", undefined, undefined, entry.id));
+			items.push(
+				entry.label
+					? node("text", { spans: [span(entry.label, "dim")] }, undefined, entry.id)
+					: node("rule", undefined, undefined, entry.id),
+			);
 			continue;
 		}
 		const decoration = style(entry, i);
+		const label = entry.label + (decoration.labelSuffix ?? "");
+		const labelColor = decoration.muted ? "dim" : decoration.labelColor;
 		items.push(
 			node(
 				"item",
 				{
 					label: decoration.icon
-						? [
-								span(`${plainText(decoration.icon)} `, "muted"),
-								span(entry.label, decoration.muted ? "dim" : undefined),
-							]
-						: [span(entry.label, decoration.muted ? "dim" : undefined)],
+						? [span(`${plainText(decoration.icon)} `, "muted"), span(label, labelColor)]
+						: [span(label, labelColor)],
 					value: decoration.annotation ? plainText(decoration.annotation) : undefined,
 				},
 				undefined,
@@ -159,12 +170,18 @@ export function describeHubFrame(
 	sidebar: NativeChild,
 	body: NativeChild,
 	footer: NativeChild,
+	tone?: "error",
 ): NativeNode {
-	return overlayCard(role, title, [
-		node("row", { gap: "md", align: "start", grow: 1 }, [sidebar, body], "split"),
-		node("rule", undefined, undefined, "divider"),
-		footer,
-	]);
+	return overlayCard(
+		role,
+		title,
+		[
+			node("row", { gap: "md", align: "start", grow: 1 }, [sidebar, body], "split"),
+			node("rule", undefined, undefined, "divider"),
+			footer,
+		],
+		{ tone },
+	);
 }
 
 /** Persistent fullscreen split frame, sidebar viewport, and footer chip renderer. */
@@ -185,6 +202,7 @@ export class HubFrame {
 	readonly #preserveSidebar: boolean;
 	/** Preferred body floor, reduced only as needed to retain sidebar navigation. */
 	readonly #bodyMinWidth: number;
+	#borderColor: "error" | undefined;
 
 	/** Compose hub-specific sidebar and body renderers into a persistent frame. */
 	constructor(
@@ -207,9 +225,9 @@ export class HubFrame {
 			},
 			right: renderBody,
 			rightMinWidth: this.#bodyMinWidth,
-			prefix: () => `${theme.fg("border", theme.boxRound.vertical)} `,
-			divider: () => ` ${theme.fg("border", theme.boxRound.vertical)} `,
-			suffix: () => ` ${theme.fg("border", theme.boxRound.vertical)}`,
+			prefix: () => `${theme.fg(this.#borderColor ?? "border", theme.boxRound.vertical)} `,
+			divider: () => ` ${theme.fg(this.#borderColor ?? "border", theme.boxRound.vertical)} `,
+			suffix: () => ` ${theme.fg(this.#borderColor ?? "border", theme.boxRound.vertical)}`,
 		});
 		this.#stack = new Stack({
 			children: [
@@ -277,17 +295,22 @@ export class HubFrame {
 			const entry = entries[i];
 			if (!entry) continue;
 			if (entry.kind === "separator") {
-				lines.push(theme.fg("border", "─".repeat(width)));
+				const label = entry.label ? `─ ${entry.label} ` : "";
+				lines.push(
+					theme.fg(
+						"border",
+						truncateToWidth(`${label}${"─".repeat(Math.max(0, width - visibleWidth(label)))}`, width),
+					),
+				);
 				continue;
 			}
 			const active = entry.id === selection.id;
 			const cursor = active && selection.focused ? theme.fg("accent", theme.nav.cursor) : " ";
 			const decoration = style(entry, i);
-			const label = decoration.muted
-				? theme.fg("dim", entry.label)
-				: active
-					? theme.bold(theme.fg("accent", entry.label))
-					: entry.label;
+			const name = entry.label + (decoration.labelSuffix ?? "");
+			const color = decoration.muted ? "dim" : (decoration.labelColor ?? (active ? "accent" : undefined));
+			const painted = color ? theme.fg(color, name) : name;
+			const label = active && !decoration.muted ? theme.bold(painted) : painted;
 			const left = `${cursor} ${decoration.icon} ${label}`;
 			const leftWidth = visibleWidth(left);
 			const annWidth = visibleWidth(decoration.annotation);
@@ -323,6 +346,7 @@ export class HubFrame {
 		const hit = this.#stack.locate(row, col);
 		const bodyHeight = this.#stack.childRect(1)?.height ?? 0;
 		let contentLine = -1;
+		let contentColumn = -1;
 		let overSidebar = false;
 		let overBody = false;
 		if (hit && hit.index === 1) {
@@ -330,9 +354,11 @@ export class HubFrame {
 			if (pane?.pane === "left") {
 				overSidebar = true;
 				contentLine = pane.line;
+				contentColumn = pane.col;
 			} else if (pane?.pane === "right") {
 				overBody = true;
 				contentLine = pane.line;
+				contentColumn = pane.col;
 			}
 		}
 		const overContent = contentLine >= 0 && contentLine < bodyHeight;
@@ -340,22 +366,32 @@ export class HubFrame {
 			footerColumn: hit?.index === 3 ? hit.col : undefined,
 			bodyHeight,
 			contentLine,
+			contentColumn,
 			overSidebar: overSidebar && overContent,
 			overBody: overBody && overContent,
 			bodyLine: contentLine - 1,
 		};
 	}
 
-	/** Paint a complete fullscreen hub with its title, width bounds, and contextual footer. */
+	/**
+	 * Paint a complete fullscreen hub with its title, width bounds, and contextual footer.
+	 * `sidebarFit` is the width the hub's own sidebar rows (a roster under the scopes) want:
+	 * the sidebar grows past its usual maximum for them, up to a share of the frame.
+	 */
 	render(
 		width: number,
 		height: number,
 		entries: readonly SidebarEntry<string>[],
 		footer: string | readonly string[],
+		chrome?: { title?: string; borderColor?: "error"; sidebarFit?: number },
 	): readonly string[] {
+		this.#borderColor = chrome?.borderColor;
 		const footerLines = typeof footer === "string" ? [footer] : footer;
 		const contentRows = Math.max(1, height - 3 - footerLines.length);
-		const sidebarWidth = this.sidebarWidth(entries);
+		const sidebarWidth = Math.max(
+			this.sidebarWidth(entries),
+			Math.min(chrome?.sidebarFit ?? 0, Math.floor(width * SIDEBAR_FIT_SHARE)),
+		);
 		this.#split.setLeftSize({
 			fixed: sidebarWidth,
 			min: this.#preserveSidebar ? this.#sidebarBounds.min : undefined,
@@ -367,10 +403,10 @@ export class HubFrame {
 			this.#split.setRightMinWidth(rightMinWidth);
 		}
 		const leftWidth = this.#split.measure(width).left?.width ?? 0;
-		this.#top.setLines([topBorderSplit(width, this.#title, leftWidth)]);
-		this.#divider.setLines([dividerSplit(width, leftWidth)]);
-		this.#footer.setLines(footerLines.map(line => row(line, width)));
-		this.#bottom.setLines([bottomBorder(width)]);
+		this.#top.setLines([topBorderSplit(width, chrome?.title ?? this.#title, leftWidth, this.#borderColor)]);
+		this.#divider.setLines([dividerSplit(width, leftWidth, this.#borderColor)]);
+		this.#footer.setLines(footerLines.map(line => row(line, width, this.#borderColor)));
+		this.#bottom.setLines([bottomBorder(width, this.#borderColor)]);
 		this.#stack.setHeight(contentRows + 3 + footerLines.length);
 		return this.#stack.render(width);
 	}

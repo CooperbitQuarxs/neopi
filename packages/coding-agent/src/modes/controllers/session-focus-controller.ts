@@ -1,3 +1,4 @@
+import { t } from "@oh-my-pi/pi-utils/i18n";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { type AgentLifecycleApi, AgentLifecycleManager } from "../../registry/agent-lifecycle";
@@ -46,7 +47,9 @@ function replayedIncludes(replayed: ReadonlyMap<unknown, readonly AgentMessage[]
  */
 export function pickRecentFocusableAgentId(refs: readonly AgentRef[], currentId?: string): string | undefined {
 	const ordered = refs
-		.filter(ref => ref.id !== MAIN_AGENT_ID && ref.kind === "sub" && !ref.history?.readOnly && ref.status !== "aborted")
+		.filter(
+			ref => ref.id !== MAIN_AGENT_ID && ref.kind === "sub" && !ref.history?.readOnly && ref.status !== "aborted",
+		)
 		.filter(ref => ref.status === "running" || ref.status === "idle" || ref.status === "parked")
 		.toSorted(
 			(a, b) =>
@@ -99,7 +102,9 @@ export class SessionFocusController {
 		if (id === MAIN_AGENT_ID || this.registry.get(id)?.kind === "main") return this.unfocus();
 		const ref = this.registry.get(id);
 		if (ref && (ref.kind !== "sub" || ref.history?.readOnly || ref.status === "aborted")) {
-			throw new Error(`Agent ${id} is a read-only transcript; explicitly revive a killed agent in the Agent Hub first.`);
+			throw new Error(
+				`Agent ${id} is a read-only transcript; explicitly revive a killed agent in the Agent Hub first.`,
+			);
 		}
 		// Several top-level roots can share the registry; this view may only
 		// attach to agents of the root it belongs to.
@@ -211,7 +216,12 @@ export class SessionFocusController {
 		const dead = event.type === "status_changed" && (event.ref.status === "parked" || event.ref.status === "aborted");
 		if (!gone && !dead) return;
 		void this.#detachToMain().then(() => {
-			this.ctx.showStatus(`Agent ${event.ref.id} is ${gone ? "gone" : event.ref.status}; returned to main session`);
+			this.ctx.showStatus(
+				t("overlays.session_focus_controller.agent_returned_main", {
+					id: `${event.ref.id}`,
+					value: `${gone ? "gone" : event.ref.status}`,
+				}),
+			);
 		});
 	}
 
@@ -324,8 +334,12 @@ export class SessionFocusController {
 		this.ctx.statusLine.setSession(target, this.#focusedAgentId);
 		// Reset run bookkeeping before replay populates pending tool handles.
 		const statusRead = arrivals();
-		if (target.isStreaming) await this.ctx.eventController.handleEvent({ type: "agent_start" });
-		else {
+		// A run paused between loops (awaiting jobs, child agents or queued input) is
+		// still active: program status stays `working`, not idle because nothing streams.
+		if (target.isStreaming || target.runStartedAt !== undefined) {
+			await this.ctx.eventController.handleEvent({ type: "agent_start" });
+			if (!target.isStreaming) this.ctx.eventController.showAsyncWait();
+		} else {
 			setRunStatus({ state: "idle" });
 			this.ctx.eventController.markViewIdle();
 		}

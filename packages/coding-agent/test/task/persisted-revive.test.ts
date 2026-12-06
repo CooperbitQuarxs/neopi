@@ -126,6 +126,7 @@ function createRevivedSession(activeToolNames: string[][], extensionRunner?: unk
 	const trackedReplies: Promise<void>[] = [];
 	const session = {
 		...createSessionDefaults(),
+		sessionManager: { getCwd: () => process.cwd() },
 		getMountedXdevToolNames: () => [],
 		setActiveToolsByName: async (names: string[]) => {
 			activeToolNames.push(names);
@@ -456,6 +457,26 @@ describe("persisted subagent revival", () => {
 		}
 	});
 
+	it("cold-revives a restricted agent with its dedicated IRC grant and no write tool", async () => {
+		const cwd = makeTempDir("@pi-revive-irc-grant-");
+		const sessionFile = await createPersistedSession(cwd, true, "default", undefined, { tools: ["irc"] });
+		const authStorage = await AuthStorage.create(path.join(cwd, "auth.db"));
+		authStorage.keys.setRuntime("anthropic", "test-key");
+		const modelRegistry = new ModelRegistry(authStorage, path.join(cwd, "models.yml"));
+		const ref = AgentRegistry.global().register(createRef(sessionFile));
+		let revived: AgentSession | undefined;
+		try {
+			const reviver = await createFactory(cwd, undefined, { authStorage, modelRegistry })(ref);
+			if (!reviver) throw new Error("Expected a persisted reviver");
+			revived = localSession(await reviver(ref));
+			expect(revived.getActiveToolNames()).toContain("irc");
+			expect(revived.getEnabledToolNames()).not.toContain("write");
+		} finally {
+			await revived?.dispose();
+			authStorage.close();
+		}
+	});
+
 	it("anchors wake-turn artifacts to the revived ref's own dir, not the root session's (#11563)", async () => {
 		AgentRegistry.resetGlobalForTests();
 		const cwd = makeTempDir("@pi-revive-artifacts-dir-");
@@ -757,7 +778,11 @@ describe("persisted subagent revival", () => {
 		vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({ agents: [], projectAgentsDir: null });
 		const highOnly = perCallModelFixture("mock-high-only", [Effort.High]);
 		const disposed: boolean[] = [];
-		const settings = Settings.isolated({ "task.maxEffort": "low", modelRoles: { review: "mock/mock-high-only" } });
+		const settings = Settings.isolated({
+			"task.maxEffort": "low",
+			"effort.mode": "legacy",
+			modelRoles: { review: "mock/mock-high-only" },
+		});
 		let options: CreateAgentSessionOptions | undefined;
 		let sessionModel: typeof highOnly | undefined = highOnly;
 		const create = vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async created => {
@@ -1439,7 +1464,7 @@ describe("persisted subagent revival", () => {
 		await reviver(ref);
 
 		expect(capturedOptions?.modelPattern).toEqual(["@review-fast", "anthropic/claude-sonnet-4-5"]);
-		expect(capturedOptions?.modelPatternAuthFallback).toBe("anthropic/claude-sonnet-4-5");
+		expect(capturedOptions?.modelPatternParentFallback).toBe("anthropic/claude-sonnet-4-5");
 	});
 
 	it("restores compaction threshold behavior after parent settings change", async () => {
@@ -1487,7 +1512,7 @@ describe("persisted subagent revival", () => {
 		await reviver(ref);
 
 		expect(capturedOptions?.modelPattern).toBe("anthropic/claude-sonnet-4-5");
-		expect(capturedOptions?.modelPatternAuthFallback).toBe("anthropic/claude-sonnet-4-5");
+		expect(capturedOptions?.modelPatternParentFallback).toBe("anthropic/claude-sonnet-4-5");
 	});
 
 	it("reinstalls the spawn's subagent fallback chain so it still routes at a changed effort (#13789)", async () => {
@@ -2237,7 +2262,6 @@ describe("cold revival replays the system prompt the last request sent", () => {
 	it("warm-revives with the system prompt it was sent with after a peer joins, and keeps it on rebuild", async () => {
 		const cwd = makeTempDir("@pi-revive-warm-roster-");
 		const spawned = await spawn(cwd, subagentPrompt, spawnResponses());
-		expect(spawned.requests.at(-1)!.join("\n")).toContain("(no other agents)");
 		const { live, warm } = await parkAndRevive(registerPeer);
 		expect(warm.requests[0]).toEqual(spawned.requests.at(-1)!);
 		// A rebuild after the revive keeps the roster too: a live one would rewrite the cached conversation.

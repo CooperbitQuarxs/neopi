@@ -31,6 +31,11 @@ import {
 	procmgr,
 } from "@oh-my-pi/pi-utils";
 import { withFileLock } from "@oh-my-pi/pi-utils/file-lock";
+import {
+	SETTINGS_FILE_SCOPES,
+	type SettingsFileScope,
+	type SettingsResolution,
+} from "@oh-my-pi/pi-tui/overlays/settings-defs";
 import { isLightTheme } from "@oh-my-pi/pi-tui/theme/theme";
 import { JSONC, YAML } from "bun";
 import { invalidate as invalidateCapabilityFsCache } from "../capability/fs";
@@ -125,7 +130,7 @@ function validateRuntimeModelOverrides(overrides: RuntimeModelOverrides): Runtim
 /** Settings layer that supplies an effective value; see {@link Settings.getProvenance}. */
 export type SettingProvenance = "env" | "runtime" | "session" | "role" | "overlay" | "project" | "global" | "default";
 
-export type SettingsScope = "global" | "project" | "session";
+export type SettingsScope = SettingsFileScope;
 export interface SettingsScopeDetails {
 	global: unknown;
 	project: unknown;
@@ -138,6 +143,42 @@ export interface SettingsScopeDetails {
 /** Raw settings object as stored in YAML */
 export interface RawSettings {
 	[key: string]: unknown;
+}
+
+/** `null` means absent; present files are compared by content hash. */
+type SettingsFileStamp = bigint | null;
+type SettingsFileCheck = { stamp: SettingsFileStamp; content?: Buffer };
+type SettingsFileStamps = Map<string, SettingsFileStamp>;
+
+async function checkSettingsFile(filePath: string): Promise<SettingsFileCheck> {
+	try {
+		const content = await fs.promises.readFile(filePath);
+		return { stamp: Bun.hash.xxHash64(content), content };
+	} catch (error) {
+		if (isEnoent(error)) return { stamp: null };
+		throw error;
+	}
+}
+
+async function checkSettingsFiles(paths: Iterable<string>, previous: SettingsFileStamps): Promise<SettingsFileStamps> {
+	const entries = await Promise.all(
+		Array.from(paths, async filePath => {
+			try {
+				return [filePath, (await checkSettingsFile(filePath)).stamp] as const;
+			} catch {
+				// The actual config loaders own diagnostics for unreadable files.
+				return [filePath, previous.get(filePath) ?? null] as const;
+			}
+		}),
+	);
+	return new Map(entries);
+}
+
+function settingsFilesChanged(previous: SettingsFileStamps, current: SettingsFileStamps): boolean {
+	for (const [filePath, stamp] of current) {
+		if (stamp !== (previous.get(filePath) ?? null)) return true;
+	}
+	return false;
 }
 
 type YamlContentGeneration = {
@@ -231,6 +272,7 @@ type MainYamlReadResult = {
 	configPath: string | null;
 	toml?: RawSettings;
 	tomlPath?: string;
+	files: SettingsFileStamps;
 };
 
 type ProjectSettingsReadResult = {
@@ -243,12 +285,13 @@ type ProjectSettingsReadResult = {
 	sourcePaths: string[];
 	/** Project warnings surfaced for this read; commit with the layer as `#projectSettingsWarningsSeen`. */
 	warningsSeen: Set<string>;
+	files: SettingsFileStamps;
 };
 
 /** A project-layer read before `disabledProviders` filtering; `#resolveProjectRead` merges it. */
 type ProjectSettingsDiscovery = {
 	cwd: string;
-	quarantineInvalid: boolean;
+	startup: boolean;
 	/** Project-level settings items in discovery order, disabled providers' items included. */
 	items: SettingsCapabilityItem[];
 	nativeModelRoles: unknown;
@@ -256,13 +299,14 @@ type ProjectSettingsDiscovery = {
 	toml: RawSettings;
 	tomlPath?: string;
 	warningsSeen: Set<string>;
+	files: SettingsFileStamps;
 };
 
 /** `strict` rejects on any unreadable layer; `keep-last-good` keeps each failed layer's previous value. */
 type PersistedReloadMode = "strict" | "keep-last-good";
 
 /** Layer refreshes serialized by `Settings.#exclusive`: disk reloads and cwd re-scopes. */
-type LayerRefreshKind = PersistedReloadMode | "rescope";
+type LayerRefreshKind = PersistedReloadMode | "rescope" | "recheck" | "session-save";
 
 /** Quiet period after the last config-file event before the watcher reloads from disk. */
 const CONFIG_WATCH_DEBOUNCE_MS = 200;
@@ -434,6 +478,12 @@ interface OwnLayers {
 	session: RawSettings;
 }
 
+interface FileScopeView {
+	readonly parent: FileScopeView | undefined;
+	readonly layers: OwnLayers;
+	readonly merged: RawSettings;
+}
+
 /** The layers an {@link Settings.overlay} child writes locally; see {@link Settings.overlayLayers}. */
 export type OverlayLayers = Readonly<Pick<OwnLayers, "global" | "overrides" | "session"> & { derived: boolean }>;
 
@@ -600,6 +650,45 @@ function pathMatchesPrefix(cwd: string, prefix: string): boolean {
 	return relative === "" || (!!relative && !relative.startsWith("..") && !path.isAbsolute(relative));
 }
 
+/**
+ * Phonon voice replacing each retired Kokoro voice family, keyed by Kokoro's
+ * accent/gender prefix (`af_heart` → American female → `harper`).
+ */
+const PHONON_VOICE_FOR_KOKORO_PREFIX: Record<string, string> = {
+	af_: "harper",
+	am_: "easton",
+	bf_: "maeve",
+	bm_: "edwin",
+};
+
+/**
+ * Local TTS moved from Kokoro-82M to Phonon 31M: rewrite configured Kokoro
+ * voice ids (`tts.localVoice`, `speech.voice`) to the Phonon voice of the same
+ * accent and gender, and a `local/kokoro` speech role to `local/phonon-31m`.
+ * Handles nested and quoted-dotted sources.
+ */
+function migrateKokoroSpeechSettings(raw: RawSettings): void {
+	const phononVoice = (value: unknown): string | undefined =>
+		typeof value === "string" ? PHONON_VOICE_FOR_KOKORO_PREFIX[value.slice(0, 3)] : undefined;
+	const phononRole = (value: unknown): unknown =>
+		value === "local/kokoro"
+			? "local/phonon-31m"
+			: Array.isArray(value)
+				? value.map(entry => (entry === "local/kokoro" ? "local/phonon-31m" : entry))
+				: value;
+	const leaves: Array<[root: string, leaf: string, migrate: (value: unknown) => unknown]> = [
+		["tts", "localVoice", value => phononVoice(value) ?? value],
+		["speech", "voice", value => phononVoice(value) ?? value],
+		["modelRoles", "speech", phononRole],
+	];
+	for (const [root, leaf, migrate] of leaves) {
+		const rootObj = raw[root];
+		if (isRecord(rootObj) && leaf in rootObj) rootObj[leaf] = migrate(rootObj[leaf]);
+		const dotted = `${root}.${leaf}`;
+		if (dotted in raw) raw[dotted] = migrate(raw[dotted]);
+	}
+}
+
 function stringArrayFromUnknown(value: unknown): string[] {
 	if (typeof value === "string") return [value];
 	if (Array.isArray(value)) return value.filter((item): item is string => typeof item === "string");
@@ -706,41 +795,104 @@ function runChangeListeners(listeners: ReadonlySet<SettingChangeListener>, setti
 	}
 }
 
+/** Path prefixes a path-scoped array entry names under `path`, `paths`, `pathPrefix`, `pathPrefixes`. */
+function pathScopePrefixes(entry: Record<string, unknown>): string[] {
+	return [
+		...stringArrayFromUnknown(entry.path),
+		...stringArrayFromUnknown(entry.paths),
+		...stringArrayFromUnknown(entry.pathPrefix),
+		...stringArrayFromUnknown(entry.pathPrefixes),
+	];
+}
+
+/**
+ * Default entries an object-item path-scoped `list` keeps: a non-empty list of only scoped entries
+ * adds to the setting's default (the built-in interceptor rules) rather than replacing it, so this
+ * returns that default; any unscoped entry makes the list replace it, so this returns `[]`.
+ * Read by {@link resolvePathScopedArray} and by layered merges, which must keep that meaning once a
+ * higher layer prepends unscoped entries onto a scoped-only lower list.
+ */
+function scopedListDefault(setting: AnySetting, list: readonly unknown[]): readonly unknown[] {
+	const { definition } = setting;
+	if (definition.type !== "array" || definition.pathScoped?.itemType !== "object" || list.length === 0) return [];
+	return list.some(entry => isRecord(entry) && pathScopePrefixes(entry).length === 0)
+		? []
+		: (definition.default ?? []);
+}
+
+/**
+ * Appends the object `entries` that apply at `cwd` to `resolved`.
+ * An entry naming no path prefix (none of the scope keys, or only unusable values such as YAML's
+ * `path: ~` = null) is unscoped and passes through unchanged. A scoped entry whose prefix covers `cwd`
+ * contributes its remaining fields as an inline rule, then its nested `values`/`items`/`valuesKey`
+ * entries resolved the same way, so no rule it carries is dropped inside its scope.
+ */
+function resolvePathScopedObjects(
+	entries: readonly unknown[],
+	valuesKey: string,
+	cwd: string,
+	resolved: unknown[],
+): void {
+	for (const entry of entries) {
+		if (!isRecord(entry)) continue;
+		const prefixes = pathScopePrefixes(entry);
+		if (prefixes.length === 0) {
+			resolved.push(entry);
+			continue;
+		}
+		if (!prefixes.some(prefix => pathMatchesPrefix(cwd, prefix))) continue;
+
+		const {
+			path: _path,
+			paths: _paths,
+			pathPrefix: _prefix,
+			pathPrefixes: _prefixes,
+			values,
+			items,
+			[valuesKey]: nested,
+			...inlineRule
+		} = entry;
+		if (Object.keys(inlineRule).length > 0) resolved.push(inlineRule);
+		for (const list of [values, items, nested]) {
+			if (Array.isArray(list)) resolvePathScopedObjects(list, valuesKey, cwd, resolved);
+		}
+	}
+}
+
 /** Value `setting` has in the `merged` layers, path-scoped entries resolved for `cwd`; `null` counts as unset. */
 function configuredValue(merged: RawSettings, setting: AnySetting, cwd: string): unknown {
 	const value = getByPath(merged, setting.segments);
 	if (value === undefined || value === null) return undefined;
-	return resolvePathScopedStringArray(setting, value, cwd) ?? value;
+	return resolvePathScopedArray(setting, value, cwd) ?? value;
 }
 
-function resolvePathScopedStringArray(setting: AnySetting, value: unknown, cwd: string): string[] | undefined {
+function resolvePathScopedArray(setting: AnySetting, value: unknown, cwd: string): unknown[] | undefined {
 	const scope = setting.definition.pathScoped;
 	if (!scope || !Array.isArray(value)) return undefined;
 
-	const resolved: string[] = [];
+	const resolved: unknown[] = [];
+	if (scope.itemType === "object") {
+		resolvePathScopedObjects(value, scope.valuesKey, cwd, resolved);
+		resolved.push(...scopedListDefault(setting, value));
+		return resolved;
+	}
+
 	for (const entry of value) {
 		if (typeof entry === "string") {
 			resolved.push(entry);
 			continue;
 		}
-		if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+		if (!isRecord(entry)) continue;
 
-		const scoped: Record<string, unknown> = entry;
-		const prefixes = [
-			...stringArrayFromUnknown(scoped.path),
-			...stringArrayFromUnknown(scoped.paths),
-			...stringArrayFromUnknown(scoped.pathPrefix),
-			...stringArrayFromUnknown(scoped.pathPrefixes),
-		];
+		const prefixes = pathScopePrefixes(entry);
 		if (prefixes.length === 0 || !prefixes.some(prefix => pathMatchesPrefix(cwd, prefix))) continue;
 
 		resolved.push(
-			...stringArrayFromUnknown(scoped.values),
-			...stringArrayFromUnknown(scoped.items),
-			...stringArrayFromUnknown(scoped[scope.valuesKey]),
+			...stringArrayFromUnknown(entry.values),
+			...stringArrayFromUnknown(entry.items),
+			...stringArrayFromUnknown(entry[scope.valuesKey]),
 		);
 	}
-
 	return resolved;
 }
 
@@ -811,6 +963,8 @@ export class Settings {
 	#project: RawSettings = {};
 	#globalToml: RawSettings = {};
 	#projectToml: RawSettings = {};
+	#globalSettingsFiles: SettingsFileStamps = new Map();
+	#projectSettingsFiles: SettingsFileStamps = new Map();
 	/** Last successfully loaded native .omp/config.yml contents. */
 	#projectFileSettings: RawSettings = {};
 	/** Logical config paths whose malformed targets were moved aside. */
@@ -830,6 +984,10 @@ export class Settings {
 	/** User session overrides travel with the transcript's artifact directory, not cwd. */
 	#session: RawSettings = {};
 	#sessionSettingsPath: string | undefined;
+	#sessionFileStamp: SettingsFileStamp = null;
+	#sessionFileBase: RawSettings = {};
+	/** Unresolved same-key edits remain conflicts even after the file baseline advances. */
+	#sessionFileConflicts: ReadonlySet<string> | undefined;
 	#sessionDirty = false;
 	/** Session-local role selection. Role defaults never write the global settings layer. */
 	#activeRole: string | null | undefined;
@@ -855,6 +1013,14 @@ export class Settings {
 	readonly valueCache: (ValueCacheEntry | undefined)[] = [];
 	/** Registry-owned warn-once diagnostics of this instance; see `config/registry.ts`. */
 	readonly warnState: WarnState = { invalid: new Map(), items: new Map() };
+	/** Invalid disk values stay in the raw layers, so a subsequent explicit edit can repair them. */
+	#rejectedGlobalSettings = new Map<AnySetting, unknown>();
+	#rejectedProjectSettings = new Map<AnySetting, unknown>();
+	#startupWarnings: string[] = [];
+
+	get startupWarnings(): readonly string[] {
+		return this.#startupWarnings;
+	}
 	/** Change listeners bucketed by the `slot` of the setting they observe ({@link onEffectiveChange}). */
 	#changeListeners: (Set<SettingChangeListener> | undefined)[] = [];
 	#persistedLayerListeners = new Set<() => void>();
@@ -869,6 +1035,8 @@ export class Settings {
 	#syncedParentRevision = -1;
 	/** Project-free view returned by {@link grantAuthority}, valid while {@link revision} is unchanged. */
 	#grantView: { revision: number; view: Settings } | undefined;
+	/** File-only views are built lazily for scopes the settings editor visits. */
+	#fileScopeViews?: Map<SettingsFileScope, FileScopeView>;
 
 	/**
 	 * Global-layer paths written during this session (for partial save), keyed by
@@ -945,7 +1113,12 @@ export class Settings {
 	/** Observers of own-layer and scope changes ({@link onLayersChange}). */
 	#layerListeners = new Set<() => void>();
 
-	private constructor(options: SettingsOptions = {}) {
+	/**
+	 * `projection`: a derived read-only view of another instance ({@link grantAuthority}), not a
+	 * session's settings; it stays out of the registry so legacy {@link findScopedSettings}
+	 * lookups never resolve to it.
+	 */
+	private constructor(options: SettingsOptions = {}, { projection = false }: { projection?: boolean } = {}) {
 		this.#cwd = path.normalize(options.cwd ?? getProjectDir());
 		this.#agentDir = path.normalize(options.agentDir ?? getAgentDir());
 		this.#configPath = options.inMemory ? null : path.join(this.#agentDir, MAIN_CONFIG_FILENAMES[0]);
@@ -953,7 +1126,7 @@ export class Settings {
 		if (options.configFiles) configFiles.push(...options.configFiles);
 		this.#configFiles = configFiles.map(file => path.resolve(this.#cwd, expandTilde(file)));
 		this.#persist = !options.inMemory && options.readOnly !== true;
-		liveSettingsInstances.add(new WeakRef(this));
+		if (!projection) liveSettingsInstances.add(new WeakRef(this));
 		if (options.overrides) this.#overrides = this.#overrideLayer(options.overrides);
 	}
 
@@ -1053,7 +1226,7 @@ export class Settings {
 		if (this.#derived && this.#parent) return this.#parent.grantAuthority();
 		const revision = this.revision;
 		if (this.#grantView?.revision === revision) return this.#grantView.view;
-		const view = new Settings({ inMemory: true, cwd: this.#cwd, agentDir: this.#agentDir });
+		const view = new Settings({ inMemory: true, cwd: this.#cwd, agentDir: this.#agentDir }, { projection: true });
 		view.#storage = this.#storage;
 		view.#global = this.#operatorLayers();
 		inheritWarnings(view, this);
@@ -1210,8 +1383,8 @@ export class Settings {
 			cwd: this.#cwd,
 			agentDir: this.#agentDir,
 			configFiles: [...this.#configFiles],
-			global: structuredClone(this.#global),
-			project: structuredClone(this.#project),
+			global: structuredClone(this.#withStartupDefaults(this.#global, this.#rejectedGlobalSettings)),
+			project: structuredClone(this.#withStartupDefaults(this.#project, this.#rejectedProjectSettings)),
 			globalToml: structuredClone(this.#globalToml),
 			projectToml: structuredClone(this.#projectToml),
 			globalTomlPath: this.#globalTomlPath,
@@ -1356,8 +1529,55 @@ export class Settings {
 
 	/** Raw value owned by one scope, without copying a higher scope into the editor. */
 	readScopeValue(setting: AnySetting, scope: SettingsScope): unknown {
-		const layer = scope === "session" ? this.#session : scope === "project" ? this.#project : this.#global;
-		return structuredClone(getByPath(layer, setting.segments) ?? this.#parent?.readScopeValue(setting, scope));
+		return structuredClone(
+			getByPath(this.#fileScopeLayer(scope), setting.segments) ?? this.#parent?.readScopeValue(setting, scope),
+		);
+	}
+
+	/** Raw value owned by this instance's runtime override layer. */
+	readRuntimeOverrideValue(setting: AnySetting): unknown {
+		return structuredClone(getByPath(this.#overrides, setting.segments));
+	}
+
+	/** Resolve a setting at a file scope without using the non-file layers. */
+	resolveFileScopeValue(setting: AnySetting, scope: SettingsFileScope): SettingsResolution {
+		const { layers, merged } = this.#fileScopeView(scope);
+
+		let source: SettingsFileScope | undefined;
+		for (const fileScope of SETTINGS_FILE_SCOPES) {
+			if (getByPath(layers[fileScope], setting.segments) !== undefined) source = fileScope;
+			if (fileScope === scope) break;
+		}
+		const value = configuredValue(merged, setting, this.#cwd);
+		return { value: value === undefined ? setting.default : structuredClone(value), source };
+	}
+
+	#fileScopeLayer(scope: SettingsFileScope): RawSettings {
+		switch (scope) {
+			case "global":
+				return this.#global;
+			case "project":
+				return this.#project;
+			case "session":
+				return this.#session;
+		}
+	}
+
+	#fileScopeView(scope: SettingsFileScope): FileScopeView {
+		const parent = this.#parent ? this.#parent.#fileScopeView(scope) : undefined;
+		const views = (this.#fileScopeViews ??= new Map());
+		const cached = views.get(scope);
+		if (cached && cached.parent === parent) return cached;
+
+		const layers: OwnLayers = { global: {}, project: {}, session: {}, configOverlay: {}, overrides: {} };
+		for (const fileScope of SETTINGS_FILE_SCOPES) {
+			const own = this.#fileScopeLayer(fileScope);
+			layers[fileScope] = parent ? this.#deepMerge(parent.layers[fileScope], own) : own;
+			if (fileScope === scope) break;
+		}
+		const view = { parent, layers, merged: this.#mergeOwnLayers(layers) };
+		views.set(scope, view);
+		return view;
 	}
 
 	getScopeDetails(setting: AnySetting, scope: SettingsScope): SettingsScopeDetails {
@@ -1423,34 +1643,157 @@ export class Settings {
 			: undefined;
 		if (nextPath === this.#sessionSettingsPath) return;
 		await this.saveSessionSettings();
-		let loaded: RawSettings = {};
-		if (nextPath) {
-			try {
-				const parsed: unknown = YAML.parse(await Bun.file(nextPath).text());
-				if (!isRecord(parsed)) throw new Error(`Session settings must be a mapping: ${nextPath}`);
-				assertKnownSettingPaths(parsed);
-				for (const setting of allSettings()) {
-					const value = getByPath(parsed, setting.segments);
-					if (value !== undefined) setting.assertWritable(value);
-				}
-				loaded = parsed;
-			} catch (error) {
-				if (!isEnoent(error)) throw error;
+		const file = nextPath ? await checkSettingsFile(nextPath) : { stamp: null };
+		this.#replaceSessionLayer(nextPath, this.#readSessionSettings(nextPath, file.content), file.stamp);
+	}
+
+	/** Reload the bound sidecar after editing it. Save pending session settings before opening the editor. */
+	async reloadSessionSettings(): Promise<void> {
+		if (this.#mirror) throw new Error("Session settings must be reloaded on the owning instance.");
+		const filePath = this.#sessionSettingsPath;
+		if (!filePath) return;
+		const file = await checkSettingsFile(filePath);
+		const loaded = this.#readSessionSettings(filePath, file.content);
+		if (filePath !== this.#sessionSettingsPath) return;
+		if (this.#sessionDirty) throw new Error("Cannot reload session settings with unsaved changes.");
+		this.#replaceSessionLayer(filePath, loaded, file.stamp);
+	}
+
+	/** Reconcile external file changes, optionally limited to the bound session sidecar. */
+	async recheckSettingsFiles(scope?: "session"): Promise<void> {
+		// Worker mirrors never read from disk. The interactive editor runs on the owner.
+		if (this.#mirror) return;
+		if (scope !== "session") await this.#parent?.recheckSettingsFiles();
+		await this.#exclusive("recheck", async () => {
+			await this.#recheckSessionSettings();
+			if (scope === "session") return;
+			const [global, project] = await Promise.all([
+				checkSettingsFiles(this.#globalSettingsFiles.keys(), this.#globalSettingsFiles),
+				checkSettingsFiles(this.#projectSettingsFiles.keys(), this.#projectSettingsFiles),
+			]);
+			const globalChanged = settingsFilesChanged(this.#globalSettingsFiles, global);
+			const projectChanged = settingsFilesChanged(this.#projectSettingsFiles, project);
+			// Leave synchronous directory re-arming to the existing periodic watcher recovery.
+			if (globalChanged || projectChanged) {
+				await this.#reloadPersistedLayers("keep-last-good", {
+					global: globalChanged ? global : undefined,
+					project: projectChanged ? project : undefined,
+				});
 			}
+		});
+	}
+
+	async #recheckSessionSettings(): Promise<void> {
+		const filePath = this.#sessionSettingsPath;
+		if (!filePath) return;
+		try {
+			const baseline = this.#sessionFileStamp;
+			const file = await checkSettingsFile(filePath);
+			if (filePath !== this.#sessionSettingsPath || baseline !== this.#sessionFileStamp || file.stamp === baseline) {
+				return;
+			}
+			const external = this.#readSessionSettings(filePath, file.content);
+			if (this.#sessionDirty) this.#reconcileSessionSettings(filePath, external, file.stamp, "recheck");
+			else this.#replaceSessionLayer(filePath, external, file.stamp);
+		} catch (error) {
+			logger.warn("Settings: keeping last good session config; on-disk change failed to load", {
+				path: filePath,
+				error: String(error),
+			});
 		}
+	}
+
+	#readSessionSettings(filePath: string | undefined, content: Buffer | undefined): RawSettings {
+		if (content === undefined) return {};
+		const parsed: unknown = YAML.parse(content.toString("utf8"));
+		if (!isRecord(parsed)) throw new Error(`Session settings must be a mapping: ${filePath}`);
+		assertKnownSettingPaths(parsed);
+		for (const setting of allSettings()) {
+			const value = getByPath(parsed, setting.segments);
+			if (value !== undefined) setting.assertWritable(value);
+		}
+		return parsed;
+	}
+
+	#replaceSessionLayer(
+		filePath: string | undefined,
+		loaded: RawSettings,
+		stamp: SettingsFileStamp,
+		merged = loaded,
+		conflicts?: ReadonlySet<string>,
+	): void {
 		const previous = this.#snapshot();
-		this.#sessionSettingsPath = nextPath;
-		this.#session = loaded;
-		this.#sessionDirty = false;
+		this.#sessionSettingsPath = filePath;
+		this.#session = merged;
+		this.#sessionFileStamp = stamp;
+		this.#sessionFileBase = loaded;
+		this.#sessionFileConflicts = conflicts;
+		this.#sessionDirty = merged !== loaded;
 		this.#rebuildMerged();
 		this.#fireChangesSince(previous);
+	}
+
+	#reconcileSessionSettings(
+		filePath: string,
+		external: RawSettings,
+		stamp: SettingsFileStamp,
+		mode: "recheck" | "save",
+	): void {
+		let merged = external;
+		let conflicts: Set<string> | undefined;
+		for (const { id, segments } of allSettings()) {
+			const old = getByPath(this.#sessionFileBase, segments);
+			const local = getByPath(this.#session, segments);
+			if (settingValuesEqual(old, local)) continue;
+			const remote = getByPath(external, segments);
+			if (settingValuesEqual(local, remote)) continue;
+			if (this.#sessionFileConflicts?.has(id) || !settingValuesEqual(old, remote)) {
+				if (mode === "save") {
+					throw new Error(`Cannot save session settings: ${id} changed both on disk and in memory (${filePath}).`);
+				}
+				(conflicts ??= new Set()).add(id);
+			}
+			if (merged === external) merged = structuredClone(external);
+			if (local === undefined) deleteByPath(merged, segments);
+			else setByPath(merged, segments, local);
+		}
+		if (conflicts && !this.#sessionFileConflicts) {
+			logger.warn(
+				"Settings: session file changed with conflicting unsaved edits; keeping the local values for those settings",
+				{
+					path: filePath,
+					settings: [...conflicts],
+				},
+			);
+		}
+		this.#replaceSessionLayer(filePath, external, stamp, merged, conflicts);
 	}
 
 	async saveSessionSettings(): Promise<void> {
 		if (this.#mirror) return this.#forwardRefresh(this.#mirror, { op: "saveSessionSettings" });
 		if (!this.#sessionDirty || !this.#sessionSettingsPath) return;
+		await this.#exclusive("session-save", () => this.#saveSessionSettings());
+	}
+
+	async #saveSessionSettings(): Promise<void> {
+		const filePath = this.#sessionSettingsPath;
+		if (!this.#sessionDirty || !filePath) return;
+		const baseline = this.#sessionFileStamp;
+		const file = await checkSettingsFile(filePath);
+		if (filePath !== this.#sessionSettingsPath || !this.#sessionDirty) return;
+		if (file.stamp !== baseline || this.#sessionFileConflicts) {
+			const external =
+				file.stamp === baseline ? this.#sessionFileBase : this.#readSessionSettings(filePath, file.content);
+			this.#reconcileSessionSettings(filePath, external, file.stamp, "save");
+			if (!this.#sessionDirty) return;
+		}
 		const snapshot = this.#session;
-		await writeFileAtomically(this.#sessionSettingsPath, stringifyYamlConfig(snapshot));
+		const content = stringifyYamlConfig(snapshot);
+		await writeFileAtomically(filePath, content);
+		if (filePath !== this.#sessionSettingsPath) return;
+		this.#sessionFileBase = snapshot;
+		this.#sessionFileStamp = Bun.hash.xxHash64(content);
+		this.#sessionFileConflicts = undefined;
 		if (snapshot === this.#session) {
 			this.#sessionDirty = false;
 			this.#rebuildMerged();
@@ -2104,6 +2447,7 @@ export class Settings {
 		if (this.#parent) {
 			cloned = (await this.#parent.cloneForCwd(cwd)).overlay({}, { derived: this.#derived });
 			cloned.#project = structuredClone(this.#project);
+			cloned.#rejectedProjectSettings = new Map(this.#rejectedProjectSettings);
 			cloned.#projectToml = structuredClone(this.#projectToml);
 			cloned.#projectTomlPath = this.#projectTomlPath;
 		} else {
@@ -2114,6 +2458,7 @@ export class Settings {
 			});
 			cloned.#storage = this.#storage;
 			cloned.#configPath = this.#configPath;
+			cloned.#rejectedGlobalSettings = new Map(this.#rejectedGlobalSettings);
 			cloned.#project = this.#persist
 				? cloned.#adoptProjectRead(await cloned.#readProjectSettings(true), {
 						global: this.#global,
@@ -2124,6 +2469,7 @@ export class Settings {
 					})
 				: structuredClone(this.#project);
 			if (!this.#persist) {
+				cloned.#rejectedProjectSettings = new Map(this.#rejectedProjectSettings);
 				cloned.#projectToml = structuredClone(this.#projectToml);
 				cloned.#projectTomlPath = this.#projectTomlPath;
 				cloned.#projectShellPathSource = this.#projectShellPathSource;
@@ -2132,11 +2478,15 @@ export class Settings {
 			cloned.#overlayShellPathSource = this.#overlayShellPathSource;
 		}
 		cloned.#global = structuredClone(this.#global);
+		cloned.#globalSettingsFiles = this.#globalSettingsFiles;
 		cloned.#globalToml = structuredClone(this.#globalToml);
 		cloned.#globalTomlPath = this.#globalTomlPath;
 		cloned.#configOverlay = structuredClone(this.#configOverlay);
 		cloned.#session = structuredClone(this.#session);
 		cloned.#sessionSettingsPath = this.#sessionSettingsPath;
+		cloned.#sessionFileStamp = this.#sessionFileStamp;
+		cloned.#sessionFileBase = this.#sessionFileBase;
+		cloned.#sessionFileConflicts = this.#sessionFileConflicts;
 		cloned.#sessionDirty = this.#sessionDirty;
 		// A soft-pinned default yields to a value the clone's own scope configures.
 		cloned.#softPins = new Set(this.#softPins);
@@ -2197,7 +2547,10 @@ export class Settings {
 		}
 	}
 
-	async #reloadPersistedLayers(mode: PersistedReloadMode): Promise<void> {
+	async #reloadPersistedLayers(
+		mode: PersistedReloadMode,
+		changed?: { global?: SettingsFileStamps; project?: SettingsFileStamps },
+	): Promise<void> {
 		const keepLastGood = mode === "keep-last-good";
 		for (;;) {
 			try {
@@ -2209,11 +2562,15 @@ export class Settings {
 			}
 			const mutationGeneration = this.#persistedMutationGeneration;
 
-			const [globalResult, projectResult, overlayResult] = await Promise.allSettled([
-				this.#readExistingMainYaml(false),
-				this.#readProjectSettings(false, { rejectNewWarnings: keepLastGood }),
-				this.#readConfigOverlays(false),
+			const reads = await Promise.allSettled([
+				!changed || changed.global ? this.#readExistingMainYaml(false, changed?.global) : undefined,
+				!changed || changed.project
+					? this.#readProjectSettings(false, { rejectNewWarnings: keepLastGood, files: changed?.project })
+					: undefined,
+				changed ? undefined : this.#readConfigOverlays(false),
 			]);
+			const [globalResult, , overlayResult] = reads;
+			let [, projectResult] = reads;
 			if (mutationGeneration !== this.#persistedMutationGeneration) continue;
 			for (const result of [globalResult, projectResult, overlayResult]) {
 				if (result.status === "fulfilled") continue;
@@ -2224,8 +2581,8 @@ export class Settings {
 			}
 
 			const refreshed: LayerRefresh[] = [];
-			if (globalResult.status === "fulfilled") {
-				const { configPath } = globalResult.value;
+			if (globalResult.status === "fulfilled" && globalResult.value) {
+				const { configPath, files, tomlPath } = globalResult.value;
 				// A config this instance moved aside as malformed reads as missing until a save
 				// recreates it; keep the last good layer instead of rebuilding it from pending writes.
 				const quarantined = this.#configPath !== null && this.#quarantinedYamlTargets.has(this.#configPath);
@@ -2238,11 +2595,12 @@ export class Settings {
 					source: configPath ?? path.join(this.#agentDir, MAIN_CONFIG_FILENAMES[0]),
 					commit: () => {
 						this.#configPath = configPath;
-						this.#globalTomlPath = globalResult.value.tomlPath;
+						this.#globalTomlPath = tomlPath;
+						this.#globalSettingsFiles = files;
 					},
 				});
 			}
-			if (overlayResult.status === "fulfilled") {
+			if (overlayResult.status === "fulfilled" && overlayResult.value) {
 				const { settings, shellPathSource } = overlayResult.value;
 				refreshed.push({
 					layer: "configOverlay",
@@ -2266,7 +2624,24 @@ export class Settings {
 				layers = trial;
 				adopted.push(refresh);
 			}
-			if (projectResult.status === "fulfilled") {
+			if (
+				changed?.global &&
+				!changed.project &&
+				!Bun.deepEquals(
+					this.#disabledProviderIds(this.#ownLayers(), this.#cwd),
+					this.#disabledProviderIds(layers, this.#cwd),
+				)
+			) {
+				// Filter project providers again if the newly adopted global config could change their eligibility.
+				[projectResult] = await Promise.allSettled([this.#readProjectSettings(false, { rejectNewWarnings: true })]);
+				if (mutationGeneration !== this.#persistedMutationGeneration) continue;
+				if (projectResult.status === "rejected") {
+					logger.warn("Settings: keeping last good config; on-disk change failed to load", {
+						error: String(projectResult.reason),
+					});
+				}
+			}
+			if (projectResult.status === "fulfilled" && projectResult.value) {
 				const project = this.#resolveProjectRead(projectResult.value, layers);
 				this.#applyPendingProjectWrites(project.settings);
 				const source = project.sourcePaths.join(", ") || getProjectAgentDir(this.#cwd);
@@ -2282,6 +2657,7 @@ export class Settings {
 					});
 				}
 			}
+			if (changed && adopted.length === 0) return;
 			const settled = this.#settlePins(layers);
 			if (!keepLastGood) this.#validateAll(this.#mergeOverParent(this.#mergeOwnLayers(layers)), this.#cwd);
 
@@ -2551,11 +2927,12 @@ export class Settings {
 	}
 
 	/** Persisted scope supplying a role value. Null restores inheritance and has no source. */
-	getRoleSettingSourceScope<T>(role: string, setting: Setting<T>): "user" | "project" | undefined {
+	getRoleSettingSourceScope<T>(role: string, setting: Setting<T>): "user" | "project" | "session" | undefined {
 		if (!setting.roleScoped || this.getRoleSetting(role, setting) === undefined) return undefined;
 		const segments = ["roleSettings", role, setting.id];
 		for (const [layer, scope] of [
 			[this.#overrides, "user"],
+			[this.#session, "session"],
 			[this.#configOverlay, "user"],
 			[overlaySettingsToml(this.#project, this.#projectToml), "project"],
 			[overlaySettingsToml(this.#global, this.#globalToml), "user"],
@@ -2704,6 +3081,24 @@ export class Settings {
 	 */
 	setModelRole(role: ModelRole | string, modelId: string | undefined): void {
 		if (this.#mirror) return this.#forward(this.#mirror, { op: "setModelRole", role, modelId });
+		this.#stageGlobalModelRole(role, modelId);
+		this.#syncRuntimeModelRole(role, modelId);
+	}
+
+	/**
+	 * Persists one global model role under a receipt like {@link setModelRole}, but moves the role's
+	 * runtime override only when the write was applied, so a refused write leaves the running model alone.
+	 */
+	async persistModelRoleWithReceipt(
+		role: ModelRole | string,
+		modelId: string | undefined,
+	): Promise<SettingsMutationReceipt> {
+		const receipt = await this.persistWithReceipt(() => this.#stageGlobalModelRole(role, modelId));
+		if (receipt.status === "applied") this.#syncRuntimeModelRole(role, modelId);
+		return receipt;
+	}
+
+	#stageGlobalModelRole(role: ModelRole | string, modelId: string | undefined): void {
 		const prev = cfgModelRoles.get(this);
 		// Re-setting the persisted role (or clearing an absent one) stages no config.yml rewrite;
 		// the runtime-override sync below still applies.
@@ -2727,6 +3122,9 @@ export class Settings {
 			this.#queueSave();
 		}
 		this.#fireIfChanged(cfgModelRoles, prev);
+	}
+
+	#syncRuntimeModelRole(role: ModelRole | string, modelId: string | undefined): void {
 		if (this.isProjectModelRoleRuntimeOverrideActive(role)) {
 			return;
 		}
@@ -3227,7 +3625,7 @@ export class Settings {
 			this.#global = existingConfig;
 		} else {
 			await this.#migrateFromLegacy();
-			this.#global = await this.#loadYaml(this.#configPath!);
+			this.#global = (await this.#loadExistingMainYaml()) ?? {};
 		}
 		await this.#seedLastChangelogVersionMarker();
 	}
@@ -3580,13 +3978,13 @@ export class Settings {
 
 	async #loadYamlIfPresentForStartup(filePath: string): Promise<RawSettings | null> {
 		const result = await this.#loadYamlIfPresent(filePath);
-		if (result.kind !== "invalid" || !this.#persist) {
-			return this.#unwrapYamlLoadResult(filePath, result);
+		if (result.kind === "invalid") {
+			this.#warnAtStartup(`Settings: ${filePath}: ${String(result.error)}; ignoring this file`);
+			// A broken file still exists. Do not mistake it for a missing config
+			// and write legacy settings over it, or select a different YAML file.
+			return {};
 		}
-		return await this.#withYamlWriteLock(filePath, async writePath => {
-			const loaded = await this.#loadYamlIfPresentForWriteLocked(filePath, writePath, true);
-			return loaded.settings;
-		});
+		return this.#unwrapYamlLoadResult(filePath, result);
 	}
 
 	/**
@@ -3594,18 +3992,9 @@ export class Settings {
 	 * moved aside before reporting failure, so a later write can never truncate
 	 * the only copy of the user's configuration.
 	 */
-	async #loadYamlIfPresentForWriteLocked(
-		filePath: string,
-		writePath: string,
-		rejectMissing = false,
-	): Promise<LockedYamlLoadResult> {
+	async #loadYamlIfPresentForWriteLocked(filePath: string, writePath: string): Promise<LockedYamlLoadResult> {
 		let result = await this.#loadYamlIfPresent(writePath);
 		const generation = yamlGenerationFromLoadResult(result);
-		if (result.kind === "missing" && rejectMissing) {
-			throw new Error(
-				`Settings config was invalid before locking and is now missing: ${filePath}; another process may have moved it aside`,
-			);
-		}
 		if (result.kind === "invalid") {
 			result = await this.#quarantineInvalidYamlLocked(writePath, result);
 			this.#quarantinedYamlTargets.set(filePath, writePath);
@@ -3651,23 +4040,36 @@ export class Settings {
 		}
 	}
 
-	async #readExistingMainYaml(quarantineInvalid: boolean): Promise<MainYamlReadResult> {
-		if (!this.#configPath) return { settings: null, configPath: null };
+	async #readExistingMainYaml(startup: boolean, previous = this.#globalSettingsFiles): Promise<MainYamlReadResult> {
+		if (!this.#configPath) return { settings: null, configPath: null, files: new Map() };
+		const files = await checkSettingsFiles(
+			[...MAIN_CONFIG_FILENAMES, SETTINGS_TOML, CONFIG_TOML].map(name => path.join(this.#agentDir, name)),
+			previous,
+		);
 		const source = await settingsTomlSource(this.#agentDir);
 		const toml = source ? parseSettingsToml(source.content, source.filePath) : {};
 		for (const filename of MAIN_CONFIG_FILENAMES) {
 			const configPath = path.join(this.#agentDir, filename);
-			const loaded = quarantineInvalid
+			const loaded = startup
 				? await this.#loadYamlIfPresentForStartup(configPath)
 				: this.#unwrapYamlLoadResult(configPath, await this.#loadYamlIfPresent(configPath, false));
-			if (loaded)
-				return { settings: overlaySettingsToml(loaded, toml), configPath, toml, tomlPath: source?.filePath };
+			if (loaded) {
+				const settings = overlaySettingsToml(loaded, toml);
+				if (startup) {
+					this.#checkStartupValues(settings, this.#rejectedGlobalSettings, setting =>
+						source && Object.hasOwn(toml, setting.segments[0]) ? source.filePath : configPath,
+					);
+				}
+				return { settings, configPath, toml, tomlPath: source?.filePath, files };
+			}
 		}
+		if (startup && source) this.#checkStartupValues(toml, this.#rejectedGlobalSettings, () => source.filePath);
 		return {
 			settings: source ? toml : null,
 			toml,
 			configPath: path.join(this.#agentDir, MAIN_CONFIG_FILENAMES[0]),
 			tomlPath: source?.filePath,
+			files,
 		};
 	}
 
@@ -3676,6 +4078,7 @@ export class Settings {
 		this.#configPath = result.configPath;
 		this.#globalToml = result.toml ?? {};
 		this.#globalTomlPath = result.tomlPath;
+		this.#globalSettingsFiles = result.files;
 		return result.settings;
 	}
 
@@ -3688,8 +4091,8 @@ export class Settings {
 	 * included) only when it adopts the layer.
 	 */
 	async #readProjectSettings(
-		quarantineInvalid: boolean,
-		options: { rejectNewWarnings?: boolean; cwd?: string } = {},
+		startup: boolean,
+		options: { rejectNewWarnings?: boolean; cwd?: string; files?: SettingsFileStamps } = {},
 	): Promise<ProjectSettingsDiscovery> {
 		const cwd = options.cwd ?? this.#cwd;
 		// Resolve once: capability discovery, fs-cache invalidation, and the
@@ -3698,6 +4101,15 @@ export class Settings {
 		const discoveryCwd = path.resolve(cwd);
 		const projectConfigDir = getProjectAgentDir(cwd);
 		const projectConfigPath = path.join(projectConfigDir, "config.yml");
+		const knownSources = [
+			projectConfigPath,
+			path.join(projectConfigDir, SETTINGS_TOML),
+			path.join(projectConfigDir, CONFIG_TOML),
+			path.join(projectConfigDir, "settings.json"),
+			path.join(discoveryCwd, ".claude", "settings.json"),
+			...(cwd === this.#cwd ? this.#projectSourcePaths : []),
+		];
+		const files = await checkSettingsFiles(new Set(knownSources), options.files ?? this.#projectSettingsFiles);
 		invalidateCapabilityFsCache(projectConfigPath);
 		invalidateCapabilityFsCache(path.join(projectConfigDir, "settings.json"));
 		invalidateCapabilityFsCache(path.join(discoveryCwd, ".claude", "settings.json"));
@@ -3740,21 +4152,26 @@ export class Settings {
 		}
 		// A native config this instance moved aside reads as missing until a save recreates it;
 		// keep its last good contents, as `#saveProjectNow` does.
-		const nativeProject = quarantineInvalid
+		const nativeProject = startup
 			? await this.#loadYaml(projectConfigPath)
 			: (this.#unwrapYamlLoadResult(projectConfigPath, await this.#loadYamlIfPresent(projectConfigPath, false)) ??
 				(this.#quarantinedYamlTargets.has(projectConfigPath) ? structuredClone(this.#projectFileSettings) : {}));
 		const source = await settingsTomlSource(projectConfigDir);
 		const toml = source ? parseSettingsToml(source.content, source.filePath) : {};
+		const newSources = new Set(projectItems.map(item => item.path).filter(filePath => !files.has(filePath)));
+		for (const [filePath, stamp] of await checkSettingsFiles(newSources, this.#projectSettingsFiles)) {
+			files.set(filePath, stamp);
+		}
 		return {
 			cwd,
-			quarantineInvalid,
+			startup,
 			items: projectItems,
 			nativeModelRoles: getByPath(nativeProject, ["modelRoles"]),
 			fileSettings: structuredClone(overlaySettingsToml(nativeProject, toml)),
 			toml,
 			tomlPath: source?.filePath,
 			warningsSeen,
+			files,
 		};
 	}
 
@@ -3792,7 +4209,7 @@ export class Settings {
 			project = filtered;
 		}
 		return {
-			settings: this.#migrateRawSettings(project.settings, read.quarantineInvalid),
+			settings: this.#migrateRawSettings(project.settings, read.startup),
 			fileSettings: read.fileSettings,
 			toml: read.toml,
 			tomlPath: read.tomlPath,
@@ -3805,6 +4222,7 @@ export class Settings {
 				]),
 			],
 			warningsSeen: read.warningsSeen,
+			files: read.files,
 		};
 	}
 
@@ -3817,7 +4235,9 @@ export class Settings {
 		const sourcePaths: string[] = [];
 		let shellPathSource: string | undefined;
 		for (const item of items) {
-			settings = this.#deepMerge(settings, dropSettingsGroupShadows(item.data as RawSettings, item.path));
+			settings = this.#deepMerge(settings, dropSettingsGroupShadows(item.data as RawSettings, item.path), {
+				arrays: "combine",
+			});
 			sourcePaths.push(item.path);
 			if (Object.hasOwn(item.data, "shellPath")) shellPathSource = item.path;
 		}
@@ -3837,6 +4257,19 @@ export class Settings {
 		layers: Omit<OwnLayers, "project"> = this.#ownLayers(),
 	): RawSettings {
 		const result = this.#resolveProjectRead(read, layers);
+		if (read.startup) {
+			const nativePath = path.join(getProjectAgentDir(read.cwd), "config.yml");
+			this.#checkStartupValues(
+				result.settings,
+				this.#rejectedProjectSettings,
+				setting => {
+					if (Object.hasOwn(read.toml, setting.segments[0])) return read.tomlPath;
+					const source = read.items.findLast(item => getByPath(item.data, setting.segments) !== undefined);
+					return source?.path === nativePath ? nativePath : undefined;
+				},
+				read.cwd,
+			);
+		}
 		this.#commitProjectRead(result);
 		return result.settings;
 	}
@@ -3849,6 +4282,7 @@ export class Settings {
 		this.#projectShellPathSource = result.shellPathSource;
 		this.#projectSourcePaths = result.sourcePaths;
 		this.#projectSettingsWarningsSeen = result.warningsSeen;
+		this.#projectSettingsFiles = result.files;
 	}
 
 	async #readConfigOverlays(captureLegacyChangelogVersion = true): Promise<ConfigOverlayReadResult> {
@@ -3856,7 +4290,7 @@ export class Settings {
 		let settings: RawSettings = {};
 		for (const filePath of this.#configFiles) {
 			const overlay = await this.#loadOverlayYaml(filePath, captureLegacyChangelogVersion);
-			settings = this.#deepMerge(settings, overlay);
+			settings = this.#deepMerge(settings, overlay, { arrays: "combine" });
 			if (Object.hasOwn(overlay, "shellPath")) shellPathSource = filePath;
 		}
 		return { settings, shellPathSource };
@@ -4575,13 +5009,13 @@ export class Settings {
 			delete raw["task.completionProbeMs"];
 		}
 
-		// Early per-agent toggles were persisted as booleans even though the
-		// runtime record contract is "on"/"off"/model pattern. Normalize each
-		// layer before merging so project-level false still overrides global true.
+		// Per-agent records accept booleans from early persisted toggles and
+		// hand-written YAML, though the runtime contract is "on"/"off"/model pattern.
+		// Normalize each layer before merging so project-level false still overrides global true.
 		{
 			const taskObj = isRecord(raw.task) ? raw.task : undefined;
 			if (taskObj) {
-				for (const key of ["agentPrewalk", "agentAdvisor"]) {
+				for (const key of ["agentPrewalk", "agentAdvisor", "agentPrewalkAuto"]) {
 					const overrides = isRecord(taskObj[key]) ? taskObj[key] : undefined;
 					if (!overrides) continue;
 					for (const agentName in overrides) {
@@ -4611,6 +5045,8 @@ export class Settings {
 			"remindersMax",
 			value => typeof value === "number" && Number.isFinite(value),
 		);
+
+		migrateKokoroSpeechSettings(raw);
 
 		// BM25 tool discovery removal: tools.discoveryMode / tools.essentialOverride /
 		// mcp.discoveryMode / mcp.discoveryDefaultServers are gone with no
@@ -5642,7 +6078,15 @@ export class Settings {
 				for (const [key, receipt] of receipts) {
 					if (this.#projectInFlightReceipts.get(key) === receipt) this.#projectInFlightReceipts.delete(key);
 				}
-				await this.#writeSettingsTarget(target, projectSettings, canPatchDocument ? source : undefined, mutations);
+				// A batch whose every change was refused leaves the file exactly as the outside writer left it.
+				if (mutations.length > 0) {
+					await this.#writeSettingsTarget(
+						target,
+						projectSettings,
+						canPatchDocument ? source : undefined,
+						mutations,
+					);
+				}
 				this.#projectFileSettings = structuredClone(projectSettings);
 				this.#projectToml = target.toml ?? {};
 				for (const [key, pending] of this.#modifiedProjectMutations) {
@@ -5714,6 +6158,7 @@ export class Settings {
 	/** Rebuilds the merged view from the own layers over the parent's current view. */
 	#remerge(): void {
 		this.#revision++;
+		this.#fileScopeViews?.clear();
 		if (this.#parent) this.#syncedParentRevision = this.#parent.revision;
 		this.#merged = this.#mergeOverParent(this.#mergeOwnLayers(this.#ownLayers()));
 	}
@@ -5733,14 +6178,62 @@ export class Settings {
 	/** `layers` (global, project, `--config` overlay, runtime) merged in precedence order. */
 	#mergeOwnLayers(layers: OwnLayers): RawSettings {
 		// TOML is folded into each mutable scope at read time, before setters run.
-		let merged = this.#deepMerge(this.#deepMerge({}, layers.global), projectLayerForMerge(layers.project));
-		merged = this.#deepMerge(merged, layers.configOverlay);
+		const global = this.#withStartupDefaults(layers.global, this.#rejectedGlobalSettings);
+		const project = this.#withStartupDefaults(projectLayerForMerge(layers.project), this.#rejectedProjectSettings);
+		let merged = this.#deepMerge(global, project, { arrays: "layer" });
+		merged = this.#deepMerge(merged, layers.configOverlay, { arrays: "layer" });
 		return this.#deepMerge(this.#deepMerge(merged, layers.session), layers.overrides);
 	}
 
 	/** `own` merged over an overlay parent's current view (itself for a root instance). */
 	#mergeOverParent(own: RawSettings): RawSettings {
 		return this.#parent ? this.#deepMerge(this.#parent.#mergedView(), own) : own;
+	}
+
+	#warnAtStartup(message: string): void {
+		this.#startupWarnings.push(message);
+		logger.warn(message);
+	}
+
+	#checkStartupValues(
+		layer: RawSettings,
+		rejected: Map<AnySetting, unknown>,
+		fileFor: (setting: AnySetting) => string | undefined,
+		cwd = this.#cwd,
+	): void {
+		for (const setting of allSettings()) {
+			const value = getByPath(layer, setting.segments);
+			if (value === undefined || value === null) continue;
+			const file = fileFor(setting);
+			if (!file) continue;
+			try {
+				const { validateConfigured, validate, type } = setting.definition;
+				(validateConfigured ?? validate)?.(configuredValue(layer, setting, cwd));
+				if (!setting.accepts(value)) {
+					const expected = setting.enumValues ? `one of ${setting.enumValues.join(", ")}` : `a ${type}`;
+					throw new Error(`${setting.id}: expected ${expected}`);
+				}
+			} catch (error) {
+				rejected.set(setting, value);
+				const reason = error instanceof Error ? error.message : String(error);
+				this.#warnAtStartup(
+					`Settings: ${file}: ${reason.includes(setting.id) ? reason : `${setting.id}: ${reason}`}; using the default`,
+				);
+			}
+		}
+	}
+
+	#withStartupDefaults(layer: RawSettings, rejected: ReadonlyMap<AnySetting, unknown>): RawSettings {
+		if (!rejected.size) return layer;
+		const defaults: RawSettings = {};
+		for (const [setting, invalidValue] of rejected) {
+			if (Bun.deepEquals(getByPath(layer, setting.segments), invalidValue)) {
+				// An explicit unset masks lower layers and lets the registry supply
+				// the default; deleting the key would expose a lower value instead.
+				setByPath(defaults, setting.segments, null);
+			}
+		}
+		return this.#deepMerge(layer, defaults);
 	}
 
 	/**
@@ -5754,22 +6247,32 @@ export class Settings {
 	/**
 	 * `overrides` deep-merged over `base`. Keys follow the higher layer's order, then base-only keys:
 	 * record order is meaningful to some consumers (`retry.fallbackChains` is searched in order).
+	 * `arrays` decides how an array setting declaring `merge` combines with the lower value:
+	 *  - `"replace"` (default): the higher array replaces it, like every other value.
+	 *  - `"combine"`: the setting's `merge` strategy applies over the lower array as found.
+	 *  - `"layer"`: as `"combine"`, and a lower layer leaving the setting unset (or `null`) contributes its default.
+	 * `prefix` is the dotted path of `base`/`overrides` within the settings tree.
 	 */
-	#deepMerge(base: RawSettings, overrides: RawSettings): RawSettings {
+	#deepMerge(
+		base: RawSettings,
+		overrides: RawSettings,
+		options: { readonly arrays?: "replace" | "combine" | "layer"; readonly prefix?: string } = {},
+	): RawSettings {
+		const { arrays = "replace", prefix = "" } = options;
 		const result: RawSettings = {};
 		for (const key of Object.keys(overrides)) {
 			const override = overrides[key];
 			const baseVal = Object.hasOwn(base, key) ? base[key] : undefined;
 
 			if (override === undefined) continue;
+			const settingPath = prefix ? `${prefix}.${key}` : key;
 
+			const isOverrideRecord = typeof override === "object" && override !== null && !Array.isArray(override);
+			const isBaseRecord = typeof baseVal === "object" && baseVal !== null && !Array.isArray(baseVal);
 			if (
-				typeof override === "object" &&
-				override !== null &&
-				!Array.isArray(override) &&
-				typeof baseVal === "object" &&
-				baseVal !== null &&
-				!Array.isArray(baseVal)
+				isOverrideRecord &&
+				(isBaseRecord ||
+					(arrays === "layer" && baseVal === undefined && Object.hasOwn(settingsGroupOnlyPrefixes(), settingPath)))
 			) {
 				// Effort selections are discriminated values: a project "fixed"
 				// must replace global "auto", not inherit its allowed/selector fields.
@@ -5778,10 +6281,37 @@ export class Settings {
 					key,
 					"mode" in override &&
 						(override.mode === "auto" || override.mode === "fixed" || override.mode === "inherit") &&
+						isBaseRecord &&
 						"mode" in baseVal
 						? override
-						: this.#deepMerge(baseVal as RawSettings, override as RawSettings),
+						: this.#deepMerge((isBaseRecord ? baseVal : {}) as RawSettings, override as RawSettings, {
+								arrays,
+								prefix: settingPath,
+							}),
 				);
+			} else if (arrays !== "replace" && Array.isArray(override)) {
+				const setting = lookupSetting(settingPath);
+				const strategy = setting?.definition.type === "array" ? setting.definition.merge : undefined;
+				const fallbackBase =
+					arrays === "layer" &&
+					(baseVal === undefined || baseVal === null) &&
+					override.length > 0 &&
+					setting?.definition.type === "array"
+						? setting.default
+						: undefined;
+				// A scoped-only lower list stands for its entries plus the default; keep that once higher entries join it.
+				const effectiveBase = Array.isArray(baseVal)
+					? setting
+						? [...baseVal, ...scopedListDefault(setting, baseVal)]
+						: baseVal
+					: fallbackBase;
+				if (override.length > 0 && strategy === "prepend" && Array.isArray(effectiveBase)) {
+					setOwn(result, key, [...override, ...effectiveBase]);
+				} else if (override.length > 0 && strategy === "append" && Array.isArray(effectiveBase)) {
+					setOwn(result, key, [...effectiveBase, ...override]);
+				} else {
+					setOwn(result, key, override);
+				}
 			} else {
 				setOwn(result, key, override);
 			}
@@ -5796,9 +6326,10 @@ export class Settings {
 // ═══════════════════════════════════════════════════════════════════════════
 
 /**
- * Weak registry of every constructed instance so `resetSettingsForTest` can
- * disarm stray background saves on isolated instances too. WeakRefs never
- * retain instances; the set is cleared on every test reset.
+ * Weak registry of every constructed instance except in-memory projections, so
+ * `resetSettingsForTest` can disarm stray background saves on isolated
+ * instances too and {@link findScopedSettings} can resolve a session by scope.
+ * WeakRefs never retain instances; the set is cleared on every test reset.
  */
 const liveSettingsInstances = new Set<WeakRef<Settings>>();
 

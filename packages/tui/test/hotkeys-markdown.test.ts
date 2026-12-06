@@ -1,5 +1,5 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from "bun:test";
-import { setKeyHintPlatform } from "@oh-my-pi/pi-tui/app-keybindings";
+import { KeybindingsManager as AppKeybindingsManager, setKeyHintPlatform } from "@oh-my-pi/pi-tui/app-keybindings";
 import { buildHotkeysMarkdown, HotkeysSheetComponent } from "@oh-my-pi/pi-tui/hotkeys-markdown";
 import { KeybindingsManager, setKeybindings, TUI_KEYBINDINGS } from "@oh-my-pi/pi-tui/keybindings";
 import { initTheme } from "@oh-my-pi/pi-tui/theme/theme";
@@ -12,9 +12,21 @@ beforeEach(() => {
 });
 afterEach(() => setMenuSearchVimMode(previousVimMode));
 
-/** Exit-row wiring for stubs that only care about display strings: no key claims the
- *  forward-delete role, so the exit row renders its plain "Exit" wording. */
-const noForwardDelete = { getKeys: () => [], matchesCanonical: () => false };
+/** Stub bindings for tests that only exercise display strings. */
+const noForwardDelete = { getKeys: () => [], getBindingKeys: () => [], matchesCanonical: () => false };
+
+function scrollOffset(sheet: HotkeysSheetComponent): number {
+	const snapshot = sheet.navigationSnapshot();
+	if (
+		typeof snapshot !== "object" ||
+		snapshot === null ||
+		!("scrollOffset" in snapshot) ||
+		typeof snapshot.scrollOffset !== "number"
+	) {
+		throw new Error("hotkeys sheet snapshot has no numeric scroll offset");
+	}
+	return snapshot.scrollOffset;
+}
 
 describe("buildHotkeysMarkdown", () => {
 	afterEach(() => setKeyHintPlatform(undefined));
@@ -27,19 +39,20 @@ describe("buildHotkeysMarkdown", () => {
 			"app.tools.expand": "Ctrl+O",
 			"app.tools.toggleVisibility": "Ctrl+Shift+O",
 			"app.display.reset": "Alt+L",
-			"app.interrupt": "Esc",
-			"app.clear": "Ctrl+C",
-			"app.exit": "Ctrl+D",
+			"app.interrupt": "Ctrl+C",
+			"app.navigation.dismiss": "Esc",
+			"app.agent.menu": "Ctrl+D",
 			"app.suspend": "Ctrl+Z",
 			"app.thinking.cycle": "Shift+Tab",
 			"app.model.cycleForward": "Ctrl+P",
 			"app.model.cycleBackward": "Shift+Ctrl+P",
 			"app.model.selectTemporary": "Ctrl+Shift+L",
 			"app.model.select": "Alt+M",
-			"app.history.search": "Ctrl+R",
+			"app.history.search": "Ctrl+H",
 			"app.thinking.toggle": "Ctrl+T",
 			"app.editor.external": "Ctrl+G",
-			"app.retry": "Alt+R",
+			"app.retry": "Ctrl+Alt+R",
+			"app.irc.quickReply": "Alt+R",
 			"app.clipboard.pasteImage": "Ctrl+V",
 			"app.stt.toggle": "Alt+H",
 			"app.live.toggle": "Ctrl+L",
@@ -60,9 +73,15 @@ describe("buildHotkeysMarkdown", () => {
 		expect(markdown).toContain("| `Alt+M` | Select model (set roles) |");
 		expect(markdown).toContain("| `Alt+L` | Reset terminal display |");
 		expect(markdown).toContain("| `Ctrl+L` | Start/stop live voice mode (/live) |");
-		expect(markdown).toContain("| `Alt+R` | Retry last failed assistant turn |");
+		expect(markdown).toContain("| `Ctrl+Alt+R` | Retry last failed assistant turn |");
+		expect(markdown).toContain("| `Alt+R` | Quick reply to an IRC message [neopi] |");
 		expect(markdown).toContain("| `Alt+Shift+P` | Toggle plan mode |");
 		expect(markdown).toContain("| `Ctrl+Shift+O` | Toggle tool activity visibility |");
+		expect(markdown).toContain("| `Ctrl+C` | Cancel active work without clearing the draft or quitting |");
+		expect(markdown).toContain("| `Esc` | Leave the current view / dismiss autocomplete ");
+		expect(markdown).toContain(
+			"| `Ctrl+D` | Open the Agent Menu (Ctrl+D: empty composer only) / force exit during teardown ",
+		);
 		expect(markdown).toContain("| `#<number>` | GitHub issue/PR reference");
 		expect(markdown).toContain("| `#` / `#<text>` | Prompt actions");
 		for (const line of lines) {
@@ -70,6 +89,14 @@ describe("buildHotkeysMarkdown", () => {
 			expect(line.startsWith(" ")).toBe(false);
 			expect(line.startsWith("\t")).toBe(false);
 		}
+	});
+
+	it("advertises both Vim redo chords and distinguishes prompt search from Backspace", () => {
+		setKeyHintPlatform("linux");
+		const markdown = buildHotkeysMarkdown({ keybindings: AppKeybindingsManager.inMemory() });
+
+		expect(markdown).toContain("| `Ctrl+R/Alt+U` | Redo (Vim normal mode)");
+		expect(markdown).toContain("| `Ctrl+H` | Search prompt history (remap if Ctrl+H sends Backspace) |");
 	});
 
 	it("renders the temporary selector row as disabled when no display string is configured", () => {
@@ -140,9 +167,9 @@ describe("hotkeys sheet navigation", () => {
 		expect(sheet.navigationSnapshot()).toMatchObject({ scrollOffset: 1 });
 		expect(sheet.describe().scroll?.by).toBe("line-down");
 		const nativeBeforeHalf = sheet.describe().scroll;
-		const beforeHalf = sheet.navigationSnapshot().scrollOffset;
+		const beforeHalf = scrollOffset(sheet);
 		sheet.handleInput("\x04");
-		expect(sheet.navigationSnapshot().scrollOffset).toBeGreaterThan(beforeHalf);
+		expect(scrollOffset(sheet)).toBeGreaterThan(beforeHalf);
 		expect(sheet.describe().scroll).toBe(nativeBeforeHalf);
 		const saved = sheet.navigationSnapshot();
 		const reopened = new HotkeysSheetComponent(

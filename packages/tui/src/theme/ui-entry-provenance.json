@@ -31,10 +31,7 @@
 				"tui.select.search",
 				"tui.select.toggle"
 			],
-			"statusSegments": [
-				"context_bar",
-				"live"
-			],
+			"statusSegments": ["context_bar", "live"],
 			"roles": [
 				"agent-author",
 				"chronicler",
@@ -48,23 +45,45 @@
 				"prose",
 				"title"
 			],
-			"composerShapes": []
+			"composerShapes": [],
+			"features": []
 		},
 		"nightly": {
-			"keybindings": [],
-			"statusSegments": [],
+			"keybindings": ["app.agent.menu", "app.chain.skipStep", "app.irc.quickReply", "app.irc.traffic", "app.navigation.dismiss", "app.transcript.copyMode", "tui.editor.redo"],
+			"statusSegments": ["irc_unread", "irc_unread_hex", "irc_unread_k"],
 			"roles": [],
-			"composerShapes": []
+			"composerShapes": [],
+			"features": [
+				"agent-menu",
+				"agent-definition-editor",
+				"model-folder-rules",
+				"model-variants",
+				"new-models",
+				"side-panel-filters",
+				"spawn-screen",
+				"transcript-copy-mode"
+			]
 		}
 	},
 	"upstream": [
+		{
+			"version": "19.0.0",
+			"entries": {
+				"keybindings": [],
+				"statusSegments": [],
+				"roles": [],
+				"composerShapes": [],
+				"features": []
+			}
+		},
 		{
 			"version": "18.18.8",
 			"entries": {
 				"keybindings": [],
 				"statusSegments": [],
 				"roles": [],
-				"composerShapes": []
+				"composerShapes": [],
+				"features": []
 			}
 		},
 		{
@@ -78,10 +97,9 @@
 					"app.session.unpin"
 				],
 				"statusSegments": [],
-				"roles": [
-					"widget"
-				],
-				"composerShapes": []
+				"roles": ["widget"],
+				"composerShapes": [],
+				"features": []
 			}
 		}
 	]

@@ -1,4 +1,6 @@
 import { provenanceSuffix } from "../theme/provenance";
+import { slugify } from "@oh-my-pi/pi-utils";
+import { getLocale, t, type Locale } from "@oh-my-pi/pi-utils/i18n";
 import type { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { Effort } from "@oh-my-pi/pi-ai";
 import {
@@ -30,11 +32,12 @@ import type {
 	StatusLineSeparatorStyle,
 } from "../status-line/schema";
 import {
+	localizeSettingOption,
 	numberSteps,
 	numericOption,
+	SETTINGS_FILE_SCOPES,
 	SETTING_TABS,
 	type SubmenuOption,
-	TAB_LEADS,
 	TAB_METADATA,
 	type SettingTab,
 	type SettingsHost,
@@ -56,8 +59,8 @@ import type { SelectPickerOptions } from "../native/picker";
 import { getPreset } from "../status-line/presets";
 import { FormField, SelectFormField, TextFormField } from "../components/form";
 import { formTheme } from "../chrome/form-theme";
-import { formatKeyHint, formatKeyHints } from "../app-keybindings";
-import { editorKey, editorKeys } from "../chrome/keybinding-hints";
+import { formatKeyHint } from "../app-keybindings";
+import { editorKey } from "../chrome/keybinding-hints";
 import type { DescribeContext, NativeChild, NativeNode, NativeUiEvent } from "../native/node";
 import { col, node, span, text } from "../native/describe";
 import { actionHint, hintsRow, type NativeHint, overlayCard } from "../native/overlay";
@@ -96,7 +99,7 @@ const PREVIEWED_SETTINGS = new Set([
 const ESCAPE = "\x1b";
 
 /** Footer hint set of the settings overlay, by what currently owns the keys. */
-type SettingsHintMode = "search" | "plugins" | "sections" | "rows" | "rows-sections";
+type SettingsHintMode = "search" | "search-results" | "plugins" | "sections" | "rows" | "rows-sections";
 
 /** The settings tab strip; muted tabs (no search matches) keep their place, dimmed. */
 function settingsTabsNode(tabs: readonly Tab[], active: string | undefined): NativeNode {
@@ -112,26 +115,31 @@ function settingsTabsNode(tabs: readonly Tab[], active: string | undefined): Nat
 }
 
 /** Footer hints for `mode`, mirroring the ANSI footer line. */
-function settingsHintsNode(mode: SettingsHintMode): NativeNode {
+function settingsHintsNode(mode: SettingsHintMode, scoped: boolean): NativeNode {
 	const confirmKeys: readonly KeyName[] = actionHint("tui.select.confirm", "")?.keys ?? [];
-	const close = actionHint("tui.select.cancel", "close");
-	const switchTabs: NativeHint = { keys: ["left", "right"], label: "switch tabs" };
+	const close = actionHint("tui.select.cancel", t("settings.selector.close"));
+	const switchTabs: NativeHint = { keys: ["left", "right"], label: t("settings.selector.switch_tabs") };
+	const unset: NativeHint | undefined = scoped
+		? { keys: ["backspace"], label: t("settings.selector.unset") }
+		: undefined;
 	let hints: (NativeHint | undefined)[];
 	switch (mode) {
 		case "search":
+		case "search-results":
 			hints = [
-				actionHint("tui.select.confirm", "change"),
-				{ keys: ["tab"], label: "jump tabs" },
-				actionHint("tui.select.cancel", "exit search"),
+				actionHint("tui.select.confirm", t("settings.selector.change")),
+				mode === "search-results" ? unset : undefined,
+				{ keys: ["tab"], label: t("settings.selector.jump_tabs") },
+				actionHint("tui.select.cancel", t("settings.selector.exit_search")),
 			];
 			break;
 		case "plugins":
-			hints = [{ keys: ["tab"], label: "switch tabs" }, close];
+			hints = [{ keys: ["tab"], label: t("settings.selector.switch_tabs") }, close];
 			break;
 		case "sections":
 			hints = [
-				actionHint(["tui.select.up", "tui.select.down"], "jump sections"),
-				{ keys: ["tab", ...confirmKeys], label: "to settings" },
+				actionHint(["tui.select.up", "tui.select.down"], t("settings.selector.jump_sections")),
+				{ keys: ["tab", ...confirmKeys], label: t("settings.selector.to_settings") },
 				switchTabs,
 				close,
 			];
@@ -139,11 +147,12 @@ function settingsHintsNode(mode: SettingsHintMode): NativeNode {
 		case "rows":
 		case "rows-sections":
 			hints = [
-				{ keys: [...confirmKeys, "space"], label: "change" },
+				{ keys: [...confirmKeys, "space"], label: t("settings.selector.change") },
+				unset,
 				...(mode === "rows-sections"
-					? [{ keys: ["tab"], label: "jump sections" } satisfies NativeHint, switchTabs]
-					: [{ keys: ["tab"], label: "switch tabs" } satisfies NativeHint]),
-				{ keys: [], label: "type to search" },
+					? [{ keys: ["tab"], label: t("settings.selector.jump_sections") } satisfies NativeHint, switchTabs]
+					: [{ keys: ["tab"], label: t("settings.selector.switch_tabs") } satisfies NativeHint]),
+				{ keys: [], label: t("settings.selector.type_to_search") },
 				close,
 			];
 			break;
@@ -152,10 +161,11 @@ function settingsHintsNode(mode: SettingsHintMode): NativeNode {
 }
 
 interface SettingsNativeMemo {
+	locale?: Locale;
 	prefs?: { signature: string; children: readonly NativeChild[]; node: NativeNode };
 	prefsPreview?: { source: string; node: NativeNode };
 	tabs?: { tabs: readonly Tab[]; active: string | undefined; node: NativeNode };
-	search?: { input: Input; count: number; node: NativeNode };
+	search?: { input: Input; count: number; locale: Locale; node: NativeNode };
 	preview?: { source: string; node: NativeNode };
 	hints: Partial<Record<SettingsHintMode, NativeNode>>;
 	root?: { children: readonly NativeChild[]; node: NativeNode };
@@ -182,7 +192,10 @@ function createSettingsTextField(
 		secret,
 		initialValue: currentValue || undefined,
 		empty: "submit",
-		hint: `  ${editorKey("tui.input.submit")} to save · ${editorKey("tui.select.cancel")} to cancel · Clear field to unset`,
+		hint: t("settings.selector.text_hint", {
+			submit_key: editorKey("tui.input.submit"),
+			cancel_key: editorKey("tui.select.cancel"),
+		}),
 		onSubmit,
 		onCancel,
 		requestRender,
@@ -216,11 +229,12 @@ class NumericSettingsField extends Container {
 				}
 				this.#field = createSettingsTextField(
 					def.label,
-					"Enter a token count, such as 120000. Clear the field to inherit the default.",
+					t("settings.selector.token_count_help"),
 					Number(currentValue) > 0 ? currentValue : "",
 					false,
 					input => {
-						if (input.trim() && !Number.isFinite(Number(input))) throw new Error("Enter a finite number.");
+						if (input.trim() && !Number.isFinite(Number(input)))
+							throw new Error(t("settings.selector.finite_number_error"));
 						onSubmit(input.trim());
 					},
 					onCancel,
@@ -255,7 +269,7 @@ class NumericSettingsField extends Container {
 
 /** An enum setting's values as choices, each labelled by its value. */
 function enumOptions(def: SettingDef & { type: "enum" }): SelectItem[] {
-	return def.values.map(value => ({ value, label: value }));
+	return def.values.map(value => localizeSettingOption(def.path, { value, label: value }));
 }
 /**
  * Single-choice setting field backed by the shared select form field.
@@ -289,7 +303,10 @@ function createSettingsSelectField(
 		onSubmit: onSelect,
 		onCancel,
 		onLeaveMenu,
-		hint: `  ${editorKey("tui.select.confirm")} to select · ${editorKey("tui.select.cancel")} to go back`,
+		hint: t("settings.selector.select_hint", {
+			confirm_key: editorKey("tui.select.confirm"),
+			cancel_key: editorKey("tui.select.cancel"),
+		}),
 		footer,
 		requestRender,
 		picker,
@@ -386,10 +403,14 @@ class MultiSelectSubmenu extends Container {
 			this.#cursor = this.#options.findIndex(option => option.value === item.value);
 		};
 		this.#selectList.onCancel = this.#onClose;
-		const back = `${editorKey("tui.select.cancel")} to go back`;
+		const back = t("settings.selector.multiselect.back", { cancel_key: editorKey("tui.select.cancel") });
 		const hint = this.#ordered
-			? `  Click to toggle · drag selected items to reorder · ←/→ move · 1-9 place · / search · ${back}`
-			: `  Click/${editorKey("tui.select.confirm")}/${formatKeyHint("space")} to toggle · ${back}`;
+			? t("settings.selector.multiselect.ordered_hint", { back })
+			: t("settings.selector.multiselect.hint", {
+					confirm_key: editorKey("tui.select.confirm"),
+					space_key: formatKeyHint("space"),
+					back,
+				});
 		this.#field = new FormField(this.#selectList, {
 			theme: formTheme,
 			label: this.#title,
@@ -588,23 +609,32 @@ class ProviderLimitsSubmenu extends Container {
 			return {
 				value: provider,
 				label: provider,
-				description: limit === undefined ? "Unlimited" : `Limit: ${limit}`,
+				description:
+					limit === undefined ? t("settings.selector.unlimited") : t("settings.selector.limit", { limit }),
 			};
 		});
 		const clearItem: SelectItem[] =
 			Object.keys(limits).length === 0
 				? []
-				: [{ value: "__clear_all", label: "Clear all limits", description: "Make every provider unlimited" }];
+				: [
+						{
+							value: "__clear_all",
+							label: t("settings.selector.clear_limits.label"),
+							description: t("settings.selector.clear_limits.description"),
+						},
+					];
 		const items = [...providerItems, ...clearItem];
 		this.#listField = new SelectFormField({
 			theme: formTheme,
-			label: "Max In-Flight Requests",
-			description:
-				"Select a provider, enter a positive number to cap concurrent LLM requests, or clear it for unlimited.",
+			label: t("settings.selector.provider_limits.label"),
+			description: t("settings.selector.provider_limits.description"),
 			items,
 			maxVisible: 12,
 			selectTheme: getSelectListTheme(),
-			hint: `  ${editorKey("tui.select.confirm")} to edit provider · ${editorKey("tui.select.cancel")} to go back`,
+			hint: t("settings.selector.provider_limits.hint", {
+				confirm_key: editorKey("tui.select.confirm"),
+				cancel_key: editorKey("tui.select.cancel"),
+			}),
 			onSubmit: value => {
 				if (value === "__clear_all") {
 					this.#settings.set("providers.maxInFlightRequests", {});
@@ -627,37 +657,46 @@ class ProviderLimitsSubmenu extends Container {
 		this.#keys.reset();
 		if (!this.#restoringNavigation && this.#listField) this.#listNavigation = this.#listField.navigationSnapshot();
 		this.#editingProvider = provider;
-		const limits = this.#settings.normalizeProviderLimits(this.#settings.get("providers.maxInFlightRequests"));
+		const path = "providers.maxInFlightRequests";
+		const settings = this.#settings;
+		const limits = settings.normalizeProviderLimits(settings.own ? settings.own(path) : settings.get(path));
 		this.clear();
 		this.#listField = undefined;
 		this.addChild(
 			new TextFormField({
 				theme: formTheme,
-				label: `Max In-Flight Requests: ${provider}`,
-				description:
-					"Enter a positive number. Decimals round down. Clear the field to make this provider unlimited.",
+				label: t("settings.selector.provider_limit.label", { provider }),
+				description: t(
+					this.#settings.own
+						? "settings.selector.provider_limit.inherit_description"
+						: "settings.selector.provider_limit.description",
+				),
 				initialValue: limits[provider]?.toString() ?? undefined,
 				empty: "submit",
-				hint: `  ${editorKey("tui.input.submit")} to save · ${editorKey("tui.select.cancel")} to cancel · Clear field to unset`,
+				hint: t("settings.selector.text_hint", {
+					submit_key: editorKey("tui.input.submit"),
+					cancel_key: editorKey("tui.select.cancel"),
+				}),
 				validate: value => {
 					if (value.trim() === "") return undefined;
 					const limit = Number(value.trim());
-					if (!Number.isFinite(limit) || limit <= 0) return "Limit must be a positive number.";
+					if (!Number.isFinite(limit) || limit <= 0) return t("settings.selector.provider_limit.error");
 					return undefined;
 				},
 				onSubmit: value => {
-					const next = { ...limits };
+					const next = { ...(settings.own ? settings.normalizeProviderLimits(settings.own(path)) : limits) };
 					const trimmed = value.trim();
 					if (trimmed === "") {
 						delete next[provider];
 					} else {
 						const limit = Number(trimmed);
-						if (!Number.isFinite(limit) || limit <= 0) throw new Error("Limit must be a positive number.");
+						if (!Number.isFinite(limit) || limit <= 0)
+							throw new Error(t("settings.selector.provider_limit.error"));
 						next[provider] = Math.max(1, Math.floor(limit));
 					}
 					const normalized = this.#settings.validateProviderLimits(next);
-					this.#settings.set("providers.maxInFlightRequests", normalized);
-					this.#onChange(normalized);
+					settings.set(path, normalized);
+					this.#onChange(settings.own ? settings.normalizeProviderLimits(settings.get(path)) : normalized);
 					this.#requestRender?.();
 				},
 				onCancel: () => {
@@ -731,12 +770,19 @@ class ProviderLimitsSubmenu extends Container {
 	}
 }
 
+/** Translate known section labels without changing the identity used for ordering and history. */
+function settingsGroupLabel(group: string): string {
+	const key = `settings.group.${slugify(group).replaceAll("-", "_")}`;
+	const translated = t(key);
+	return translated === key ? group : translated;
+}
+
 /** Stable sidebar width derived from the host's complete schema. */
 function settingsSidebarWidth(entries: readonly SettingsDisplayEntry[]): number {
 	let nameWidth = 0;
 	for (const tab of SETTING_TABS) {
 		for (const def of getSettingsForTab(entries, tab)) {
-			if (def.group) nameWidth = Math.max(nameWidth, visibleWidth(def.group));
+			if (def.group) nameWidth = Math.max(nameWidth, visibleWidth(settingsGroupLabel(def.group)));
 		}
 	}
 	return Math.min(22, nameWidth) + 4;
@@ -747,9 +793,9 @@ function getSettingsTabs(): Tab[] {
 		...SETTING_TABS.map(id => {
 			const meta = TAB_METADATA[id];
 			const icon = theme.symbol(meta.icon);
-			return { id, label: `${icon} ${meta.label}`, short: icon };
+			return { id, label: `${icon} ${t(`settings.tab.${id}.label`)}`, short: icon };
 		}),
-		{ id: "plugins", label: `${theme.icon.package} Plugins`, short: theme.icon.package },
+		{ id: "plugins", label: `${theme.icon.package} ${t("settings.selector.plugins")}`, short: theme.icon.package },
 	];
 }
 
@@ -793,9 +839,9 @@ export interface StatusLinePreviewSettings {
 export interface SettingsCallbacks {
 	/** Allow the host to provide a richer personality picker. */
 	createPersonalityManager?: (currentValue: string, done: (value?: string) => void) => Component;
-	/** Effective selection may be a user-defined name outside the built-in enum. */
-	currentPersonality?: () => string;
 	personalityOptions?: () => readonly SubmenuOption[];
+	/** Live personas (built-in and custom) for the `live.persona` picker. */
+	livePersonaOptions?: () => readonly SubmenuOption[];
 	/** Called when any setting value changes */
 	onChange: (path: string, newValue: unknown) => void;
 	/** Called for theme preview while browsing */
@@ -864,6 +910,7 @@ export class SettingsSelectorComponent implements Component {
 	#contentRowStart = 0;
 	#contentRowCount = 0;
 	#sidebarWidth: number;
+	#locale = getLocale();
 	readonly #context: SettingsRuntimeContext;
 	readonly #callbacks: SettingsCallbacks;
 
@@ -901,13 +948,15 @@ export class SettingsSelectorComponent implements Component {
 	/** Refresh existing lists: setItems preserves their cursor, filter, viewport and open editor. */
 	#refreshReloadedSettings(): void {
 		const edit = this.#editingSetting;
-		if (edit && JSON.stringify(this.#context.settings.get(edit.path)) !== edit.baseline) edit.changedElsewhere = true;
-		this.#changedCounts.clear();
-		// An empty global search still displays the underlying tab.
-		if (this.#searchList && this.#currentTabId !== "plugins")
-			this.#refreshCurrentTabItems(getSettingsForTab(this.#context.settings.entries, this.#currentTabId));
+		if (edit && JSON.stringify(this.#getSettingEditValue(edit.path)) !== edit.baseline) edit.changedElsewhere = true;
 		this.#refreshItems();
 		this.#context.requestRender?.();
+	}
+
+	#getSettingEditValue(path: string): unknown {
+		const settings = this.#context.settings;
+		if (settings.own && getSettingDef(settings.entries, path)?.schemaType === "record") return settings.own(path);
+		return settings.get(path);
 	}
 
 	#editSetting(
@@ -917,7 +966,7 @@ export class SettingsSelectorComponent implements Component {
 	): Component {
 		this.#editingSetting = {
 			path,
-			baseline: JSON.stringify(this.#context.settings.get(path)),
+			baseline: JSON.stringify(this.#getSettingEditValue(path)),
 			changedElsewhere: false,
 		};
 		return build(value => {
@@ -931,7 +980,7 @@ export class SettingsSelectorComponent implements Component {
 		const edit = this.#editingSetting;
 		if (!edit?.changedElsewhere) return undefined;
 		const label = getSettingDef(this.#context.settings.entries, edit.path)?.label ?? edit.path;
-		return `${label}: changed elsewhere — your edit is preserved`;
+		return t("settings.selector.reload_conflict", { label });
 	}
 
 	invalidate(): void {
@@ -979,39 +1028,56 @@ export class SettingsSelectorComponent implements Component {
 		const confirm = editorKey("tui.select.confirm");
 		const cancel = editorKey("tui.select.cancel");
 		const tab = formatKeyHint("tab");
+		const unset = this.#context.settings.resolve
+			? ` · ${formatKeyHint("backspace")} ${t("settings.selector.unset")}`
+			: "";
 		if (this.#searchList) {
 			return this.#search.focused
-				? `${confirm} confirm search · ${cancel} clear search`
-				: `/ search · ${tab} jump tabs · ${cancel} clear search · ? help`;
+				? t("settings.selector.search_focused_hint", { confirm, cancel })
+				: t("settings.selector.search_hint", { tab, cancel, unset });
 		}
 		if (this.#currentTabId === "plugins") {
-			return this.#pluginComponent?.atRoot
-				? `${tab} tabs · / search · ${cancel} close · ? help`
-				: `${tab} tabs · / search · ${cancel} back · ? help`;
+			return t(
+				this.#pluginComponent?.atRoot
+					? "settings.selector.plugins_root_hint"
+					: "settings.selector.plugins_nested_hint",
+				{ tab, cancel },
+			);
 		}
 		if (this.#currentList?.sectionFocused) {
-			return `${tab}/${confirm} settings · ${cancel} close · ? help`;
+			return t("settings.selector.sections_hint", { tab, confirm, cancel });
 		}
-		const nav = this.#hasSectionJump ? `${tab} sections` : `${tab} tabs`;
-		return `${confirm}/${formatKeyHint("space")} change · ${nav} · Ctrl+S scope${this.#callbacks.onApply ? " · F6 Apply" : ""} · / search · ${cancel} close${this.#callbacks.onOpenConfigFile ? " · Ctrl+G config file" : ""} · ? help${this.#applyFeedback ? ` · ${this.#applyFeedback}` : ""}`;
+		const nav = t(this.#hasSectionJump ? "settings.selector.nav_sections" : "settings.selector.nav_tabs", { tab });
+		return t("settings.selector.rows_hint", {
+			confirm,
+			unset,
+			space_key: formatKeyHint("space"),
+			nav,
+			apply_hint: this.#callbacks.onApply ? t("settings.selector.apply_hint") : "",
+			cancel,
+			config_hint: this.#callbacks.onOpenConfigFile ? t("settings.selector.config_hint") : "",
+			feedback: this.#applyFeedback ? t("settings.selector.feedback", { feedback: this.#applyFeedback }) : "",
+		});
 	}
 
 	#scopeTitle(styled = false): string {
 		const active = this.#context.settings.scope ?? "global";
-		const scopes = ["global", "project", "session"].map(scope =>
-			scope === active
-				? styled
-					? theme.bold(theme.fg("accent", `[${scope.toUpperCase()}]`))
-					: `[${scope.toUpperCase()}]`
-				: scope,
-		);
-		return `Settings · ${scopes.join(" / ")} · Ctrl+S cycle scope`;
+		const scopes = SETTINGS_FILE_SCOPES.map(scope => {
+			const label = t(`settings.value.${scope}`);
+			if (scope !== active) return label;
+			const marked = `[${label.toUpperCase()}]`;
+			return styled ? theme.bold(theme.fg("accent", marked)) : marked;
+		});
+		return t("settings.selector.scope_title", { scopes: scopes.join(" / ") });
 	}
 
 	/** Single-line search banner: accent icon, editable query with live cursor, right-aligned match count. */
 	#renderSearchBanner(width: number): string {
 		const icon = theme.symbol("icon.search");
-		const countText = this.#searchMatchCount === 1 ? "1 match" : `${this.#searchMatchCount} matches`;
+		const countText =
+			this.#searchMatchCount === 1
+				? t("settings.selector.match_one")
+				: t("settings.selector.match_many", { count: this.#searchMatchCount });
 		const rightWidth = visibleWidth(countText) + 1; // trailing margin
 		const prefix = ` ${theme.fg("accent", icon)} `;
 		// The input pads itself to exactly this width and keeps the cursor in view.
@@ -1035,6 +1101,7 @@ export class SettingsSelectorComponent implements Component {
 	 * then a footer hint pinned above the bottom border.
 	 */
 	render(width: number): readonly string[] {
+		this.#refreshLocale();
 		const height = Math.max(14, process.stdout.rows || 40);
 		const innerWidth = Math.max(1, width - 4);
 		const hints = menuHintLines(
@@ -1047,7 +1114,9 @@ export class SettingsSelectorComponent implements Component {
 		const searching = this.#hasSearchResults;
 		const showSearch = searching || this.#search.focused;
 		const showPreview = !searching && this.#currentTabId === "appearance";
-		const previewLines = showPreview ? ["", theme.fg("muted", "Preview:"), this.#getStatusPreviewString()] : [];
+		const previewLines = showPreview
+			? ["", theme.fg("muted", t("settings.selector.preview")), this.#getStatusPreviewString()]
+			: [];
 
 		// Fixed chrome: top border, tabs, divider, [search row], divider, hint, bottom border.
 		const fixedRows = 1 + tabLines.length + 1 + (showSearch ? 1 : 0) + 1 + hints.length + 1;
@@ -1108,6 +1177,7 @@ export class SettingsSelectorComponent implements Component {
 	 * root card of today's generic composition.
 	 */
 	describe(cx: DescribeContext): NativeNode {
+		this.#refreshLocale();
 		if (this.#help.open) return this.#help.describe();
 		return cx.supports("prefs") ? this.#describePrefs() : this.#describeCard();
 	}
@@ -1130,9 +1200,14 @@ export class SettingsSelectorComponent implements Component {
 
 		const pages: TspPrefsProps["pages"][number][] = SETTING_TABS.map(id => {
 			const changed = this.#changedCount(id);
-			return { id, label: TAB_METADATA[id].label, icon: id, changed: changed > 0 ? changed : undefined };
+			return { id, label: t(`settings.tab.${id}.label`), icon: id, changed: changed > 0 ? changed : undefined };
 		});
-		pages.push({ id: PLUGINS_PAGE, label: "Installed", icon: "plugins", group: "Plugins" });
+		pages.push({
+			id: PLUGINS_PAGE,
+			label: t("settings.selector.installed"),
+			icon: "plugins",
+			group: t("settings.selector.plugins"),
+		});
 
 		let sections: TspPrefsProps["sections"] = [];
 		let focus: string | null = null;
@@ -1149,12 +1224,17 @@ export class SettingsSelectorComponent implements Component {
 					const def = getSettingDef(entries, item.id);
 					const group = def?.group ?? "General";
 					const id = prefsSectionId(group);
-					return searching && def ? { id: `${def.tab}/${id}`, title: group, page: def.tab } : { id, title: group };
+					const title = settingsGroupLabel(group);
+					return searching && def ? { id: `${def.tab}/${id}`, title, page: def.tab } : { id, title };
 				},
 				item => this.#prefsControl(item.id, item.currentValue),
 			);
 			const at = list.prefsFocus();
-			focus = at.row ?? (at.section ? prefsSectionId(at.section) : null);
+			const focusedDef = at.section ? getSettingDef(entries, list.getSelectedItem()?.id ?? "") : undefined;
+			const focusedGroup = prefsSectionId(focusedDef?.group ?? "General");
+			focus =
+				at.row ??
+				(at.section ? (searching && focusedDef ? `${focusedDef.tab}/${focusedGroup}` : focusedGroup) : null);
 			editing = list.prefsEditing(id => this.#inlineMenu(id));
 			const open = list.openSubmenu;
 			if (open && !editing) {
@@ -1193,11 +1273,13 @@ export class SettingsSelectorComponent implements Component {
 			page: searching ? this.#preSearchTabId : this.#currentTabId,
 			lead: [
 				searchError
-					? `Invalid regex: ${searchError}`
+					? t("settings.selector.invalid_regex", { error: searchError })
 					: searching
 						? undefined
-						: (pluginPage?.lead ?? (tab ? TAB_LEADS[tab] : undefined)),
-				`Ctrl+S cycle scope${this.#callbacks.onApply ? " · F6 Apply" : ""}`,
+						: (pluginPage?.lead ?? (tab ? t(`settings.tab.${tab}.lead`) : undefined)),
+				t("settings.selector.scope_hint", {
+					apply_hint: this.#callbacks.onApply ? t("settings.selector.apply_hint") : "",
+				}),
 				this.#applyFeedback,
 				this.#getReloadConflict(),
 			]
@@ -1218,14 +1300,17 @@ export class SettingsSelectorComponent implements Component {
 		return root;
 	}
 
-	/** Settings changed from their default on `tab` (visible ones only); cached until the items rebuild. */
+	/** Configured settings on `tab` (visible ones only); cached until the items rebuild. */
 	#changedCount(tab: SettingTab): number {
 		const cached = this.#changedCounts.get(tab);
 		if (cached !== undefined) return cached;
+		const settings = this.#context.settings;
 		let count = 0;
 		for (const def of getSettingsForTab(this.#context.settings.entries, tab)) {
 			if (def.condition && !def.condition()) continue;
-			if (this.#isChanged(def, this.#getCurrentValue(def))) count++;
+			const resolution = settings.resolve?.(def.path);
+			if (resolution ? resolution.source !== undefined : this.#differsFromDefault(def, settings.get(def.path)))
+				count++;
 		}
 		this.#changedCounts.set(tab, count);
 		return count;
@@ -1242,7 +1327,7 @@ export class SettingsSelectorComponent implements Component {
 	#prefsControl(id: string, shown: string): TspPrefsControl | undefined {
 		const def = getSettingDef(this.#context.settings.entries, id);
 		if (!def) return undefined;
-		const value = this.#getCurrentValue(def);
+		const value = this.#context.settings.get(def.path);
 		switch (def.type) {
 			case "boolean":
 				return { k: "switch", on: value === true };
@@ -1277,7 +1362,7 @@ export class SettingsSelectorComponent implements Component {
 					mono: !def.secret && MONO_TEXT_SETTING.test(def.path) ? true : undefined,
 				};
 			case "providerLimits":
-				return { k: "action", label: "Edit…", act: "edit" };
+				return { k: "action", label: t("settings.selector.edit"), act: "edit" };
 			case "multiselect":
 				return {
 					k: "multi",
@@ -1293,7 +1378,11 @@ export class SettingsSelectorComponent implements Component {
 		const value: unknown = def.defaultValue;
 		switch (def.type) {
 			case "boolean":
-				return value ? "On" : "Off";
+				return t(value ? "settings.selector.boolean.on" : "settings.selector.boolean.off");
+			case "enum": {
+				const raw = String(value ?? "");
+				return localizeSettingOption(def.path, { value: raw, label: raw }).label;
+			}
 			case "submenu": {
 				const raw = this.#getSubmenuCurrentValue(def.path, value);
 				return this.#submenuOptions(def).find(o => o.value === raw)?.label ?? raw;
@@ -1394,16 +1483,12 @@ export class SettingsSelectorComponent implements Component {
 	): void {
 		const def = getSettingDef(this.#context.settings.entries, id);
 		if (!def) return;
-		if (id === "personality" && this.#callbacks.createPersonalityManager) {
-			list.openSubmenuFor(id);
+		if (value === null) {
+			this.#unsetSetting(def, list);
 			return;
 		}
-		if (value === null) {
-			if (list.openSubmenu) list.handleInput(ESCAPE);
-			this.#context.settings.unset(def.path);
-			this.#callbacks.onChange(def.path, this.#context.settings.get(def.path));
-			if (def.tab === "appearance") this.#triggerStatusLinePreview();
-			this.#refreshItems();
+		if (id === "personality" && this.#callbacks.createPersonalityManager) {
+			list.openSubmenuFor(id);
 			return;
 		}
 		switch (def.type) {
@@ -1465,13 +1550,40 @@ export class SettingsSelectorComponent implements Component {
 		}
 	}
 
+	#unsetSetting(def: SettingDef, list: SettingsList): void {
+		const settings = this.#context.settings;
+		// Ownership follows presence, the same rule as the yellow colour: a key set to null in the
+		// selected file is present and removable even though its own value reads as undefined.
+		if (settings.resolve && (settings.scope === undefined || settings.resolve(def.path).source !== settings.scope))
+			return;
+		if (list.openSubmenu) list.handleInput(ESCAPE);
+		settings.unset(def.path);
+		this.#callbacks.onChange(def.path, settings.get(def.path));
+		if (def.tab === "appearance") this.#triggerStatusLinePreview();
+		this.#refreshItems();
+		this.#context.requestRender?.();
+	}
+
 	/** Rebuilds the visible items after a change made outside a list's own `onChange` (changed flags, conditions). */
 	#refreshItems(): void {
+		// An empty global search still displays the underlying tab.
+		if (this.#currentTabId !== "plugins")
+			this.#refreshCurrentTabItems(getSettingsForTab(this.#context.settings.entries, this.#currentTabId));
 		if (this.#searchList) {
 			this.#searchCorpora = null;
 			this.#setSearchQuery(this.#searchQuery);
-		} else if (this.#currentTabId !== "plugins")
-			this.#refreshCurrentTabItems(getSettingsForTab(this.#context.settings.entries, this.#currentTabId));
+		}
+	}
+
+	#refreshLocale(): void {
+		const locale = getLocale();
+		if (this.#locale === locale) return;
+		this.#locale = locale;
+		this.#sidebarWidth = settingsSidebarWidth(this.#context.settings.entries);
+		const activeTab = this.#tabBar.getActiveTab().id;
+		this.#tabs = getSettingsTabs();
+		this.#tabBar.setTabs(this.#tabs, activeTab);
+		this.#refreshItems();
 	}
 
 	/**
@@ -1481,6 +1593,11 @@ export class SettingsSelectorComponent implements Component {
 	 */
 	#describeCard(): NativeNode {
 		const memo = this.#native;
+		if (memo.locale !== getLocale()) {
+			memo.locale = getLocale();
+			memo.hints = {};
+			memo.preview = undefined;
+		}
 		const searching = this.#hasSearchResults;
 		const children: NativeChild[] = [];
 
@@ -1492,11 +1609,18 @@ export class SettingsSelectorComponent implements Component {
 
 		if (searching || this.#search.focused) {
 			const count = this.#searchMatchCount;
-			if (memo.search?.input !== this.#search.input || memo.search.count !== count) {
-				const countText = count === 1 ? "1 match" : `${count} matches`;
+			const locale = getLocale();
+			if (
+				memo.search?.input !== this.#search.input ||
+				memo.search.count !== count ||
+				memo.search.locale !== locale
+			) {
+				const countText =
+					count === 1 ? t("settings.selector.match_one") : t("settings.selector.match_many", { count });
 				memo.search = {
 					input: this.#search.input,
 					count,
+					locale,
 					node: node(
 						"row",
 						{ gap: "xs", align: "center", role: "omp.settings.search" },
@@ -1524,7 +1648,7 @@ export class SettingsSelectorComponent implements Component {
 						"col",
 						{ gap: "xs" },
 						[
-							text([span("Preview:", "muted")]),
+							text([span(t("settings.selector.preview"), "muted")]),
 							this.#callbacks.describeStatusLinePreview?.() ??
 								text(styledSpans(source), { wrap: "none", truncate: "end" }),
 						],
@@ -1536,7 +1660,9 @@ export class SettingsSelectorComponent implements Component {
 		}
 
 		const mode: SettingsHintMode = searching
-			? "search"
+			? this.#search.focused
+				? "search"
+				: "search-results"
 			: this.#currentTabId === "plugins"
 				? "plugins"
 				: this.#currentList?.sectionFocused
@@ -1544,11 +1670,11 @@ export class SettingsSelectorComponent implements Component {
 					: this.#hasSectionJump
 						? "rows-sections"
 						: "rows";
-		memo.hints[mode] ??= settingsHintsNode(mode);
+		memo.hints[mode] ??= settingsHintsNode(mode, this.#context.settings.resolve !== undefined);
 		children.push(memo.hints[mode]);
 
 		if (memo.root && sameItems(memo.root.children, children)) return memo.root.node;
-		const root = overlayCard("omp.overlay.settings", "Settings", children);
+		const root = overlayCard("omp.overlay.settings", t("settings.selector.title"), children);
 		memo.root = { children, node: root };
 		return root;
 	}
@@ -1653,7 +1779,7 @@ export class SettingsSelectorComponent implements Component {
 			{
 				layout: "flat",
 				typeToSearch: false,
-				emptyText: "No matching settings",
+				emptyText: t("settings.selector.no_matches"),
 				hint: "",
 			},
 		);
@@ -1711,7 +1837,7 @@ export class SettingsSelectorComponent implements Component {
 			const meta = TAB_METADATA[result.tab];
 			items.push({
 				id: `__tab:${result.tab}`,
-				label: `${theme.symbol(meta.icon)} ${meta.label}`,
+				label: `${theme.symbol(meta.icon)} ${t(`settings.tab.${result.tab}.label`)}`,
 				currentValue: "",
 				heading: true,
 			});
@@ -1772,19 +1898,23 @@ export class SettingsSelectorComponent implements Component {
 			const icon = theme.symbol(meta.icon);
 			const count = counts.get(id) ?? 0;
 			if (count > 0) {
-				matched.push({ id, label: `${icon} ${meta.label} (${count})`, short: `${icon} ${count}` });
+				matched.push({
+					id,
+					label: `${icon} ${t(`settings.tab.${id}.label`)} (${count})`,
+					short: `${icon} ${count}`,
+				});
 			}
 		}
 		for (const id of SETTING_TABS) {
 			if (matchedIds.has(id)) continue;
 			const meta = TAB_METADATA[id];
 			const icon = theme.symbol(meta.icon);
-			empty.push({ id, label: `${icon} ${meta.label}`, short: icon, muted: true });
+			empty.push({ id, label: `${icon} ${t(`settings.tab.${id}.label`)}`, short: icon, muted: true });
 		}
 		// Plugins hosts its own UI; it is not part of the schema-backed search.
 		empty.push({
 			id: "plugins",
-			label: `${theme.icon.package} Plugins`,
+			label: `${theme.icon.package} ${t("settings.selector.plugins")}`,
 			short: theme.icon.package,
 			muted: true,
 		});
@@ -1828,48 +1958,71 @@ export class SettingsSelectorComponent implements Component {
 			return null;
 		}
 
-		const currentValue = this.#getCurrentValue(def);
-		const changed = this.#isChanged(def, currentValue);
+		const settings = this.#context.settings;
+		const currentValue = settings.get(def.path);
+		const resolution = settings.resolve?.(def.path);
+		const source = resolution?.source;
+		const changed = resolution ? source !== undefined : this.#differsFromDefault(def, currentValue);
+		const valueSymbol = source !== undefined && source !== settings.scope ? (`scope.${source}` as const) : undefined;
 		const item = {
 			id: def.path,
-			label: `${this.#context.settings.details?.(def.path).shadowed ? "󰈉 " : ""}${def.label}${provenanceSuffix(def.provenance)}`,
-			description: [def.description, this.#context.settings.details?.(def.path).description]
-				.filter(Boolean)
-				.join("\n"),
+			label: `${settings.details?.(def.path).shadowed ? "󰈉 " : ""}${def.label}${provenanceSuffix(def.provenance)}`,
+			description: [def.description, settings.details?.(def.path).description].filter(Boolean).join("\n"),
 			warning:
 				[def.warning, this.#editingSetting?.path === def.path ? this.#getReloadConflict() : undefined]
 					.filter(Boolean)
 					.join("\n") || undefined,
 			changed,
+			scopedValue: resolution !== undefined,
+			valueSymbol,
 			defaultLabel: changed ? this.#defaultLabel(def) : undefined,
 		};
+		const localized = getLocale() !== "en";
 
 		switch (def.type) {
 			case "boolean":
-				return { ...item, currentValue: currentValue ? "true" : "false", values: ["true", "false"] };
+				return {
+					...item,
+					currentValue: currentValue ? "true" : "false",
+					values: ["true", "false"],
+					valueLabel: localized
+						? value => t(value === "true" ? "settings.selector.boolean.true" : "settings.selector.boolean.false")
+						: undefined,
+				};
 
-			case "enum":
+			case "enum": {
+				const options = localized ? enumOptions(def) : undefined;
 				return {
 					...item,
 					currentValue: String(currentValue ?? ""),
 					values: [...def.values],
+					valueLabel: options
+						? value => options.find(option => option.value === value)?.label ?? value
+						: undefined,
 					menu: (cv, done) =>
-						createSettingsSelectField(def.label, def.description, enumOptions(def), cv, done, () => done()),
+						createSettingsSelectField(def.label, def.description, options ?? enumOptions(def), cv, done, () =>
+							done(),
+						),
 				};
+			}
 
-			case "submenu":
+			case "submenu": {
+				const options = localized ? this.#submenuOptions(def) : undefined;
 				return {
 					...item,
 					currentValue: this.#getSubmenuCurrentValue(def.path, currentValue),
+					valueLabel: options
+						? value => options.find(option => option.value === value)?.label ?? value
+						: undefined,
 					submenu: (cv, done) => this.#editSetting(def.path, done, finish => this.#createSubmenu(def, cv, finish)),
 				};
+			}
 
 			case "text":
 				return {
 					...item,
 					currentValue: this.#formatTextInputValue(def, currentValue),
-					submenu: (cv, done) =>
-						this.#editSetting(def.path, done, finish => this.#createTextInput(def, cv, finish)),
+					submenu: (_cv, done) => this.#editSetting(def.path, done, finish => this.#createTextInput(def, finish)),
 				};
 
 			case "providerLimits":
@@ -1890,15 +2043,7 @@ export class SettingsSelectorComponent implements Component {
 		}
 	}
 
-	/**
-	 * Get the current value for a setting.
-	 */
-	#getCurrentValue(def: SettingDef): unknown {
-		if (def.path === "personality" && this.#callbacks.currentPersonality) return this.#callbacks.currentPersonality();
-		return this.#context.settings.get(def.path);
-	}
-
-	#isChanged(def: SettingDef, currentValue: unknown): boolean {
+	#differsFromDefault(def: SettingDef, currentValue: unknown): boolean {
 		const defaultValue: unknown = def.defaultValue;
 		if (Array.isArray(currentValue) && Array.isArray(defaultValue)) {
 			return (
@@ -1925,10 +2070,16 @@ export class SettingsSelectorComponent implements Component {
 	/** A submenu's choices: the declared ones, or the runtime ones (thinking levels, themes, composer shapes). */
 	#submenuOptions(def: SettingDef & { type: "submenu" }): readonly SubmenuOption[] {
 		if (def.path === "personality" && this.#callbacks.personalityOptions) return this.#callbacks.personalityOptions();
+		if (def.path === "live.persona" && this.#callbacks.livePersonaOptions)
+			return this.#callbacks.livePersonaOptions();
 		if (def.path === "defaultThinkingLevel") {
 			// Prepend `auto`; the rest are the model's runtime-supported efforts.
 			const levels: ConfiguredThinkingLevel[] = [AUTO_THINKING, ...this.#context.availableThinkingLevels];
-			return levels.map(level => def.options.find(o => o.value === level) ?? { value: level, label: level });
+			return levels.map(
+				level =>
+					def.options.find(o => o.value === level) ??
+					localizeSettingOption(def.path, { value: level, label: level }),
+			);
 		}
 		if (def.path === "theme.dark" || def.path === "theme.light") {
 			return this.#context.availableThemes.map(t => ({ value: t, label: t }));
@@ -1936,7 +2087,11 @@ export class SettingsSelectorComponent implements Component {
 		if (def.path === "composer.shape") return getComposerShapeOptions();
 		if (def.customInput)
 			return [
-				{ value: CUSTOM_NUMBER_OPTION, label: "Custom...", description: "Type an arbitrary number" },
+				{
+					value: CUSTOM_NUMBER_OPTION,
+					label: t("settings.selector.custom.label"),
+					description: t("settings.selector.custom.description"),
+				},
 				...def.options,
 			];
 		return def.options;
@@ -2067,11 +2222,7 @@ export class SettingsSelectorComponent implements Component {
 	/**
 	 * Create a text input submenu for a string or structured setting.
 	 */
-	#createTextInput(
-		def: SettingDef & { type: "text" },
-		_currentValue: string,
-		done: (value?: string) => void,
-	): Component {
+	#createTextInput(def: SettingDef & { type: "text" }, done: (value?: string) => void): Component {
 		this.#textInputActive = true;
 		const wrappedDone = (value?: string) => {
 			this.#textInputActive = false;
@@ -2080,11 +2231,10 @@ export class SettingsSelectorComponent implements Component {
 		return createSettingsTextField(
 			def.label,
 			def.description,
-			this.#formatTextInputEditValue(def.path, this.#context.settings.get(def.path)),
+			this.#formatTextInputEditValue(def.path, this.#getSettingEditValue(def.path)),
 			def.secret,
 			value => {
-				// An empty field removes the persisted value, so the default (or an
-				// environment fallback) applies again instead of a pinned "".
+				// An empty field removes the persisted value so the setting inherits again.
 				if (value === "") this.#context.settings.unset(def.path);
 				else this.#setSettingValue(def.path, value);
 				this.#callbacks.onChange(def.path, this.#context.settings.get(def.path));
@@ -2111,7 +2261,7 @@ export class SettingsSelectorComponent implements Component {
 	#formatProviderLimitsValue(value: unknown): string {
 		const limits = this.#context.settings.normalizeProviderLimits(value);
 		const entries = Object.entries(limits).sort(([a], [b]) => a.localeCompare(b));
-		if (entries.length === 0) return "Unlimited";
+		if (entries.length === 0) return t("settings.selector.unlimited");
 		return entries.map(([provider, limit]) => `${provider}: ${limit}`).join(", ");
 	}
 
@@ -2143,7 +2293,8 @@ export class SettingsSelectorComponent implements Component {
 					return option ? [option.label] : [];
 				})
 			: [];
-		if (labels.length === 0) return def.ordered ? "default" : "none";
+		if (labels.length === 0)
+			return t(def.ordered ? "settings.selector.multiselect.default" : "settings.selector.multiselect.none");
 		return def.ordered ? labels.join(" → ") : labels.join(", ");
 	}
 
@@ -2171,19 +2322,19 @@ export class SettingsSelectorComponent implements Component {
 			try {
 				parsed = JSON.parse(value);
 			} catch {
-				throw new Error(`Invalid array JSON for ${path}`);
+				throw new Error(t("settings.selector.invalid_array", { path }));
 			}
-			if (!Array.isArray(parsed)) throw new Error(`Invalid array JSON for ${path}`);
+			if (!Array.isArray(parsed)) throw new Error(t("settings.selector.invalid_array", { path }));
 			this.#context.settings.set(path, parsed);
 		} else if (schemaType === "record") {
 			let parsed: unknown;
 			try {
 				parsed = JSON.parse(value || "{}");
 			} catch {
-				throw new Error(`Invalid record JSON for ${path}`);
+				throw new Error(t("settings.selector.invalid_record", { path }));
 			}
 			if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-				throw new Error(`Invalid record JSON for ${path}`);
+				throw new Error(t("settings.selector.invalid_record", { path }));
 			}
 			if (path === "providers.maxInFlightRequests") {
 				parsed = this.#context.settings.validateProviderLimits(parsed);
@@ -2238,7 +2389,7 @@ export class SettingsSelectorComponent implements Component {
 				// definition-to-item mapping so condition-gated settings (e.g. the
 				// Hindsight cluster guarded by memory.backend) appear/disappear
 				// immediately instead of waiting for the next tab switch.
-				this.#refreshCurrentTabItems(defs);
+				this.#refreshCurrentTabItems(getSettingsForTab(this.#context.settings.entries, tabId));
 			},
 			() => this.#callbacks.onCancel(),
 			// The selector owns type-to-search and the footer hint; pin the
@@ -2260,7 +2411,12 @@ export class SettingsSelectorComponent implements Component {
 			const item = this.#defToItem(def);
 			if (!item) continue;
 			if (def.group && def.group !== lastGroup) {
-				items.push({ id: `__heading:${def.group}`, label: def.group, currentValue: "", heading: true });
+				items.push({
+					id: `__heading:${def.group}`,
+					label: settingsGroupLabel(def.group),
+					currentValue: "",
+					heading: true,
+				});
 				lastGroup = def.group;
 			}
 			items.push(item);
@@ -2281,7 +2437,7 @@ export class SettingsSelectorComponent implements Component {
 		if (this.#callbacks.getStatusLinePreview) {
 			return this.#callbacks.getStatusLinePreview();
 		}
-		return theme.fg("dim", "(preview not available)");
+		return theme.fg("dim", t("settings.selector.preview_unavailable"));
 	}
 
 	/**
@@ -2389,14 +2545,16 @@ export class SettingsSelectorComponent implements Component {
 		if (matchesKey(data, "f6") && this.#callbacks.onApply) {
 			if (!this.#applyPending) {
 				this.#applyPending = true;
-				this.#applyFeedback = "Applying…";
+				this.#applyFeedback = t("settings.selector.applying");
 				void this.#callbacks
 					.onApply(this.#context.settings.scope ?? "global")
 					.then(message => {
 						this.#applyFeedback = message;
 					})
 					.catch((error: unknown) => {
-						this.#applyFeedback = `Apply failed: ${error instanceof Error ? error.message : String(error)}`;
+						this.#applyFeedback = t("settings.selector.apply_failed", {
+							error: error instanceof Error ? error.message : String(error),
+						});
 					})
 					.finally(() => {
 						this.#applyPending = false;
@@ -2407,8 +2565,18 @@ export class SettingsSelectorComponent implements Component {
 			return;
 		}
 
+		const vimPrefix = this.#menuKeys.pending;
 		const action = this.#menuKeys.read(data);
 		if (action === "pending") return;
+		if (!action && !vimPrefix && matchesKey(data, "backspace") && this.#context.settings.resolve) {
+			const list = this.#displayList;
+			if (list && !list.sectionFocused) {
+				const item = list.getHoveredItem() ?? list.getSelectedItem();
+				const def = item && getSettingDef(this.#context.settings.entries, item.id);
+				if (def) this.#unsetSetting(def, list);
+			}
+			return;
+		}
 		if (action?.kind === "context") {
 			if (this.#currentList?.hasSectionFocusTargets()) this.#currentList.toggleSectionFocus();
 			else if (action.delta > 0) this.#tabBar.nextTab();

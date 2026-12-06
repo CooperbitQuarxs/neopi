@@ -1,3 +1,4 @@
+import { t } from "@oh-my-pi/pi-utils/i18n";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
@@ -15,6 +16,8 @@ import { COLLAB_PROMPT_MESSAGE_TYPE, type CollabPromptDetails } from "../../coll
 import { settings } from "../../config/settings";
 import { continuesConversation } from "./conversation-position";
 import { createAdvisorMessageCard } from "@oh-my-pi/pi-tui/chat/advisor-message";
+import { ChroniclerMessageCard } from "@oh-my-pi/pi-tui/chat/chronicler-message";
+import type { ChroniclerMessageDetails } from "@oh-my-pi/pi-tui/chat/messages";
 import { createMixtureTraceCard } from "@oh-my-pi/pi-tui/chat/mixture-trace";
 import { MIXTURE_TRACE_MESSAGE_TYPE, type MixtureTraceDetails } from "@oh-my-pi/pi-tui/overlays/mixture-types";
 import { cfgMoaShowTraceCards } from "../../moa/settings";
@@ -77,6 +80,7 @@ import type {
 	ShowStatusOptions,
 } from "../../modes/types";
 import { extractVisibleAssistantText } from "../rpc/rpc-live";
+import { ASYNC_NOTIFY_MESSAGE_TYPE } from "@oh-my-pi/pi-tui/chat/messages";
 import { LAUNCH_COMPLETION_MESSAGE_TYPE } from "../../session/launch-completion";
 import {
 	BACKGROUND_TAN_DISPATCH_MESSAGE_TYPE,
@@ -99,6 +103,7 @@ import {
 import {
 	assistantHasVisibleContent,
 	assistantUsageIsBilled,
+	buildAsyncNotifyBlock,
 	buildAsyncResultComponent,
 	buildFileMentionBlock,
 	buildIrcMessageCard,
@@ -363,6 +368,12 @@ export class UiHelpers {
 						this.ctx.chatContainer.addChild(component);
 						break;
 					}
+					if (message.customType === ASYNC_NOTIFY_MESSAGE_TYPE) {
+						const component = new PresentedBlock(buildAsyncNotifyBlock(message), messageBlock(message));
+						component.setExpanded(this.ctx.toolOutputExpanded);
+						this.ctx.chatContainer.addChild(component);
+						break;
+					}
 					if (message.customType === COLLAB_PROMPT_MESSAGE_TYPE) {
 						const component = new CollabPromptMessageComponent(message as CustomMessage<CollabPromptDetails>);
 						this.ctx.chatContainer.addChild(component);
@@ -383,9 +394,15 @@ export class UiHelpers {
 						message.customType === "irc:relay" ||
 						message.customType === "irc:workpool"
 					) {
-						const card = buildIrcMessageCard(message, () => this.ctx.toolOutputExpanded);
+						const card = buildIrcMessageCard(message, () => this.ctx.toolOutputExpanded, this.ctx.ircOperatorId);
 						this.ctx.chatContainer.addChild(card);
 						return [card];
+					}
+					if (message.customType === "chronicler") {
+						this.ctx.chatContainer.addChild(
+							new ChroniclerMessageCard(message as CustomMessage<ChroniclerMessageDetails>, theme),
+						);
+						break;
 					}
 					if (message.customType === "advisor") {
 						const details = (message as CustomMessage<AdvisorMessageDetails>).details;
@@ -447,12 +464,7 @@ export class UiHelpers {
 			case "user":
 			case "developer": {
 				if (message.role === "user" && message.parentIrc) {
-					const card = buildParentIrcMessageCard(
-						message.parentIrc,
-						message.timestamp,
-						() => this.ctx.toolOutputExpanded,
-					);
-					this.ctx.chatContainer.addChild(card);
+					this.ctx.chatContainer.addChild(buildParentIrcMessageCard(message.parentIrc, message.timestamp));
 					break;
 				}
 				const rawText = message.role === "user" ? textContent(message.content) : "";
@@ -1282,8 +1294,11 @@ export class UiHelpers {
 				}
 			}
 			if (compactionCount > 0) {
-				const times = compactionCount === 1 ? "1 time" : `${compactionCount} times`;
-				this.ctx.showStatus(`Session compacted ${times}`);
+				const times =
+					compactionCount === 1
+						? t("overlays.ui_helpers.compaction_once")
+						: t("overlays.ui_helpers.compaction_times", { compactionCount: `${compactionCount}` });
+				this.ctx.showStatus(t("overlays.ui_helpers.session_compacted", { times: `${times}` }));
 			}
 			// Rows of the previous transcript already in native scrollback were drawn with the old
 			// text renderer set; retire them as the direct renderer-change rebuild does.
@@ -1341,8 +1356,8 @@ export class UiHelpers {
 		}
 
 		const groups = [
-			{ label: "Steering", messages: steeringMessages },
-			{ label: "After yield", messages: followUpMessages },
+			{ label: t("overlays.ui_helpers.steering"), messages: steeringMessages },
+			{ label: t("overlays.ui_helpers.after_yield"), messages: followUpMessages },
 		].filter(group => group.messages.length > 0);
 		if (groups.length > 0) {
 			const dequeueKey = this.ctx.keybindings.getKeys("app.message.dequeue")[0] ?? "alt+up";
@@ -1365,7 +1380,9 @@ export class UiHelpers {
 		else this.ctx.editor.clearDraft(text);
 		this.ctx.updatePendingMessagesDisplay();
 		this.ctx.showStatus(
-			queuedImages ? "Queued message with image for after compaction" : "Queued message for after compaction",
+			queuedImages
+				? t("overlays.ui_helpers.queued_image_after_compaction")
+				: t("overlays.ui_helpers.queued_after_compaction"),
 		);
 	}
 
@@ -1486,9 +1503,10 @@ export class UiHelpers {
 		const reportFailure = (count: number, error: unknown) => {
 			this.ctx.updatePendingMessagesDisplay();
 			this.ctx.showError(
-				`Failed to send queued message${count > 1 ? "s" : ""}: ${
-					error instanceof Error ? error.message : String(error)
-				}`,
+				t("overlays.ui_helpers.queued_send_failed", {
+					plural: `${count > 1 ? "s" : ""}`,
+					message: `${error instanceof Error ? error.message : String(error)}`,
+				}),
 			);
 		};
 

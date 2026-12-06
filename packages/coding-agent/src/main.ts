@@ -10,6 +10,7 @@ import type { ThinkingLevel } from "@oh-my-pi/pi-agent-core/thinking";
 import type { ImageContent, Model } from "@oh-my-pi/pi-ai";
 import { getModelPricingStatus } from "@oh-my-pi/pi-catalog/models";
 import { ensureSqliteLockShim, isEnoent, isEnotdir } from "@oh-my-pi/pi-utils";
+import { bindAgentMesh } from "./irc/mesh";
 import {
 	APP_NAME,
 	getActiveProfile,
@@ -51,6 +52,7 @@ import { CliUsageError } from "./cli/usage-error";
 import { checkForAutomaticUpdate, releaseRollbackHold } from "./cli/neopi-updater";
 import { defaultUpdateChannel, readUpdatePreferences } from "./cli/update-config";
 import { findConfigFile } from "./config";
+import { cfgNoJudge, cfgNoSpotlight, cfgOffline } from "./config/auxiliary-model-policy";
 import { ModelRegistry } from "./config/model-registry";
 import { formatModelSelectorValue } from "@oh-my-pi/pi-tui/overlays/model-selector";
 import {
@@ -87,7 +89,6 @@ import {
 	scheduleMarketplaceAutoUpdate,
 	type MarketplaceAutoUpdateOptions,
 } from "./extensibility/plugins/marketplace-auto-update";
-import { registerDaemonProjectPresence } from "./launch/presence";
 import type { MCPManager } from "./mcp";
 import { MCPUnknownServerError } from "./mcp/config";
 import type { InteractiveMode } from "./modes/interactive-mode";
@@ -173,7 +174,7 @@ import { cfgGoalEnabled } from "./goals/settings";
 import { cfgPlanDefaultOnStartup, cfgPlanEnabled } from "./plan-mode/settings";
 
 import { cfgAdvisorEnabled } from "./advisor/settings";
-import { cfgAsyncPrintWake, cfgToolsApprovalMode } from "./tools/settings";
+import { cfgAsyncPrintWake, cfgLaunchPersist, cfgToolsApprovalMode } from "./tools/settings";
 import { claimTerminal } from "./tools/browser/terminal-owner";
 import {
 	cfgAutocompleteMaxVisible,
@@ -438,14 +439,23 @@ export async function submitInteractiveInput(
 		| "restoreDroppedPrompt"
 	> &
 		Partial<Pick<InteractiveMode, "loopPrompt" | "pauseLoop">>,
-	session: Pick<AgentSession, "buildUserSkillPrompt" | "prompt" | "promptCustomMessage" | "resume" | "isStreaming">,
+	session: Pick<AgentSession, "buildUserSkillPrompt" | "prompt" | "promptCustomMessage" | "resume" | "isStreaming"> &
+		Partial<Pick<AgentSession, "sessionManager">>,
 	input: SubmittedUserInput,
 ): Promise<void> {
+	/** Ids a live call reserved for this submission; released when it never reaches the session. */
+	const live = input.entryId !== undefined || (input.followUpEntryIds?.length ?? 0) > 0;
+	const releaseEntryIds = () => {
+		session.sessionManager?.releaseEntryId(input.entryId);
+		for (const id of input.followUpEntryIds ?? []) session.sessionManager?.releaseEntryId(id);
+	};
 	return consumeDeferredInput(input, async () => {
 		if (input.cancelled) {
+			releaseEntryIds();
 			return;
 		}
 		if (!isDeferredSubmissionActive()) {
+			releaseEntryIds();
 			mode.finishPendingSubmission(input);
 			return;
 		}
@@ -504,24 +514,49 @@ export async function submitInteractiveInput(
 			} else if (isKnownSkillCommand(skillHost, input.text)) {
 				// Resubmitted skill text must dispatch through the skill path, or the
 				// model receives a literal `/skill:` token.
-				await invokeSkillCommandFromText(skillHost, input.text, streamingBehavior, {
-					images: input.images,
-					imageLinks: input.imageLinks,
-					optimistic: true,
-					propagateErrors: true,
-					followUps: input.followUps,
-				});
+				let admitted = false;
+				try {
+					await invokeSkillCommandFromText(skillHost, input.text, streamingBehavior, {
+						images: input.images,
+						imageLinks: input.imageLinks,
+						optimistic: true,
+						propagateErrors: true,
+						followUps: input.followUps,
+						...(live && {
+							entryId: input.entryId,
+							followUpEntryIds: input.followUpEntryIds,
+							onPromptAdmitted: () => {
+								admitted = true;
+							},
+						}),
+					});
+				} finally {
+					if (live && !admitted) releaseEntryIds();
+				}
 			} else {
 				let forwarded = false;
+				let admitted = false;
 				try {
 					forwarded = await session.prompt(input.text, {
 						images: input.images,
 						streamingBehavior,
+						...(input.commandActor && { commandActor: input.commandActor }),
 						followUps: input.followUps,
+						...(live && {
+							entryId: input.entryId,
+							followUpEntryIds: input.followUpEntryIds,
+							onPromptAdmitted: () => {
+								admitted = true;
+							},
+						}),
 					});
 				} catch (error: unknown) {
 					mode.showError(error instanceof Error ? error.message : "Unknown error occurred");
 				}
+				// Never admitted: neither it nor its follow-ups reached the session. Admitted but not
+				// forwarded: a local command consumed it, writing no entry; its follow-ups still queue.
+				if (live && !admitted) releaseEntryIds();
+				else if (live && !forwarded) session.sessionManager?.releaseEntryId(input.entryId);
 				// Dispatch consumed the body locally (void custom command) or rejected
 				// instead of starting a turn: when it is the armed loop body, park the
 				// loop rather than resubmitting a failed or local-only body after
@@ -1041,8 +1076,8 @@ async function moveMissingCwdSessionIfNeeded(
 		return { status: "not-needed" };
 	}
 
-	// A removed worktree of this checkout's repository: its session belongs here, no question to ask.
-	if (!(await SessionManager.isFromRemovedWorktree(session, cwd, sessionDir))) {
+	// Filed under this folder (or a removed worktree of it): the session belongs here, no question to ask.
+	if (!(await SessionManager.isStrandedIn(session, cwd, sessionDir))) {
 		const movePromptResult = await askToMoveSession(session);
 		if (movePromptResult === "unavailable") {
 			throw new SessionResolutionError(
@@ -1233,30 +1268,6 @@ export interface ScopedModelSink {
 	setScopedModels(
 		scopedModels: Array<{ model: Model; thinkingLevel?: ThinkingLevel; explicitThinkingLevel?: boolean }>,
 	): void;
-}
-
-/**
- * Startup resolves the `--models`/`enabledModels` scope from the model registry
- * before background provider discovery runs — `createSession` fires
- * `refreshInBackground()` only after the session is built — so a scoped selector
- * whose model first materializes through runtime discovery (e.g.
- * `opencode-go/ox-alpha-free` on a fresh launch with no cache row) is absent from
- * the frozen scoped `/models` list even though it is in `enabledModels`, invokable
- * via `--model`, and listed by `npi models find`. Once the initial refresh settles,
- * re-resolve the scope and, when the set changed, push the fuller list into the
- * session so the scoped picker and Ctrl+P cycle include it. A scope that resolved
- * to zero models may become active here when the startup discovery pass returned
- * no models but the background pass succeeded. Fire-and-forget — never blocks the
- * prompt on background discovery latency. Issue #9220.
- */
-export async function rebuildScopedModelsAfterDiscovery(
-	session: ScopedModelSink,
-	parsed: Args,
-	modelRegistry: Pick<ModelRegistry, "getAvailable" | "awaitBackgroundRefresh">,
-	activeSettings: Settings,
-): Promise<void> {
-	await modelRegistry.awaitBackgroundRefresh();
-	await rebuildScopedModels(session, parsed, modelRegistry, activeSettings);
 }
 
 /**
@@ -1928,13 +1939,21 @@ export async function buildSessionOptions(
 		options.titleSystemPrompt = titleSystemPrompt;
 	}
 
-	// Tools. The registry follows these coding rules in chat mode too, so switching
-	// chat mode off restores the normal selection; a chat session activates only
-	// the `--tools` it was granted (see createAgentSession).
-	if (parsed.noTools) {
-		options.toolNames = parsed.tools && parsed.tools.length > 0 ? parsed.tools : [];
-	} else if (parsed.tools) {
+	// An explicit CLI loadout is a restriction, not just an initial selection.
+	if (parsed.tools !== undefined) {
 		options.toolNames = parsed.tools;
+		options.restrictToolNames = true;
+		options.disableExtensionDiscovery = true;
+		// The SDK pairs these tools for rollback safety; never silently widen a CLI allowlist.
+		if (parsed.tools.includes("checkpoint") !== parsed.tools.includes("rewind")) {
+			throw new CliUsageError("--tools must list checkpoint and rewind together.");
+		}
+		if (parsed.extensions?.length || parsed.hooks?.length || parsed.trustedExtensions?.length) {
+			throw new CliUsageError("--tools cannot be combined with explicit extensions or hooks.");
+		}
+		if (parsed.tools.includes("lsp") && !parsed.noLsp) options.enableLsp = true;
+	} else if (parsed.noTools) {
+		options.toolNames = [];
 	}
 
 	if (chatMode) {
@@ -2197,9 +2216,10 @@ export async function runRootCommand(
 		}
 
 		const settingsInstance = await settingsPromise;
+		if (!isInteractive) {
+			for (const warning of settingsInstance.startupWarnings) writeStartupWarning(warning);
+		}
 		setMenuSearchVimMode(cfgTuiVimMode.get(settingsInstance));
-		// Process-lifetime: broker/account-policy edits reconfigure the shared credential store.
-		createAuthStorageSettingsSync(settingsInstance, authStorage);
 		if (parsedArgs.approvalMode) {
 			// Runtime override (not persisted): every `tools.approvalMode` read downstream
 			// sees this value. The wrapper still honours --auto-approve / --yolo on top of it.
@@ -2212,6 +2232,9 @@ export async function runRootCommand(
 		// Runtime overrides (not persisted): the session's cost gate reads its thresholds from settings.
 		if (parsedArgs.warnCost !== undefined) cfgSessionWarnCost.override(settingsInstance, parsedArgs.warnCost);
 		if (parsedArgs.maxCost !== undefined) cfgSessionMaxCost.override(settingsInstance, parsedArgs.maxCost);
+		if (parsedArgs.noJudge) cfgNoJudge.override(settingsInstance, true);
+		if (parsedArgs.noSpotlight) cfgNoSpotlight.override(settingsInstance, true);
+		if (parsedArgs.offline) cfgOffline.override(settingsInstance, true);
 		if (parsedArgs.mode === "rpc" || parsedArgs.mode === "rpc-ui") {
 			applyProtocolDefaults("rpc", settingsInstance);
 		} else if (parsedArgs.mode === "acp") {
@@ -2224,6 +2247,8 @@ export async function runRootCommand(
 			"modelRegistry:init",
 			() => new ModelRegistry(authStorage, undefined, { settings: settingsInstance }),
 		);
+		// Process-lifetime: broker/account-policy/paused-provider edits reconfigure the shared credential store.
+		createAuthStorageSettingsSync(settingsInstance, authStorage, modelRegistry);
 		// Credential-scoped catalogs (e.g. GitHub Copilot) load from their cache
 		// rows only after credentials resolve. `--model` and `enabledModels` below
 		// resolve against the registry before `createAgentSession` hydrates it, so
@@ -2266,6 +2291,12 @@ export async function runRootCommand(
 		// explicit --hide-thinking block display option still wins for output display.
 		if (parsedArgs.printThoughts && !isProtocolMode && !isInteractive) {
 			cfgOmitThinking.override(settingsInstance, false);
+		}
+		// Print, RPC and ACP hosts serve a caller (script, harness, editor) that outlives the
+		// session and uses the servers a run leaves running; keep them past this process's
+		// exit, as `nohup cmd &` is.
+		if (!isInteractive) {
+			cfgLaunchPersist.override(settingsInstance, true);
 		}
 		// Apply --hide-thinking CLI flag (ephemeral, not persisted)
 		if (parsedArgs.hideThinking) {
@@ -2521,14 +2552,14 @@ export async function runRootCommand(
 				process.exit(0);
 			}
 			// A preliminary row (indexed title, no content read) lacks the recorded
-			// cwd the removed-worktree check below needs.
+			// cwd the stranded-session check below needs.
 			const selected = (await readSessionInfo(picked.path)) ?? picked;
 			const continuation = await findSessionContinuation(selected.path);
 			if (continuation) resumedContinuations.push(continuation);
 			const chosen = continuation?.session ?? selected;
 			let opened: SessionManager | undefined;
 			try {
-				opened = (await SessionManager.isFromRemovedWorktree(chosen, cwd, parsedArgs.sessionDir))
+				opened = (await SessionManager.isStrandedIn(chosen, cwd, parsedArgs.sessionDir))
 					? await openRelocatedSession(chosen, cwd, parsedArgs.sessionDir)
 					: await openSessionForResume(parsedArgs, chosen.path, cwd, undefined, promptSessionInUse);
 				if (opened) opened = await forkIfMovedAway(opened, parsedArgs.sessionDir);
@@ -2544,7 +2575,7 @@ export async function runRootCommand(
 			}
 			sessionManager = opened;
 			const previousCwd = cwd;
-			// A relocated session's `chosen.cwd` is the removed worktree: missing, so the launch cwd stays.
+			// A relocated session's `chosen.cwd` is its gone directory: missing, so the launch cwd stays.
 			const recordedCwd = chosen.cwd || sessionManager.getRecordedCwd() || sessionManager.getCwd();
 			const resumedProject = await switchToResumedProject(
 				recordedCwd,
@@ -2580,16 +2611,9 @@ export async function runRootCommand(
 			}
 		}
 		await pluginPreloadPromise;
-		// Pure file I/O: overlap it with session-option building, but land it before
-		// extensions load or the session can start project daemons.
-		const daemonPresencePromise =
-			deps === DEFAULT_RUN_ROOT_DEPENDENCIES
-				? logger.time("registerDaemonProjectPresence", registerDaemonProjectPresence, cwd)
-				: undefined;
-		daemonPresencePromise?.catch(() => {});
 
 		let startupTelemetry: CreateAgentSessionOptions["telemetry"];
-		let startupExtensions: CreateAgentSessionOptions["extensions"];
+		let startupTopLevelExtensions: CreateAgentSessionOptions["topLevelExtensions"];
 		// An interactive launch writes nothing to the terminal before its UI: the
 		// first paint clears the screen, and in Tern the surface would open over
 		// (and briefly flash) any line printed ahead of it.
@@ -2622,10 +2646,10 @@ export async function runRootCommand(
 			options.settingsApproval = isInteractive;
 			options.tuiTranscript = isInteractive;
 			options.autoTitle = isInteractive;
-			options.deferSkillDescriptionCompression = isInteractive;
+			options.deferHintCompression = isInteractive;
 			options.settings = settingsInstance;
 			options.telemetry = startupTelemetry;
-			options.extensions = startupExtensions;
+			options.topLevelExtensions = startupTopLevelExtensions;
 			options.onPrewalkWarning = startupWarning;
 			return options;
 		};
@@ -2659,7 +2683,6 @@ export async function runRootCommand(
 			});
 			startupTelemetry = sessionOptions.telemetry;
 		}
-		await daemonPresencePromise;
 
 		// Handle CLI --api-key as runtime override (not persisted)
 		if (parsedArgs.apiKey) {
@@ -2726,8 +2749,9 @@ export async function runRootCommand(
 			// file — and the same result is handed to createAgentSession via
 			// `preloadedExtensions` so the discovery work is not repeated.
 			if (isInteractive && !parsedArgs.trustedExtensions?.length) {
-				startupExtensions = sessionOptions.extensions = [
-					...(sessionOptions.extensions ?? []),
+				// Top-level only: subagents, `/tan` forks, and worker threads never inherit the bridge.
+				startupTopLevelExtensions = sessionOptions.topLevelExtensions = [
+					...(sessionOptions.topLevelExtensions ?? []),
 					createWarpEventBridgeExtension(),
 				];
 			}
@@ -2736,18 +2760,19 @@ export async function runRootCommand(
 			const subagentEventBus = new EventBus();
 			// Interactive launches bind startup-safe extensions after the composer accepts
 			// input; the first request waits for them instead. Kept eager when argv may
-			// carry extension flags (they must parse now), `--tools` must validate
-			// extension tools, or a restored transcript needs extension renderers.
+			// carry extension flags (they must parse now) or a restored transcript needs
+			// extension renderers. Restricted CLI sessions load no extensions.
 			const deferStartupSafeExtensions =
 				isInteractive &&
 				parsedArgs.unrecognizedFlags.length === 0 &&
-				!parsedArgs.tools?.length &&
 				!(parsedArgs.continue || parsedArgs.resume || parsedArgs.fork || parsedArgs.restore || foreignSource);
-			const extensionsResult = parsedArgs.trustedExtensions?.length
-				? { ...(await loadTrustedSessionExtensions(sessionOptions, cwd, eventBus)), deferredPaths: [] }
-				: await loadSessionExtensions(sessionOptions, cwd, settingsInstance, eventBus, {
-						deferStartupSafe: deferStartupSafeExtensions,
-					});
+			const extensionsResult = sessionOptions.restrictToolNames
+				? { ...(await loadExtensions([], cwd, eventBus)), deferredPaths: [] }
+				: parsedArgs.trustedExtensions?.length
+					? { ...(await loadTrustedSessionExtensions(sessionOptions, cwd, eventBus)), deferredPaths: [] }
+					: await loadSessionExtensions(sessionOptions, cwd, settingsInstance, eventBus, {
+							deferStartupSafe: deferStartupSafeExtensions,
+						});
 			const extensionFlagSink: ExtensionFlagSink = {
 				getFlags: () => ExtensionRunner.aggregateFlags(extensionsResult.extensions),
 				setFlagValue: (name, value) => {
@@ -2886,14 +2911,7 @@ export async function runRootCommand(
 					message: `Auto resume skipped: ${sanitizeDisplayWarnings([error.message])[0]}. Started a new session without the saved history.`,
 				});
 			}
-			const {
-				session,
-				setToolUIContext,
-				modelFallbackMessage,
-				lspServers,
-				mcpManager,
-				startBackgroundModelDiscovery,
-			} = created;
+			const { session, setToolUIContext, modelFallbackMessage, lspServers, mcpManager } = created;
 			const controlRole =
 				parsedArgs.mode === "rpc" || parsedArgs.mode === "rpc-ui"
 					? "rpc"
@@ -2910,6 +2928,7 @@ export async function runRootCommand(
 				enabled: parsedArgs.noControlSocket !== true && cfgControlEnabled.get(settingsInstance) === true,
 			});
 			if (controlHost && controlRole !== "tui") controlHost.markReady();
+			if (isInteractive) session.addDisposer(bindAgentMesh(sessionOptions.cwd ?? getProjectDir(), settingsInstance));
 			if (!isInteractive) session.validateRetryFallbackChains();
 
 			const sessionToolNames = session.getAllToolNames();
@@ -2986,12 +3005,6 @@ export async function runRootCommand(
 				);
 				if (rebuilt) scopedModels = rebuilt;
 			}
-			// Runtime provider discovery (opencode-go, models.yml `discovery:`, proxies)
-			// populates the registry AFTER the scope was snapshotted at startup; re-resolve
-			// once it settles so newly-discovered configured models join the scoped
-			// /models list and Ctrl+P cycle, including scopes that initially resolved
-			// empty (issue #9220). Fire-and-forget: the prompt must never block on the
-			// background pass.
 			// Interactive-only work that must not delay the first session-bound frame:
 			// runInteractiveMode calls it once init has painted. None feeds the first
 			// prompt: fallback-chain validation and the startup changelog only add header
@@ -3037,16 +3050,9 @@ export async function runRootCommand(
 						.catch(error => logger.warn("Startup changelog failed", { error: String(error) }));
 				}
 				void session.loadDeferredExtensions();
-				session.startSkillDescriptionCompression();
-				modelRegistry.refreshInBackground();
+				session.startHintCompression();
+				session.startCatalogRefreshCycle();
 				session.validateRetryFallbackChains();
-				if (configuredScope.length > 0) {
-					// Must follow refreshInBackground: it waits on the in-flight refresh.
-					void rebuildScopedModelsAfterDiscovery(session, parsedArgs, modelRegistry, settingsInstance).catch(
-						error => logger.warn("Scoped model rebuild after discovery failed", { error: String(error) }),
-					);
-				}
-				void startBackgroundModelDiscovery?.();
 				if (cfgGcAutoCompress.get(settingsInstance)) {
 					void scheduleGcAutoCompress(getAgentDir()).catch(error =>
 						logger.warn("Background session compression failed to start", { error: String(error) }),

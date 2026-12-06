@@ -65,10 +65,6 @@ export async function selectSession<T extends SessionSelectorEntry>(
 				sessions,
 				(session: T) => finish(session),
 				() => finish(null),
-				() => {
-					ui.stop();
-					process.exit(0);
-				},
 				{
 					onDelete: options.allowDelete === false ? undefined : host.deleteSession,
 					onRename: options.onRename ?? host.renameSession,

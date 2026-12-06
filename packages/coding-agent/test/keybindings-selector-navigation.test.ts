@@ -141,7 +141,6 @@ describe("selector navigation keybindings", () => {
 			[createSession("session-a", "Alpha"), createSession("session-b", "Beta")],
 			session => selected.push(session.path),
 			() => {},
-			() => {},
 		);
 
 		selector.handleInput(CTRL_N);
@@ -527,6 +526,7 @@ describe("selector navigation keybindings", () => {
 			prompt => selected.push(prompt),
 			() => {},
 		);
+		selector.handleInput("\r"); // Confirm the empty search field before navigating the list.
 		selector.handleInput(CTRL_N);
 		selector.handleInput("\n");
 

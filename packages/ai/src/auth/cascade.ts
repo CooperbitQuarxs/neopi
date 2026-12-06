@@ -1,11 +1,12 @@
+import { apiKeyAccountKey } from "./types";
 import { authPolicyFor } from "@oh-my-pi/pi-catalog/compat/auth";
 import { $env, $envExact, logger, type CredentialRequestScope } from "@oh-my-pi/pi-utils";
-import { type ApiKeyResolver, createOAuthProvenance, markAfterSiblingWait, type ResolvedApiKey } from "../auth-retry";
+import { type ApiKeyResolver, createOAuthProvenance, type ResolvedApiKey, resolveAfterRotation } from "../auth-retry";
 import { getEnvApiKey, getEnvApiKeyName } from "../env-api-key";
 import * as AIError from "../error";
+import { getProviderDefinition } from "../registry";
 import { assertProviderEnabled, providerPauseReason } from "../registry/oauth";
-import { isUsageLimitOutcome } from "../error/rate-limit";
-import { AUTHENTICATED_SENTINEL } from "../registry/types";
+import { AUTHENTICATED_SENTINEL, type ProviderDefinition } from "../registry/types";
 import type { SessionAffinity } from "./affinity";
 import { fingerprintCredential } from "./credential-binding";
 import type { CredentialPool } from "./pool";
@@ -18,16 +19,23 @@ import type {
 	AuthSourceOptions,
 	KeysApi,
 	LimitsApi,
+	OAuthCredential,
 	OAuthRequestIdentity,
 } from "./types";
 
+type OAuthKeyEncoder = NonNullable<ProviderDefinition["getApiKey"]>;
+
 /**
  * Default config value resolver that checks env vars and treats as literal.
- * Does NOT support "!command" syntax (that requires pi-natives).
+ * Does NOT support "!command" syntax (that requires omp-natives).
  */
-async function defaultConfigValueResolver(config: string): Promise<string | undefined> {
+function defaultConfigValue(config: string): string {
 	const envValue = $envExact(config);
 	return envValue || config;
+}
+
+async function defaultConfigValueResolver(config: string): Promise<string | undefined> {
+	return defaultConfigValue(config);
 }
 
 /** Runtime (--api-key) and config (models.yml) key overrides plus the config-value resolver. */
@@ -36,9 +44,11 @@ export class KeyOverrides {
 	#configOverrides: Map<string, string> = new Map();
 	#configFallbacks: Map<string, string> = new Map();
 	#configValueResolver: (config: string) => Promise<string | undefined>;
+	#peekConfigValue: ((config: string) => string | undefined) | undefined;
 
 	constructor(resolver?: (config: string) => Promise<string | undefined>) {
 		this.#configValueResolver = resolver ?? defaultConfigValueResolver;
+		this.#peekConfigValue = resolver ? undefined : defaultConfigValue;
 	}
 
 	has(provider: string): boolean {
@@ -72,6 +82,11 @@ export class KeyOverrides {
 	/** Resolve a config value (env var name, "!command", literal) to the secret. */
 	resolve(config: string): Promise<string | undefined> {
 		return this.#configValueResolver(config);
+	}
+
+	/** Inspect the current resolved value without running a command or refreshing auth. */
+	peekConfigValue(config: string): string | undefined {
+		return this.#peekConfigValue?.(config);
 	}
 
 	/**
@@ -137,8 +152,12 @@ export class KeyOverrides {
 	 * failure backoff, and process hardening even when AuthStorage was created
 	 * independently and later attached to a registry.
 	 */
-	setResolver(resolver: (config: string) => Promise<string | undefined>): void {
+	setResolver(
+		resolver: (config: string) => Promise<string | undefined>,
+		peek?: (config: string) => string | undefined,
+	): void {
 		this.#configValueResolver = resolver;
+		this.#peekConfigValue = peek;
 	}
 }
 
@@ -159,6 +178,19 @@ export class KeyCascade implements KeysApi {
 
 	constructor(deps: KeyCascadeDeps) {
 		this.#deps = deps;
+	}
+
+	/**
+	 * The request key a provider's `getApiKey` hook builds from a stored OAuth
+	 * row, or undefined when the hook rejects the row (an incomplete login).
+	 */
+	#encodeOAuthKey(getApiKey: OAuthKeyEncoder, credential: OAuthCredential): string | undefined {
+		try {
+			return getApiKey(credential);
+		} catch (error) {
+			logger.debug("Stored OAuth credential skipped: provider cannot build its key", { error: String(error) });
+			return undefined;
+		}
 	}
 
 	/**
@@ -277,14 +309,21 @@ export class KeyCascade implements KeysApi {
 		// Peek never refreshes, so only an unexpired OAuth access token is usable
 		// unless the caller only needs the account it names.
 		const now = Date.now();
+		// A provider-owned key encoding (`getApiKey`) is shared with `getOAuthApiKey`, so a peek
+		// and a refresh of one row resolve the same key; a row it rejects is skipped, as `get()` does.
+		const getApiKey = getProviderDefinition(provider)?.getApiKey;
+		const servable = (credential: AuthCredential): credential is OAuthCredential =>
+			credential.type === "oauth" && (!getApiKey || this.#encodeOAuthKey(getApiKey, credential) !== undefined);
 		const oauthSelection =
 			this.#deps.selector.selectByType(
 				provider,
 				"oauth",
 				undefined,
-				credential =>
-					credential.type === "oauth" && Number.isFinite(credential.expires) && credential.expires > now,
-			) ?? (options?.includeExpired ? this.#deps.selector.selectByType(provider, "oauth") : undefined);
+				credential => servable(credential) && Number.isFinite(credential.expires) && credential.expires > now,
+			) ??
+			(options?.includeExpired
+				? this.#deps.selector.selectByType(provider, "oauth", undefined, servable)
+				: undefined);
 		if (oauthSelection) {
 			if (provider === "github-copilot") {
 				return JSON.stringify({
@@ -293,6 +332,7 @@ export class KeyCascade implements KeysApi {
 					apiEndpoint: oauthSelection.credential.apiEndpoint,
 				});
 			}
+			if (getApiKey) return this.#encodeOAuthKey(getApiKey, oauthSelection.credential);
 			return oauthSelection.credential.access;
 		}
 
@@ -523,8 +563,8 @@ export class KeyCascade implements KeysApi {
 		}
 		if (oauthResolved) {
 			if (onCredentialId && oauthResolved.credentialId !== undefined) {
-				const { orgId, region, inferenceRegion } = oauthResolved.credential;
-				const identity = { orgId, region, inferenceRegion };
+				const { accountId, orgId, region, inferenceRegion } = oauthResolved.credential;
+				const identity = { accountId, orgId, region, inferenceRegion };
 				onCredentialId(oauthResolved.credentialId, identity, oauthResolved.credential.access);
 			}
 			return oauthResolved.apiKey;
@@ -615,19 +655,11 @@ export class KeyCascade implements KeysApi {
 				const rotation = await this.#deps.rotate(provider, sessionId, {
 					error,
 					modelId,
+					baseUrl,
 					signal,
 					apiKey: previousKey,
 				});
-				if (!rotation.switched) {
-					const status = AIError.status(error);
-					const message = error instanceof Error ? error.message : typeof error === "string" ? error : undefined;
-					// Preserve no-sibling quota backoff instead of re-resolving an
-					// already-blocked fallback. Hard-auth declines still re-resolve
-					// because a peer may have refreshed the failed bearer.
-					if (AIError.isUsageLimit(error) || isUsageLimitOutcome(status, message)) return undefined;
-				}
-				const resolved = await resolve({ signal });
-				return rotation.afterSiblingWait ? markAfterSiblingWait(resolved) : resolved;
+				return resolveAfterRotation(rotation, error, () => resolve({ signal }));
 			}
 			return resolve({
 				forceRefresh: true,
@@ -702,6 +734,31 @@ export class KeyCascade implements KeysApi {
 		return undefined;
 	}
 
+	runtimeIdentity(provider: string): string | undefined {
+		const key = this.#deps.overrides.runtimeKey(provider);
+		return key ? apiKeyAccountKey({ key }) : undefined;
+	}
+	configIdentity(provider: string, sessionId?: string): string | undefined {
+		if (this.#deps.affinity.isRestricted(provider, sessionId) || this.source(provider)?.kind !== "config") return;
+		const reference = this.#deps.overrides.configKey(provider) ?? this.#deps.overrides.fallbackKey(provider);
+		if (!reference || reference.startsWith("!")) return;
+		return apiKeyAccountKey({ key: $envExact(reference) || reference });
+	}
+	/**
+	 * Opaque observation identity for a stored row. API-key rows include the key
+	 * material, so rotating an env-backed row starts fresh; command-backed or
+	 * unpeekable rows have no provable identity.
+	 */
+	storedIdentity(provider: string, credentialId: number): string | undefined {
+		const entry = this.#deps.pool.entries(provider).find(row => row.id === credentialId);
+		if (!entry) return;
+		if (entry.credential.type !== "api_key") return `stored:${credentialId}`;
+		const reference = entry.credential.key;
+		if (reference.startsWith("!")) return;
+		const key = this.#deps.overrides.peekConfigValue(reference);
+		return key ? `stored:${credentialId}:${apiKeyAccountKey({ key })}` : undefined;
+	}
+
 	setRuntime(provider: string, apiKey: string): void {
 		this.#deps.overrides.setRuntime(provider, apiKey);
 	}
@@ -722,7 +779,10 @@ export class KeyCascade implements KeysApi {
 		this.#deps.overrides.clearConfig();
 	}
 
-	setResolver(resolver: (config: string) => Promise<string | undefined>): void {
-		this.#deps.overrides.setResolver(resolver);
+	setResolver(
+		resolver: (config: string) => Promise<string | undefined>,
+		peek?: (config: string) => string | undefined,
+	): void {
+		this.#deps.overrides.setResolver(resolver, peek);
 	}
 }

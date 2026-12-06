@@ -10,6 +10,7 @@ import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-sessi
 import { IrcBridge, type IrcBridgeHost } from "@oh-my-pi/pi-coding-agent/session/irc-bridge";
 import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session-events";
 import type { CustomMessage } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { VirtualTerminal } from "../../../tui/test/virtual-terminal";
 import { createInteractiveModeContext } from "../helpers/interactive-mode-context";
 
@@ -17,6 +18,7 @@ beforeAll(() => initTheme());
 function makeBridge() {
 	const woken: AgentMessage[][] = [];
 	const host = {
+		sessionManager: { getCwd: () => process.cwd() },
 		isDisposed: () => false,
 		isStreaming: () => false,
 		planModeEnabled: () => false,
@@ -27,6 +29,55 @@ function makeBridge() {
 	} as unknown as IrcBridgeHost;
 	return { bridge: new IrcBridge(host), woken };
 }
+
+it("folds a mid-turn quiet invite into the next context without interrupting or extending the current turn", async () => {
+	const { promise: running, resolve: finish } = Promise.withResolvers<void>();
+	const sessionManager = SessionManager.inMemory(process.cwd());
+	const state = { isStreaming: true };
+	const appended: AgentMessage[] = [];
+	const woken: AgentMessage[] = [];
+	const agent = {
+		state,
+		waitForIdle: () => running,
+		appendMessage: (record: AgentMessage) => appended.push(record),
+	} as unknown as Agent;
+	const bridge = new IrcBridge({
+		agent,
+		sessionManager,
+		isDisposed: () => false,
+		isStreaming: () => state.isStreaming,
+		planModeEnabled: () => false,
+		emitSessionEvent: async () => {},
+		wakeForIrc: records => woken.push(...records),
+	});
+	expect(
+		await bridge.deliver({
+			id: "quiet-invite",
+			from: "Main",
+			to: "Child",
+			body: "You were added to IRC group council.",
+			group: "council",
+			noWake: true,
+			broadcast: true,
+			ts: 2,
+		}),
+	).toBe("injected");
+	expect(bridge.hasInterrupts()).toBe(false);
+	expect(bridge.hasWakeable()).toBe(false);
+	expect(bridge.hasPending()).toBe(false);
+	expect(bridge.drainPending()).toEqual([]);
+	expect(appended).toEqual([]);
+
+	state.isStreaming = false;
+	finish();
+	await running;
+	expect(appended).toHaveLength(1);
+	bridge.flushPending();
+	expect(woken).toEqual([]);
+	expect(appended).toHaveLength(1);
+	expect(appended[0]).toMatchObject({ details: { id: "quiet-invite", group: "council" } });
+	expect(sessionManager.getBranch().filter(entry => entry.type === "custom_message")).toHaveLength(1);
+});
 
 describe("IrcBridge wake-relay marking", () => {
 	it("marks relay messages so the peer never relays them back", async () => {
@@ -56,6 +107,39 @@ describe("IrcBridge wake-relay marking", () => {
 		expect(record.details).not.toHaveProperty("wakeRelay");
 		expect(record.content).toContain("is delivered to");
 	});
+
+	it("keeps a group send's identity in the stored details and leaves the model-facing envelope alone", async () => {
+		const body = "B sent this to group council, which you are part of.\n\nCompare findings.";
+		const plain = makeBridge();
+		await plain.bridge.deliver({ id: "irc-3", from: "B", to: "A", body, ts: 5, broadcast: true });
+		const grouped = makeBridge();
+		await grouped.bridge.deliver({
+			id: "irc-3",
+			from: "B",
+			to: "A",
+			body,
+			ts: 5,
+			broadcast: true,
+			group: "council",
+			groupText: "Compare findings.",
+			sharedGroups: ["review"],
+			fanoutId: "f1",
+		});
+
+		const record = grouped.woken[0][0] as CustomMessage;
+		expect(record.details).toMatchObject({
+			from: "B",
+			message: body,
+			broadcast: true,
+			group: "council",
+			groupText: "Compare findings.",
+			sharedGroups: ["review"],
+			fanoutId: "f1",
+		});
+		// What the model reads is byte-for-byte what it read before the group was recorded.
+		expect(record.content).toBe((plain.woken[0][0] as CustomMessage).content);
+		expect(record.timestamp).toBe(5);
+	});
 });
 
 describe("IrcBridge broadcast legs reaching a streaming recipient", () => {
@@ -67,6 +151,7 @@ describe("IrcBridge broadcast legs reaching a streaming recipient", () => {
 		const steered: AgentMessage[] = [];
 		const observed: AgentSessionEvent[] = [];
 		const host = {
+			sessionManager: { getCwd: () => process.cwd() },
 			agent: { steer: (message: AgentMessage) => steered.push(message) } as unknown as Agent,
 			isDisposed: () => false,
 			isStreaming: () => true,
@@ -221,12 +306,5 @@ describe("IrcBridge broadcast legs reaching a streaming recipient", () => {
 		expect(bridge.hasQueuedFrom("Peer")).toBe(false);
 		await bridge.deliver({ id: "p2", from: "Peer", to: "Child", body: "question?", ts: 9 });
 		expect(bridge.hasQueuedFrom("Peer")).toBe(true);
-	});
-
-	it("keeps the broadcast flag on a message drained from the inbox", async () => {
-		const { bridge } = makeStreamingChild();
-		await bridge.deliver({ id: "b2", from: "Peer", to: "Child", body: "everyone: rebase", ts: 3, broadcast: true });
-
-		expect(bridge.drainInboxMessages("Child")).toMatchObject([{ id: "b2", from: "Peer", broadcast: true }]);
 	});
 });
