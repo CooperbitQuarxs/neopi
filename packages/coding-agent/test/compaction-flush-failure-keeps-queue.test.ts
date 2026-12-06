@@ -482,4 +482,16 @@ describe("flushCompactionQueue failure", () => {
 		await live.abort();
 		await running.catch(() => {});
 	});
+	it("delivers a literal queue payload /quit as prompt text without invoking shutdown", async () => {
+		const { live, running } = await startStreamingSession();
+		const shutdown = vi.fn(async () => {});
+		const typed: CompactionQueuedMessage[] = [{ text: "/quit", mode: "followUp", literalPayload: true }];
+		const ctx = flushContext(live, typed, () => {});
+		ctx.shutdown = shutdown;
+		await new UiHelpers(ctx).flushCompactionQueue({ willRetry: true });
+		expect(shutdown).not.toHaveBeenCalled();
+		expect(live.getQueuedMessages().followUp).toEqual(["/quit"]);
+		await live.abort();
+		await running.catch(() => {});
+	});
 });

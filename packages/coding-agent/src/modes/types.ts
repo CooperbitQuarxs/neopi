@@ -85,6 +85,8 @@ export type CompactionQueuedMessage = {
 	text: string;
 	mode: "steer" | "followUp";
 	images?: ImageContent[];
+	/** A queue payload: deliver as literal prompt text, never re-interpret as slash/skill/template input on flush. */
+	literalPayload?: boolean;
 	/** Fires once this held message is actually dispatched on flush; never on restore/dequeue. */
 	onDispatched?: () => void;
 	/** Unquoted agent-mention tokens in text: not auto-read as files when it dispatches. */

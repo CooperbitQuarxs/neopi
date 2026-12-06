@@ -3021,6 +3021,7 @@ export class InputController {
 				const held = mentions[index];
 				this.ctx.compactionQueuedMessages.push({
 					text: messages[index] ?? "",
+					literalPayload: true,
 					mode: "followUp",
 					images: index === 0 ? images : undefined,
 					...(held && { onDispatched: held.onPromptDispatched, excludeFileMentions: held.excludeFileMentions }),
@@ -3323,6 +3324,7 @@ export class InputController {
 						const m = this.#mentionDispatch(typedItems[index] ?? "");
 						this.ctx.compactionQueuedMessages.push({
 							text: item,
+							literalPayload: true,
 							mode: "followUp",
 							images: index === 0 ? images : undefined,
 							...(m && { onDispatched: m.onPromptDispatched, excludeFileMentions: m.excludeFileMentions }),

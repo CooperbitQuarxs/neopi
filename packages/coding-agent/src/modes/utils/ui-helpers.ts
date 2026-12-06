@@ -1407,10 +1407,12 @@ export class UiHelpers {
 		onQueued: (queued: readonly AgentMessage[]) => void,
 		onPlainQueued?: (message: CompactionQueuedMessage, queued: readonly AgentMessage[]) => void,
 	): Promise<void> {
-		const builtin = await executeBuiltinSlashCommand(message.text, {
-			ctx: this.ctx,
-			input: message.images ? { images: message.images } : undefined,
-		});
+		const builtin = message.literalPayload
+			? false
+			: await executeBuiltinSlashCommand(message.text, {
+					ctx: this.ctx,
+					input: message.images ? { images: message.images } : undefined,
+				});
 		if (builtin === true) {
 			this.#parkLoopOnLocalConsume(message.text, false);
 			return;
@@ -1432,16 +1434,17 @@ export class UiHelpers {
 			return;
 		}
 		if (
-			await invokeSkillCommandFromText(this.ctx, message.text, message.mode, {
+			!message.literalPayload &&
+			(await invokeSkillCommandFromText(this.ctx, message.text, message.mode, {
 				propagateErrors: true,
 				queueOnly: true,
 				images: message.images,
 				onPromptQueued: onQueued,
-			})
+			}))
 		) {
 			return;
 		}
-		if (this.ctx.isKnownSlashCommand(message.text)) {
+		if (!message.literalPayload && this.ctx.isKnownSlashCommand(message.text)) {
 			// No `streamingBehavior`: this prompt never queues (a busy session rejects it).
 			const forwarded = await this.ctx.session.prompt(message.text);
 			this.#parkLoopOnLocalConsume(message.text, forwarded);
@@ -1605,7 +1608,7 @@ export class UiHelpers {
 
 			let firstPromptIndex = -1;
 			for (let i = 0; i < queuedMessages.length; i++) {
-				if (!this.ctx.isKnownSlashCommand(queuedMessages[i].text)) {
+				if (queuedMessages[i].literalPayload || !this.ctx.isKnownSlashCommand(queuedMessages[i].text)) {
 					firstPromptIndex = i;
 					break;
 				}
@@ -1686,7 +1689,7 @@ export class UiHelpers {
 			// are rebuilt as user-attributed custom messages so queued `/skill:` text
 			// is not sent as a literal prompt after compaction.
 			let promptPromise: Promise<unknown>;
-			if (isKnownSkillCommand(this.ctx, first.text)) {
+			if (!first.literalPayload && isKnownSkillCommand(this.ctx, first.text)) {
 				const built = await buildSkillCommandPrompt(this.ctx, first.text, first.mode, first.images);
 				promptPromise = built
 					? this.ctx.session
@@ -1715,6 +1718,7 @@ export class UiHelpers {
 							else tryFireFirst();
 						},
 						excludeFileMentions: first.excludeFileMentions,
+						...(first.literalPayload && { runCommands: false, expandPromptTemplates: false }),
 					})
 					.catch((error: unknown) => {
 						disposeFirstPrompt();
