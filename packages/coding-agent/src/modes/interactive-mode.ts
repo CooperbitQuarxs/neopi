@@ -177,6 +177,7 @@ import {
 	operatorIrcLogSource,
 	registerIrcOperator,
 } from "../irc/operator";
+import { bindIrcUnreadStatus } from "../irc/client-model";
 import { cfgIrcOperatorHandle, DEFAULT_IRC_OPERATOR_HANDLE } from "../irc/settings";
 import { executeSend } from "../irc/messaging";
 import { registerPersistedSubagents } from "../registry/persisted-agents";
@@ -9233,8 +9234,10 @@ export class InteractiveMode implements InteractiveModeContext {
 		// The visible transcript can belong to a focused child. IRC actions and
 		// the operator's state remain bound to the owning primary conversation.
 		const session = this.session;
+		let releaseUnreadStatus: (() => void) | undefined;
 		const resetClient = () => {
 			this.#selectorController.disposeIrcViewer();
+			releaseUnreadStatus?.();
 			this.#ircClient?.dispose();
 			this.#ircClient = new OperatorIrcClient(root, session, {
 				operatorName: handle,
@@ -9242,6 +9245,9 @@ export class InteractiveMode implements InteractiveModeContext {
 				requestRender: () => this.ui.requestRender(),
 				reconcileOverlay: () => this.#selectorController.reconcileIrcViewer(),
 			});
+			releaseUnreadStatus = bindIrcUnreadStatus(this.#ircClient.model, this.statusLine, () =>
+				this.ui.requestRender(),
+			);
 		};
 		IrcBus.restoreGroupsForRoot(root);
 		const releaseOperator = this.#releaseIrcOperator;
@@ -9266,6 +9272,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			unsubscribe();
 			unsubscribeRelay();
 			this.#selectorController.disposeIrcViewer();
+			releaseUnreadStatus?.();
 			this.#ircClient?.dispose();
 			this.#ircClient = undefined;
 			releaseOperator?.();

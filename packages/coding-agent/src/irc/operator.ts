@@ -121,6 +121,9 @@ function readSnapshot(file: string | undefined): IrcClientSnapshot | undefined {
 				lastConversation: data.lastConversation,
 				pinned: data.pinned,
 				read: data.read,
+				skimmed: Array.isArray(data.skimmed)
+					? data.skimmed.filter((id): id is string => typeof id === "string")
+					: undefined,
 				notifications: Array.isArray(data.notifications)
 					? data.notifications.filter(isNotificationOverride)
 					: undefined,

@@ -31,7 +31,18 @@ export const STATUS_LINE_SEGMENT_IDS = [
 	"collab",
 	"stream",
 	"vim",
+	"irc_unread",
+	"irc_unread_k",
+	"irc_unread_hex",
 ] as const;
+
+/** The forms of the unviewed-IRC counter: decimal, thousands, hexadecimal. */
+export const IRC_UNREAD_SEGMENT_IDS = ["irc_unread", "irc_unread_k", "irc_unread_hex"] as const;
+export type IrcUnreadSegmentId = (typeof IRC_UNREAD_SEGMENT_IDS)[number];
+
+export function isIrcUnreadSegmentId(value: string): value is IrcUnreadSegmentId {
+	return IRC_UNREAD_SEGMENT_IDS.some(id => id === value);
+}
 
 /** One identifier from the supported status-line segment catalog. */
 export type BuiltinStatusLineSegmentId = (typeof STATUS_LINE_SEGMENT_IDS)[number];
