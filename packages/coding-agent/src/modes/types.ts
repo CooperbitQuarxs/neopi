@@ -85,6 +85,10 @@ export type CompactionQueuedMessage = {
 	text: string;
 	mode: "steer" | "followUp";
 	images?: ImageContent[];
+	/** Fires once this held message is actually dispatched on flush; never on restore/dequeue. */
+	onDispatched?: () => void;
+	/** Unquoted agent-mention tokens in text: not auto-read as files when it dispatches. */
+	excludeFileMentions?: readonly string[];
 };
 
 /**
@@ -133,6 +137,10 @@ export type SubmittedUserInput = {
 	entryId?: string;
 	/** Reserved entry ids for `followUps`, by index. */
 	followUpEntryIds?: string[];
+	/** Fires once the session actually dispatches this submission (live run or real queue). */
+	onPromptDispatched?: () => void;
+	/** Unquoted agent-mention tokens in text: not auto-read as files when it dispatches. */
+	excludeFileMentions?: readonly string[];
 	/** Set by `submitInteractiveInput` for a custom-message submission: the session took it (started a turn or queued it into one). */
 	dispatched?: boolean;
 	cancelled: boolean;
@@ -533,7 +541,7 @@ export interface InteractiveModeContext {
 		text: string,
 		mode: "steer" | "followUp",
 		images?: ImageContent[],
-		options?: { preserveDraft?: boolean },
+		options?: { preserveDraft?: boolean; onDispatched?: () => void; excludeFileMentions?: readonly string[] },
 	): void;
 	flushCompactionQueue(options?: { willRetry?: boolean }): Promise<void>;
 	/** Start the compaction queued for the next yield, if any; it runs once the session is idle. */

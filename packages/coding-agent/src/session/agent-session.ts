@@ -1266,6 +1266,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * command.
 	 */
 	readonly #queuedMessageRawText = new WeakMap<AgentMessage, string>();
+	/** Unquoted agent-mention tokens to keep out of file auto-read when a queued message runs. */
+	readonly #queuedMessageExcludeFileMentions = new WeakMap<AgentMessage, readonly string[]>();
 
 	// Event subscription state
 	#unsubscribeAgent?: () => void;
@@ -10551,8 +10553,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			? () => {
 					followUps.release();
 					options?.onPromptAdmitted?.();
+					options?.onPromptDispatched?.();
 				}
-			: options?.onPromptAdmitted;
+			: options?.onPromptDispatched
+				? () => {
+						options?.onPromptAdmitted?.();
+						options?.onPromptDispatched?.();
+					}
+				: options?.onPromptAdmitted;
 		// Handle extension commands first (execute immediately, even during streaming)
 		if (expandPromptTemplates && text.startsWith("/")) {
 			if (options?.runCommands !== false) {
@@ -10636,6 +10644,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				rawText: typedText,
 				onPromptQueued: options?.onPromptQueued,
 				onPromptAdmitted: onPromptQueuedAdmitted,
+				excludeFileMentions: options?.excludeFileMentions,
 				promptGeneration: queueGeneration,
 			});
 			outcome.sessionClaimed = queued;
@@ -10721,6 +10730,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					descriptionNotice: imageDescriptionNotice,
 				},
 				onPromptAdmitted: onPromptQueuedAdmitted,
+				excludeFileMentions: options?.excludeFileMentions,
 				onPromptQueued: options?.onPromptQueued,
 			});
 			outcome.sessionClaimed = queued;
@@ -11293,7 +11303,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		expandedText: string,
 		options?: Pick<
 			PromptOptions,
-			"toolChoice" | "images" | "skipCompactionCheck" | "solutionSpace" | "onPromptAdmitted"
+			| "toolChoice"
+			| "images"
+			| "skipCompactionCheck"
+			| "solutionSpace"
+			| "onPromptAdmitted"
+			| "onPromptDispatched"
+			| "excludeFileMentions"
 		> & {
 			prependMessages?: AgentMessage[];
 			skipPostPromptRecoveryWait?: boolean;
@@ -11423,7 +11439,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#pendingNextTurnMessages = [];
 
 			// Auto-read @filepath mentions
-			const fileMentions = extractFileMentions(expandedText);
+			const fileMentions = extractFileMentions(expandedText, [
+				...(options?.excludeFileMentions ?? []),
+				...(this.#queuedMessageExcludeFileMentions.get(message) ?? []),
+			]);
 			if (fileMentions.length > 0) {
 				const fileMentionMessages = await generateFileMentionMessages(fileMentions, this.sessionManager.getCwd(), {
 					autoResizeImages: cfgImagesAutoResize.get(this.settings),
@@ -11607,6 +11626,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					// the dispatch so they admit into the run they targeted.
 					this.#wakeDispatchLiveWaiters();
 					options?.followUpBatch?.release();
+					options?.onPromptDispatched?.();
 				});
 				await run;
 			} finally {
@@ -11819,6 +11839,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			origin: options?.origin,
 			rawText: text,
 			onPromptQueued: options?.onPromptQueued,
+			excludeFileMentions: options?.excludeFileMentions,
 		});
 	}
 
@@ -11848,6 +11869,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				origin: options?.origin,
 				rawText: text,
 				onPromptQueued: options?.onPromptQueued,
+				excludeFileMentions: options?.excludeFileMentions,
 			});
 			return;
 		}
@@ -12011,6 +12033,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			prependMessages?: readonly CustomMessage[];
 			/** Original submitted text before prompt transformations, for queue removal. */
 			rawText?: string;
+			/** See {@link PromptOptions.excludeFileMentions}; stored on the queued message. */
+			excludeFileMentions?: readonly string[];
 			/** Already-normalized images and their companion vision description. */
 			preprocessed?: {
 				images?: ImageContent[];
@@ -12124,6 +12148,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						...(mode === "steer" ? { steering: true } : {}),
 					},
 		);
+		if (options?.excludeFileMentions?.length) {
+			this.#queuedMessageExcludeFileMentions.set(message, options.excludeFileMentions);
+		}
 		if (mode === "aside") {
 			if (await this.#sessionGenerationChanged(sessionGeneration)) return false;
 			this.#queuedMessageRawText.set(message, rawText);

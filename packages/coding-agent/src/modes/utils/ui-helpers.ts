@@ -1372,10 +1372,16 @@ export class UiHelpers {
 		text: string,
 		mode: "steer" | "followUp",
 		images?: ImageContent[],
-		options?: { preserveDraft?: boolean },
+		options?: { preserveDraft?: boolean; onDispatched?: () => void; excludeFileMentions?: readonly string[] },
 	): void {
 		const queuedImages = images && images.length > 0 ? images : undefined;
-		this.ctx.compactionQueuedMessages.push({ text, mode, images: queuedImages } as CompactionQueuedMessage);
+		this.ctx.compactionQueuedMessages.push({
+			text,
+			mode,
+			images: queuedImages,
+			onDispatched: options?.onDispatched,
+			excludeFileMentions: options?.excludeFileMentions,
+		} as CompactionQueuedMessage);
 		if (options?.preserveDraft) this.ctx.editor.addToHistory(text);
 		else this.ctx.editor.clearDraft(text);
 		this.ctx.updatePendingMessagesDisplay();
@@ -1413,6 +1419,8 @@ export class UiHelpers {
 				streamingBehavior: message.mode,
 				images: message.images,
 				onPromptQueued: onQueued,
+				onPromptDispatched: message.onDispatched,
+				excludeFileMentions: message.excludeFileMentions,
 			});
 			this.#parkLoopOnLocalConsume(message.text, forwarded);
 			return;
@@ -1437,10 +1445,18 @@ export class UiHelpers {
 			message.text,
 			() =>
 				message.mode === "followUp"
-					? this.ctx.session.followUp(message.text, message.images, { onPromptQueued: onQueued })
-					: this.ctx.session.steer(message.text, message.images, { onPromptQueued: onQueued }),
+					? this.ctx.session.followUp(message.text, message.images, {
+							onPromptQueued: onQueued,
+							excludeFileMentions: message.excludeFileMentions,
+						})
+					: this.ctx.session.steer(message.text, message.images, {
+							onPromptQueued: onQueued,
+							excludeFileMentions: message.excludeFileMentions,
+						}),
 			{ imageCount: message.images?.length ?? 0 },
 		);
+		// On the session's real queue now; a restore before this point never fired it.
+		message.onDispatched?.();
 	}
 
 	isKnownSlashCommand(text: string): boolean {
@@ -1629,6 +1645,8 @@ export class UiHelpers {
 						images: first.images,
 						onPromptQueued: onFirstQueued,
 						onPromptAdmitted: onFirstAdmitted,
+						onPromptDispatched: first.onDispatched,
+						excludeFileMentions: first.excludeFileMentions,
 					})
 					.catch((error: unknown) => {
 						disposeFirstPrompt();

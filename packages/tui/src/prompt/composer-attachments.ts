@@ -1,5 +1,6 @@
 import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { allowsModelMentions, allowsSkillTokens, SKILL_TOKEN_RE } from "./skill-tokens";
+import { quotedFileReferenceRanges } from "./agent-mention-syntax";
 import { MODEL_MENTION_RE, modelMentionToken, resolveModelMentionToken } from "./model-mention-syntax";
 import { SYMBOL_PRESETS } from "../theme/symbols";
 import { type ThemeColor, theme } from "../theme/theme";
@@ -352,6 +353,7 @@ export function renderPlaceholders(
 	tokenRegex: RegExp = COMPOSER_TOKEN_REGEX,
 ): string {
 	tokenRegex.lastIndex = 0;
+	const quotedRefs = quotedFileReferenceRanges(text);
 	let result = "";
 	let last = 0;
 	let matched = false;
@@ -362,7 +364,12 @@ export function renderPlaceholders(
 		matched = true;
 		if (match.index > last) result += renderers.renderText(text.slice(last, match.index));
 		const label = match[0];
-		if (match.groups?.agent !== undefined) {
+		if (
+			match.groups?.agent !== undefined &&
+			quotedRefs.some(range => match.index >= range.start && match.index < range.end)
+		) {
+			result += renderers.renderText(label);
+		} else if (match.groups?.agent !== undefined) {
 			result += renderers.renderAgent ? renderers.renderAgent(label, label.slice(1)) : renderers.renderText(label);
 		} else if (match.groups?.mention !== undefined) {
 			result += renderers.renderMention(label);

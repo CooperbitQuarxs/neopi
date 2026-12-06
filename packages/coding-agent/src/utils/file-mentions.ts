@@ -175,7 +175,7 @@ async function buildDirectoryListing(absolutePath: string): Promise<{ output: st
 }
 
 /** Extract all @filepath mentions from text */
-export function extractFileMentions(text: string): string[] {
+export function extractFileMentions(text: string, excludeUnquoted?: readonly string[]): string[] {
 	const matches = [...text.matchAll(FILE_MENTION_REGEX)];
 	const mentions: string[] = [];
 
@@ -188,6 +188,8 @@ export function extractFileMentions(text: string): string[] {
 
 		const cleaned = match[1] !== undefined || match[2] !== undefined ? rawPath.trim() : sanitizeMentionPath(rawPath);
 		if (!cleaned) continue;
+		// A recognized unquoted agent mention is not a file reference; a quoted one still is.
+		if (match[3] !== undefined && excludeUnquoted?.includes(cleaned)) continue;
 
 		mentions.push(cleaned);
 	}

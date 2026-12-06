@@ -565,6 +565,15 @@ export interface PromptOptions {
 	 */
 	onPromptAdmitted?: () => void;
 	/**
+	 * Called once this prompt has actually been dispatched: its run went live
+	 * (after usage/model/API-key preflight) or it was pushed onto a real
+	 * steer/follow-up/aside queue. Never called for a prompt dropped, refused,
+	 * or handed back before dispatch, nor for one consumed locally by a command.
+	 */
+	onPromptDispatched?: () => void;
+	/** Unquoted `@path` tokens already resolved as agent mentions by the caller: not auto-read as files. Quoted references still are. */
+	excludeFileMentions?: readonly string[];
+	/**
 	 * Called synchronously when this prompt is pushed onto the steer or
 	 * follow-up queue, just before {@link onPromptAdmitted}, with the messages it
 	 * pushed (its hidden companions, then the prompt), so a caller can tell them
@@ -616,6 +625,8 @@ export interface FollowUpOptions {
 	origin?: MessageOrigin;
 	/** Called synchronously with the messages pushed onto the follow-up queue. See {@link PromptOptions.onPromptQueued}. */
 	onPromptQueued?: PromptOptions["onPromptQueued"];
+	/** See {@link PromptOptions.excludeFileMentions}; carried with the queued message until it runs. */
+	excludeFileMentions?: PromptOptions["excludeFileMentions"];
 }
 
 /** Options for AgentSession.steer(). */
@@ -628,6 +639,8 @@ export interface SteerOptions {
 	origin?: MessageOrigin;
 	/** Called synchronously with the messages pushed onto the steering queue. See {@link PromptOptions.onPromptQueued}. */
 	onPromptQueued?: PromptOptions["onPromptQueued"];
+	/** See {@link PromptOptions.excludeFileMentions}; carried with the queued message until it runs. */
+	excludeFileMentions?: PromptOptions["excludeFileMentions"];
 }
 
 /** Options for AgentSession.sendUserMessage(). */

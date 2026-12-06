@@ -42,12 +42,25 @@ export function resolveAgentMentionToken(
 	return mention && { name: mention.value, suffix: mention.suffix };
 }
 
+/** Complete quoted file references (`@"…"` / `@'…'`): `@name` inside them is path text, never a mention. */
+export function quotedFileReferenceRanges(text: string): { start: number; end: number }[] {
+	const ranges: { start: number; end: number }[] = [];
+	for (const match of text.matchAll(/(^|\s)@(?:"[^"]+"|'[^']+')/g)) {
+		const start = match.index + match[1]!.length;
+		ranges.push({ start, end: start + match[0].length - match[1]!.length });
+	}
+	return ranges;
+}
+
 /** Distinct agents mentioned in a plain prompt, in order of first mention. */
 export function mentionedAgents(text: string, isAgent: (name: string) => boolean): string[] {
 	if (!text.includes("@") || !allowsAgentMentions(text)) return [];
+	const quoted = quotedFileReferenceRanges(text);
 	const names = new Set<string>();
 	AGENT_MENTION_RE.lastIndex = 0;
 	for (const match of text.matchAll(AGENT_MENTION_RE)) {
+		const at = match.index + match[1]!.length;
+		if (quoted.some(range => at >= range.start && at < range.end)) continue;
 		const mention = resolveAgentMentionToken(match[2]!, isAgent);
 		if (mention) names.add(mention.name);
 	}

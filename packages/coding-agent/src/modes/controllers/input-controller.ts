@@ -1779,8 +1779,16 @@ export class InputController {
 			// Queue input during compaction
 			if (this.ctx.session.isCompacting) {
 				const images = inputImages && inputImages.length > 0 ? [...inputImages] : undefined;
-				this.ctx.queueCompactionMessage(text, "steer", images);
-				this.#dmMentionedAgents(submittedText);
+				const heldMention = this.#mentionDispatch(submittedText);
+				this.ctx.queueCompactionMessage(
+					text,
+					"steer",
+					images,
+					heldMention && {
+						onDispatched: heldMention.onPromptDispatched,
+						excludeFileMentions: heldMention.excludeFileMentions,
+					},
+				);
 				// An inline `/loop` body queued here arms the loop only when it is
 				// an actual model prompt. Skill/bash/python bodies never reach this
 				// branch, but an extension-command body would otherwise be retained
@@ -1857,7 +1865,8 @@ export class InputController {
 			const liveEntryId = deferred ? undefined : this.#reserveLiveEntryId();
 
 			// Recipients come from what she typed: a hook, the chain or a prompt-returning command adds none.
-			this.#dmMentionedAgents(submittedText);
+			// They are DMed only once the session actually dispatches this prompt (live or queued).
+			const mention = this.#mentionDispatch(submittedText);
 			// If streaming, use prompt() with steer behavior
 			// This handles extension commands (execute immediately), prompt template expansion, and queueing
 			if (this.ctx.session.isStreaming) {
@@ -1881,6 +1890,10 @@ export class InputController {
 								streamingBehavior: "steer",
 								images,
 								...(commandActor && { commandActor }),
+								...(mention && {
+									onPromptDispatched: mention.onPromptDispatched,
+									excludeFileMentions: mention.excludeFileMentions,
+								}),
 								...live.options,
 							}),
 						{ imageCount: images?.length ?? 0 },
@@ -1934,6 +1947,10 @@ export class InputController {
 						imageLinks: inputImageLinks,
 						streamingBehavior: "steer",
 						entryId: liveEntryId,
+						...(mention && {
+							onPromptDispatched: mention.onPromptDispatched,
+							excludeFileMentions: mention.excludeFileMentions,
+						}),
 					},
 					{ clearEditor: false },
 				);
@@ -1962,6 +1979,10 @@ export class InputController {
 								streamingBehavior: "steer",
 								images,
 								...(commandActor && { commandActor }),
+								...(mention && {
+									onPromptDispatched: mention.onPromptDispatched,
+									excludeFileMentions: mention.excludeFileMentions,
+								}),
 								...live.options,
 							}),
 						{
@@ -2371,14 +2392,27 @@ export class InputController {
 	 * dispatch and reports each delivery like `/irc`. Eval/REPL input and remote-control
 	 * submissions (not typed by the operator, so not hers to send) never fan out.
 	 */
-	#dmMentionedAgents(typed: string, except?: string): void {
+	#mentionDispatch(
+		typed: string,
+		except?: string,
+	): { onPromptDispatched: () => void; excludeFileMentions: string[] } | undefined {
 		const source = this.ctx.agentMentions;
-		if (!source || !typed.includes("@") || currentControlActor()) return;
+		if (!source || !typed.includes("@") || currentControlActor()) return undefined;
 		if (parseReplEvalInput(typed.trim(), this.ctx.session.extensionRunner?.getEvalBackendAliases()) !== undefined) {
-			return;
+			return undefined;
 		}
-		const peers = mentionedAgents(typed, name => name !== except && source.mentionable(name));
-		if (peers.length > 0) void sendOperatorDms(this.ctx, peers, typed.trim());
+		const recognized = mentionedAgents(typed, name => source.mentionable(name));
+		if (recognized.length === 0) return undefined;
+		const peers = recognized.filter(name => name !== except);
+		let sent = false;
+		return {
+			excludeFileMentions: recognized,
+			onPromptDispatched: () => {
+				if (sent) return;
+				sent = true;
+				if (peers.length > 0) void sendOperatorDms(this.ctx, peers, typed.trim());
+			},
+		};
 	}
 
 	/** Submit to the focused agent, except for explicitly confirmed host-owned commands. */
@@ -2525,11 +2559,21 @@ export class InputController {
 				// optimistically painting a user message for a locally consumed command.
 				await target.prompt(text, { streamingBehavior, images, ...(commandActor && { commandActor }) });
 			} else {
-				// The focused agent receives the prompt itself; anyone else it mentions gets a DM.
-				if (!commandPrompt) this.#dmMentionedAgents(text, focusedId);
+				// The focused agent receives the prompt itself; anyone else it mentions gets a DM,
+				// but only once the target session actually dispatches the prompt.
+				const mention = commandPrompt ? undefined : this.#mentionDispatch(text, focusedId);
 				await this.ctx.withLocalSubmission(
 					text,
-					() => promptTarget.prompt(text, { streamingBehavior, images, ...(commandActor && { commandActor }) }),
+					() =>
+						promptTarget.prompt(text, {
+							streamingBehavior,
+							images,
+							...(commandActor && { commandActor }),
+							...(mention && {
+								onPromptDispatched: mention.onPromptDispatched,
+								excludeFileMentions: mention.excludeFileMentions,
+							}),
+						}),
 					{ imageCount: images?.length ?? 0 },
 				);
 			}
@@ -3211,8 +3255,14 @@ export class InputController {
 			) {
 				return;
 			}
-			this.ctx.queueCompactionMessage(text, "followUp", images, { preserveDraft: true });
-			this.#dmMentionedAgents(typed);
+			const heldMention = this.#mentionDispatch(typed);
+			this.ctx.queueCompactionMessage(text, "followUp", images, {
+				preserveDraft: true,
+				...(heldMention && {
+					onDispatched: heldMention.onPromptDispatched,
+					excludeFileMentions: heldMention.excludeFileMentions,
+				}),
+			});
 			return;
 		}
 
@@ -3260,14 +3310,21 @@ export class InputController {
 			this.ctx.showError(error instanceof Error ? error.message : String(error));
 		};
 
-		this.#dmMentionedAgents(typed);
+		const mention = this.#mentionDispatch(typed);
 		if (this.ctx.session.isStreaming) {
 			this.ctx.editor.addToHistory(text);
 			try {
 				await this.ctx.withLocalSubmission(
 					text,
 					() => {
-						const pending = this.ctx.session.prompt(text, { streamingBehavior: "followUp", images });
+						const pending = this.ctx.session.prompt(text, {
+							streamingBehavior: "followUp",
+							images,
+							...(mention && {
+								onPromptDispatched: mention.onPromptDispatched,
+								excludeFileMentions: mention.excludeFileMentions,
+							}),
+						});
 						admitted();
 						return pending;
 					},
@@ -3287,7 +3344,13 @@ export class InputController {
 			await this.ctx.withLocalSubmission(
 				text,
 				() => {
-					const pending = this.ctx.session.prompt(text, { images });
+					const pending = this.ctx.session.prompt(text, {
+						images,
+						...(mention && {
+							onPromptDispatched: mention.onPromptDispatched,
+							excludeFileMentions: mention.excludeFileMentions,
+						}),
+					});
 					admitted();
 					return pending;
 				},

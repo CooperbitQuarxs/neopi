@@ -56,7 +56,10 @@ async function createHarness(factory: ExtensionFactory) {
 	);
 	const runner = new ExtensionRunner([extension], runtime, process.cwd(), sessionManager, {} as ModelRegistry);
 	const editor = new CustomEditor(getEditorTheme());
-	const prompt = vi.fn(async (_text: string, _options?: PromptOptions) => true);
+	const prompt = vi.fn(async (_text: string, options?: PromptOptions) => {
+		options?.onPromptDispatched?.();
+		return true;
+	});
 	let submissionGeneration = 0;
 	const session = {
 		extensionRunner: runner,
@@ -977,11 +980,40 @@ describe("composer @ agent mentions", () => {
 			const send = withMentions(h);
 			Object.defineProperties(h.ctx, {
 				focusedAgentId: { value: "focused-task" },
-				viewSession: { value: { isStreaming: true, prompt: vi.fn(async () => true) } },
+				viewSession: {
+					value: {
+						isStreaming: true,
+						prompt: vi.fn(async (_text: string, options?: PromptOptions) => {
+							options?.onPromptDispatched?.();
+							return true;
+						}),
+					},
+				},
 			});
 			h.editor.setText("@focused-task ask @Scout");
 			await h.pressSubmit(key);
 			expect(send.mock.calls.map(call => call[0])).toEqual(["Scout"]);
+		});
+
+		it(`${label} sends no DM when dispatch rejects before the prompt reaches the session`, async () => {
+			const h = await createHarness(() => {});
+			const send = withMentions(h);
+			h.prompt.mockImplementationOnce(async () => {
+				throw new Error("No model selected");
+			});
+			h.editor.setText("@Scout hi");
+			await h.pressSubmit(key);
+			expect(send).not.toHaveBeenCalled();
+		});
+
+		it(`${label} ignores a mention inside a quoted file reference`, async () => {
+			const h = await createHarness(() => {});
+			const send = withMentions(h);
+			h.editor.setText('@"Planning @Scout notes.md" @Worker hi');
+			await h.pressSubmit(key);
+			expect(send.mock.calls.map(call => call[0])).toEqual(["Worker"]);
+			// The recognized unquoted mention is excluded from file auto-read; the quoted path is not in the exclusion list.
+			expect(h.prompt.mock.calls[0]?.[1]?.excludeFileMentions).toEqual(["Worker"]);
 		});
 
 		it(`${label} from a remote control client is not sent as the operator`, async () => {

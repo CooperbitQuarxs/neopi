@@ -193,4 +193,11 @@ describe("@ agent mentions in the composer", () => {
 		expect(mentionedAgents("/irc Scout hi @Worker", known)).toEqual([]);
 		expect(mentionedAgents("!echo @Scout", known)).toEqual([]);
 	});
+
+	it("never reads a mention inside a quoted file reference", () => {
+		const known = (name: string) => name === "Scout" || name === "Worker";
+		expect(mentionedAgents('@"Planning @Scout notes.md" @Worker hi', known)).toEqual(["Worker"]);
+		expect(mentionedAgents("@'Draft @Worker plan.txt' @Scout hi", known)).toEqual(["Scout"]);
+		expect(mentionedAgents('@"Scout"', known)).toEqual([]);
+	});
 });
