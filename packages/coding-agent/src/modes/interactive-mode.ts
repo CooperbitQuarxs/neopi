@@ -4870,6 +4870,10 @@ export class InteractiveMode implements InteractiveModeContext {
 			followUpEntryIds?: string[];
 			onPromptDispatched?: () => void;
 			excludeFileMentions?: readonly string[];
+			followUpDispatch?: readonly (
+				| { onPromptDispatched?: () => void; excludeFileMentions?: readonly string[] }
+				| undefined
+			)[];
 		},
 		options?: { preserveDraft?: boolean; clearEditor?: boolean },
 	): SubmittedUserInput {
@@ -4885,6 +4889,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			followUpEntryIds: input.followUpEntryIds,
 			onPromptDispatched: input.onPromptDispatched,
 			excludeFileMentions: input.excludeFileMentions,
+			followUpDispatch: input.followUpDispatch,
 			cancelled: false,
 			started: false,
 		};

@@ -542,6 +542,7 @@ export async function submitInteractiveInput(
 						streamingBehavior,
 						onPromptDispatched: input.onPromptDispatched,
 						excludeFileMentions: input.excludeFileMentions,
+						followUpDispatch: input.followUpDispatch,
 						...(input.commandActor && { commandActor: input.commandActor }),
 						followUps: input.followUps,
 						...(live && {

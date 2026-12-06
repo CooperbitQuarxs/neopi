@@ -3030,6 +3030,10 @@ export class InputController {
 				// and hands the whole list back if the first never reaches the agent.
 				const [first = "", ...rest] = messages;
 				const followUps = rest.length > 0 ? rest : undefined;
+				const restDispatch = mentions
+					.slice(1)
+					.map(m => m && { onPromptDispatched: m.onPromptDispatched, excludeFileMentions: m.excludeFileMentions });
+				const followUpDispatch = followUps && restDispatch.some(Boolean) ? restDispatch : undefined;
 				const [firstEntryId, ...restEntryIds] = entryIds;
 				const followUpEntryIds = followUps && restEntryIds.length > 0 ? (restEntryIds as string[]) : undefined;
 				const disposeRest = rest.map(message => this.ctx.recordLocalSubmission(message));
@@ -3045,6 +3049,7 @@ export class InputController {
 								onPromptDispatched: mentions[0].onPromptDispatched,
 								excludeFileMentions: mentions[0].excludeFileMentions,
 							}),
+							...(followUpDispatch && { followUpDispatch }),
 							...(firstEntryId !== undefined && { entryId: firstEntryId, followUpEntryIds }),
 						}),
 					);
@@ -3063,6 +3068,7 @@ export class InputController {
 										onPromptDispatched: mentions[0].onPromptDispatched,
 										excludeFileMentions: mentions[0].excludeFileMentions,
 									}),
+									...(followUpDispatch && { followUpDispatch }),
 									...(firstEntryId !== undefined && {
 										entryId: firstEntryId,
 										followUpEntryIds,

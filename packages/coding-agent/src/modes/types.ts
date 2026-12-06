@@ -137,6 +137,10 @@ export type SubmittedUserInput = {
 	entryId?: string;
 	/** Reserved entry ids for `followUps`, by index. */
 	followUpEntryIds?: string[];
+	followUpDispatch?: readonly (
+		| { onPromptDispatched?: () => void; excludeFileMentions?: readonly string[] }
+		| undefined
+	)[];
 	/** Fires once the session actually dispatches this submission (live run or real queue). */
 	onPromptDispatched?: () => void;
 	/** Unquoted agent-mention tokens in text: not auto-read as files when it dispatches. */
@@ -575,6 +579,10 @@ export interface InteractiveModeContext {
 			followUps?: string[];
 			entryId?: string;
 			followUpEntryIds?: string[];
+			followUpDispatch?: readonly (
+				| { onPromptDispatched?: () => void; excludeFileMentions?: readonly string[] }
+				| undefined
+			)[];
 		},
 		options?: { preserveDraft?: boolean; clearEditor?: boolean },
 	): SubmittedUserInput;

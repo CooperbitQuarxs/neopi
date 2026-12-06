@@ -593,6 +593,11 @@ export interface PromptOptions {
 	followUps?: readonly string[];
 	/** Reserved entry ids for {@link followUps}, by index; released if the follow-ups are handed back. */
 	followUpEntryIds?: readonly string[];
+	/** Per-follow-up dispatch/exclusion carry, by index like {@link followUpEntryIds}; fired/applied only when that follow-up is actually released onto the queue. */
+	followUpDispatch?: readonly (
+		| { onPromptDispatched?: () => void; excludeFileMentions?: readonly string[] }
+		| undefined
+	)[];
 }
 
 /** Payload for {@link AgentSession.setPromptDropped}: a user prompt cancelled
