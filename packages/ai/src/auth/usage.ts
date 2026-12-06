@@ -758,22 +758,31 @@ export class UsageService implements UsageApi {
 				continue;
 			}
 
-			if (entries.length === 0) {
-				const runtimeKey = this.#deps.overrides.runtimeKey(providerId);
-				const extensionUsageKeyConfig = this.#runtimeUsageProviderOverrides.get(provider)?.apiKey,
+			// Inference sends a runtime or NanoGPT config override before any stored
+			// row (KeyCascade.#resolve), so for NanoGPT probe that key even when rows
+			// exist; each stored row still reports its own account.
+			const runtimeKey = this.#deps.overrides.runtimeKey(providerId);
+			const config = provider === "nanogpt" ? this.#deps.overrides.configKey(provider) : undefined;
+			let overrideRequest: UsageRequestDescriptor | undefined;
+			let overrideKey: string | undefined;
+			if (entries.length === 0 || (provider === "nanogpt" && (runtimeKey !== undefined || config !== undefined))) {
+				const extensionUsageKeyConfig =
+						entries.length === 0 ? this.#runtimeUsageProviderOverrides.get(provider)?.apiKey : undefined,
 					extensionUsageKey = extensionUsageKeyConfig
 						? await this.#deps.overrides.resolve(extensionUsageKeyConfig)
 						: undefined;
-				const config = provider === "nanogpt" ? this.#deps.overrides.configKey(provider) : undefined;
-				const apiKey =
+				overrideKey =
 					runtimeKey ??
 					extensionUsageKey ??
-					(config !== undefined ? await this.#deps.overrides.resolve(config) : getEnvApiKey(providerId));
-				if (!apiKey) continue;
-				const request = usageRequest(provider, { type: "api_key", apiKey }, baseUrl);
-				if (providerImpl.supports && !providerImpl.supports(request)) continue;
-				requests.push(request);
-				continue;
+					(config !== undefined
+						? await this.#deps.overrides.resolve(config)
+						: entries.length === 0
+							? getEnvApiKey(providerId)
+							: undefined);
+				if (overrideKey) {
+					const request = usageRequest(provider, { type: "api_key", apiKey: overrideKey }, baseUrl);
+					if (!providerImpl.supports || providerImpl.supports(request)) overrideRequest = request;
+				}
 			}
 
 			for (const entry of entries) {
@@ -787,6 +796,8 @@ export class UsageService implements UsageApi {
 					// 401 and flag a working credential as bad.
 					const apiKey = await this.#deps.overrides.resolve(credential.key);
 					if (!apiKey) continue;
+					// The row already probes this material; don't fetch it twice.
+					if (apiKey === overrideKey) overrideRequest = undefined;
 					request = usageRequest(provider, { type: "api_key", apiKey }, baseUrl);
 				} else {
 					request = oauthUsageRequest(provider, credential, baseUrl);
@@ -795,6 +806,7 @@ export class UsageService implements UsageApi {
 				request.credentialId = entry.id;
 				requests.push(request);
 			}
+			if (overrideRequest) requests.push(overrideRequest);
 		}
 
 		return requests;

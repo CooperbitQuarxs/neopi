@@ -899,6 +899,41 @@ describe("AuthStorage usage cache: provider failure policy", () => {
 		}
 	});
 
+	it("probes the active NanoGPT override alongside stored rows without duplicating shared material", async () => {
+		const probe = async (runtimeKey: string): Promise<(string | null)[]> => {
+			const headers: Headers[] = [];
+			const storage = new AuthStorage(
+				makeStore([
+					{
+						id: 1,
+						provider: "nanogpt",
+						credential: { type: "api_key", key: "fixture-stored-key" },
+						disabledCause: null,
+					},
+				]),
+				{
+					usageFetch: Object.assign(
+						async (_input: string | URL | Request, init?: RequestInit) => {
+							headers.push(new Headers(init?.headers));
+							return Response.json({ active: false, state: "inactive", limits: {} });
+						},
+						{ preconnect: () => {} },
+					),
+				},
+			);
+			try {
+				await storage.credentials.reload();
+				storage.keys.setRuntime("nanogpt", runtimeKey);
+				await storage.usage.reports({ provider: "nanogpt" });
+				return headers.map(header => header.get("authorization")).sort();
+			} finally {
+				storage.close();
+			}
+		};
+		expect(await probe("fixture-runtime-key")).toEqual(["Bearer fixture-runtime-key", "Bearer fixture-stored-key"]);
+		expect(await probe("fixture-stored-key")).toEqual(["Bearer fixture-stored-key"]);
+	});
+
 	it("does not replay expired NanoGPT quotas or key policy during a failed refresh cooldown", async () => {
 		const store = makeStore([
 			{ id: 1, provider: "nanogpt", credential: { type: "api_key", key: "fixture-key" }, disabledCause: null },
