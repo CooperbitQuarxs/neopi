@@ -17,6 +17,12 @@ inherit the ordinary context limit. These controls replace the per-role budget
 rows in Settings and keep the existing
 `roleSettings.<role>["compaction.thresholdTokens"]` keys and stored values.
 
+If a provider request still fails after recovery, the model picker can show
+the reason in Recent and search results. The reason does not block selection
+or change routing. It expires within 24 hours or clears when the same model,
+route, and credential produce a usable reply, including a tool call. Provider
+restrictions are shown separately from these in-process observations.
+
 ### Model folders
 
 The fullscreen `/model` picker (also Alt+P) and `/roles` share a **Folders**

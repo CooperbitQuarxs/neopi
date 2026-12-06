@@ -32,12 +32,14 @@ import {
 import { getCustomApi } from "./api-registry";
 import {
 	createAuthRetryKeyState,
+	NO_AUTH_SENTINEL,
 	isApiKeyResolver,
 	preferAuthRetryError,
 	resolvedApiKeyBearer,
 	resolveNextAuthRetryKey,
 } from "./auth-retry";
 import type { OAuthRequestIdentity } from "./auth/types";
+import { AUTHENTICATED_SENTINEL } from "./registry/types";
 import { withProbedThinking } from "./thinking-probe";
 import { getEnvApiKey } from "./env-api-key";
 import * as AIError from "./error";
@@ -102,6 +104,14 @@ import { wrapLeakedThinkingStream } from "./utils/leaked-thinking-stream";
 import { withResolvedHeaders } from "./utils/model-headers";
 import { withThinkingLoopGuard } from "./utils/thinking-loop";
 import { withTransportFetch } from "./utils/transport-fetch";
+import {
+	type ObservedProviderAttempt,
+	providerObservationScope,
+	type ProviderSendReceipt,
+	providerSendScope,
+	stampProviderSettlement,
+} from "./utils/request-receipt";
+import { apiKeyAccountKey } from "./auth/types";
 
 function isGoogleVertexAuthenticatedModel(model: Model<Api>): boolean {
 	return (
@@ -1233,7 +1243,40 @@ type AuthRetryFailure = {
 	error: unknown;
 	bufferedEvents: AssistantMessageEvent[];
 	terminalEvent?: Extract<AssistantMessageEvent, { type: "error" }>;
+	attempt?: ObservedProviderAttempt;
 };
+
+function providerCredentialIdentity(apiKey: string | undefined, credentialId: number | undefined): string {
+	if (credentialId !== undefined) return `stored:${credentialId}`;
+	return apiKey && apiKey !== NO_AUTH_SENTINEL ? apiKeyAccountKey({ key: apiKey }) : "keyless";
+}
+
+function describeProviderAttempt(
+	message: ObservedProviderAttempt["message"],
+	apiKey: string | undefined,
+	credentialId: number | undefined,
+	send: ProviderSendReceipt,
+): ObservedProviderAttempt {
+	const { api, model, stopReason, stopDetails, errorId, errorStatus, errorMessage } = message;
+	return {
+		...stampProviderSettlement(),
+		credential: providerCredentialIdentity(apiKey, credentialId),
+		refusal: send.refusal,
+		message: {
+			api,
+			model,
+			stopReason,
+			stopDetails: stopDetails && { type: stopDetails.type },
+			errorId,
+			errorStatus,
+			errorMessage: send.opaqueWireAuth
+				? undefined
+				: apiKey
+					? errorMessage?.replaceAll(apiKey, "[redacted]")
+					: errorMessage,
+		},
+	};
+}
 
 function extractStatusFromAssistantError(message: AssistantMessage): number | undefined {
 	if (message.errorStatus !== undefined) return message.errorStatus;
@@ -1401,6 +1444,11 @@ function streamSimpleRequest<TApi extends Api>(
 	);
 
 	const apiKeyResolver = isApiKeyResolver(requestOptions?.apiKey) ? requestOptions.apiKey : undefined;
+	const observableAuth =
+		model.transport !== "pi-native" &&
+		model.api !== "google-vertex" &&
+		model.api !== "bedrock-converse-stream" &&
+		model.api !== "antigravity-acp";
 	if (apiKeyResolver) {
 		const outer = new AssistantMessageEventStream();
 		const signal = requestOptions?.signal;
@@ -1415,6 +1463,10 @@ function streamSimpleRequest<TApi extends Api>(
 		): Promise<AuthRetryFailure | undefined> => {
 			const bufferedEvents: AssistantMessageEvent[] = [];
 			let emittedReplayUnsafeEvent = false;
+			const observation = providerObservationScope.getStore();
+			const canObserve = observableAuth && apiKey !== AUTHENTICATED_SENTINEL;
+			const send: ProviderSendReceipt = { sent: false };
+			let attempt: ObservedProviderAttempt | undefined;
 			const flushBuffered = (): void => {
 				emitBufferedEvents(outer, bufferedEvents);
 				bufferedEvents.length = 0;
@@ -1428,12 +1480,29 @@ function streamSimpleRequest<TApi extends Api>(
 					oauthIdentity,
 					fetch: wrapFetchForCredentialScope(requestOptions.fetch ?? fetch, credentialScope),
 				};
-				const inner = streamSimpleRequest(model, context, attemptOptions);
+				const inner =
+					observation && canObserve
+						? providerSendScope.run(send, () => streamSimpleRequest(model, context, attemptOptions))
+						: streamSimpleRequest(model, context, attemptOptions);
 				for await (const event of inner) {
 					if (credentialId !== undefined) {
 						if ("partial" in event) event.partial.credentialId = credentialId;
 						else if (event.type === "done") event.message.credentialId = credentialId;
 						else event.error.credentialId = credentialId;
+					}
+					if (
+						observation &&
+						canObserve &&
+						send.sent &&
+						!send.unattributable &&
+						(event.type === "done" || event.type === "error")
+					) {
+						attempt = describeProviderAttempt(
+							event.type === "done" ? event.message : event.error,
+							apiKey,
+							credentialId,
+							send,
+						);
 					}
 					if (!emittedReplayUnsafeEvent && event.type === "start") {
 						bufferedEvents.push(event);
@@ -1453,10 +1522,12 @@ function streamSimpleRequest<TApi extends Api>(
 							error: contextualizeAuthRetryError(model, createAssistantAuthError(event.error)),
 							bufferedEvents,
 							terminalEvent: event,
+							attempt,
 						};
 					}
 					flushBuffered();
 					emittedReplayUnsafeEvent = true;
+					if (attempt) observation?.settled(attempt);
 					outer.push(event);
 					if (outer.done) return undefined;
 				}
@@ -1467,6 +1538,20 @@ function streamSimpleRequest<TApi extends Api>(
 					outer.end(result);
 				}
 			} catch (error) {
+				if (observation && canObserve && send.sent && !send.unattributable && !signal?.aborted) {
+					attempt = describeProviderAttempt(
+						{
+							api: model.api,
+							model: model.id,
+							stopReason: "error",
+							errorStatus: AIError.status(error),
+							errorMessage: error instanceof Error ? error.message : undefined,
+						},
+						apiKey,
+						credentialId,
+						send,
+					);
+				}
 				if (
 					!emittedReplayUnsafeEvent &&
 					isRetryableUpstreamError(
@@ -1476,14 +1561,16 @@ function streamSimpleRequest<TApi extends Api>(
 						error instanceof Error ? error.message : undefined,
 					)
 				) {
-					return { error: contextualizeAuthRetryError(model, error), bufferedEvents };
+					return { error: contextualizeAuthRetryError(model, error), bufferedEvents, attempt };
 				}
 				flushBuffered();
+				if (attempt) observation?.settled(attempt);
 				outer.fail(error);
 			}
 			return undefined;
 		};
-		const emitFailure = (failure: AuthRetryFailure): void => {
+		const emitFailure = (failure: AuthRetryFailure, observed = failure.attempt): void => {
+			if (observed && !signal?.aborted) providerObservationScope.getStore()?.settled(observed);
 			emitBufferedEvents(outer, failure.bufferedEvents);
 			if (failure.terminalEvent) {
 				outer.push(failure.terminalEvent);
@@ -1546,6 +1633,12 @@ function streamSimpleRequest<TApi extends Api>(
 					},
 				);
 				if (nextKey === undefined) break;
+				if (
+					failure.attempt &&
+					failure.attempt.credential !== providerCredentialIdentity(nextKey, nextCredentialId)
+				) {
+					providerObservationScope.getStore()?.abandoned(failure.attempt);
+				}
 				const next = await runAttempt(nextKey, nextCredentialId, nextOAuthIdentity, nextScope);
 				if (!next) return;
 				reportedFailure =
@@ -1554,7 +1647,7 @@ function streamSimpleRequest<TApi extends Api>(
 						: next;
 				failure = next;
 			}
-			emitFailure(reportedFailure);
+			emitFailure(reportedFailure, failure.attempt);
 		})();
 		return outer;
 	}
@@ -1565,7 +1658,68 @@ function streamSimpleRequest<TApi extends Api>(
 		);
 	}
 
-	return withProbedThinking(model, context, requestOptions, streamSimpleDispatch);
+	const observation = providerObservationScope.getStore();
+	if (!observation || providerSendScope.getStore() || !observableAuth) {
+		return withProbedThinking(model, context, requestOptions, streamSimpleDispatch);
+	}
+	const send: ProviderSendReceipt = { sent: false };
+	const bearer = typeof requestOptions.apiKey === "string" ? requestOptions.apiKey : getEnvApiKey(model.provider);
+	const inner = providerSendScope.run(send, () =>
+		withProbedThinking(model, context, requestOptions, streamSimpleDispatch),
+	);
+	const outer = new AssistantMessageEventStream();
+	outer.forwardLocalWorkFrom(inner);
+	void (async () => {
+		try {
+			for await (const event of inner) {
+				if (
+					send.sent &&
+					!send.unattributable &&
+					bearer !== AUTHENTICATED_SENTINEL &&
+					!requestOptions.signal?.aborted &&
+					(event.type === "done" || event.type === "error")
+				) {
+					observation.settled(
+						describeProviderAttempt(
+							event.type === "done" ? event.message : event.error,
+							bearer,
+							requestOptions.credentialId,
+							send,
+						),
+					);
+				}
+				outer.push(event);
+				if (outer.done) return;
+			}
+			if (!outer.done) outer.end(await inner.result());
+		} catch (error) {
+			if (
+				send.sent &&
+				!send.unattributable &&
+				bearer !== AUTHENTICATED_SENTINEL &&
+				!requestOptions.signal?.aborted
+			) {
+				observation.settled(
+					describeProviderAttempt(
+						{
+							api: model.api,
+							model: model.id,
+							stopReason: "error",
+							errorStatus: AIError.status(error),
+							errorMessage: error instanceof Error ? error.message : undefined,
+						},
+						bearer,
+						requestOptions.credentialId,
+						send,
+					),
+				);
+			}
+			outer.fail(error);
+		} finally {
+			outer.forwardLocalWorkFrom(undefined);
+		}
+	})();
+	return outer;
 }
 
 function streamSimpleDispatch<TApi extends Api>(

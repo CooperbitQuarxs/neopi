@@ -1,3 +1,4 @@
+import { providerSendScope } from "../utils/request-receipt";
 import { promisify } from "node:util";
 import { gunzipSync, gzip } from "node:zlib";
 
@@ -240,8 +241,12 @@ export const streamDevin: StreamFunction<"devin-agent"> = (
 		try {
 			const fetchImpl = options?.fetch ?? fetch;
 			const baseUrl = (model.baseUrl || DEVIN_API_URL).replace(/\/+$/, "");
-			const auth = await fetchDevinAuthMetadata(options?.apiKey, baseUrl, fetchImpl, options?.signal);
+			const auth = await providerSendScope.exit(() =>
+				fetchDevinAuthMetadata(options?.apiKey, baseUrl, fetchImpl, options?.signal),
+			);
 			const chatBaseUrl = auth.baseUrl ?? baseUrl;
+			const receipt = providerSendScope.getStore();
+			if (receipt) receipt.opaqueWireAuth = true;
 			const turn: DevinTurn = {
 				apiKey: options?.apiKey,
 				userJwt: auth.userJwt,
@@ -265,7 +270,9 @@ export const streamDevin: StreamFunction<"devin-agent"> = (
 			// assignment JWT on the chat request that shares the cascade id.
 			let assignment: ModelAssignment | undefined;
 			if (model.compat.modelRouter) {
-				assignment = await assignDevinModel(model, turn, chatBaseUrl, fetchImpl, options?.signal);
+				assignment = await providerSendScope.exit(() =>
+					assignDevinModel(model, turn, chatBaseUrl, fetchImpl, options?.signal),
+				);
 				output.upstreamModel = assignment.modelUid;
 			}
 			let request = buildDevinChatRequest(model, context, options, turn, assignment);

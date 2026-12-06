@@ -1,4 +1,5 @@
 import { Effort, THINKING_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
+import { providerSendScope } from "./utils/request-receipt";
 import { clampThinkingLevelForModel, withoutUnverifiedThinking } from "@oh-my-pi/pi-catalog/model-thinking";
 import {
 	applyThinkingCapability,
@@ -94,31 +95,33 @@ async function probeAttempt<TApi extends Api>(
 	};
 	const context: Context = { messages: [{ role: "user", content: prompt, timestamp: Date.now() }] };
 	try {
-		const result = await run(candidate, context, {
-			apiKey: options.apiKey,
-			credentialId: options.credentialId,
-			oauthIdentity: options.oauthIdentity,
-			headers: options.headers,
-			fetch: probeFetch,
-			signal,
-			reasoning: format === "none" ? undefined : (effort ?? Effort.High),
-			maxTokens: PROBE_OUTPUT_TOKENS,
-			maxHttpAttempts: 1,
-			maxRetryDelayMs: 0,
-			maxInFlightRequests: options.maxInFlightRequests,
-			beforeDispatch: options.beforeDispatch,
-			streamFirstEventTimeoutMs: PROBE_TIMEOUT_MS,
-			streamIdleTimeoutMs: PROBE_TIMEOUT_MS,
-			cacheRetention: "none",
-			statefulResponses: false,
-			storeResponses: false,
-			preferWebsockets: false,
-			acceptEmptyResponse: true,
-			loopGuard: { enabled: false },
-			onPayload: () => {
-				if (++payloadCount > 1) throw new Error("Thinking capability probes cannot retry");
-			},
-		}).result();
+		const result = await providerSendScope.exit(() =>
+			run(candidate, context, {
+				apiKey: options.apiKey,
+				credentialId: options.credentialId,
+				oauthIdentity: options.oauthIdentity,
+				headers: options.headers,
+				fetch: probeFetch,
+				signal,
+				reasoning: format === "none" ? undefined : (effort ?? Effort.High),
+				maxTokens: PROBE_OUTPUT_TOKENS,
+				maxHttpAttempts: 1,
+				maxRetryDelayMs: 0,
+				maxInFlightRequests: options.maxInFlightRequests,
+				beforeDispatch: options.beforeDispatch,
+				streamFirstEventTimeoutMs: PROBE_TIMEOUT_MS,
+				streamIdleTimeoutMs: PROBE_TIMEOUT_MS,
+				cacheRetention: "none",
+				statefulResponses: false,
+				storeResponses: false,
+				preferWebsockets: false,
+				acceptEmptyResponse: true,
+				loopGuard: { enabled: false },
+				onPayload: () => {
+					if (++payloadCount > 1) throw new Error("Thinking capability probes cannot retry");
+				},
+			}).result(),
+		);
 		options.signal?.throwIfAborted();
 		if (responseStatus === 400 || responseStatus === 422) {
 			return { format, effort, accepted: false, observed: false };

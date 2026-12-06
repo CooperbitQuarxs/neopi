@@ -4,6 +4,7 @@ import { withInferenceUserAgent } from "../providers/inference-headers";
 import type { Api, FetchImpl, Model } from "../types";
 import { getProxyForProvider, withProxyInit } from "./proxy";
 import { createFetchRequestDebugSession, isRequestDebugEnabled } from "./request-debug";
+import { providerSendScope } from "./request-receipt";
 
 /** Stamped on a fetch already built by {@link transportFetch}. */
 const TRANSPORT_FETCH = Symbol("omp.transportFetch");
@@ -46,9 +47,29 @@ export function transportFetch(
 			if (extraCa) init = withExtraCaInit(init, extraCa);
 		}
 		if (proxyUrl) init = withProxyInit(input, init, proxyUrl);
-		if (!isRequestDebugEnabled()) return base(input, init);
+		const dispatch = () => {
+			const receipt = providerSendScope.getStore();
+			if (receipt && (init?.method ?? (input instanceof Request ? input.method : "GET")) === "POST") {
+				receipt.sent = true;
+				try {
+					const actual = new URL(input instanceof Request ? input.url : input);
+					const expected = new URL(model.baseUrl);
+					const prefix = expected.pathname.replace(/\/+$/, "");
+					if (
+						actual.origin !== expected.origin ||
+						(actual.pathname !== prefix && !actual.pathname.startsWith(`${prefix}/`))
+					) {
+						receipt.unattributable = true;
+					}
+				} catch {
+					receipt.unattributable = true;
+				}
+			}
+			return base(input, init);
+		};
+		if (!isRequestDebugEnabled()) return dispatch();
 		const session = await createFetchRequestDebugSession(input, init);
-		return session.wrapResponse(await base(input, init));
+		return session.wrapResponse(await dispatch());
 	};
 	if (base.preconnect) fetch.preconnect = base.preconnect;
 	fetch[TRANSPORT_FETCH] = true;

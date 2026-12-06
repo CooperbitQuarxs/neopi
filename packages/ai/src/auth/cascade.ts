@@ -1,3 +1,4 @@
+import { apiKeyAccountKey } from "./types";
 import { authPolicyFor } from "@oh-my-pi/pi-catalog/compat/auth";
 import { $env, $envExact, logger, type CredentialRequestScope } from "@oh-my-pi/pi-utils";
 import { type ApiKeyResolver, createOAuthProvenance, type ResolvedApiKey, resolveAfterRotation } from "../auth-retry";
@@ -731,6 +732,17 @@ export class KeyCascade implements KeysApi {
 		);
 		if (apiKeySource) return apiKeySource;
 		return undefined;
+	}
+
+	runtimeIdentity(provider: string): string | undefined {
+		const key = this.#deps.overrides.runtimeKey(provider);
+		return key ? apiKeyAccountKey({ key }) : undefined;
+	}
+	configIdentity(provider: string, sessionId?: string): string | undefined {
+		if (this.#deps.affinity.isRestricted(provider, sessionId) || this.source(provider)?.kind !== "config") return;
+		const reference = this.#deps.overrides.configKey(provider) ?? this.#deps.overrides.fallbackKey(provider);
+		if (!reference || reference.startsWith("!")) return;
+		return apiKeyAccountKey({ key: $envExact(reference) || reference });
 	}
 
 	setRuntime(provider: string, apiKey: string): void {

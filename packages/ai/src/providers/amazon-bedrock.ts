@@ -1,3 +1,4 @@
+import { providerSendScope } from "../utils/request-receipt";
 /**
  * Amazon Bedrock chat transport.
  *
@@ -264,12 +265,14 @@ async function sendBedrockRequest(
 		if ($flag("AWS_BEDROCK_SKIP_AUTH")) {
 			credentials = { accessKeyId: "dummy-access-key", secretAccessKey: "dummy-secret-key" };
 		} else {
-			credentials = await resolveAwsCredentials({
-				profile: options.profile,
-				region,
-				signal,
-				fetch: options.fetch,
-			});
+			credentials = await providerSendScope.exit(() =>
+				resolveAwsCredentials({
+					profile: options.profile,
+					region,
+					signal,
+					fetch: options.fetch,
+				}),
+			);
 		}
 		const signed = await signRequest({
 			method: "POST",

@@ -6333,6 +6333,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				compactionResult = await compactionTask;
 				checkedCompaction = true;
 				if (compactionResult.continuationScheduled || compactionResult.automaticContinuationBlocked) {
+					if (!compactionResult.continuationScheduled) this.#recovery.recordTerminalProviderFailure(msg);
 					// Early return skips the error tail; persist the terminal 413 so the JSONL records why the goal stopped (#9235).
 					if (
 						compactionResult.automaticContinuationBlocked &&

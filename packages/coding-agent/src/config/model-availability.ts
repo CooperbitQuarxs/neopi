@@ -1,4 +1,5 @@
 import {
+	apiKeyAccountKey,
 	type AuthStorage,
 	getEnvApiKey,
 	isCurrentLocalUsageReport,
@@ -9,6 +10,7 @@ import {
 import type { ModelAvailability, ModelAvailabilitySnapshot } from "@oh-my-pi/pi-tui/overlays/model-browser";
 import { getLocale, t } from "@oh-my-pi/pi-utils/i18n";
 import type { AgentSession } from "../session/agent-session";
+import { formatModelStringWithRouting } from "./model-resolver";
 
 export function eligibleCredentialIdentitiesForModel(
 	auth: Pick<AuthStorage, "credentials" | "keys" | "sessions">,
@@ -125,10 +127,29 @@ export function sessionModelAvailability(
 	let previousAuthState: string | undefined;
 	const catalogStaleness = new Map<string, boolean>();
 	let snapshot: ModelAvailabilitySnapshot | undefined;
+	let observedStore: AgentSession["modelRegistry"]["observedModelFailures"] | undefined;
+	let observedRevision: number | undefined;
+	let credentialGeneration: number | undefined;
+	let previousSessionId: string | undefined;
+	let failedModels: ReadonlySet<string> | undefined;
+	let failedProviders = new Set<string>();
 	return () => {
 		const reports = session.modelAvailabilityUsageReports;
 		const currentLocale = getLocale();
-		const auth = session.modelRegistry.authStorage;
+		const registry = session.modelRegistry;
+		const auth = registry.authStorage;
+		const store = registry.observedModelFailures;
+		const revision = store?.revision;
+		const generation = auth.credentials.generation;
+		const currentSessionId = session.sessionId;
+		if (store !== observedStore || revision !== observedRevision) {
+			failedModels = store?.failedModels();
+			failedProviders = new Set<string>();
+			for (const selector of failedModels ?? []) {
+				const separator = selector.indexOf("/");
+				if (separator !== -1) failedProviders.add(selector.slice(0, separator));
+			}
+		}
 		let authState = "";
 		const seenProviders = new Set<string>();
 		for (const report of reports ?? []) {
@@ -150,8 +171,18 @@ export function sessionModelAvailability(
 			}
 			authState += "\n";
 		}
+		for (const provider of failedProviders) {
+			const source = auth.keys.source(provider)?.kind;
+			const key = getEnvApiKey(provider);
+			authState += JSON.stringify([
+				provider,
+				source,
+				auth.keys.runtimeIdentity?.(provider),
+				auth.keys.configIdentity?.(provider, currentSessionId),
+				key && apiKeyAccountKey({ key }),
+			]);
+		}
 		let catalogChanged = false;
-		const registry = session.modelRegistry;
 		for (const [provider, stale] of catalogStaleness) {
 			if ((registry.getProviderDiscoveryState(provider)?.stale === true) !== stale) catalogChanged = true;
 		}
@@ -160,11 +191,19 @@ export function sessionModelAvailability(
 			reports !== previous ||
 			locale !== currentLocale ||
 			authState !== previousAuthState ||
-			catalogChanged
+			catalogChanged ||
+			store !== observedStore ||
+			revision !== observedRevision ||
+			generation !== credentialGeneration ||
+			currentSessionId !== previousSessionId
 		) {
 			previousAuthState = authState;
 			previous = reports;
 			locale = currentLocale;
+			observedStore = store;
+			observedRevision = revision;
+			credentialGeneration = generation;
+			previousSessionId = currentSessionId;
 			catalogStaleness.clear();
 			snapshot = createModelAvailabilitySnapshot({
 				catalogCurrent: model => {
@@ -184,6 +223,21 @@ export function sessionModelAvailability(
 								}),
 							)
 						: [],
+				observed: store && {
+					availabilityFor: model => {
+						if (!failedModels?.has(formatModelStringWithRouting(model))) return;
+						const eligible = eligibleCredentialIdentitiesForModel(auth, model, currentSessionId);
+						const reason = store.reasonForModel(
+							model,
+							currentSessionId,
+							eligible,
+							eligible.identities[0] === "config"
+								? auth.keys.configIdentity?.(model.provider, currentSessionId)
+								: auth.keys.runtimeIdentity?.(model.provider),
+						);
+						return reason ? { source: "observed", reason } : undefined;
+					},
+				},
 			});
 		}
 		return snapshot;

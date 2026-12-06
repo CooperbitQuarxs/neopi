@@ -1,0 +1,32 @@
+import { AsyncLocalStorage } from "node:async_hooks";
+import type { AssistantMessage } from "../types";
+
+export interface ObservedProviderAttempt {
+	readonly credential: string;
+	readonly order: number;
+	readonly at: number;
+	readonly refusal?: boolean;
+	readonly message: Pick<
+		AssistantMessage,
+		"api" | "model" | "stopReason" | "stopDetails" | "errorId" | "errorStatus" | "errorMessage"
+	>;
+}
+
+export interface ProviderObservation {
+	settled(attempt: ObservedProviderAttempt): void;
+	abandoned(attempt: ObservedProviderAttempt): void;
+}
+export interface ProviderSendReceipt {
+	sent: boolean;
+	refusal?: boolean;
+	opaqueWireAuth?: boolean;
+	/** An override made the selected credential or route unprovable. */
+	unattributable?: boolean;
+}
+export const providerSendScope = new AsyncLocalStorage<ProviderSendReceipt>();
+export const providerObservationScope = new AsyncLocalStorage<ProviderObservation>();
+let order = 0;
+
+export function stampProviderSettlement(): { order: number; at: number } {
+	return { order: ++order, at: Date.now() };
+}

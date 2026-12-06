@@ -1062,6 +1062,10 @@ export interface KeysApi {
 	peek(provider: string, options?: AuthPeekOptions): Promise<string | undefined>;
 	/** Resolve the first active auth source by precedence without refreshing credentials. */
 	source(provider: string, options?: AuthSourceOptions): AuthSource | undefined;
+	/** Opaque identity of a runtime override without resolving config or stored credentials. */
+	runtimeIdentity?(provider: string): string | undefined;
+	/** Opaque identity for a literal or environment-backed provider config; never runs commands. */
+	configIdentity?(provider: string, sessionId?: string): string | undefined;
 	/**
 	 * True when the provider has stored credentials but none of them carries
 	 * auth — i.e. its only credential is the KDL `empty-fallback` keyless-mode

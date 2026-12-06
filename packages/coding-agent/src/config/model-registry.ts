@@ -1,3 +1,4 @@
+import { ObservedModelFailures } from "../session/observed-model-failures";
 import * as path from "node:path";
 import type { ApiKeyResolver, FetchImpl, ResolvedApiKey, UsageProvider } from "@oh-my-pi/pi-ai";
 import {
@@ -498,6 +499,17 @@ export type ResolvedRequestAuth =
  * Model registry - loads and manages models, resolves API keys via AuthStorage.
  */
 export class ModelRegistry {
+	#observationCredentials: AuthStorage["credentials"] | undefined;
+	#observedModelFailures: ObservedModelFailures | undefined;
+
+	get observedModelFailures(): ObservedModelFailures {
+		const credentials = this.authStorage.credentials;
+		if (credentials !== this.#observationCredentials || !this.#observedModelFailures) {
+			this.#observationCredentials = credentials;
+			this.#observedModelFailures = new ObservedModelFailures();
+		}
+		return this.#observedModelFailures;
+	}
 	#models: Model<Api>[] = [];
 	#unprojectedModels: Model<Api>[] = [];
 	/**

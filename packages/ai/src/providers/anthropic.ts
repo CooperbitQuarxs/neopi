@@ -176,6 +176,7 @@ import {
 } from "./anthropic-identity";
 import { fitBedrockAnthropicPayload } from "./bedrock-anthropic";
 import { buildClaudeCodeTlsFetchOptions, resolveAnthropicBaseUrl } from "./anthropic-http-options";
+import { providerSendScope } from "../utils/request-receipt";
 import {
 	buildBetaHeader,
 	mergeAnthropicBetaHeader,
@@ -4159,6 +4160,15 @@ export function buildAnthropicClientOptions(args: AnthropicClientOptionsArgs): A
 	// contain it, so there is no need to install the rewriter for those.
 	const cchFetch = oauthToken ? wrapFetchForCch(baseFetch) : baseFetch;
 	if (model.provider === "github-copilot") {
+		const receipt = providerSendScope.getStore();
+		if (receipt) {
+			// Copilot sends a derived bearer, not the resolver's credential string.
+			receipt.opaqueWireAuth = true;
+			const overrides = mergeHeaders(model.headers, dynamicHeaders, headers);
+			if (Object.keys(overrides).some(name => /^(?:authorization|api-key|x-api-key)$/i.test(name))) {
+				receipt.unattributable = true;
+			}
+		}
 		const copilotApiKey = parseGitHubCopilotApiKey(apiKey).accessToken;
 		// The GitHub Copilot Anthropic proxy doesn't accept Anthropic beta
 		// features. Forward only caller-supplied betas.
@@ -4223,6 +4233,10 @@ export function buildAnthropicClientOptions(args: AnthropicClientOptionsArgs): A
 		headers,
 		dynamicHeaders,
 	);
+	const receipt = providerSendScope.getStore();
+	if (receipt && Object.keys(mergedRequestHeaders).some(name => /^(?:authorization|api-key|x-api-key)$/i.test(name))) {
+		receipt.unattributable = true;
+	}
 	// `anthropic-beta` is an enforced key, so most endpoints drop a caller's
 	// value outright — but `allowAnthropicHeaderOverrides` lets it replace our
 	// built beta header wholesale, which would put a cache beta back on a

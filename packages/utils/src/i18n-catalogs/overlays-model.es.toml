@@ -1,3 +1,13 @@
+"overlaysModel.observed.usage" = "Límite de uso alcanzado"
+"overlaysModel.observed.context" = "Contexto demasiado largo"
+"overlaysModel.observed.rate" = "Límite de solicitudes"
+"overlaysModel.observed.auth" = "Sin autorización"
+"overlaysModel.observed.model" = "Modelo no disponible"
+"overlaysModel.observed.payload" = "Solicitud demasiado grande"
+"overlaysModel.observed.provider" = "Error del proveedor"
+"overlaysModel.observed.failed" = "Falló la solicitud"
+"overlaysModel.observed.empty" = "Sin respuesta utilizable"
+
 "overlaysModel.controller.account.checking_resets" = "Buscando restablecimientos guardados de límites de uso…"
 "overlaysModel.controller.account.credential_removed" = "Se eliminó la credencial de {path}"
 "overlaysModel.controller.account.credentials_load_failed" = "No se pudieron cargar las credenciales guardadas: {error}"

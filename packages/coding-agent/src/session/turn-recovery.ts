@@ -1,3 +1,4 @@
+import { observedAssistantAttempts, observedFailureReason } from "./observed-model-failures";
 import { resolvePromptAsset, renderPromptAsset } from "@oh-my-pi/pi-utils/prompt-assets";
 import {
 	type Agent,
@@ -655,6 +656,15 @@ export class TurnRecovery {
 		if (!assistantTurnProducedOutput(message)) {
 			return;
 		}
+		const observation = observedAssistantAttempts.get(message);
+		if (
+			observation?.message.stopReason === message.stopReason &&
+			!observation.refusal &&
+			!message.content.some(block => block.type === "fallback") &&
+			!["refusal", "sensitive", "content_filter"].includes(message.stopDetails?.type ?? "")
+		) {
+			observation.store.settle(observation, { order: observation.order, at: observation.at });
+		}
 		// A turn that produced output is forward progress: later history growth is
 		// new, so the next exact full-replay body-read timeout gets its own single
 		// shake-and-retry. Back-to-back timeouts never reach this point, so the
@@ -696,8 +706,22 @@ export class TurnRecovery {
 		);
 	}
 
+	recordTerminalProviderFailure(message: AssistantMessage, empty = false): void {
+		const observation = observedAssistantAttempts.get(message);
+		if (
+			!observation ||
+			this.#host.abortInProgress() ||
+			this.#host.streamingEditAbortTriggered() ||
+			this.#host.isDisposed()
+		)
+			return;
+		const reason = observedFailureReason(observation, empty);
+		if (reason) observation.store.settle(observation, { order: observation.order, at: observation.at, reason });
+	}
+
 	/** Closes a failed retry saga when no compaction continuation took ownership. */
 	async onErrorSettledWithoutRetry(message: AssistantMessage, compaction: RecoveryCompactionResult): Promise<void> {
+		if (!compaction.continuationScheduled) this.recordTerminalProviderFailure(message);
 		if (message.stopReason !== "error" || this.#retryAttempt === 0 || compaction.continuationScheduled) return;
 		const attempt = this.#retryAttempt;
 		this.#retryAttempt = 0;
@@ -1244,6 +1268,7 @@ export class TurnRecovery {
 			// and re-trigger compaction at the same boundary. Remove every capped
 			// empty output; toolUse orphans still need this for Anthropic history.
 			await this.#dropAssistantTurnDurably(assistantMessage);
+			this.recordTerminalProviderFailure(assistantMessage, true);
 			return "terminal";
 		}
 		// The reparented leaf must be durably persisted before the retry continues:
@@ -3644,6 +3669,7 @@ export class TurnRecovery {
 		// continuation that still fails locally must close the retry saga —
 		// otherwise auto_retry_end never fires, retryPromise stays pending, and
 		// the in-flight prompt() (and the TUI retry indicator) hang forever.
+		if (switchedModel || switchedCredential) this.recordTerminalProviderFailure(message);
 		this.#host.scheduleAgentContinue({
 			source: "automatic-retry",
 			delayMs: 1,
