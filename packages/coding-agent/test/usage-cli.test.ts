@@ -200,6 +200,46 @@ describe("buildRedactionMap", () => {
 });
 
 describe("computeProviderWindowStats", () => {
+	it("does not sum NanoGPT subscription quota across keys without a subscription identity", () => {
+		const report: UsageReport = {
+			provider: "nanogpt",
+			fetchedAt: Date.now(),
+			limits: [
+				{
+					id: "daily-input-tokens",
+					label: "Daily Input Tokens",
+					scope: { provider: "nanogpt", windowId: "1d" },
+					amount: { used: 1, limit: 1000000, unit: "tokens" },
+				},
+				{
+					id: "daily-images",
+					label: "Daily Images",
+					scope: { provider: "nanogpt", windowId: "1d" },
+					amount: { used: 10, limit: 10, unit: "images" },
+				},
+			],
+		};
+		expect(computeProviderWindowStats([report, { ...report }])).toEqual([]);
+	});
+
+	it("shows known NanoGPT image headroom without inventing the used count", () => {
+		const report: UsageReport = {
+			provider: "nanogpt",
+			fetchedAt: Date.now(),
+			limits: [
+				{
+					id: "daily-images",
+					label: "Daily Images",
+					scope: { provider: "nanogpt" },
+					amount: { unit: "images", limit: 10, remaining: 8 },
+				},
+			],
+		};
+		const output = stripVTControlCharacters(formatUsageBreakdown([report], [], Date.now()));
+		expect(output).toContain("unknown / 10 images");
+		expect(output).toContain("8 images left");
+	});
+
 	it("buckets by window duration, binds each account to its worst limit, and reports remaining capacity", () => {
 		const reports = [
 			makeReport("anthropic", "account-a@example.test", [

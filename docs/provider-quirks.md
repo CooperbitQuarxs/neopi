@@ -1613,6 +1613,8 @@ Provider-specific overrides in `packages/catalog/src/compat/rules/providers/nano
 
 - **API Key & Environment Variables**: Authenticates via `NANO_GPT_API_KEY` (resolved via `getEnvApiKey` in `packages/ai/src/stream.ts` and configured in catalog descriptors `packages/catalog/src/compat/rules/providers/nanogpt.kdl`).
 - **Interactive Login**: Declared in `packages/catalog/src/compat/rules/auth/nanogpt.kdl` as a `login "api-key"` rule (`packages/ai/src/registry/engine/api-key.ts`), prompting for an API key linked from `https://nano-gpt.com/api` and validating credentials via `validate "models-endpoint"` against `https://nano-gpt.com/api/v1/models`.
+- **Subscription quotas**: `npi usage --provider nanogpt` and interactive `/usage` read NanoGPT's [subscription usage endpoint](https://docs.nano-gpt.com/api-reference/endpoint/subscription-usage) with each configured inference API key, not a management token. Usage details show daily and weekly input tokens, daily images, and active token-trial quotas with any reported ceilings and reset times. Unconfigured windows are omitted, missing or degraded counters remain unknown, and inactive subscriptions are marked per account. This read does not change billing or inference.
+- Quota reads are limited to NanoGPT's documented HTTPS origins (`nano-gpt.com` and `api.nano-gpt.com`); custom inference hosts do not receive those keys. NeoPi shows each key's report separately and does not add their quotas together, since several keys can share one subscription.
 
 ### Catalog model handling
 
