@@ -1,3 +1,13 @@
+"overlaysModel.observed.usage" = "Usage limit reached"
+"overlaysModel.observed.context" = "Context too long"
+"overlaysModel.observed.rate" = "Rate limited"
+"overlaysModel.observed.auth" = "Not authorized"
+"overlaysModel.observed.model" = "Model unavailable"
+"overlaysModel.observed.payload" = "Request too large"
+"overlaysModel.observed.provider" = "Provider error"
+"overlaysModel.observed.failed" = "Request failed"
+"overlaysModel.observed.empty" = "No usable response"
+
 "overlaysModel.controller.account.checking_resets" = "Checking saved rate-limit resets…"
 "overlaysModel.controller.account.credential_removed" = "Credential removed from {path}"
 "overlaysModel.controller.account.credentials_load_failed" = "Could not load stored credentials: {error}"

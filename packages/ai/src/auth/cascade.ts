@@ -1,3 +1,4 @@
+import { apiKeyAccountKey } from "./types";
 import { authPolicyFor } from "@oh-my-pi/pi-catalog/compat/auth";
 import { $env, $envExact, logger, type CredentialRequestScope } from "@oh-my-pi/pi-utils";
 import { type ApiKeyResolver, createOAuthProvenance, type ResolvedApiKey, resolveAfterRotation } from "../auth-retry";
@@ -731,6 +732,31 @@ export class KeyCascade implements KeysApi {
 		);
 		if (apiKeySource) return apiKeySource;
 		return undefined;
+	}
+
+	runtimeIdentity(provider: string): string | undefined {
+		const key = this.#deps.overrides.runtimeKey(provider);
+		return key ? apiKeyAccountKey({ key }) : undefined;
+	}
+	configIdentity(provider: string, sessionId?: string): string | undefined {
+		if (this.#deps.affinity.isRestricted(provider, sessionId) || this.source(provider)?.kind !== "config") return;
+		const reference = this.#deps.overrides.configKey(provider) ?? this.#deps.overrides.fallbackKey(provider);
+		if (!reference || reference.startsWith("!")) return;
+		return apiKeyAccountKey({ key: $envExact(reference) || reference });
+	}
+	/**
+	 * Opaque observation identity for a stored row. API-key rows include the key
+	 * material, so rotating an env-backed row starts fresh; command-backed or
+	 * unpeekable rows have no provable identity.
+	 */
+	storedIdentity(provider: string, credentialId: number): string | undefined {
+		const entry = this.#deps.pool.entries(provider).find(row => row.id === credentialId);
+		if (!entry) return;
+		if (entry.credential.type !== "api_key") return `stored:${credentialId}`;
+		const reference = entry.credential.key;
+		if (reference.startsWith("!")) return;
+		const key = this.#deps.overrides.peekConfigValue(reference);
+		return key ? `stored:${credentialId}:${apiKeyAccountKey({ key })}` : undefined;
 	}
 
 	setRuntime(provider: string, apiKey: string): void {

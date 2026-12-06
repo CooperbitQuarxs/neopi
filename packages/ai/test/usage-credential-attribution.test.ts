@@ -159,6 +159,36 @@ it("a stored key reference cannot retain usage attribution after its bearer chan
 	}
 });
 
+it("one probe shared by a stored row and the active override keeps both attributions", async () => {
+	const provider = "nanogpt";
+	const keys: (string | undefined)[] = [];
+	const storage = new AuthStorage(makeStore([apiKeyRow(2, "fixture-shared", provider)]), {
+		usageProviderResolver: id =>
+			id === provider
+				? {
+						id,
+						fetchUsage: async ({ credential }) => {
+							keys.push(credential.apiKey);
+							return apiReport("fixture", provider);
+						},
+					}
+				: undefined,
+	});
+	try {
+		await storage.credentials.reload();
+		storage.keys.setRuntime(provider, "fixture-shared");
+		const reports = (await storage.usage.reports({ provider })) ?? [];
+		expect(keys).toEqual(["fixture-shared"]);
+		const report = reports.find(entry => isCurrentLocalUsageReport(entry, "runtime"));
+		expect(report && isCurrentLocalUsageReport(report, 2)).toBe(true);
+		storage.keys.setRuntime(provider, "fixture-other");
+		expect(isCurrentLocalUsageReport(report!, "runtime")).toBe(false);
+		expect(isCurrentLocalUsageReport(report!, 2)).toBe(true);
+	} finally {
+		storage.close();
+	}
+});
+
 it("a command-backed config policy is current only while its resolved bearer is inspectable", async () => {
 	const provider = "nanogpt";
 	const storage = new AuthStorage(makeStore([]), {

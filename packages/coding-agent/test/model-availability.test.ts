@@ -162,3 +162,34 @@ test("a policy from another origin cannot restrict a model on this catalog route
 		storage.close();
 	}
 });
+
+test("an open picker drops a stored row's failure when its env-backed key rotates", async () => {
+	const { ObservedModelFailures, observedRoute } = await import("../src/session/observed-model-failures");
+	const storage = await AuthStorage.create(":memory:");
+	try {
+		await storage.credentials.upsert(model.provider, { type: "api_key", key: "NPI_FIXTURE_ROTATING_ROW" });
+		const [row] = storage.credentials.list(model.provider);
+		const store = new ObservedModelFailures();
+		const modelRegistry = {
+			authStorage: storage,
+			observedModelFailures: store,
+			getProviderDiscoveryState: () => undefined,
+		} as unknown as ModelRegistry;
+		const plain = { ...model, catalogAvailability: undefined };
+		await withEnv({ NPI_FIXTURE_ROTATING_ROW: "fixture-row-a", NANO_GPT_API_KEY: undefined }, async () => {
+			const credential = storage.keys.storedIdentity?.(model.provider, row!.id);
+			expect(credential).toBeDefined();
+			store.settle(
+				{ ...observedRoute(plain), credential: credential! },
+				{ order: 1, at: Date.now(), reason: "Row A failed" },
+			);
+			const snapshot = sessionModelAvailability({ modelRegistry, sessionId: "fixture-session" });
+			expect(snapshot().availabilityFor(plain)?.reason).toBe("Row A failed");
+			await withEnv({ NPI_FIXTURE_ROTATING_ROW: "fixture-row-b" }, async () => {
+				expect(snapshot().availabilityFor(plain)).toBeUndefined();
+			});
+		});
+	} finally {
+		storage.close();
+	}
+});
