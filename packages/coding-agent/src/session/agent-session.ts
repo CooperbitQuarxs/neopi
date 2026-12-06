@@ -574,7 +574,7 @@ import {
 	resolvePromptCacheTier,
 } from "./cache-warmer";
 import { type ObservedPromptCacheEntry, promptCacheStatus } from "./prompt-cache-status";
-import { PromptFollowUps } from "./prompt-follow-ups";
+import { PromptFollowUps, type PromptFollowUpDispatch } from "./prompt-follow-ups";
 import type { PromptCacheStatus } from "@oh-my-pi/pi-tui/status-line/host";
 import { isUserRequestEntry, transcriptEntryMessage, userTurnDraft } from "@oh-my-pi/pi-tui/chat/transcript-entry";
 import { anonymizeSessionTranscripts } from "./session-anonymizer";
@@ -10502,7 +10502,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// count.
 		const claimEpoch = this.#inFlightEpoch;
 		this.#clientPromptInFlightCount++;
-		const followUps = this.#createPromptFollowUps(options?.followUps, options?.followUpEntryIds);
+		const followUps = this.#createPromptFollowUps(
+			options?.followUps,
+			options?.followUpEntryIds,
+			options?.followUpDispatch,
+		);
 		try {
 			this.#rejectQueuedExtensionCommands(options?.followUps);
 			// Blocking compaction rewrites history before the next prompt. A prompt
@@ -12220,7 +12224,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/** Queue text follow-ups without yielding, as {@link followUp} queues them without images. */
-	#queueFollowUpTexts(texts: readonly string[], entryIds: readonly string[] = []): void {
+	#queueFollowUpTexts(
+		texts: readonly string[],
+		entryIds: readonly string[] = [],
+		dispatch: readonly (PromptFollowUpDispatch | undefined)[] = [],
+	): void {
 		this.#advisors.autoResumeSuppressed = false;
 		for (let index = 0; index < texts.length; index++) {
 			const text = texts[index] ?? "";
@@ -12233,7 +12241,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			};
 			const entryId = entryIds[index];
 			if (entryId !== undefined) setMessageEntryId(message, entryId);
+			const carried = dispatch[index];
+			if (carried?.excludeFileMentions?.length) {
+				this.#queuedMessageExcludeFileMentions.set(message, carried.excludeFileMentions);
+			}
 			this.#pushQueuedUserMessage("followUp", [], message, text);
+			carried?.onPromptDispatched?.();
 		}
 		this.#scheduleIdleQueueDrain();
 	}
@@ -12242,6 +12255,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#createPromptFollowUps(
 		texts: readonly string[] | undefined,
 		entryIds?: readonly string[],
+		dispatch?: readonly (PromptFollowUpDispatch | undefined)[],
 	): PromptFollowUps | undefined {
 		if (!texts?.length) {
 			for (const id of entryIds ?? []) this.sessionManager.releaseEntryId(id);
@@ -12249,11 +12263,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		return new PromptFollowUps(
 			texts,
-			(released, ids) => this.#queueFollowUpTexts(released, ids),
+			(released, ids, carried) => this.#queueFollowUpTexts(released, ids, carried),
 			entryIds,
 			ids => {
 				for (const id of ids) this.sessionManager.releaseEntryId(id);
 			},
+			dispatch,
 		);
 	}
 
