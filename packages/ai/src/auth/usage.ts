@@ -33,7 +33,7 @@ import {
 	usageCacheIdentity,
 	usageRequest,
 } from "./usage-cache";
-import type { UsageCache, UsageRequestDescriptor } from "./usage-cache";
+import type { LocalUsageSource, UsageCache, UsageRequestDescriptor } from "./usage-cache";
 import type { CredentialPool } from "./pool";
 import type { RankingStrategyResolver } from "../usage/registry";
 import { mergeRefreshedOrganizationScope, OAUTH_REFRESH_SKEW_MS } from "./refresh";
@@ -73,6 +73,7 @@ export function buildRefreshableOauthCredential(credential: UsageCredential): OA
 		orgName: credential.orgName,
 		enterpriseUrl: credential.enterpriseUrl,
 		apiEndpoint: credential.apiEndpoint,
+		kiroProfileArn: credential.kiroProfileArn,
 		region: credential.region,
 		inferenceRegion: credential.inferenceRegion,
 		activeOrganizationId: credential.activeOrganizationId,
@@ -94,6 +95,7 @@ export function mergeRefreshedUsageCredential(
 		email: refreshed.email ?? credential.email,
 		enterpriseUrl: refreshed.enterpriseUrl ?? credential.enterpriseUrl,
 		apiEndpoint: refreshed.apiEndpoint ?? credential.apiEndpoint,
+		kiroProfileArn: refreshed.kiroProfileArn ?? credential.kiroProfileArn,
 		...mergeRefreshedOrganizationScope(credential, refreshed),
 	};
 }
@@ -121,6 +123,39 @@ type UsageReportsOptions = {
 	baseUrlResolver?: (provider: Provider) => string | undefined;
 	signal?: AbortSignal;
 };
+
+const localUsageSources = new WeakMap<UsageReport, { source: LocalUsageSource; current: () => boolean }[]>();
+
+/** Credential attribution is local-only and never serialized onto the usage report. */
+export function isCurrentLocalUsageReport(report: UsageReport, source: LocalUsageSource): boolean {
+	return (
+		localUsageSources.get(report)?.some(attribution => attribution.source === source && attribution.current()) ===
+		true
+	);
+}
+
+/**
+ * Copy of `report` carrying the durable row id of the stored credential the
+ * probe ran as (`metadata.credentialId`). API-key accounts have no OAuth
+ * identity, so the row id is the only attribute that ties a report to the
+ * account the session router actually serves from; consumers that don't read
+ * it are unaffected. Returns cached objects untouched for unattributed
+ * requests (env/runtime keys, broker aggregates).
+ */
+function tagReportCredentialId(report: UsageReport | null, request: UsageRequestDescriptor): UsageReport | null {
+	if (!report) return report;
+	if (
+		!request.localSources &&
+		(request.credentialId === undefined || report.metadata?.credentialId === request.credentialId)
+	)
+		return report;
+	const copy =
+		request.credentialId === undefined
+			? { ...report }
+			: { ...report, metadata: { ...report.metadata, credentialId: request.credentialId } };
+	if (request.localSources) localUsageSources.set(copy, request.localSources);
+	return copy;
+}
 
 /** Usage reports: per-credential cached fetches, aggregate reports, header ingestion, history. */
 export class UsageService implements UsageApi {
@@ -231,6 +266,7 @@ export class UsageService implements UsageApi {
 			email: next.email ?? entry.credential.email,
 			enterpriseUrl: next.enterpriseUrl ?? entry.credential.enterpriseUrl,
 			apiEndpoint: next.apiEndpoint ?? entry.credential.apiEndpoint,
+			kiroProfileArn: next.kiroProfileArn ?? entry.credential.kiroProfileArn,
 			orgId: next.orgId,
 			orgName: next.orgName,
 			region: next.region,
@@ -288,7 +324,7 @@ export class UsageService implements UsageApi {
 					};
 				} catch (error) {
 					const errorMsg = String(error);
-					if (request.credential.expiresAt <= Date.now() && AIError.isDefinitiveOAuthFailure(errorMsg)) {
+					if (request.credential.expiresAt <= Date.now() && AIError.isDefinitiveOAuthFailure(error)) {
 						// The current access token is unusable, so don't replay an
 						// old usage report after its rotating refresh token is revoked.
 						// This changes cache state only; usage polling remains
@@ -375,7 +411,9 @@ export class UsageService implements UsageApi {
 
 		const failure = this.#deps.cache.get<null>(failureKey);
 		if (failure && failure.expiresAt > now) {
-			return this.#deps.cache.lastGood(cacheKey);
+			return this.providerFor(request.provider)?.retainLastGoodOnFailure === false
+				? null
+				: this.#deps.cache.lastGood(cacheKey);
 		}
 
 		// Invalidation must not fork an already-running credential probe. Share it;
@@ -690,6 +728,19 @@ export class UsageService implements UsageApi {
 				}
 				if (!apiKey) continue;
 				const request = usageRequest(provider, { type: "api_key", apiKey }, baseUrl);
+				// Attribute the probe to the stored row the resolved key belongs
+				// to (literal material or a resolved reference), so a session
+				// pinned to that row can match its report. Runtime, config, and
+				// env keys match no row and stay untagged — the sticky gate
+				// already treats those as unknown attribution.
+				for (const entry of this.#deps.pool.entries(providerId)) {
+					if (entry.credential.type !== "api_key") continue;
+					const storedMaterial = await this.#deps.overrides.resolve(entry.credential.key);
+					if (entry.credential.key === apiKey || storedMaterial === apiKey) {
+						request.credentialId = entry.id;
+						break;
+					}
+				}
 				if (!providerImpl.supports || providerImpl.supports(request)) requests.push(request);
 				continue;
 			}
@@ -712,6 +763,9 @@ export class UsageService implements UsageApi {
 					if (entry.credential.type !== "oauth") continue;
 					const request = oauthUsageRequest(provider, entry.credential, baseUrl);
 					if (providerImpl.supports && !providerImpl.supports(request)) continue;
+					// Same stored-row attribution contract as the generic loop
+					// below (e.g. xai-oauth probes take this path).
+					request.credentialId = entry.id;
 					requests.push(request);
 					hasUsableStoredOAuthCredential = true;
 				}
@@ -723,19 +777,56 @@ export class UsageService implements UsageApi {
 				continue;
 			}
 
-			if (entries.length === 0) {
-				const runtimeKey = this.#deps.overrides.runtimeKey(providerId);
-				const extensionUsageKeyConfig = this.#runtimeUsageProviderOverrides.get(provider)?.apiKey,
+			// Inference sends a runtime or NanoGPT config override before any stored
+			// row (KeyCascade.#resolve), so for NanoGPT probe that key even when rows
+			// exist; each stored row still reports its own account.
+			const runtimeKey = this.#deps.overrides.runtimeKey(providerId);
+			const config = provider === "nanogpt" ? this.#deps.overrides.configKey(provider) : undefined;
+			let overrideRequest: UsageRequestDescriptor | undefined;
+			let overrideKey: string | undefined;
+			if (entries.length === 0 || (provider === "nanogpt" && (runtimeKey !== undefined || config !== undefined))) {
+				const extensionUsageKeyConfig =
+						entries.length === 0 ? this.#runtimeUsageProviderOverrides.get(provider)?.apiKey : undefined,
 					extensionUsageKey = extensionUsageKeyConfig
 						? await this.#deps.overrides.resolve(extensionUsageKeyConfig)
-						: undefined,
-					envKey = getEnvApiKey(providerId);
-				const apiKey = runtimeKey ?? extensionUsageKey ?? envKey;
-				if (!apiKey) continue;
-				const request = usageRequest(provider, { type: "api_key", apiKey }, baseUrl);
-				if (providerImpl.supports && !providerImpl.supports(request)) continue;
-				requests.push(request);
-				continue;
+						: undefined;
+				const envKey = config === undefined && entries.length === 0 ? getEnvApiKey(providerId) : undefined;
+				overrideKey =
+					runtimeKey ??
+					extensionUsageKey ??
+					(config !== undefined ? await this.#deps.overrides.resolve(config) : envKey);
+				if (overrideKey) {
+					const apiKey = overrideKey;
+					const request = usageRequest(provider, { type: "api_key", apiKey }, baseUrl);
+					if (runtimeKey !== undefined) {
+						request.localSources = [
+							{
+								source: "runtime",
+								current: () => this.#deps.overrides.runtimeKey(providerId) === runtimeKey,
+							},
+						];
+					} else if (extensionUsageKey === undefined && config !== undefined) {
+						request.localSources = [
+							{
+								source: "config",
+								current: () =>
+									this.#deps.overrides.configKey(providerId) === config &&
+									this.#deps.overrides.peekConfigValue(config) === apiKey &&
+									this.#runtimeUsageProviderOverrides.get(provider)?.apiKey === extensionUsageKeyConfig,
+							},
+						];
+					} else if (extensionUsageKey === undefined && envKey !== undefined) {
+						request.localSources = [
+							{
+								source: "env",
+								current: () =>
+									getEnvApiKey(providerId) === envKey &&
+									this.#runtimeUsageProviderOverrides.get(provider)?.apiKey === extensionUsageKeyConfig,
+							},
+						];
+					}
+					if (!providerImpl.supports || providerImpl.supports(request)) overrideRequest = request;
+				}
 			}
 
 			for (const entry of entries) {
@@ -750,12 +841,31 @@ export class UsageService implements UsageApi {
 					const apiKey = await this.#deps.overrides.resolve(credential.key);
 					if (!apiKey) continue;
 					request = usageRequest(provider, { type: "api_key", apiKey }, baseUrl);
+					request.localSources = [
+						{
+							source: entry.id,
+							current: () => {
+								const current = this.#deps.pool.entries(provider).find(row => row.id === entry.id)?.credential;
+								return (
+									current?.type === "api_key" && this.#deps.overrides.peekConfigValue(current.key) === apiKey
+								);
+							},
+						},
+					];
+					// The row already probes this material: fetch once, but keep the
+					// override's own labels so the picker still sees its policy.
+					if (apiKey === overrideKey && overrideRequest) {
+						request.localSources.push(...(overrideRequest.localSources ?? []));
+						overrideRequest = undefined;
+					}
 				} else {
 					request = oauthUsageRequest(provider, credential, baseUrl);
 				}
 				if (providerImpl.supports && !providerImpl.supports(request)) continue;
+				request.credentialId = entry.id;
 				requests.push(request);
 			}
+			if (overrideRequest) requests.push(overrideRequest);
 		}
 
 		return requests;
@@ -872,7 +982,7 @@ export class UsageService implements UsageApi {
 				);
 				return current;
 			}),
-		);
+		).then(reports => reports.map((report, index) => tagReportCredentialId(report, requests[index])));
 	}
 
 	/** Fetch all providers’ current usage reports, sharing concurrent polls. */

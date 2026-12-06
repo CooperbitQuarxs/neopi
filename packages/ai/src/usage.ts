@@ -6,7 +6,16 @@
  */
 import { type } from "@oh-my-pi/omptype";
 import type { FetchImpl, Provider } from "./types";
-export type UsageUnit = "percent" | "tokens" | "requests" | "credits" | "usd" | "minutes" | "bytes" | "unknown";
+export type UsageUnit =
+	| "percent"
+	| "tokens"
+	| "images"
+	| "requests"
+	| "credits"
+	| "usd"
+	| "minutes"
+	| "bytes"
+	| "unknown";
 
 export type UsageStatus = "ok" | "warning" | "exhausted" | "unknown";
 
@@ -149,8 +158,24 @@ export interface UsageReport {
 	 * requests: N") stay on {@link UsageLimit.notes}.
 	 */
 	notes?: string[];
+	/**
+	 * Provider-specific attributes. `subscriptionPlan` names the account's paid
+	 * plan (e.g. "Max 20x"); read it with {@link usageSubscriptionPlan}.
+	 */
 	metadata?: Record<string, unknown>;
 	raw?: unknown;
+}
+
+/** Subscription plan label a report carries in `metadata.subscriptionPlan`, when the provider resolved one. */
+export function usageSubscriptionPlan(report: Pick<UsageReport, "metadata"> | null | undefined): string | undefined {
+	const plan = report?.metadata?.subscriptionPlan;
+	return typeof plan === "string" && plan.trim() ? plan.trim() : undefined;
+}
+
+/** Whether the provider explicitly permits this credential to spend paid balance. */
+export function usagePaidSpendAllowed(report: Pick<UsageReport, "metadata"> | null | undefined): boolean | undefined {
+	const allowed = report?.metadata?.paidSpendAllowed;
+	return typeof allowed === "boolean" ? allowed : undefined;
 }
 
 /**
@@ -284,7 +309,7 @@ export interface ClientUsageSummary {
 // ─── Zod schemas (wire-shape validation for the broker `/v1/usage` endpoint) ─
 
 export const usageUnitSchema = type(
-	"'percent' | 'tokens' | 'requests' | 'credits' | 'usd' | 'minutes' | 'bytes' | 'unknown'",
+	"'percent' | 'tokens' | 'images' | 'requests' | 'credits' | 'usd' | 'minutes' | 'bytes' | 'unknown'",
 );
 export const usageStatusSchema = type("'ok' | 'warning' | 'exhausted' | 'unknown'");
 
@@ -391,6 +416,8 @@ export interface UsageCredential {
 	activeOrganizationId?: string;
 	metadata?: Record<string, unknown>;
 	apiEndpoint?: string;
+	/** Kiro profile ARN the login routes by (see OAuthCredentials.kiroProfileArn). */
+	kiroProfileArn?: string;
 }
 
 /** Parameters provided to a usage fetcher. */
@@ -512,7 +539,13 @@ export interface CredentialRankingStrategy {
 	 * false never heals; true heals even with empty limits; absent requires
 	 * non-empty limits with none exhausted.
 	 */
-	healableBlockScopes?(report: UsageReport): { blockScope: string; limits: UsageLimit[]; healthy?: boolean }[];
+	healableBlockScopes?(report: UsageReport): {
+		blockScope: string;
+		limits: UsageLimit[];
+		healthy?: boolean;
+		/** Allow an incomplete report only when a shared (`scope.shared`) limit reset matches the stored block deadline. */
+		resetMatchRequired?: boolean;
+	}[];
 	/** Whether fresh reports can heal legacy account-wide quota backoffs. */
 	healsGlobalBlocks?: boolean;
 	/** Fallback window durations (ms) when limits don't specify durationMs. */

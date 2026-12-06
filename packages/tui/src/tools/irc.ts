@@ -27,12 +27,25 @@ export interface IrcMessage {
 	 * the broadcaster, mostly to say the message was not for it.
 	 */
 	broadcast?: boolean;
+	/** Passive local delivery: neither interrupt nor start a model turn. */
+	noWake?: true;
 	/**
 	 * Interim acknowledgement or progress on something the recipient asked
 	 * (`agent://<id>?progress`): it neither answers that request nor asks one,
 	 * so the recipient's `wait` keeps waiting for the actual reply.
 	 */
 	progress?: boolean;
+	/**
+	 * Group this message names: where a group send went, or what a group notice is
+	 * about. Recorded when sent, so the transcript shows the group as it was.
+	 */
+	group?: string;
+	/** The sender's own text of a group send; `body` opens with the heading its recipients' models read. */
+	groupText?: string;
+	/** Other named groups sender and recipient shared when it was sent. */
+	sharedGroups?: string[];
+	/** Shared by every leg of one group send or `all` broadcast, so one UI shows that send once. */
+	fanoutId?: string;
 }
 
 /** Delivery outcome for one peer recipient. */
@@ -40,6 +53,12 @@ export interface IrcDeliveryReceipt {
 	to: string;
 	outcome: "injected" | "woken" | "revived" | "queued" | "failed";
 	error?: string;
+}
+
+/** Presentation metadata on the settled IRC tool result. Its body is already in the call arguments. */
+export interface IrcOutgoingTranscript {
+	from: string;
+	to: string[];
 }
 
 /**

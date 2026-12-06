@@ -34,7 +34,11 @@ import { resolveClaudePaths } from "../config/claude-paths";
 import type { MCPRequestIdFormat } from "../mcp/types";
 import { type ConfiguredThinkingLevel, parseConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
 import { normalizeToolNames } from "../tools/builtin-names";
-import type { AgentAdvisor } from "@oh-my-pi/pi-tui/overlays/agent-definition-editor";
+import {
+	AGENT_INHERITANCE_VALUES,
+	type AgentAdvisor,
+	type AgentInheritance,
+} from "@oh-my-pi/pi-tui/overlays/agent-definition-fields";
 import { parseAgentAdvisor } from "../advisor/config";
 
 import { realpathIfExists, resolveContainedPath } from "./contained-path";
@@ -242,6 +246,9 @@ function buildRule(
 		rawMode === "never" || rawMode === "prose-only" || rawMode === "tool-only" || rawMode === "always"
 			? rawMode
 			: undefined;
+	const rawRepeat = frontmatter.repeatMode;
+	const repeatMode: Rule["repeatMode"] =
+		rawRepeat === "once" || rawRepeat === "after-gap" || rawRepeat === "always" ? rawRepeat : undefined;
 	return {
 		name: resolvedName,
 		path: filePath,
@@ -255,6 +262,7 @@ function buildRule(
 		scope,
 		agents: parseRuleAgents(frontmatter.agents),
 		interruptMode,
+		repeatMode,
 		_source: source,
 	};
 }
@@ -303,12 +311,13 @@ export interface ParsedAgentFields {
 	model?: string[];
 	/** Runtime harness selected for this agent; omitted frontmatter normalizes to `omp`. */
 	harness?: "omp" | "claude" | "codex";
+	inherit?: AgentInheritance;
 	output?: unknown;
 	thinkingLevel?: ConfiguredThinkingLevel;
 	autoloadSkills?: string[];
 	readSummarize?: boolean;
 	blocking?: boolean;
-	/** `true` = keep `yield` and the output schema when `task.structured` is off. */
+	/** `true` = keep the output schema (and with it `yield`) when `task.structured` is off. */
 	structured?: boolean;
 	/** `true` = prewalk into the default target; string = prewalk into that model pattern. */
 	prewalk?: boolean | string;
@@ -345,6 +354,10 @@ export function parseAgentFields(frontmatter: Record<string, unknown>): ParsedAg
 	} else if (rawHarness !== undefined) {
 		return null;
 	}
+
+	const rawInheritance = frontmatter.inherit;
+	const inherit = AGENT_INHERITANCE_VALUES.find(value => value === rawInheritance);
+	if (rawInheritance !== undefined && inherit === undefined) return null;
 
 	// Only absent or null tools select defaults; malformed restrictions must not widen access.
 	const rawTools = frontmatter.tools;
@@ -407,6 +420,7 @@ export function parseAgentFields(frontmatter: Record<string, unknown>): ParsedAg
 		tools,
 		spawns,
 		harness,
+		inherit,
 		model,
 		output,
 		thinkingLevel,

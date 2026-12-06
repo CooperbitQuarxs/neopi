@@ -2,6 +2,7 @@ import { defaultUpdateChannel } from "../cli/update-config";
 import { combine, effect, register, type Setting } from "../config/registry";
 import type { Settings } from "../config/settings";
 import { MOTION_MODES, MOTION_PRESETS } from "../config/motion-presets";
+import { getLocaleNames, LOCALES, setLocale, t } from "@oh-my-pi/pi-utils/i18n";
 import { formatKeyHint, formatKeyHints } from "@oh-my-pi/pi-tui/app-keybindings";
 import { cfgReadToolResultPreview } from "../tools/settings";
 import { MAGIC_KEYWORDS, type MagicKeywordId } from "./magic-keywords";
@@ -20,6 +21,7 @@ import { setEditorGapComposerShape } from "@oh-my-pi/pi-tui/prompt/editor-top-ga
 import { setEmojiAutocompleteEnabled } from "@oh-my-pi/pi-tui/prompt/prompt-action-autocomplete";
 import { WORD_COMPLETION_METHODS } from "@oh-my-pi/pi-tui/prompt/word-completion";
 import { applyHyperlinkSetting } from "@oh-my-pi/pi-tui/render/hyperlink";
+import { setShortModelSlugsEnabled } from "@oh-my-pi/pi-tui/render/model-slug";
 import { setInlineImageMaxColumns, setInlineImageMaxRows } from "@oh-my-pi/pi-tui/render/render-utils";
 import { setShimmerMode } from "@oh-my-pi/pi-tui/theme/shimmer";
 import {
@@ -43,12 +45,26 @@ const EMPTY_UNKNOWN_RECORD: Record<string, unknown> = {};
 // General settings (no UI)
 // ────────────────────────────────────────────────────────────────────────
 export const cfgSetupVersion = register({ id: "setupVersion", type: "number", default: 0 });
+export const cfgLanguage = register({
+	id: "language",
+	type: "enum",
+	values: LOCALES,
+	default: "en",
+	ui: {
+		tab: "interaction",
+		group: "Language",
+		label: "Language",
+		description: "Language used for translated interface text",
+		options: LOCALES.map(value => ({ value, label: getLocaleNames(value).name })),
+	},
+});
+effect(cfgLanguage, setLocale);
 
 export const cfgSettingsDefaultScope = register({
 	id: "settings.defaultScope",
 	type: "enum",
 	values: ["global", "project", "session"] as const,
-	default: "global",
+	default: "session",
 	ui: {
 		tab: "interaction",
 		group: "Settings",
@@ -594,6 +610,19 @@ export const cfgTuiRenderSvg = register({
 	},
 });
 
+export const cfgTuiRenderEmbeds = register({
+	id: "tui.renderEmbeds",
+	type: "boolean",
+	default: true,
+	ui: {
+		tab: "appearance",
+		group: "Display",
+		label: "Render Embedded Images and Pages",
+		description:
+			"Invite the agent to show pictures with <img> and web pages with <iframe>, loading them (remote addresses included) to draw inline on terminals that show graphics",
+	},
+});
+
 export const cfgTuiAutoGraph = register({
 	id: "tui.autoGraph",
 	type: "enum",
@@ -648,7 +677,7 @@ export const cfgTuiCodexResetFireworks = register({
 		group: "Display",
 		label: "Codex Reset Fireworks",
 		get description() {
-			return `Celebrate unscheduled Codex weekly usage resets and newly banked saved resets with a top-third fireworks overlay that remains until ${formatKeyHint("escape")}`;
+			return t("settings.dynamic.tui.codexResetFireworks", { escape: formatKeyHint("escape") });
 		},
 	},
 });
@@ -762,8 +791,7 @@ export const cfgTuiMouse = register({
 		group: "Display",
 		label: "Mouse Click-to-Focus",
 		get description() {
-			const shift = formatKeyHint("shift");
-			return `Capture mouse clicks in the main session so live subagent cards and HUD rows focus on click, with a hover highlight on the target, and clicks on extension-owned links reach their extension (the link-hint key picks them without the mouse). Native text selection becomes ${shift}+drag while on, and mouse capture stops wheel scrolling — the terminal reports wheel ticks to omp instead — so scroll with the terminal's keyboard scrollback keys, or turn this off`;
+			return t("settings.dynamic.tui.mouse", { shift: formatKeyHint("shift") });
 		},
 	},
 });
@@ -871,16 +899,49 @@ export const cfgSidebarView = register({
 	id: "sidebar.view",
 	type: "enum",
 	values: ["todo", "agents", "irc"] as const,
-	default: "todo",
+	default: "agents",
 	ui: {
 		tab: "appearance",
 		group: "Side Panel",
 		label: "View",
-		description: "What the panel shows; alt+t then t, a or i picks one, right-click in the panel cycles",
+		description: "What the panel shows; Alt+T opens it, then t, a or i switches views",
 		options: [
 			{ value: "todo", label: "Todo", description: "The todo list" },
 			{ value: "agents", label: "Agents", description: "This session's subagents and advisors" },
 			{ value: "irc", label: "IRC", description: "Agent-to-agent messages" },
+		],
+	},
+});
+
+const SIDEBAR_AGENT_FILTERS = ["running", "idle", "parked", "advisors", "aborted"] as const;
+const DEFAULT_SIDEBAR_AGENT_FILTERS: (typeof SIDEBAR_AGENT_FILTERS)[number][] = ["running", "advisors"];
+
+export const cfgSidebarAgentFilters = register({
+	id: "sidebar.agents.filters",
+	type: "array",
+	default: DEFAULT_SIDEBAR_AGENT_FILTERS,
+	items: { values: SIDEBAR_AGENT_FILTERS, label: "agent filter" },
+});
+
+export const cfgSidebarAgentAutoscroll = register({
+	id: "sidebar.agents.autoscroll",
+	type: "boolean",
+	default: true,
+});
+
+export const cfgSidebarAgentOrder = register({
+	id: "sidebar.agents.order",
+	type: "enum",
+	values: ["newest-at-bottom", "newest-at-top"] as const,
+	default: "newest-at-bottom",
+	ui: {
+		tab: "appearance",
+		group: "Side Panel",
+		label: "Agent order",
+		description: "Where the latest agent state changes appear in the Agents view",
+		options: [
+			{ value: "newest-at-bottom", label: "Newest at bottom", description: "Latest agents below older ones" },
+			{ value: "newest-at-top", label: "Newest at top", description: "Latest agents above older ones" },
 		],
 	},
 });
@@ -959,6 +1020,26 @@ export const cfgSidebarWidthMax = register({
 	},
 });
 
+/** Docked width in columns from dragging the divider; 0 sizes the panel by the ratio and bounds above. */
+export const cfgSidebarWidthColumns = register({
+	id: "sidebar.width.columns",
+	type: "number",
+	default: 0,
+	ui: {
+		tab: "appearance",
+		group: "Side Panel",
+		label: "Dragged Width (columns)",
+		description: "Set by dragging the divider; Auto uses the ratio and bounds",
+		options: [
+			{ value: "0", label: "Auto" },
+			{ value: "32", label: "32" },
+			{ value: "48", label: "48" },
+			{ value: "64", label: "64" },
+			{ value: "80", label: "80" },
+		],
+	},
+});
+
 export const cfgSidebarSplitAt = register({
 	id: "sidebar.splitAt",
 	type: "number",
@@ -989,6 +1070,20 @@ export const cfgDisplaySubagentLivePreview = register({
 		description: "Show each pinned subagent's current (or most recent) tool call beneath its row",
 	},
 });
+export const cfgDisplayShortModelSlugs = register({
+	id: "display.shortModelSlugs",
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "appearance",
+		group: "Display",
+		label: "Short Model Slugs",
+		description:
+			"Show models in agent lists without their provider and the prefix every chat model of that provider shares. Typed or copied selectors stay in full",
+	},
+});
+effect(cfgDisplayShortModelSlugs, setShortModelSlugsEnabled);
+
 export const cfgDisplaySmoothStreaming = register({
 	id: "display.smoothStreaming",
 	type: "boolean",
@@ -1198,7 +1293,7 @@ export const cfgTuiVimMode = register({
 		group: "Input",
 		label: "Vim Navigation and Editing",
 		get description() {
-			return `Opt in to Vim navigation across menus, pickers, lists and viewers, plus modal prompt and search editing. ${formatKeyHint("escape")} leaves Insert mode; Normal mode has hjkl, 0, $, ^, w, b, e, gg, G, counts, x/D/C, dd/yy, p and u; operators take motions or text objects (diw, ca(, dap); v/V start a Visual selection that y copies and d deletes. Off by default; ordinary navigation and text editing remain available`;
+			return t("settings.dynamic.tui.vimMode", { escape: formatKeyHint("escape") });
 		},
 	},
 });
@@ -1277,7 +1372,10 @@ export const cfgComposerRecallClearedDrafts = register({
 		group: "Input",
 		label: "Recall Cleared Drafts",
 		get description() {
-			return `Keep drafts cleared with ${formatKeyHint("ctrl+c")} in local ${formatKeyHints(["up", "down"])} history until exit; disabling affects future clears`;
+			return t("settings.dynamic.composer.recallClearedDrafts", {
+				clear: formatKeyHint("ctrl+c"),
+				history: formatKeyHints(["up", "down"]),
+			});
 		},
 	},
 });
@@ -1292,7 +1390,7 @@ export const cfgDoubleEscapeAction = register({
 		group: "Input",
 		label: "Double-Escape Action",
 		get description() {
-			return `What pressing ${formatKeyHint("escape")} twice with an empty editor does: open the transcript rewind selector, open the session tree, or nothing`;
+			return t("settings.dynamic.doubleEscapeAction", { escape: formatKeyHint("escape") });
 		},
 	},
 });
@@ -1379,7 +1477,10 @@ export const cfgSpellingAutocomplete = register({
 		group: "Input",
 		label: "Word Autocomplete",
 		get description() {
-			return `Show predicted word completions as inline hints: ${formatKeyHint("tab")} accepts with a space, ${formatKeyHint("right")} without`;
+			return t("settings.dynamic.spelling.autocomplete", {
+				tab: formatKeyHint("tab"),
+				right: formatKeyHint("right"),
+			});
 		},
 		options: [
 			{ value: "off", label: "Off", description: "No word completion" },
@@ -1404,13 +1505,16 @@ export const cfgSpellingAutocomplete = register({
 export const cfgComposerPredictions = register({
 	id: "composer.predictions",
 	type: "boolean",
-	default: false,
+	default: true,
 	ui: {
 		tab: "interaction",
 		group: "Input",
 		label: "Composer Predictions",
 		get description() {
-			return `After a completed turn, ask the active model to predict your next message and show it as ghost text in the empty composer; ${formatKeyHint("tab")} or ${formatKeyHint("right")} inserts it without sending. Extra usage: every completed turn sends one more billed request over the whole conversation (counted in /stats)`;
+			return t("settings.dynamic.composer.predictions", {
+				tab: formatKeyHint("tab"),
+				right: formatKeyHint("right"),
+			});
 		},
 	},
 });
@@ -1424,7 +1528,7 @@ export const cfgComposerPredictionAlternatives = register({
 		group: "Input",
 		label: "Prediction Alternatives",
 		get description() {
-			return `Ask for up to four distinct predictions instead of one, most likely first. The ghost text shows the first one your draft matches; after inserting one, press ${formatKeyHint("tab")} again to pick another. The same single request returns a few more output tokens`;
+			return t("settings.dynamic.composer.predictionAlternatives", { tab: formatKeyHint("tab") });
 		},
 		condition: "composerPredictionsEnabled",
 	},
@@ -1522,7 +1626,8 @@ export const cfgUpdateChannel = register({
 		tab: "interaction",
 		group: "Startup & Updates",
 		label: "Update Channel",
-		description: "Follow stable NeoPi releases or nightly prereleases; changing channel releases rollback hold",
+		description:
+			"Only a persisted Global change to a different channel or a successful `npi update stable|nightly` releases the rollback hold. Project, Session and process overrides do not.",
 		options: [
 			{ value: "stable", label: "Stable", description: "Latest stable NeoPi release" },
 			{ value: "nightly", label: "Nightly", description: "Latest NeoPi prerelease" },
@@ -1604,7 +1709,11 @@ export const cfgMagicKeywordsEnabled = register({
 		tab: "interaction",
 		group: "Magic Keywords",
 		label: "Magic Keywords",
-		description: `Enable hidden notices for standalone ${MAGIC_KEYWORDS.map(keyword => keyword.word).join(", ")} keywords`,
+		get description() {
+			return t("settings.dynamic.magicKeywords.enabled", {
+				keywords: MAGIC_KEYWORDS.map(keyword => keyword.word).join(", "),
+			});
+		},
 	},
 });
 
@@ -1657,7 +1766,7 @@ export const cfgAskTimeout = register({
 		group: "Notifications",
 		label: "Ask Timeout",
 		description:
-			"Auto-select the recommended ask option after this many seconds (0 disables). Also bounds cfg:// approval prompts; an unanswered approval denies the write instead of auto-selecting",
+			"Submit an ask form's current values (your preselected answers) after this many seconds (0 disables). Also bounds cfg:// approval prompts; an unanswered approval denies the write instead of auto-submitting",
 		options: [
 			{ value: "0", label: "Disabled" },
 			{ value: "15", label: "15 seconds" },

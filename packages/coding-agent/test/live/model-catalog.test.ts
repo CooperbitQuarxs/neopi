@@ -69,9 +69,9 @@ describe("live model catalog", () => {
 	test("rejects legacy scores, out-of-range values and non-numbers for every metric", () => {
 		for (const metric of ["economy", "performance", "stability", "speed"]) {
 			for (const rating of ["-0.01", "1.01", "3", "5", "1e999", "-1e999", "true", '"0.37"']) {
-				expect(() =>
-					parseModelCatalog(fixture().replaceAll(`"${metric}":null`, `"${metric}":${rating}`)),
-				).toThrow("Malformed model catalog rating");
+				expect(() => parseModelCatalog(fixture().replaceAll(`"${metric}":null`, `"${metric}":${rating}`))).toThrow(
+					"Malformed model catalog rating",
+				);
 			}
 		}
 	});
@@ -101,6 +101,31 @@ describe("live model catalog", () => {
 		expect(loader.lookup(slug, "max")).toEqual({ status: "unavailable" });
 		expect(warnings).toHaveLength(1);
 		expect(warnings[0]).toContain("Malformed model catalog rating");
+		loader.dispose();
+	});
+
+	test("warns once per catalogue outage and alerts again after recovery", async () => {
+		const warnings: string[] = [];
+		let missing = true;
+		const loader = new LiveModelCatalogLoader({
+			io: {
+				stat: async path => {
+					if (missing) throw new Error(`ENOENT: ${path}`);
+					return { mtimeMs: 1, size: 42 };
+				},
+				readFile: async () => fixture(),
+			},
+			onWarning: warning => warnings.push(warning),
+		});
+		await loader.setPath("/catalog.json");
+		await loader.refresh(true);
+		expect(warnings).toHaveLength(1);
+		missing = false;
+		await loader.refresh(true);
+		expect(loader.lookup(slug, "max")).toEqual({ status: "present", recommendation: "never" });
+		missing = true;
+		await loader.refresh(true);
+		expect(warnings).toHaveLength(2);
 		loader.dispose();
 	});
 

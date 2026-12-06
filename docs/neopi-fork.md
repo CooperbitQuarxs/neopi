@@ -55,7 +55,7 @@ Before extension discovery, startup runs a one-time migration in the active agen
 | Command | State file (agent dir) |
 | --- | --- |
 | `/persona` | `neopi-persona.json` |
-| `/persona live` | `neopi-live-personas.json` |
+| `/live configure` | `neopi-live-personas.json` (selection: `live.persona` setting) |
 | `/loadout` | `neopi-loadout.json` |
 | `/repl`, `/kernel` | none (per TUI session) |
 | `/notice <text>` | current session transcript |
@@ -66,12 +66,12 @@ Each store is schema-v1 JSON written atomically with a `.bak` of the previous fi
 
 `/persona` opens a fullscreen editor in the style of `/chain configure`: personas on the left, the highlighted definition on the right. Keys are listed in the footer: Enter edits, Space makes the highlighted persona active (again to turn it off), Delete twice removes, `s` saves and applies, and Esc closes (it asks once before discarding unsaved changes). A persona has a mode (replace, prepend, append, or literal-substitute), an inline text or a file path inside the agent directory, and an inherit-to-tasks flag.
 
-`/persona live` opens the same editor for the live voice model. The bundled default is read-only; clone it to customize. A new live persona starts from the default instructions.
+`/live configure` opens the same editor for the live voice model. The bundled default is read-only; clone it to customize. A new live persona starts from the default instructions. **Codex** is an optional built-in persona with its own prompt, requested model, and voice. The editor's active entry is the `live.persona` setting in the scope shown in its title (user, project, or session); press Ctrl+S to change scope. The same setting appears in `/settings` as **Live Persona**, and session overrides project, which overrides user. A selection naming a persona that no longer exists falls back to the default with a warning.
 
 Choose **Generate live persona** to select a generator model, then reference prompts with Space, then describe the persona and press Enter. The reference pool includes the default live template, all custom live and session personas, and discovered prompt templates. Nothing is selected automatically. Use the default template alone, existing prompts alone, or both. Generation opens the new entry in the existing editor with Name selected. Its instructions and context sources remain editable, and Save & apply persists it without changing any running voice session. Esc cancels generation or returns to the preceding step.
 
 The live pane's Sources settings include **Seed primary transcript on call start**, off by default, and **History seed token budget**, default 8000 tokens with a range of 128 to 64000. Both persist per persona, including the bundled default, and apply on the next call. Seeding copies the current session's recent authored prose in chronological order, retaining role/provenance labels and summaries but excluding tool output, image payloads, and private reasoning. Whole recent blocks are preferred; an oversized latest block keeps its beginning and end with a truncation marker. Each transport chunk is labelled as silent history, is not spoken, and does not request delegation. Labels count toward the token budget.
-Both scopes take the same subcommands: `set <name>`, `off` (live: back to the default), `list`, `show <name>`, `status`, `clone <source> <name>`, and `delete <name>`. For example, `/persona set reviewer` or `/persona live set iris`. Changing the active persona invalidates the prompt cache, so switch deliberately.
+`/persona` takes these subcommands: `set <name>`, `off`, `list`, `show <name>`, `status`, `clone <source> <name>`, and `delete <name>`. For example, `/persona set reviewer`. Changing the active persona invalidates the prompt cache, so switch deliberately.
 
 The session persona is selected per session id. `AgentSession` applies it while preparing each turn, before extension `before_agent_start` handlers, so extensions see and may further change the persona prompt. A persona that cannot apply (missing file, literal not found) leaves the base prompt in place and shows a warning.
 
@@ -111,9 +111,13 @@ Landed from 22–26 Aug 2026.
 
 The voice model is Iris, separate from the coding agent. Relays stay silent unless addressed. Live handoffs steer without cancelling active work by default; spoken responses may continue while background jobs keep the session awake. Crew IRC and provisional reasoning use a speakable channel, live personas resolve transport instructions, and speakable chunks truncate on Unicode code points.
 
-Use `/live model` to show the configured realtime model slug, or `/live model <slug>` to save a new one for the next call. Settings > Providers > Services > Live Model edits the same `live.model` setting. The default remains `gpt-live-1-codex`; selecting a different model does not interrupt an active call. RPC live calls use the same setting.
+Use `/live model` to show the requested realtime model slug, or `/live model <slug>` to save a new one for the next call. Settings > Providers > Services > Live Model edits the same `live.model` setting and offers GPT Live 1.1 (`gpt-live-1.1-codex`, the default) and GPT Live 1 (`gpt-live-1-codex`). The slug is a request: in testing the service accepted an unknown slug, and its session events did not name the model that answered. Selecting a different model does not interrupt an active call. RPC live calls use the same setting.
 
 Provenance: `c7bb908557`, `7a87cfe115`, `3b4dd762b6`, `6fa90d9a09`, `14c6e4406f`, `21b0e7cf7e`, `6983ee1a60`, `990964437a`, `4eb5e2594f`, `a991cf58d0`.
+
+### Transcript-aware live calls (issue #816)
+
+`/live` hands the conversation so far to the main agent when Iris delegates. Brief replies from Iris don't discard earlier speech unless it was addressed to Iris. Ending the call queues the remaining transcript as context for the next turn without starting one. The selected live persona drives the call; the Codex persona's prompt, model, and voice apply only when Codex is selected. See the [design notes](specs/live-transcript.md) and [audio meter settings](settings.md#live-audio-meter).
 
 ### Live composer (issue #41)
 
@@ -135,7 +139,7 @@ Iris's in-flight reply appears in a single-row **Voice:** caption above the stat
 - Per-utterance routing remains separate from submission timing: a leading `live.suppressDelegateKeyword` direct address or a `live.blockDelegateKeyword` keeps that utterance with Iris; `live.forceUtteranceKeyword` anywhere in ordinary finalized speech requires delegation once the input is released. Direct address and block take precedence over force-utterance. An empty keyword disables its action.
 - Iris-only speech is removed from the composer and added to history only after its sanitized message reaches the voice transport. Its receipt removes only that utterance's unchanged spoken spans: newer typed text, partial/final speech, attachments, and operator rewrites remain in the composer. If the call stops or delivery fails first, the sanitized text stays for manual recovery. Stopping after the main agent accepts a handoff records that speech in history exactly once.
 
-- `/persona live` stores context-source defaults per live persona. Open a persona's **Context sources** pane to choose IRC, subagent depth and voiced slots, classifier timing, catalog effort alerts, advisor notes, reasoning/progress/final-answer relays, and delegation provenance; the built-in default has editable source settings too. **Importance classifier** and **Effort red alerts (catalog)** are independent switches: disabling ranking does not disable authorization checks. Turning **Primary final answers** (`relayFinalAnswers`) off also silences delegated answers returned to Iris.
+- `/live configure` stores context-source defaults per live persona. Open a persona's **Context sources** pane to choose IRC, subagent depth and voiced slots, classifier timing, catalog effort alerts, advisor notes, reasoning/progress/final-answer relays, and delegation provenance; the built-in default has editable source settings too. **Importance classifier** and **Effort red alerts (catalog)** are independent switches: disabling ranking does not disable authorization checks. Turning **Primary final answers** (`relayFinalAnswers`) off also silences delegated answers returned to Iris.
 - Importance scoring uses the `classifier` model role followed by the configured global fallback chain. Effort alerts consult the schema-v1 model catalog (the configured path supports `~` expansion): a present `null` model/effort slot means no policy recommendation, while an absent model or slot is reported as missing metadata. Authorization attempts each candidate model up to three times before falling through. Cooperative timeout/backoff arithmetic does not bound real latency because provider setup, prior single-flight work, and streams that ignore abort may wait indefinitely. When alert bookkeeping overflows, Iris receives a counted `authorization not checked` notice; the client never blocks or kills those agents.
 - Scoring tries each fitting classifier candidate until one returns usable scores, including when authorization was already resolved independently. It keeps start-order tracking and warns only after the chain is exhausted without scores.
 - Failed scoring attempts log the model, reason, and roster/alert counts. If all candidates fail, the start-order warning includes the first failure's model and reason rather than discarding the provider error or timeout.
@@ -194,7 +198,7 @@ Questions from either agent appear in the transcript; answer them in the Agent H
 
 Configured upstream dictation remains separate: `Ctrl+Alt+Space` (`app.dictation.toggle`) or the Space-hold gesture uses the **Dictation** model role and `stt.enabled`. The xAI models remain available there as `xai-oauth/grok-stt` and `xai/grok-stt`, but that pipeline does not own Ctrl+Space. Pressing Backspace while holding Space latches the recording so it survives releasing the bar; a later Space or Backspace tap stops it, and other keys type normally meanwhile.
 
-Live voice and both dictation shortcuts share one microphone capture. Recording into the composer does not mute or end the call: the live model continues hearing the same microphone frames, including speech spoken for dictation, and its ordinary live transcript may also appear in the composer.
+Live voice and both dictation shortcuts share one microphone capture. Recording into the composer does not mute or end the call: the live model continues hearing the same microphone frames, including speech spoken for dictation. A live utterance whose first transcript arrives while a local dictation is recording belongs to the dictation: the call neither types it into the composer nor hands it to the main agent, even when its final arrives after recording stops. Speech still waiting from before the dictation stays pending. The live protocol carries no capture timestamps, so an utterance whose first transcript arrives only after recording has stopped is treated as ordinary live speech and can still appear twice.
 
 Ctrl+Space is system-reserved for the xAI path (`RESERVED_KEYS` in `packages/tui/src/app-keybindings.ts`). User keybinding overrides cannot remap `app.stt.toggle` or bind Ctrl+Space elsewhere, and extension shortcuts on it are refused with an extension error.
 
@@ -204,18 +208,18 @@ Cloud dictation keeps hold-to-talk behavior and writes audio to disk-backed WAV 
 
 A chain rewrites a composer prompt through ordered model steps before it is sent. Each step's output is the next step's input, and the last output is what gets sent. Voice input needs nothing special: Ctrl+Space puts the transcript in the composer, and chaining happens when that text is sent.
 
-- **Alt+C** (`app.message.chain`) sends the composer text through the active chain once.
-- **`/chain on`** runs every prompt through it; **`/chain off`** stops that (Alt+C still works).
+- **Ctrl+Alt+C** (`app.message.chain`) sends the composer text through the active chain once.
+- **`/chain on`** runs every prompt through it; **`/chain off`** stops that (the shortcuts still work).
 - **`/chain use <name>`** sets the active chain; with no name it clears it. With no active chain, a chained send asks which chain to use (or to send unchanged), and the pick becomes active.
 - **`/chain status`** lists the mode, the active chain, and every chain's steps; **`/chain configure`** opens the editor.
 
 Only plain prompts are chained; slash commands, skills, `!bash`, eval input, and continue shortcuts are not. Up-arrow history keeps the typed text, not the rewrite. `chaining.auto` and `chaining.active` are settings, so a project can override them in its `.omp/config.yml`.
 
-While a chain runs, the composer is locked: the draft stays visible with every line painted by the `display.shimmer` sweep (static muted text when shimmer is disabled), typing is ignored, and the status line shows the chain, the step, and `preprocessing…`. Each completed step replaces the composer text, so the rewrite is visible as it happens.
+While a chain runs, the composer is locked: the draft stays visible with every line painted by the `display.shimmer` sweep (static muted text when shimmer is disabled), and typing is ignored. A persistent row above the composer shows the chain name, current step and total, elapsed time for the run, and the configured skip and cancel keys in both ANSI terminals and Tern. Each completed step replaces the composer text, so the rewrite is visible as it happens.
 
-- **Esc Esc** (within 3 s) skips the step in flight; its input passes to the next step unchanged.
-- **Esc Esc Esc** (within the same 3 s) or **Ctrl+C** aborts the chain and puts the typed draft back, nothing sent.
-- A failing step stops the chain and leaves the last completed output in the composer, editable and unsent.
+- **Ctrl+Alt+S** (`app.chain.skipStep` by default) skips the step in flight; its input passes to the next step unchanged, and the row names the skipped step alongside the next one.
+- **Ctrl+C** (`app.interrupt` by default) aborts the chain and puts the typed draft back, nothing sent.
+- A failing step stops the chain, names the failed step in the warning, and leaves the last completed output in the composer, editable and unsent. The progress row clears on send, cancel, or failure.
 
 Chains live in `CHAINS.yml` beside advisors' `WATCHDOG.yml`: `<agent dir>/CHAINS.yml` (global) and the project root's `CHAINS.yml`; a project chain shadows a global chain with the same name. `/chain configure` edits either scope. Each step has a name, a prompt (step instructions; the incoming text is the user message), an optional model (`provider/id`, `provider/id:level`, or `@role`), optional tools (none by default), and three optional keys:
 

@@ -575,9 +575,10 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 			if (parked?.session && !park.detached && park.cancel()) {
 				await park.promise;
 				const keptRef = this.#registry.get(id);
-				const kept = keptRef && keptRef === initial && keptRef.status !== "aborted" && !isAgentTranscriptReadOnly(keptRef)
-					? keptRef.session
-					: null;
+				const kept =
+					keptRef && keptRef === initial && keptRef.status !== "aborted" && !isAgentTranscriptReadOnly(keptRef)
+						? keptRef.session
+						: null;
 				if (kept) {
 					// Park cleared the idle timer; re-arm so TTL park still works.
 					const adopted = this.#adopted.get(id);
@@ -977,10 +978,9 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		clearTimeout(adopted.timer);
 		const timer = setTimeout(() => {
 			adopted.timer = undefined;
-			// A session still owing turns to IRC messages (held by a run publishing
-			// its result, or queued) would drop them when parked. Try again once the
-			// TTL passes anew.
-			if (adopted.ref.session?.ircWakesPending) {
+			// Do not drop admitted IRC or mode work in the gap between live turns.
+			// Retry idle parking once the TTL passes anew.
+			if (adopted.ref.session?.ircWakesPending || adopted.ref.session?.hasPendingWake) {
 				this.#armTimer(id, adopted);
 				return;
 			}

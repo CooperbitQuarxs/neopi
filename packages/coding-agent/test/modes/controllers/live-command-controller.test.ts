@@ -9,8 +9,11 @@ import {
 	LiveSessionController,
 	type LiveSessionControllerOptions,
 } from "@oh-my-pi/pi-coding-agent/live/controller";
+import { emptyLivePersonaState, LivePersonaStore } from "@oh-my-pi/pi-coding-agent/live/personas";
+import type { LiveTransportOptions } from "@oh-my-pi/pi-coding-agent/live/transport";
 import { LiveCommandController } from "@oh-my-pi/pi-coding-agent/modes/controllers/live-command-controller";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
+import { executeBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
 import { CustomEditor } from "@oh-my-pi/pi-tui/prompt/custom-editor";
 import { getEditorTheme } from "@oh-my-pi/pi-tui/theme";
 import {
@@ -23,11 +26,13 @@ import {
 	cfgLiveQuietFloorMs,
 	cfgLiveSubmitKeyword,
 	cfgLiveSubmitSilenceMs,
+	cfgLivePersona,
 } from "@oh-my-pi/pi-coding-agent/live/settings";
 import { Container, type Component } from "@oh-my-pi/pi-tui/tui";
 import { TranscriptContainer } from "@oh-my-pi/pi-tui/chrome/transcript-container";
 import { __resetDirsFromEnvForTests } from "@oh-my-pi/pi-utils";
 import type { LiveClientMessage, LiveServerEvent } from "@oh-my-pi/pi-coding-agent/live/protocol";
+import { operatorInput } from "../../helpers/live-handoff";
 
 interface Harness {
 	ctx: InteractiveModeContext;
@@ -103,6 +108,7 @@ function createHarness(factory?: (options: LiveSessionControllerOptions) => Live
 			}
 		}),
 		statusLine: {
+			setLiveLevels: vi.fn(() => false),
 			setLiveStatus: vi.fn((status: unknown) => {
 				liveStatus = status;
 			}),
@@ -150,28 +156,37 @@ function createHandoffHarness(acceptance?: Promise<void>, voiceDelivery?: Promis
 	const prompts: string[] = [];
 	const sent: LiveClientMessage[] = [];
 	let fire: ((event: LiveServerEvent) => void) | undefined;
-	const h = createHarness(options => new LiveSessionController({
-		...options,
-		createTransport: transportOptions => {
-			fire = transportOptions.callbacks.onEvent;
-			return {
-				async connect() {},
-				async send(message: LiveClientMessage) { sent.push(message); await voiceDelivery; },
-				async close() {},
-				async setMuted() {},
-				setOutputSuppressed() {},
-				pushAudio: () => true,
-			};
-		},
-		createRecorder: () => ({ stop() {} }),
-	}));
+	const calls: Pick<LiveTransportOptions, "instructions" | "model" | "voice">[] = [];
+	const h = createHarness(
+		options =>
+			new LiveSessionController({
+				...options,
+				createTransport: transportOptions => {
+					const { instructions, model, voice } = transportOptions;
+					calls.push({ instructions, model, voice });
+					fire = transportOptions.callbacks.onEvent;
+					return {
+						async connect() {},
+						async send(message: LiveClientMessage) {
+							sent.push(message);
+							await voiceDelivery;
+						},
+						async close() {},
+						async setMuted() {},
+						setOutputSuppressed() {},
+						pushAudio: () => true,
+					};
+				},
+				createRecorder: () => ({ stop() {} }),
+			}),
+	);
 	Object.assign(h.ctx.session, {
 		sessionId: "composer-attachment-handoff",
 		modelRegistry: { authStorage: {} },
 		sessionManager: { getCwd: () => process.cwd(), allocateArtifactPath: async () => ({}) },
 		agent: { peekFollowUpQueue: () => [] },
 		sendCustomMessageWithReceipt(message: { content: string }) {
-			prompts.push(message.content);
+			prompts.push(operatorInput(message.content));
 			return { accepted: acceptance ?? Promise.resolve(), completed: Promise.resolve(true), cancel: () => false };
 		},
 	});
@@ -181,19 +196,22 @@ function createHandoffHarness(acceptance?: Promise<void>, voiceDelivery?: Promis
 	cfgLiveForceUtteranceKeyword.set(h.ctx.settings, "relay");
 	cfgLiveSubmitSilenceMs.set(h.ctx.settings, 5);
 	return {
-		...h, prompts, sent,
+		...h,
+		calls,
+		prompts,
+		sent,
 		speech: (text: string) => fire?.({ type: "turn.done", turn: { role: "user", transcript: text } }),
-		delegate: () => fire?.({
-			type: "delegation.created",
-			item: { type: "delegation", target: "client", id: crypto.randomUUID(), content: [] },
-		}),
+		delegate: () =>
+			fire?.({
+				type: "delegation.created",
+				item: { type: "delegation", target: "client", id: crypto.randomUUID(), content: [] },
+			}),
 		answer: () => {
 			fire?.({ type: "output_transcript.added", item: { text: "Answered" } });
 			fire?.({ type: "turn.done", turn: { role: "assistant", transcript: "Answered" } });
 		},
 	};
 }
-
 
 function speak(h: Harness, turn: number, text: string, final: boolean): void {
 	h.callbacks().onUserSpeech?.({ role: "user", turn, text, final });
@@ -204,25 +222,67 @@ afterEach(() => {
 });
 
 describe("LiveCommandController", () => {
+	it("opens the live voice persona editor from /live configure", async () => {
+		const { ctx } = createHarness();
+		ctx.showPersonaConfigure = vi.fn();
+		expect(await executeBuiltinSlashCommand("/live configure", { ctx })).toBe(true);
+		expect(ctx.showPersonaConfigure).toHaveBeenCalledWith("live");
+		expect(await executeBuiltinSlashCommand("/live-persona", { ctx })).toBe(false);
+	});
+
+	it("starts /live with the selected persona and uses the editable Codex profile only when selected", async () => {
+		const state = emptyLivePersonaState();
+		vi.spyOn(LivePersonaStore.prototype, "read").mockResolvedValue(state);
+		const h = createHandoffHarness();
+		h.ctx.handleLiveCommand = () => h.controller.handleCommand();
+		cfgLiveModel.set(h.ctx.settings, "regular-live-model");
+		try {
+			expect(await executeBuiltinSlashCommand("/live", { ctx: h.ctx })).toBe(true);
+			expect(h.calls[0]).toEqual({
+				instructions: expect.stringContaining("You: Iris, realtime voice interface"),
+				model: "regular-live-model",
+				voice: "vale",
+			});
+			await h.controller.stop();
+
+			state.active = "Codex";
+			state.codex = { instructions: "Edited Codex system prompt.", model: "edited-live-model", voice: "breeze" };
+			await executeBuiltinSlashCommand("/live", { ctx: h.ctx });
+			expect(h.calls[1]).toEqual({
+				instructions: "Edited Codex system prompt.",
+				model: "edited-live-model",
+				voice: "breeze",
+			});
+			expect(await executeBuiltinSlashCommand("/live-transcript", { ctx: h.ctx })).toBe(false);
+		} finally {
+			await h.controller.stop();
+		}
+	});
+
 	it("routes the complete edited composer once after three spoken keyword fragments", async () => {
 		const prompts: string[] = [];
 		const sent: LiveClientMessage[] = [];
 		let fire: ((event: LiveServerEvent) => void) | undefined;
-		const h = createHarness(options => new LiveSessionController({
-			...options,
-			createTransport: transportOptions => {
-				fire = transportOptions.callbacks.onEvent;
-				return {
-					async connect() {},
-					async send(message: LiveClientMessage) { sent.push(message); },
-					async close() {},
-					async setMuted() {},
-					setOutputSuppressed() {},
-					pushAudio: () => true,
-				};
-			},
-			createRecorder: () => ({ stop() {} }),
-		}));
+		const h = createHarness(
+			options =>
+				new LiveSessionController({
+					...options,
+					createTransport: transportOptions => {
+						fire = transportOptions.callbacks.onEvent;
+						return {
+							async connect() {},
+							async send(message: LiveClientMessage) {
+								sent.push(message);
+							},
+							async close() {},
+							async setMuted() {},
+							setOutputSuppressed() {},
+							pushAudio: () => true,
+						};
+					},
+					createRecorder: () => ({ stop() {} }),
+				}),
+		);
 		cfgLiveHoldMode.set(h.ctx.settings, true);
 		cfgLiveSubmitKeyword.set(h.ctx.settings, "over");
 		cfgLiveSubmitSilenceMs.set(h.ctx.settings, 50);
@@ -232,14 +292,15 @@ describe("LiveCommandController", () => {
 			sessionManager: { getCwd: () => process.cwd(), allocateArtifactPath: async () => ({}) },
 			agent: { peekFollowUpQueue: () => [] },
 			sendCustomMessageWithReceipt(message: { content: string }) {
-				prompts.push(message.content);
+				prompts.push(operatorInput(message.content));
 				return { accepted: Promise.resolve(), completed: Promise.resolve(true), cancel: () => false };
 			},
 		});
 		await h.controller.handleCommand();
 		try {
 			const route = (id: string): LiveServerEvent => ({
-				type: "delegation.created", item: { type: "delegation", target: "client", id, content: [] },
+				type: "delegation.created",
+				item: { type: "delegation", target: "client", id, content: [] },
 			});
 			fire?.({ type: "turn.done", turn: { role: "user", transcript: "first part over" } });
 			fire?.(route("premature-first"));
@@ -252,8 +313,10 @@ describe("LiveCommandController", () => {
 			fire?.({ type: "turn.done", turn: { role: "user", transcript: "third part over and the rest over" } });
 			await Bun.sleep(80);
 			expect(prompts).toEqual([]);
-			const submitted = sent.filter(message => message.type === "session.context.append")
-				.flatMap(message => message.content.map(item => item.text)).join("\n");
+			const submitted = sent
+				.filter(message => message.type === "session.context.append")
+				.flatMap(message => message.content.map(item => item.text))
+				.join("\n");
 			expect(submitted).toContain("first part over");
 			expect(submitted).toContain("second part over");
 			expect(submitted).toContain("typed correction");
@@ -305,7 +368,7 @@ describe("LiveCommandController", () => {
 				sessionManager: { getCwd: () => process.cwd(), allocateArtifactPath: async () => ({}) },
 				agent: { peekFollowUpQueue: () => [] },
 				sendCustomMessageWithReceipt(message: { content: string }) {
-					prompts.push(message.content);
+					prompts.push(operatorInput(message.content));
 					return { accepted: Promise.resolve(), completed: Promise.resolve(true), cancel: () => false };
 				},
 			});
@@ -382,7 +445,7 @@ describe("LiveCommandController", () => {
 			sessionManager: { getCwd: () => process.cwd(), allocateArtifactPath: async () => ({}) },
 			agent: { peekFollowUpQueue: () => [] },
 			sendCustomMessageWithReceipt(message: { content: string }) {
-				prompts.push(message.content);
+				prompts.push(operatorInput(message.content));
 				return { accepted: Promise.resolve(), completed: Promise.resolve(true), cancel: () => false };
 			},
 		});
@@ -531,7 +594,7 @@ describe("LiveCommandController", () => {
 		await h.controller.handleCommand();
 		const retire = vi.spyOn(LiveSessionController.prototype, "retireComposerSpeech");
 		h.editor.setText("draft");
-		h.editor.setChainLock({ onEscape: vi.fn(), onClear: vi.fn() });
+		h.editor.setChainLock({ onSkip: vi.fn(), onCancel: vi.fn() });
 		speak(h, 1, "fix the parser", true);
 		expect(h.editor.getText()).toBe("draft");
 		expect(retire).toHaveBeenCalled();
@@ -804,7 +867,8 @@ describe("LiveCommandController", () => {
 						await Bun.sleep(40);
 						if (hold) {
 							expect(h.prompts).toEqual([]);
-							const submitted = h.sent.filter(message => message.type === "session.context.append")
+							const submitted = h.sent
+								.filter(message => message.type === "session.context.append")
 								.flatMap(message => message.content.map(item => item.text));
 							expect(submitted).toContain(`"Operator Submitted Message":\n\n${content}`);
 							h.delegate();
@@ -1012,14 +1076,17 @@ describe("LiveCommandController", () => {
 		}
 	});
 
-	it("routes Enter by destination: primary untouched, voice consumed, both shared, images to primary", async () => {
+	it("routes Enter by destination: primary untouched, voice consumed, both spoken, images to primary", async () => {
+		const expectTurn = vi.spyOn(LiveSessionController.prototype, "expectOperatorTurn");
 		const h = createHarness();
 		const noImages = { hasImages: false };
 		expect(h.controller.routeSubmit("no call running", noImages)).toBe("primary");
 		await h.controller.handleCommand();
 
 		expect(h.controller.routeSubmit("for the main agent", noImages)).toBe("primary");
+		h.controller.shareSubmit("entry-primary");
 		expect(h.sentToVoice).toEqual([]);
+		expect(expectTurn).not.toHaveBeenCalled();
 
 		expect(h.controller.cycleDestination()).toBe("voice");
 		expect(h.liveStatus()).toEqual({ phase: "connecting", destination: "voice" });
@@ -1032,8 +1099,10 @@ describe("LiveCommandController", () => {
 		expect(h.controller.cycleDestination()).toBe("both");
 		expect(h.controller.routeSubmit("ship it", noImages)).toBe("primary");
 		expect(h.sentToVoice).toHaveLength(1);
-		h.controller.shareSubmit("ship it, rewritten by a hook");
-		expect(h.sentToVoice.at(-1)).toEqual(["ship it, rewritten by a hook", "both"]);
+		// The voice agent hears the message when the session consumes it; `both` marks its answer speakable.
+		h.controller.shareSubmit("entry-both");
+		expect(expectTurn).toHaveBeenCalledWith("entry-both");
+		expect(h.sentToVoice).toHaveLength(1);
 
 		expect(h.controller.cycleDestination()).toBe("primary");
 		await h.controller.stop();
@@ -1058,24 +1127,22 @@ describe("LiveCommandController", () => {
 			);
 			await h.controller.handleCommand();
 			expect(h.ctx.showStatus).toHaveBeenCalledWith(
-				'Live persona "alpha" lacks the client protocol lines; open /persona live → alpha → "Append client protocol lines".',
+				'Live persona "alpha" lacks the client protocol lines; open /live configure → alpha → "Append client protocol lines".',
 			);
 			await h.controller.stop();
 			await h.controller.handleCommand();
 			expect(h.ctx.showStatus).toHaveBeenCalledTimes(1);
 			await h.controller.stop();
 
+			// Selection is the session's live.persona setting; the legacy `active` field only migrates once.
 			await Bun.write(
 				statePath,
-				JSON.stringify({
-					schemaVersion: 1,
-					personas: { beta: { instructions: "Still missing." } },
-					active: "beta",
-				}),
+				JSON.stringify({ schemaVersion: 1, personas: { beta: { instructions: "Still missing." } } }),
 			);
+			cfgLivePersona.set(h.ctx.settings, "beta");
 			await h.controller.handleCommand();
 			expect(h.ctx.showStatus).toHaveBeenLastCalledWith(
-				'Live persona "beta" lacks the client protocol lines; open /persona live → beta → "Append client protocol lines".',
+				'Live persona "beta" lacks the client protocol lines; open /live configure → beta → "Append client protocol lines".',
 			);
 			expect(h.ctx.showStatus).toHaveBeenCalledTimes(2);
 			await h.controller.stop();
@@ -1254,12 +1321,13 @@ describe("LiveSessionController with a caller-owned peer", () => {
 		const phases: string[] = [];
 		const agentSession = {
 			modelRegistry: { authStorage: {} },
+			settings: Settings.isolated(),
 			sessionId: "s1",
 			messages: [],
 			sessionManager: { getCwd: () => process.cwd(), allocateArtifactPath: async () => ({}) },
 			subscribe: () => () => {},
 			sendCustomMessageWithReceipt(message: { content: string }) {
-				delegated.push(message.content);
+				delegated.push(operatorInput(message.content));
 				return { accepted: Promise.resolve(), completed: Promise.resolve(true), cancel: () => false };
 			},
 		} as unknown as LiveSessionControllerOptions["session"];

@@ -5,12 +5,15 @@ import { compileMenuRegex } from "../menu-search";
 import { getKeybindings } from "../keybindings";
 import type { MouseRoutable, SgrMouseEvent } from "../mouse";
 import { slugify } from "@oh-my-pi/pi-utils";
+import { t } from "@oh-my-pi/pi-utils/i18n";
 import type { TspPrefsControl, TspPrefsRow, TspPrefsSection, TspProps, TspSpan } from "@oh-my-pi/pi-wire";
 import { col, node, span } from "../native/describe";
 import { sameItems, sameProps } from "../native/memo";
 import { plainLine, plainText } from "../native/spans";
 import type { DescribeContext, NativeChild, NativeNode, NativeUiEvent } from "../native/node";
 import type { Component } from "../tui";
+import { activeThemeSymbol } from "../theme/active-symbols";
+import type { SymbolKey } from "../theme/symbols";
 import { Ellipsis, padding, replaceTabs, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "../utils";
 import { ScrollView } from "./scroll-view";
 import { MenuHelp, menuHintLines } from "./menu-hints";
@@ -57,8 +60,14 @@ export interface SettingItem {
 	description?: string;
 	/** Optional risk note shown in warning styling above the description, with a glyph on the row. */
 	warning?: string;
-	/** Current value to display (right side) */
+	/** Current editable value (right side). */
 	currentValue: string;
+	/** Display a caption without changing the value used by editors and events. */
+	valueLabel?: (value: string) => string;
+	/** Inherited source marker, kept separate from the editable value. */
+	valueSymbol?: SymbolKey;
+	/** Use file presence for the value color, even while selected or outside the active section. */
+	scopedValue?: boolean;
 	/** If provided, Enter/Space cycles through these values */
 	values?: string[];
 	/** If provided, Enter opens this submenu. Receives current value and done callback. */
@@ -68,7 +77,7 @@ export interface SettingItem {
 	 * opens it ({@link SettingsList.openSubmenuFor}); Enter/Space still cycle.
 	 */
 	menu?: SettingEditor;
-	/** True when the displayed setting differs from its default value. */
+	/** Whether to highlight the row's value as configured. */
 	changed?: boolean;
 	/** The default, as a native settings page names it in the changed dot's title. */
 	defaultLabel?: string;
@@ -104,9 +113,10 @@ export function prefsSectionId(title: string): string {
 /** A setting as a native settings row, given its typed control; `undefined` for headings. */
 export function settingPrefsRow(item: SettingItem, control: TspPrefsControl): TspPrefsRow | undefined {
 	if (item.heading) return undefined;
+	const symbol = item.valueSymbol ? activeThemeSymbol(item.valueSymbol) : "";
 	const row: TspPrefsRow = {
 		id: item.id,
-		label: plainLine(item.label),
+		label: plainLine(symbol ? `${item.label} ${symbol}` : item.label),
 		hint: item.description ? plainLine(item.description) : undefined,
 		warning: item.warning ? plainLine(item.warning) : undefined,
 		changed: item.changed === true ? true : undefined,
@@ -181,9 +191,16 @@ export interface SettingsListNavigationState {
 	submenu: unknown;
 }
 
+function settingItemValueLabel(item: SettingItem): string {
+	const value = String(item.currentValue ?? "");
+	return item.valueLabel?.(value) ?? value;
+}
+
 /** Searchable text for a setting item: label, id, value, description, warning, and cycle values. */
 export function getSettingItemFilterText(item: SettingItem): string {
 	let text = `${item.label} ${item.id} ${item.currentValue}`;
+	const shown = settingItemValueLabel(item);
+	if (shown !== item.currentValue) text += ` ${shown}`;
 	if (item.description) {
 		text += ` ${item.description}`;
 	}
@@ -192,6 +209,13 @@ export function getSettingItemFilterText(item: SettingItem): string {
 	}
 	if (item.values) {
 		text += ` ${item.values.join(" ")}`;
+		if (item.valueLabel) {
+			for (const value of item.values) {
+				if (value === item.currentValue) continue;
+				const label = item.valueLabel(value);
+				if (label !== value) text += ` ${label}`;
+			}
+		}
 	}
 	return sanitizeSingleLine(text);
 }
@@ -542,6 +566,13 @@ export class SettingsList implements Component {
 		this.#hoveredItemId = id;
 	}
 
+	/** The visible row highlighted by the pointer, independent of keyboard selection. */
+	getHoveredItem(): SettingItem | undefined {
+		const id = this.#hoveredItemId;
+		if (id === null || !this.#hitRows.includes(id)) return undefined;
+		return this.#filteredItems.find(item => item.id === id);
+	}
+
 	/**
 	 * Resolve a pointer position against the last rendered frame. `line` is the
 	 * 0-based content-line index within this component's render output, `col`
@@ -811,10 +842,10 @@ export class SettingsList implements Component {
 			selected: this.getSelectedItem()?.id ?? null,
 			filter: this.#filterQuery.trim() || undefined,
 			empty: error
-				? `Invalid regex: ${error}`
+				? t("tui.components.search.invalid_regex", { error })
 				: this.#items.length === 0
-					? (this.#options.emptyText ?? "No settings available")
-					: "No matching settings",
+					? (this.#options.emptyText ?? t("tui.settings_list.empty"))
+					: t("tui.settings_list.no_match"),
 			max:
 				typeof cachedMax === "object" && cachedMax.lines === this.#maxVisible
 					? cachedMax
@@ -828,7 +859,9 @@ export class SettingsList implements Component {
 	}
 
 	#describeItem(item: NativeDescribedSetting): NativeNode {
-		const value = plainLine(String(item.currentValue ?? ""));
+		const symbol = item.valueSymbol ? activeThemeSymbol(item.valueSymbol) : "";
+		const current = settingItemValueLabel(item);
+		const value = plainLine(symbol && current ? `${current} ${symbol}` : symbol || current);
 		const changed = item.changed === true;
 		const signature = `${item.heading === true}\0${item.label}\0${value}\0${changed}\0${item.warning ?? ""}\0${item.description ?? ""}`;
 		const cached = item[kNativeItem];
@@ -869,7 +902,11 @@ export class SettingsList implements Component {
 	#hintText(): string {
 		return (
 			this.#options.hint ??
-			`${editorKey("tui.select.confirm")} edit · ${formatKeyHint("space")} cycle · Tab sections · / search · ${editorKey("tui.select.cancel")} close · ? help`
+			t("tui.settings_list.hint", {
+				confirm: editorKey("tui.select.confirm"),
+				space: formatKeyHint("space"),
+				cancel: editorKey("tui.select.cancel"),
+			})
 		);
 	}
 
@@ -901,20 +938,32 @@ export class SettingsList implements Component {
 		const labelPad = padding(Math.max(0, maxLabelWidth - visibleWidth(labelPlain)));
 		const separator = "  ";
 		const valueMaxWidth = rowWidth - prefixWidth - maxLabelWidth - visibleWidth(separator) - 2;
-		const valuePlain = truncateToWidth(String(item.currentValue ?? ""), valueMaxWidth, Ellipsis.Omit);
+		const current = settingItemValueLabel(item);
+		let valuePlain: string;
+		if (item.valueSymbol) {
+			const symbol = activeThemeSymbol(item.valueSymbol);
+			const suffix = symbol && current ? ` ${symbol}` : symbol;
+			const suffixWidth = visibleWidth(suffix);
+			valuePlain =
+				suffixWidth <= valueMaxWidth
+					? truncateToWidth(current, valueMaxWidth - suffixWidth, Ellipsis.Omit) + suffix
+					: truncateToWidth(current, valueMaxWidth, Ellipsis.Omit);
+		} else {
+			valuePlain = truncateToWidth(current, valueMaxWidth, Ellipsis.Omit);
+		}
 		const hovered = !isSelected && this.#theme.hovered !== undefined && item.id === this.#hoveredItemId;
-		// De-emphasized rows (outside the active section) render as plain text
-		// under one dim wash so inner label/value colors don't fight it.
+		const valueText = this.#theme.value(valuePlain, isSelected && !item.scopedValue, item.changed === true);
 		if (dimmed && !isSelected) {
-			const text = this.#theme.hint(
-				truncateToWidth(`  ${labelPlain}${labelPad}${separator}${valuePlain}`, Math.max(0, rowWidth)),
-			);
+			// Scoped values retain their presence color outside the active section.
+			const left = `  ${labelPlain}${labelPad}${separator}`;
+			const text = item.scopedValue
+				? truncateToWidth(this.#theme.hint(left) + valueText, Math.max(0, rowWidth))
+				: this.#theme.hint(truncateToWidth(left + valuePlain, Math.max(0, rowWidth)));
 			return hovered && this.#theme.hovered ? this.#theme.hovered(text) : text;
 		}
 		const warningStyle = this.#theme.warning ?? this.#theme.description;
 		const labelText =
 			this.#theme.label(item.label, isSelected, item.changed === true) + (mark ? warningStyle(mark) : "") + labelPad;
-		const valueText = this.#theme.value(valuePlain, isSelected, item.changed === true);
 		const text = truncateToWidth(prefix + labelText + separator + valueText, Math.max(0, rowWidth));
 		// Pointer hover paints a band behind the whole row, distinct from the
 		// keyboard selection (cursor glyph + accent) which stays where it is.
@@ -928,7 +977,7 @@ export class SettingsList implements Component {
 		const lines: string[] = [];
 
 		if (this.#items.length === 0) {
-			lines.push(this.#theme.hint(`  ${this.#options.emptyText ?? "No settings available"}`));
+			lines.push(this.#theme.hint(`  ${this.#options.emptyText ?? t("tui.settings_list.empty")}`));
 			return lines;
 		}
 
@@ -936,11 +985,16 @@ export class SettingsList implements Component {
 			if (this.#shouldRenderSearchStatus()) {
 				lines.push(this.#renderSearchStatus(width));
 			}
-			lines.push(this.#theme.hint("  No matching settings"));
+			lines.push(this.#theme.hint(`  ${t("tui.settings_list.no_match")}`));
 			lines.push("");
 			const editKey = editorKey("tui.editor.deleteCharBackward");
 			const cancelKey = editorKey("tui.select.cancel");
-			lines.push(truncateToWidth(this.#theme.hint(`  ${editKey} to edit search · ${cancelKey} to cancel`), width));
+			lines.push(
+				truncateToWidth(
+					this.#theme.hint(t("tui.settings_list.edit_search", { edit: editKey, cancel: cancelKey })),
+					width,
+				),
+			);
 			return lines;
 		}
 
@@ -1042,7 +1096,7 @@ export class SettingsList implements Component {
 	 * both panes, falling back to the flat single-column layout.
 	 */
 	#renderSplitList(width: number, sections: SettingSection[]): string[] | null {
-		const sectionNames = sections.map(section => section.name || "Other");
+		const sectionNames = sections.map(section => section.name || t("tui.settings_list.other"));
 		let nameWidth = 0;
 		for (const name of sectionNames) nameWidth = Math.max(nameWidth, visibleWidth(name));
 		const sidebarWidth = this.#options.sidebarWidth ?? Math.min(22, nameWidth) + 4; // 2-space indent + 2-space gap

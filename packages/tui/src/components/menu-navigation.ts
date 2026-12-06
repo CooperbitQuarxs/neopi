@@ -1,4 +1,5 @@
 import type { TspScrollBy } from "@oh-my-pi/pi-wire";
+import { t } from "@oh-my-pi/pi-utils/i18n";
 import { getKeybindings, type KeybindingsManager } from "../keybindings";
 import { extractPrintableText, matchesKey } from "../keys";
 import { compileMenuRegex } from "../menu-search";
@@ -143,6 +144,9 @@ export function getMenuSearchVimMode(): boolean {
 	return menuSearchVimMode;
 }
 
+/** Cells a focused search field keeps for its text and cursor before its key hint is shown. */
+const MIN_SEARCH_FIELD = 12;
+
 /**
  * Transactional search composer shared by menus. `query` is the last valid
  * live preview; `confirmedQuery` changes only on Enter. Blur or Normal-mode
@@ -259,19 +263,32 @@ export class MenuSearchField {
 
 	render(width: number, theme: MenuSearchTheme): string {
 		const columns = Math.max(0, Math.trunc(width));
-		if (!this.focused && this.value.length === 0) return theme.muted(truncateToWidth("/ search", columns));
-		const prefix = "Search: ";
+		if (!this.focused && this.value.length === 0)
+			return theme.muted(truncateToWidth(t("tui.components.search.placeholder"), columns));
+		const prefix = t("tui.components.search.prefix");
 		const error = compileMenuRegex(this.value)?.error;
 		const hint = error
-			? ` · Invalid regex: ${error}`
+			? ` · ${t("tui.components.search.invalid_regex", { error })}`
 			: this.focused
-				? ` · ${menuSearchVimMode ? `${this.vimMode === "insert" ? "I" : "N"} · ` : ""}Enter confirm · Esc ${menuSearchVimMode && this.vimMode === "insert" ? "normal" : "cancel"} · Ctrl-c clear`
-				: " · / search · ? help";
-		const fieldWidth = Math.max(0, columns - visibleWidth(prefix) - visibleWidth(hint));
+				? t("tui.components.search.focused_hint", {
+						vim: menuSearchVimMode ? `${this.vimMode === "insert" ? "I" : "N"} · ` : "",
+						escape: t(
+							menuSearchVimMode && this.vimMode === "insert"
+								? "tui.components.search.normal"
+								: "tui.components.search.cancel",
+						),
+					})
+				: t("tui.components.search.idle_hint");
+		// The field (its text and cursor) comes first; a hint that does not fit whole beside it is dropped,
+		// an invalid-regex error is cut instead, since it explains why nothing matches.
+		const room = Math.max(0, columns - visibleWidth(prefix));
+		const wanted = Math.min(room, Math.max(MIN_SEARCH_FIELD, visibleWidth(replaceTabs(this.value)) + 1));
+		const shownHint = error || visibleWidth(hint) <= room - wanted ? hint : "";
+		const fieldWidth = error ? wanted : room - visibleWidth(shownHint);
 		const value = this.focused
 			? (this.#input.render(fieldWidth)[0] ?? "")
 			: truncateToWidth(replaceTabs(this.value), fieldWidth);
-		return theme.muted(truncateToWidth(`${prefix}${replaceTabs(value)}${hint}`, columns));
+		return theme.muted(truncateToWidth(`${prefix}${replaceTabs(value)}${shownHint}`, columns));
 	}
 
 	navigationSnapshot(): MenuSearchState {
@@ -450,7 +467,7 @@ const NOT_A_MOTION: MenuMotionResult = { handled: false, selectionChanged: false
 export function applyMenuMotion(
 	action: MenuNavAction,
 	target: MenuMotionTarget,
-	viewport: MenuViewport,
+	viewport: Pick<MenuViewport, "visibleItems" | "scroll" | "reveal">,
 	options: { wrap?: boolean } = {},
 ): MenuMotionResult {
 	let selectionChanged: boolean;

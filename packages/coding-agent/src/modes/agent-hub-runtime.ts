@@ -1,10 +1,6 @@
 import * as fs from "node:fs";
 import type { AgentHubDeps, AgentHubRemote } from "@oh-my-pi/pi-tui/overlays/agent-hub";
-import type {
-	AgentHubRegistry,
-	AgentLifecycleLike,
-	AgentRecordLike,
-} from "@oh-my-pi/pi-tui/overlays/agent-hub-types";
+import type { AgentHubRegistry, AgentLifecycleLike, AgentRecordLike } from "@oh-my-pi/pi-tui/overlays/agent-hub-types";
 import { type AgentCostSnapshot, aggregateCost } from "@oh-my-pi/pi-tui/overlays/agent-hub-projection";
 import type { AgentTranscriptSource } from "@oh-my-pi/pi-tui/overlays/agent-transcript-viewer";
 import type { ObservableSession, SessionObserverRegistry } from "@oh-my-pi/pi-tui/overlays/session-observer-registry";
@@ -15,6 +11,7 @@ import type { Settings } from "../config/settings";
 import { IrcBus, type IrcBusApi } from "../irc/bus";
 import { type AgentLifecycleApi, AgentLifecycleManager } from "../registry/agent-lifecycle";
 import { type AgentRef, AgentRegistry, type AgentRegistryApi, MAIN_AGENT_ID } from "../registry/agent-registry";
+import { liveAdvisorRestart } from "../registry/live-advisors";
 import { registerPersistedSubagents, sessionFileBelongsToRoot } from "../registry/persisted-agents";
 import { BlobStore } from "../session/blob-store";
 import { normalizeAssistantUsage, parseSessionEntries, resolveBlobRefsInEntriesSync } from "../session/session-loader";
@@ -60,6 +57,7 @@ export function createAgentHubRuntime(
 	| "registry"
 	| "inSession"
 	| "lifecycle"
+	| "advisorRestart"
 	| "irc"
 	| "activity"
 	| "manageActivityLive"
@@ -88,6 +86,9 @@ export function createAgentHubRuntime(
 	return {
 		registry: scopedRegistry,
 		lifecycle: () => scopedLifecycle,
+		advisorRestart: options.remote
+			? undefined
+			: ref => (owns(ref.id) ? liveAdvisorRestart(registry, ref) : undefined),
 		// Local roster only: a collab guest mirrors the host's registry, whose
 		// transcript paths never sit under the guest's replica session.
 		inSession:
@@ -124,9 +125,14 @@ export function sumSubagentTreeCost(args: {
 	const { observers, rootSessionFile, sessionCosts } = args;
 	const rows: AgentRef[] = [];
 	const observedById = new Map<string, ObservableSession>();
+	// Multi-session hosts (ACP, SDK) register each root as `kind: "main"` under
+	// its own id, not `MAIN_AGENT_ID`. A root and its advisors are billed apart
+	// from the tree, and a root's transcript always belongs to itself.
+	const mainIds = new Set([MAIN_AGENT_ID]);
+	for (const ref of args.refs) if (ref.kind === "main") mainIds.add(ref.id);
 	for (const ref of args.refs) {
-		if (ref.id === MAIN_AGENT_ID) continue;
-		if (ref.kind === "advisor" && (ref.parentId ?? MAIN_AGENT_ID) === MAIN_AGENT_ID) continue;
+		if (mainIds.has(ref.id)) continue;
+		if (ref.kind === "advisor" && mainIds.has(ref.parentId ?? MAIN_AGENT_ID)) continue;
 		const observed = observers.getSession(ref.id);
 		const inTree = ref.sessionFile
 			? rootSessionFile !== undefined && sessionFileBelongsToRoot(ref.sessionFile, rootSessionFile)

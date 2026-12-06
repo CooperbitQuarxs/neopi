@@ -3,8 +3,8 @@
  * settings-panel order; `config/all-settings.ts` registers every domain.
  */
 import { register, type ScopeLike } from "../config/registry";
-import { DEFAULT_LIVE_MODEL } from "./protocol";
-import { DEFAULT_LIVE_VOICE, LIVE_VOICE_OPTIONS, LIVE_VOICE_VALUES } from "./voices";
+import { DEFAULT_LIVE_MODEL, LIVE_MODEL_OPTIONS } from "./protocol";
+import { DEFAULT_LIVE_VOICE, LIVE_VOICE_OPTIONS } from "./voices";
 
 export const cfgLiveModel = register({
 	id: "live.model",
@@ -20,21 +20,38 @@ export const cfgLiveModel = register({
 		tab: "providers",
 		group: "Services",
 		label: "Live Model",
-		description: "Codex realtime model slug; applies to the next live call",
+		description: "Model requested for the next live call; the service does not report which model answers",
+		options: LIVE_MODEL_OPTIONS,
 	},
 });
 
 export const cfgLiveVoice = register({
 	id: "live.voice",
-	type: "enum",
-	values: LIVE_VOICE_VALUES,
+	type: "string",
 	default: DEFAULT_LIVE_VOICE,
 	ui: {
 		tab: "providers",
 		group: "Services",
 		label: "Live Voice",
-		description: "Voice used by Codex-backed realtime voice sessions",
+		description: "Voice of realtime voice sessions; a custom live endpoint may take other names (set in config)",
 		options: LIVE_VOICE_OPTIONS,
+	},
+});
+
+/** Selected live persona by name; definitions live in `neopi-live-personas.json` (see `./personas`). */
+export const cfgLivePersona = register({
+	id: "live.persona",
+	type: "string",
+	default: "default",
+	ui: {
+		tab: "providers",
+		group: "Services",
+		label: "Live Persona",
+		description: "Persona that drives the next /live call; edit personas in /live configure",
+		options: [
+			{ value: "default", label: "Default", description: "Built-in live voice instructions" },
+			{ value: "Codex", label: "Codex", description: "Optional built-in persona with its own model and voice" },
+		],
 	},
 });
 
@@ -159,7 +176,8 @@ export const cfgLiveSubmitKeyword = register({
 		tab: "providers",
 		group: "Services",
 		label: "Live Submit Keyword",
-		description: "Trailing phrase releases a complete request for the voice agent to answer or delegate after silence (empty disables)",
+		description:
+			"Trailing phrase releases a complete request for the voice agent to answer or delegate after silence (empty disables)",
 	},
 });
 
@@ -174,7 +192,8 @@ export const cfgLiveSubmitSilenceMs = register({
 		tab: "providers",
 		group: "Services",
 		label: "Live Submit Silence (ms)",
-		description: "Quiet after microphone speech and composer writes before a trailing keyword runs; speech must be finalized",
+		description:
+			"Quiet after microphone speech and composer writes before a trailing keyword runs; speech must be finalized",
 		options: [
 			{ value: "0", label: "Immediately" },
 			{ value: "500", label: "500 ms" },
@@ -187,7 +206,47 @@ export const cfgLiveSubmitSilenceMs = register({
 	},
 });
 
+function validateLiveEndpoint(raw: unknown): void {
+	if (typeof raw !== "string" || !raw.trim()) return;
+	let protocol: string;
+	try {
+		protocol = new URL(raw.trim()).protocol;
+	} catch {
+		throw new Error(`live.endpoint must be an http(s) URL, got ${JSON.stringify(raw)}`);
+	}
+	if (protocol !== "http:" && protocol !== "https:") {
+		throw new Error(`live.endpoint must be an http(s) URL, got ${JSON.stringify(raw)}`);
+	}
+}
+
+export const cfgLiveEndpoint = register({
+	id: "live.endpoint",
+	type: "string",
+	default: undefined,
+	validate: validateLiveEndpoint,
+	ui: {
+		tab: "providers",
+		group: "Services",
+		label: "Live Endpoint",
+		description:
+			"Overrides automatic live voice routing with an OpenAI Realtime WebRTC-compatible server; empty prefers Codex, then an eligible NeoProxy login",
+	},
+});
+
+export const cfgLiveApiKey = register({
+	id: "live.apiKey",
+	type: "string",
+	default: undefined,
+	credential: true,
+	ui: {
+		tab: "providers",
+		group: "Services",
+		label: "Live Endpoint API Key",
+		description: "Bearer key sent only to the live endpoint: a literal, an environment variable name, or !command",
+	},
+});
+
 /** The voice a live session uses: an explicit choice, else the `live.voice` setting, else the default. */
 export function resolveLiveVoice(scope: ScopeLike, voice?: string): string {
-	return voice?.trim() || cfgLiveVoice.get(scope) || DEFAULT_LIVE_VOICE;
+	return voice?.trim() || cfgLiveVoice.get(scope).trim() || DEFAULT_LIVE_VOICE;
 }

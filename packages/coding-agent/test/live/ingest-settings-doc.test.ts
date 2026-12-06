@@ -16,6 +16,8 @@ import {
 } from "@oh-my-pi/pi-coding-agent/live/personas";
 import { loadPersonaConfigDoc, savePersonaConfigDoc } from "@oh-my-pi/pi-coding-agent/neopi/persona-config";
 import type { PersonaHost } from "@oh-my-pi/pi-coding-agent/neopi/persona";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { cfgLivePersona } from "@oh-my-pi/pi-coding-agent/live/settings";
 
 const FIELD_KEYS = [
 	"ircPrimary",
@@ -164,10 +166,11 @@ describe("live ingest settings resolution and notifications", () => {
 			JSON.stringify({
 				schemaVersion: 1,
 				personas: { iris: { instructions: "iris", ingest: custom } },
-				active: "iris",
 			}),
 		);
-		expect(await resolveLiveIngestSettings(statePath)).toEqual(custom);
+		const settings = Settings.isolated();
+		settings.writeScopeValue(cfgLivePersona, "iris", "session");
+		expect(await resolveLiveIngestSettings(statePath, false, settings)).toEqual(custom);
 		await Bun.write(statePath, JSON.stringify({ schemaVersion: 1, personas: {} }));
 		expect(await resolveLiveIngestSettings(statePath)).toEqual(LIVE_INGEST_DEFAULTS);
 		const warning = spyOn(logger, "warn").mockImplementation(() => {});
@@ -178,7 +181,7 @@ describe("live ingest settings resolution and notifications", () => {
 	});
 
 	test("emits one state notification per successful mutation", async () => {
-		const feature = createLivePersonaFeature(new LivePersonaStore(statePath));
+		const feature = createLivePersonaFeature(new LivePersonaStore(statePath), Settings.isolated());
 		await feature.clone("default", "alpha");
 		let calls = 0;
 		const unsubscribe = onLivePersonaStateChanged(() => calls++);
@@ -190,22 +193,41 @@ describe("live ingest settings resolution and notifications", () => {
 		expect(calls).toBe(3);
 		await feature.delete("beta");
 		expect(calls).toBe(4);
-		await feature.saveAll({ alpha: { instructions: "saved", ingest: changed({ relayProgress: false }) } }, "alpha");
+		await feature.saveAll({ alpha: { instructions: "saved", ingest: changed({ relayProgress: false }) } });
 		expect(calls).toBe(5);
 		unsubscribe();
 	});
 
 	test("settings source listeners run only when the resolved record changes", async () => {
-		const source = new LiveIngestSettingsSource(normalizeLiveIngestSettings(undefined), statePath);
+		const settings = Settings.isolated();
+		const source = new LiveIngestSettingsSource(normalizeLiveIngestSettings(undefined), statePath, false, settings);
 		let calls = 0;
 		source.listen(() => calls++);
 		await source.refresh();
 		expect(calls).toBe(0);
-		const feature = createLivePersonaFeature(new LivePersonaStore(statePath));
-		await feature.saveAll({ iris: { instructions: "iris", ingest: changed({ includeVoiceNote: false }) } }, "iris");
+		const feature = createLivePersonaFeature(new LivePersonaStore(statePath), settings);
+		await feature.saveAll({ iris: { instructions: "iris", ingest: changed({ includeVoiceNote: false }) } });
+		await source.refresh();
+		expect(calls).toBe(0);
+		await feature.use("iris", "session");
 		await source.refresh();
 		expect(calls).toBe(1);
 		await source.refresh();
 		expect(calls).toBe(1);
+	});
+	test("an attached source refreshes when the live.persona setting changes", async () => {
+		const settings = Settings.isolated();
+		const feature = createLivePersonaFeature(new LivePersonaStore(statePath), settings);
+		await feature.saveAll({ iris: { instructions: "iris", ingest: changed({ relayProgress: false }) } });
+		const source = new LiveIngestSettingsSource(normalizeLiveIngestSettings(undefined), statePath, false, settings);
+		const changedTo = Promise.withResolvers<boolean>();
+		source.listen(next => changedTo.resolve(next.relayProgress));
+		const detach = source.attach();
+		try {
+			settings.writeScopeValue(cfgLivePersona, "iris", "project");
+			expect(await changedTo.promise).toBe(false);
+		} finally {
+			detach();
+		}
 	});
 });

@@ -1,14 +1,19 @@
-import { beforeAll, describe, expect, it } from "bun:test";
-import {
-	rankSessionSearchMatches,
-	SessionSelectorComponent,
-} from "@oh-my-pi/pi-tui/overlays/session-selector";
+import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import { getKeybindings, setKeybindings } from "@oh-my-pi/pi-tui";
+import { KeybindingsManager } from "@oh-my-pi/pi-tui/app-keybindings";
+import { rankSessionSearchMatches, SessionSelectorComponent } from "@oh-my-pi/pi-tui/overlays/session-selector";
 import { initTheme } from "@oh-my-pi/pi-tui/theme";
 import type { SessionInfo } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 
+const previousKeybindings = getKeybindings();
+
 beforeAll(async () => {
 	await initTheme();
+	// The app installs its keymap before any picker opens; `getKeybindings()` alone knows only `tui.*` actions.
+	setKeybindings(KeybindingsManager.inMemory());
 });
+
+afterAll(() => setKeybindings(previousKeybindings));
 
 function createSession(id: string, title: string | undefined, modified: string): SessionInfo {
 	return {
@@ -43,7 +48,6 @@ describe("SessionSelectorComponent complete listing", () => {
 			[alpha, beta],
 			session => selected.push(session),
 			() => {},
-			() => {},
 			{ completeSessions: complete.promise },
 		);
 		selector.handleInput(DOWN);
@@ -69,7 +73,6 @@ describe("SessionSelectorComponent complete listing", () => {
 				createSession("alpha", "Alpha", "2024-01-03T00:00:00Z"),
 				createSession("beta", "Beta", "2024-01-02T00:00:00Z"),
 			],
-			() => {},
 			() => {},
 			() => {},
 			{ completeSessions: complete.promise, onDelete: async () => true },
@@ -100,7 +103,6 @@ describe("SessionSelectorComponent complete listing", () => {
 		const selector = new SessionSelectorComponent(
 			[alpha],
 			session => selected.push(session),
-			() => {},
 			() => {},
 			{ completeSessions: complete.promise, onRename: async () => "New title" },
 		);

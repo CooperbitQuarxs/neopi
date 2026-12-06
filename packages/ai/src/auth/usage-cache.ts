@@ -29,8 +29,24 @@ const USAGE_FORCE_REFRESH_TTL_MS = 5 * 60_000;
 /** Default usage fetch timeout; used by the AuthStorage facade. */
 export const DEFAULT_USAGE_REQUEST_TIMEOUT_MS = 10_000;
 
+export type LocalUsageSource = "env" | "runtime" | "config" | number;
+
 /** A single usage fetch target; used by usage probes and the cache. */
-export type UsageRequestDescriptor = { provider: Provider; credential: UsageCredential; baseUrl?: string };
+export type UsageRequestDescriptor = {
+	provider: Provider;
+	credential: UsageCredential;
+	baseUrl?: string;
+	/**
+	 * Durable storage row id of the credential this probe runs as, when the
+	 * request came from a stored row. Attribution metadata only: deliberately
+	 * excluded from {@link UsageCache.reportKey}/{@link UsageCache.reportsKey},
+	 * which key by credential material so cached reports stay shared across
+	 * row-id changes.
+	 */
+	credentialId?: number;
+	/** Every local credential source this one probe answers for, each with its own currentness check. */
+	localSources?: { source: LocalUsageSource; current: () => boolean }[];
+};
 /** Forced-refresh markers active for one reports pass; used by UsageService. */
 export type ForcedUsageRefresh = { all: boolean; providers: Set<Provider> };
 /** Cached value and its logical expiry; used by UsageService. */
@@ -85,6 +101,7 @@ export function buildUsageCredential(credential: AuthCredential): UsageCredentia
 		orgName: credential.orgName,
 		enterpriseUrl: credential.enterpriseUrl,
 		apiEndpoint: credential.apiEndpoint,
+		kiroProfileArn: credential.kiroProfileArn,
 		region: credential.region,
 		inferenceRegion: credential.inferenceRegion,
 		activeOrganizationId: credential.activeOrganizationId,

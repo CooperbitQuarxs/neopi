@@ -1,5 +1,6 @@
 import type { SidePanelController } from "./controllers/side-panel-controller";
 import type { MenuHost, MenuKind } from "./controllers/selector-controller";
+import type { AgentLauncher, SpawnDraft } from "../neopi/agent-launcher";
 import type { PersonaScope } from "../neopi/persona-config";
 import type { ReplMode, ReplTarget } from "../neopi/repl";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
@@ -14,13 +15,13 @@ import type { CollabHost } from "../collab/host";
 import type { KeybindingsManager } from "@oh-my-pi/pi-tui/app-keybindings";
 import type { TrackSegment } from "@oh-my-pi/pi-tui/chrome/segment-track";
 import type { Composer } from "@oh-my-pi/pi-tui/prompt/composer";
+import type { ChainProgress } from "./progress-hud";
 import type { Settings, SettingsScope } from "../config/settings";
 import type {
 	AutocompleteProviderFactory,
 	ExtensionCustomOptions,
 	ExtensionUIContext,
 	ExtensionUIDialogOptions,
-	ExtensionUISelectItem,
 	ExtensionWidgetContent,
 	ExtensionWidgetOptions,
 } from "../extensibility/extensions";
@@ -33,9 +34,11 @@ import type {
 	PlanReviewRequestedEvent,
 } from "../extensibility/extensions/types";
 import type { Skill } from "../extensibility/skills";
+import type { IrcClientOpenRequest, OperatorIrcClient } from "../irc/operator";
 import type { MCPManager } from "../mcp";
 import type { PlanApprovalDetails } from "../plan-mode/approved-plan";
 import type { AgentSession } from "../session/agent-session";
+import type { BlockedKind } from "../utils/run-status";
 import type { DroppedPrompt } from "../session/agent-session-types";
 import type { AgentViewSession } from "../session/agent-session-handle";
 import type { CompactMode } from "../session/compact-modes";
@@ -45,7 +48,7 @@ import type { SessionContext } from "../session/session-context";
 import type { SessionManager } from "../session/session-manager";
 import type { ShakeMode } from "../session/shake-types";
 import type { DictationTarget } from "../stt";
-import type { SessionContinuation, SessionInfo } from "../session/session-listing";
+import type { SessionContinuation } from "../session/session-listing";
 import type { SpaceHoldHandler } from "@oh-my-pi/pi-tui/space-hold";
 import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
 import type { LspStartupServerInfo } from "../tools";
@@ -55,14 +58,19 @@ import type { AssistantMessageComponent } from "@oh-my-pi/pi-tui/chat/assistant-
 import type { BashExecutionComponent } from "@oh-my-pi/pi-tui/chat/bash-execution";
 import type { CustomEditor } from "@oh-my-pi/pi-tui/prompt/custom-editor";
 import type { EvalExecutionComponent } from "@oh-my-pi/pi-tui/chat/eval-execution";
-import type { HookEditorComponent } from "@oh-my-pi/pi-tui/overlays/hook-editor";
+import type { HookEditorComponent, HookEditorOptions } from "@oh-my-pi/pi-tui/overlays/hook-editor";
 import type { PresentedBlock } from "@oh-my-pi/pi-tui/chat/transcript-presentation";
 import type { HookInputComponent } from "@oh-my-pi/pi-tui/overlays/hook-input";
-import type { HookSelectorComponent, HookSelectorOptions } from "@oh-my-pi/pi-tui/overlays/hook-selector";
+import type {
+	HookSelectorComponent,
+	HookSelectorOptionInput,
+	HookSelectorOptions,
+} from "@oh-my-pi/pi-tui/overlays/hook-selector";
 import type { ServedModelTracker } from "@oh-my-pi/pi-tui/chat/served-model-marker";
 import type { StatusLineComponent } from "@oh-my-pi/pi-tui/status-line";
 import type { ToolExecutionHandle } from "@oh-my-pi/pi-tui/chat/tool-execution";
 import type { TranscriptContainer } from "@oh-my-pi/pi-tui/chrome/transcript-container";
+import type { ControlActor } from "../control/actor";
 import type { EventController } from "./controllers/event-controller";
 import type { LiveSubmitRoute } from "./controllers/live-command-controller";
 import type { LoopConditionConfig, LoopLimitRuntime } from "@oh-my-pi/pi-tui/status-line/loop";
@@ -94,6 +102,8 @@ export type SubmittedUserInput = {
 	text: string;
 	images?: ImageContent[];
 	imageLinks?: (string | undefined)[];
+	/** Terminal attachment to attribute a command to if this input dispatches one. */
+	commandActor?: ControlActor;
 	customType?: string;
 	/** Route through `session.prompt(text, { synthetic: true })` as a hidden
 	 *  developer message. Used by continue shortcuts and operator notices. */
@@ -118,11 +128,21 @@ export type SubmittedUserInput = {
 	streamingBehavior?: "steer" | "followUp";
 	/** Prompts sent after this one, in order, as the session prompt's `followUps`. */
 	followUps?: string[];
+	/** Reserved session entry id for this prompt's message, set when a live call shared it (see `shareLiveSubmit`). */
+	entryId?: string;
+	/** Reserved entry ids for `followUps`, by index. */
+	followUpEntryIds?: string[];
 	/** Set by `submitInteractiveInput` for a custom-message submission: the session took it (started a turn or queued it into one). */
 	dispatched?: boolean;
 	cancelled: boolean;
 	started: boolean;
 };
+
+/** A dialog that hands typing to the composer: registered by the ExtensionUiController approval, form and ask presenters, read by InputController's image and HTML paste routing. */
+export interface ComposerOwner {
+	component: Component;
+	owns(): boolean;
+}
 
 export interface InteractiveModeInitOptions {
 	suppressWelcomeIntro?: boolean;
@@ -135,8 +155,6 @@ export interface InteractiveModeInitOptions {
 
 export type InteractiveSelectorDialogOptions = ExtensionUIDialogOptions &
 	Pick<HookSelectorOptions, "disabledIndices" | "inline">;
-
-export type SessionPickHandler = (session: SessionInfo) => void | Promise<void>;
 
 /** How {@link InteractiveModeContext.handleResumeSession} picks the file it opens. */
 export interface ResumeSessionOptions {
@@ -180,17 +198,13 @@ export interface ShowStatusOptions {
 	action?: StatusNoticeAction;
 }
 
-export interface SelectOnlyModelSelectorOptions {
-	/** Use the selected `provider/id` for the caller's operation without mutating session defaults. */
-	onSelect: (selector: string) => void | Promise<void>;
-	/** `provider/id` initially highlighted in the picker. */
-	currentSelector?: string;
-}
-
 export interface AgentHubOpenOptions {
 	requireContent?: boolean;
 	armCloseTap?: boolean;
 	initialSection?: "agents" | "activity";
+	initialTranscript?: string;
+	/** The agents-hub key: on a native host showing tray cards, focus moves into the tray instead. */
+	trayFirst?: boolean;
 }
 
 export interface InteractiveModeContext {
@@ -200,10 +214,13 @@ export interface InteractiveModeContext {
 	chatContainer: TranscriptContainer;
 	/** `!`/`$` runs started while the agent streams, until {@link flushPendingBashComponents} moves them into the transcript. */
 	pendingShellContainer: Container;
+	/** The ask waiting for answers above the composer: natively at the transcript's end, in rows just over it. */
+	askContainer: Container;
 	pendingMessagesContainer: Container;
 	/** Single-row live assistant caption, outside transcript scrollback while a voice turn streams. */
 	liveTranscriptContainer: Container;
 	statusContainer: Container;
+	setChainProgress(progress: ChainProgress | undefined): void;
 	/** Whether the status/working row rendered lines in the latest frame; the band composer's editor top gap collapses only then. */
 	readonly statusRowOccupied: boolean;
 	todoContainer: Container;
@@ -244,10 +261,14 @@ export interface InteractiveModeContext {
 	readonly focusedAgentId: string | undefined;
 	/** The operator's IRC id (issue #31), undefined when she is not a registered participant. */
 	readonly ircOperatorId: string | undefined;
+	/** The client belongs to the primary root/session, not the agent currently being viewed. */
+	readonly ircClient: OperatorIrcClient | undefined;
 	/** Send an IRC message as the operator (to a peer id or `all`); resolves with the delivery summary. */
 	sendAsIrcOperator(to: string, message: string, replyTo?: string): Promise<{ text: string; isError: boolean }>;
 	/** Set while a tool-approval dialog owns the composer: its drafts steer the main session awaiting that approval, even from a focused agent's view. */
 	approvalOwnsComposer?: boolean;
+	/** The mounted dialog that currently hands typing to the composer, if any. */
+	composerOwner?: ComposerOwner;
 	/** Focus the main view on an agent's live session (delegates to SessionFocusController.focusAgent). */
 	focusAgentSession(id: string): Promise<void>;
 	/** Focus the focused agent's parent session, falling back to main (delegates to focusParent). */
@@ -286,6 +307,10 @@ export interface InteractiveModeContext {
 	 * input, editor or custom UI, or an ask) calls this before mounting, so it is not hidden behind it.
 	 */
 	closeLinkBrowser(): void;
+	/** Open fullscreen copy mode over the viewed transcript; false when it is already open. */
+	openTranscriptCopyMode(): boolean;
+	/** Close copy mode if it is open. */
+	closeTranscriptCopyMode(): void;
 	/** Redraw the link browser's copy of the reply sent at `timestamp`, if the browser is open. */
 	rerenderInLinkBrowser(timestamp: number): void;
 	/**
@@ -392,6 +417,8 @@ export interface InteractiveModeContext {
 	isPythonMode: boolean;
 	/** Composer REPL mode (`/repl`): which kernel plain composer text runs in. */
 	readonly replMode: ReplMode;
+	/** The draft starts with `?`, the `/btw` shortcut. */
+	isBtwMode: boolean;
 	streamingComponent: AssistantMessageComponent | undefined;
 	streamingMessage: AssistantMessage | undefined;
 	/**
@@ -415,18 +442,19 @@ export interface InteractiveModeContext {
 	onInputCallback?: (input: SubmittedUserInput) => void;
 	optimisticUserMessageSignature: string | undefined;
 	locallySubmittedUserSignatures: Set<string>;
-	lastSigintTime: number;
 	lastEscapeTime: number;
-	/** Owns Esc for every `/mcp test` that is active or whose cancellation hint may still be visible. */
+	/** Owns cancellation for every `/mcp test` whose cancellation hint may still be visible. */
 	mcpTestEscapeHandlers: Set<() => void>;
 	lastLeftTapTime: number;
 	shutdownRequested: boolean;
 	/** True once `shutdown()` has started. Read-only from the context;
 	 *  controllers use this to skip work that races with teardown. */
 	readonly isShuttingDown: boolean;
-	/** True once a graceful `shutdown()` teardown failed at the dispose stage,
-	 *  so the next single Ctrl+C must escape (force-quit) rather than re-run the
-	 *  doomed teardown or merely clear the editor (#12238). */
+	/** True after close prompts have settled and teardown can no longer be cancelled. */
+	readonly isTeardownCommitted: boolean;
+	/** Refuse a close attempt that is still awaiting confirmation. */
+	cancelPendingClose(): boolean;
+	/** Memoized disposal failed. A subsequent explicit close must skip disposal. */
 	readonly teardownFailed: boolean;
 	hookSelector: HookSelectorComponent | undefined;
 	hookInput: HookInputComponent | undefined;
@@ -523,7 +551,7 @@ export interface InteractiveModeContext {
 	maintenanceInterruptKey(): KeyId | undefined;
 	/** A click on a working row's stop control: the interrupt key's handler. */
 	interruptFromPointer(): void;
-	/** Reconcile the idle "F5 to Retry" status row with the transcript tail. */
+	/** Reconcile the idle retry status row with the transcript tail. */
 	syncRetryHintRow(): void;
 	startPendingSubmission(
 		input: {
@@ -534,6 +562,8 @@ export interface InteractiveModeContext {
 			display?: boolean;
 			streamingBehavior?: "steer" | "followUp";
 			followUps?: string[];
+			entryId?: string;
+			followUpEntryIds?: string[];
 		},
 		options?: { preserveDraft?: boolean; clearEditor?: boolean },
 	): SubmittedUserInput;
@@ -610,7 +640,7 @@ export interface InteractiveModeContext {
 	handleExportCommand(text: string): Promise<void>;
 	handleTraceCommand(): Promise<void>;
 	handleShareCommand(): Promise<void>;
-	handleTodoCommand(args: string): Promise<void>;
+	handleTodoCommand(args: string, target?: AgentViewSession): Promise<void>;
 	handleSessionCommand(): Promise<void>;
 	handleAdvisorStatusCommand(): Promise<void>;
 	handleJobsCommand(options?: { full?: boolean }): Promise<void>;
@@ -631,7 +661,7 @@ export interface InteractiveModeContext {
 	handleFreshCommand(): Promise<void>;
 	handleResetContextCommand(): Promise<void>;
 	handleDeleteCommand(): Promise<void>;
-	handleForkCommand(placement?: "pane" | "window"): Promise<void>;
+	handleForkCommand(placement?: "pane" | "window", target?: AgentViewSession): Promise<void>;
 	handleBashCommand(command: string, excludeFromContext?: boolean): Promise<void>;
 	handleEvalCommand(
 		language: string,
@@ -649,7 +679,6 @@ export interface InteractiveModeContext {
 		beforeFlush?: (outcome: CompactionOutcome) => void | Promise<void>,
 		options?: Pick<CompactOptions, "internalGuidance" | "readerModel">,
 	): Promise<CompactionOutcome>;
-	handleHandoffCommand(customInstructions?: string): Promise<void>;
 	handleShakeCommand(mode: ShakeMode): Promise<void>;
 	handleMoveCommand(targetPath?: string): Promise<void>;
 	/** `/wt`: fork the checkout into a new worktree (keeping changes unless `keepChanges` is false) and move there. */
@@ -665,9 +694,11 @@ export interface InteractiveModeContext {
 	dictationSpaceHold(target: DictationTarget): SpaceHoldHandler;
 	/** True when no speech capture is in flight; gates the space-hold gesture. */
 	readonly sttIdle: boolean;
+	/** A local composer dictation (Ctrl+Space or configured) is recording right now; not starting or transcribing. */
+	readonly composerDictationRecording: boolean;
 	readonly localVoiceActive: boolean;
 	handleLocalVoiceCommand(args?: string): Promise<void>;
-	/** Start or stop the Codex-backed realtime voice session. */
+	/** Start or stop the realtime voice session. */
 	handleLiveCommand(): Promise<void>;
 	/** Mute or unmute the live voice session microphone; no-op when live mode is off. */
 	handleLiveMute(): Promise<void>;
@@ -679,8 +710,8 @@ export interface InteractiveModeContext {
 	readonly liveCallActive: boolean;
 	/** The operator cleared the composer during a live call; its speech must not be handed off. */
 	discardLiveSpeech(): boolean;
-	/** Share text the main agent is about to receive with the voice agent when the destination is `both`. */
-	shareLiveSubmit(text: string): void;
+	/** Tell the voice agent the main agent is about to receive the message reserved as `entryId`; its answer is spoken when the destination is `both`. */
+	shareLiveSubmit(entryId: string): void;
 	/** Report a composer edit to an active live call so voice-triggering context waits for it to settle. */
 	noteLiveComposerActivity(): void;
 	/** Start a live session whose audio runs on an extension's own WebRTC peer (`ctx.startLive`). */
@@ -720,21 +751,16 @@ export interface InteractiveModeContext {
 	showAgentsDashboard(): void;
 	/** Open the fullscreen git UI, optionally pinned to a revision (`/git <rev>`). */
 	showGitUi(revision?: string): void;
-	showModelSelector(options?: {
-		temporaryOnly?: boolean;
-		sessionOnly?: boolean;
-		scope?: SettingsScope;
-		selectOnly?: SelectOnlyModelSelectorOptions;
-	}): void;
+	showModelSelector(options?: { temporaryOnly?: boolean; sessionOnly?: boolean; scope?: SettingsScope }): void;
 	/** Session-only switch to an already-resolved model (`/switch <selector>`); compacts first when over context. */
 	switchSessionModel(model: Model, thinkingLevel?: ConfiguredThinkingLevel): Promise<void>;
-	showPluginSelector(mode?: "install" | "uninstall"): void;
-	showUserMessageSelector(startAt?: string): void;
+	showPluginSelector(mode?: "install" | "uninstall"): Promise<void>;
+	showUserMessageSelector(startAt?: string, target?: AgentViewSession): void;
 	showCopySelector(): void;
-	showTreeSelector(): void;
+	showTreeSelector(target?: AgentViewSession): void;
 	/** Open the `/effort` picker over the levels the current model accepts. */
 	showThinkingSelector(): void;
-	showSessionSelector(source?: ForeignSessionSource, onSelect?: SessionPickHandler): void;
+	showSessionSelector(source?: ForeignSessionSource): void;
 	/** Settle side requests before replacing the session or deleting its artifacts. */
 	prepareSessionSwitch(): Promise<void>;
 	handleResumeSession(sessionPath: string, options?: ResumeSessionOptions): Promise<void>;
@@ -745,8 +771,11 @@ export interface InteractiveModeContext {
 	showProviderSetup(): Promise<void>;
 	showHookConfirm(title: string, message: string, dialogOptions?: InteractiveSelectorDialogOptions): Promise<boolean>;
 	showDebugSelector(): Promise<void>;
+	showAgentMenu(shutdown: () => void, restart: () => void, forceShutdown: () => void): void;
 	showAgentHub(options?: AgentHubOpenOptions): void;
-	showIrcViewer(): void;
+	showSpawn(launcher: AgentLauncher): Promise<SpawnDraft | undefined>;
+	showSpawnAssignment(): Promise<string | undefined>;
+	showIrcViewer(request?: IrcClientOpenRequest): void;
 	resetObserverRegistry(): void;
 
 	// Input handling
@@ -775,6 +804,17 @@ export interface InteractiveModeContext {
 	handleIssueCommand(prose: string): Promise<void>;
 	hasActiveBtw(): boolean;
 	handleBtwEscape(): boolean;
+	handleBtwCancel(): boolean;
+	/** Gives the keys to the ask waiting above the composer, showing it; false when none waits. */
+	focusAsk(): boolean;
+	/** `app.ask.hide` from the composer: hides the ask waiting above it, or shows it with the keys; false when none waits. */
+	toggleAskHidden(): boolean;
+	/** `app.ask.cancel` from the composer: closes the ask waiting above it unanswered; false when none waits. */
+	cancelAsk(): boolean;
+	/** The composer talks to a `/btw` note (Tern): plain drafts go to its topic as follow-ups. */
+	readonly isBtwFocused: boolean;
+	/** Sends a draft to the focused `/btw` note's topic; false when no follow-up started. */
+	submitBtwFollowUp(question: string, images?: ImageContent[]): Promise<boolean>;
 	handleBtwBranchKey(): Promise<boolean>;
 	canBranchBtw(): boolean;
 	handlesBtwBranchKey(): boolean;
@@ -793,10 +833,12 @@ export interface InteractiveModeContext {
 	): Promise<void>;
 	handleOmfgCommand(complaint: string): Promise<void>;
 	hasActiveOmfg(): boolean;
-	handleOmfgEscape(): boolean;
-	handleCleanseCommand(args: string): Promise<void>;
+	handleOmfgCancel(): boolean;
+	handleOmfgDismiss(): boolean;
+	handleCleanseCommand(args: string, cwd?: string): Promise<void>;
 	hasActiveCleanse(): boolean;
 	handleCleanseEscape(): boolean;
+	handleCleanseCancel(): boolean;
 	/**
 	 * Show a read-only command report outside the transcript: above the editor
 	 * like `/btw` (a full-screen page when taller) in text mode, a `/usage`-style
@@ -804,7 +846,8 @@ export interface InteractiveModeContext {
 	 */
 	showCommandReport(options: { title: string; head?: TspText; body: Component }): void;
 	/** The live background-jobs sheet (the jobs pill's). */
-	showJobsSheet(): void;
+	/** The jobs sheet, on job `selected` when it lists it. */
+	showJobsSheet(selected?: string): void;
 	/** Clear the docked command report; false when none was shown (Esc falls through). */
 	dismissCommandReport(): boolean;
 	/** Screen rows a report above the editor may take (all of them but the editor and the chrome under it). */
@@ -856,8 +899,9 @@ export interface InteractiveModeContext {
 	setHookStatus(key: string, text: string | undefined): void;
 	showHookSelector(
 		title: string,
-		options: ExtensionUISelectItem[],
+		options: HookSelectorOptionInput[],
 		dialogOptions?: InteractiveSelectorDialogOptions,
+		extra?: { kind?: BlockedKind },
 	): Promise<string | undefined>;
 	hideHookSelector(): void;
 	showHookInput(title: string, placeholder?: string): Promise<string | undefined>;
@@ -866,7 +910,7 @@ export interface InteractiveModeContext {
 		title: string,
 		prefill?: string,
 		dialogOptions?: ExtensionUIDialogOptions,
-		editorOptions?: { promptStyle?: boolean },
+		editorOptions?: Pick<HookEditorOptions, "promptStyle" | "escapeBack" | "requireText">,
 	): Promise<string | undefined>;
 	hideHookEditor(): void;
 	showHookNotify(message: string, type?: "info" | "warning" | "error"): void;

@@ -1,24 +1,28 @@
 /**
  * Fullscreen /agents hub, shown on the alternate screen like /models.
  *
- * Layout mirrors the model hub: a sidebar of scopes (All agents, per-source
- * groups, "+ New agent"), a body listing agents with type-to-filter search,
- * and a footer that turns into a chip strip while configuring. Enter on an
- * agent opens its property strip (enabled / model / prewalk / advisor); a
- * property opens a value strip whose "pick model…" chip dives into the real
- * ModelBrowser and whose "pattern…" chip opens an inline pattern input, so
- * every per-agent knob is picked instead of memorized.
+ * The roster and scopes stay on the left; the selected agent's editable
+ * definition fills the right. Settings overrides retain their separate strip
+ * because changing them does not modify the definition file.
  */
 
+import { t } from "@oh-my-pi/pi-utils/i18n";
 import type { Model } from "@oh-my-pi/pi-ai";
-import type { TspPickerAction, TspPickerColumn, TspPickerItem, TspPickerScope, TspSpan } from "@oh-my-pi/pi-wire";
+import type {
+	TspPickerAction,
+	TspPickerColumn,
+	TspPickerItem,
+	TspPickerScope,
+	TspPrefsProps,
+	TspPrefsRow,
+	TspSpan,
+} from "@oh-my-pi/pi-wire";
 import { compileMenuRegex } from "../menu-search";
 import {
 	type Component,
 	FuzzyQuery,
 	Input,
 	matchesKey,
-	replaceTabs,
 	routeSgrMouseInput,
 	type SgrMouseEvent,
 	type TUI,
@@ -62,7 +66,12 @@ import {
 	type MenuSearchState,
 	type MenuViewportPosition,
 } from "../components/menu-navigation";
-import { AgentDefinitionEditor, type AgentDefinitionDraft, type AgentEditorDeps } from "./agent-definition-editor";
+import {
+	AgentDefinitionEditor,
+	type AgentDefinitionDraft,
+	type AgentDefinitionInspection,
+	type AgentEditorDeps,
+} from "./agent-definition-editor";
 
 /** One agent with its per-agent settings overrides resolved for display. */
 export interface HubAgent extends AgentDefinitionDraft {
@@ -78,19 +87,55 @@ export interface HubAgent extends AgentDefinitionDraft {
 }
 
 const SOURCE_LABEL: Record<AgentSource, string> = {
-	project: "Project",
-	user: "User",
-	bundled: "Bundled",
+	get project() {
+		return t("overlays.agents_hub.source_project");
+	},
+	get user() {
+		return t("overlays.agents_hub.source_user");
+	},
+	get bundled() {
+		return t("overlays.agents_hub.source_bundled");
+	},
 };
+
 const SOURCE_ORDER: Record<AgentSource, number> = { project: 0, user: 1, bundled: 2 };
 const SOURCES = ["project", "user", "bundled"] as const satisfies readonly AgentSource[];
 /** Per-agent override columns of the config picker; lower priorities hide first. */
 const AGENT_COLUMNS: readonly TspPickerColumn[] = [
-	{ id: "model", head: "Model", format: "text", priority: 4, min: 8 },
-	{ id: "prewalk", head: "Prewalk", format: "text", priority: 2 },
-	{ id: "advisor", head: "Advisor", format: "text", priority: 3 },
+	{
+		id: "model",
+		get head() {
+			return t("settings.tab.model.label");
+		},
+		format: "text",
+		priority: 4,
+		min: 8,
+	},
+	{
+		id: "prewalk",
+		get head() {
+			return t("settings.group.prewalk");
+		},
+		format: "text",
+		priority: 2,
+	},
+	{
+		id: "advisor",
+		get head() {
+			return t("settings.group.advisor");
+		},
+		format: "text",
+		priority: 3,
+	},
 ];
-const SOURCE_COLUMN: TspPickerColumn = { id: "source", head: "Source", format: "dim", priority: 1 };
+const SOURCE_COLUMN: TspPickerColumn = {
+	id: "source",
+	get head() {
+		return t("overlays.agents_hub.column_source");
+	},
+	format: "dim",
+	priority: 1,
+};
 
 interface SidebarEntry extends HubSidebarEntry<"all" | "source" | "new" | "separator"> {
 	source?: AgentSource;
@@ -114,7 +159,6 @@ type StripState =
 	| (HubStripState<StripChip> & { kind: "chips"; agent: HubAgent; property?: PropertyKind })
 	| { kind: "pattern"; agent: HubAgent; property: PropertyKind; input: Input };
 
-
 /** Runtime-owned discovery, settings, generation and persistence. */
 export interface AgentsHubDeps {
 	browserSource: ModelBrowserSource;
@@ -128,8 +172,18 @@ export interface AgentsHubDeps {
 	setAgentDisabled: (name: string, options: { disabled: boolean }) => void;
 	/** Persist one agent's override for `property`; `undefined` clears it. Other agents are untouched. */
 	setAgentOverride: (property: PropertyKind, name: string, value: string | undefined) => void;
-	editor: Omit<AgentEditorDeps, "existing" | "save">;
-	saveDefinition: (scope: "project" | "user", definition: AgentDefinitionDraft, original?: HubAgent) => Promise<string>;
+	editor: Omit<AgentEditorDeps, "existing" | "save" | "remove" | "createMissing" | "inspect" | "browserSource">;
+	saveDefinition: (
+		scope: "project" | "user",
+		definition: AgentDefinitionDraft,
+		original?: HubAgent,
+	) => Promise<string>;
+	/** Delete the file backing a user or project definition. */
+	deleteDefinition?: (agent: HubAgent) => Promise<void>;
+	/** Edit the exact backing file in the configured external editor. */
+	openDefinitionFile?: (filePath: string) => Promise<void>;
+	/** Effective facts and findings for a draft; `original` is the definition being edited, if any. */
+	inspectDefinition?: (definition: AgentDefinitionDraft, original?: HubAgent) => AgentDefinitionInspection;
 	dispose?: () => void;
 }
 
@@ -159,7 +213,6 @@ interface AgentsHubNavigationSnapshot {
 	};
 	create?: { definition: AgentDefinitionDraft; original?: HubAgent };
 }
-
 
 /** Stable native list-item id of an agent-list row. */
 function listRowId(rowDef: ListRow): string {
@@ -224,6 +277,8 @@ export class AgentsHubComponent implements Component {
 
 	#definitionEditor: AgentDefinitionEditor | null = null;
 	#editingOriginal: HubAgent | undefined;
+	#definitionFocused = false;
+	#scopeHeight = 0;
 
 	/** Bumped on every visible-state change; the described node is rebuilt when it moves. */
 	#nativeVersion = 0;
@@ -236,21 +291,24 @@ export class AgentsHubComponent implements Component {
 			this.#browser.setMaxVisible(rows - 1 - 5);
 			this.#browser.setFocused(true);
 			lines.push(...this.#browser.render(width));
+		} else if (this.#definitionEditor) {
+			lines.push(...this.#definitionEditor.render(width, rows - 1));
 		} else {
-			lines.push(...this.#renderList(width, rows - 1));
+			lines.push(theme.fg("dim", t("overlays.agents_hub.create_agent_hint")));
 		}
 		while (lines.length < rows) lines.push("");
 		return lines.slice(0, rows);
 	};
 	readonly #frame: HubFrame = new HubFrame(
 		"Agents",
-		{ min: 16, max: 24 },
+		{ min: 22, max: 32 },
 		(width, rows) => {
-			this.#sidebarRowsLast = Math.max(1, rows);
+			const scopeRows = Math.min(this.#entries.length, Math.max(1, Math.floor(rows / 2)));
+			this.#sidebarRowsLast = scopeRows;
 			const lines = this.#frame.renderSidebar(
 				this.#entries,
 				width,
-				rows,
+				scopeRows,
 				{ id: this.#activeEntryId, focused: this.#focus === "scope", follow: this.#sidebarFollow, clamp: true },
 				this.#sidebarStyle,
 			);
@@ -258,17 +316,18 @@ export class AgentsHubComponent implements Component {
 			this.#sidebarVisibleItems = 0;
 			for (
 				let index = this.#frame.sidebarScroll;
-				index < Math.min(this.#entries.length, this.#frame.sidebarScroll + rows);
+				index < Math.min(this.#entries.length, this.#frame.sidebarScroll + scopeRows);
 				index++
 			) {
 				if (this.#entries[index]?.kind !== "separator") this.#sidebarVisibleItems++;
 			}
 			this.#sidebarVisibleItems = Math.max(1, this.#sidebarVisibleItems);
-			return lines;
+			this.#scopeHeight = lines.length;
+			return [...lines, ...this.#renderList(width, rows - this.#scopeHeight)];
 		},
 		this.#renderBodyPane,
 	);
-	/** First agent-list row's offset in body-line coordinates (after the status row). */
+	/** First agent row after the roster's search box. */
 	#listRowStart = 2;
 
 	private constructor(tui: TUI, deps: AgentsHubDeps, callbacks: AgentsHubCallbacks) {
@@ -276,7 +335,7 @@ export class AgentsHubComponent implements Component {
 		this.#deps = deps;
 		this.#callbacks = callbacks;
 		this.#browser = new ModelBrowser(deps.browserSource, {
-			emptyText: () => "  No models available — configure a provider in /models first.",
+			emptyText: () => t("overlays.agents_hub.no_models"),
 		});
 		this.#browser.setShowProvider(true);
 		this.#browser.onActivate = item => this.#commitPickedModel(item);
@@ -326,6 +385,9 @@ export class AgentsHubComponent implements Component {
 				let index = this.#rows.findIndex(
 					r => r.kind === "agent" && r.agent.name === selected.name && r.agent.source === selected.source,
 				);
+				if (index < 0 && selected.filePath) {
+					index = this.#rows.findIndex(r => r.kind === "agent" && r.agent.filePath === selected.filePath);
+				}
 				if (index < 0) index = this.#rows.findIndex(r => r.kind === "agent" && r.agent.name === selected.name);
 				if (index >= 0) this.#rowIndex = index;
 			}
@@ -339,16 +401,43 @@ export class AgentsHubComponent implements Component {
 		this.#requestRender();
 	}
 
-	#openConfigFile(): void {
-		const agent = this.#selectedAgent();
-		if (agent) this.#beginCreateFlow(agent);
+	#canOpenDefinitionFile(agent: HubAgent | undefined): agent is HubAgent & { filePath: string } {
+		return !!agent?.filePath && agent.source !== "bundled" && !!this.#deps.openDefinitionFile;
+	}
+
+	async #openConfigFile(agent = this.#selectedAgent()): Promise<void> {
+		if (agent?.source === "bundled") {
+			this.#notice = t("overlays.agents_hub.bundled_file_hint");
+			this.#requestRender();
+			return;
+		}
+		const open = this.#deps.openDefinitionFile;
+		if (!open || !this.#canOpenDefinitionFile(agent) || this.#pendingOperations || this.#definitionEditor?.dirty)
+			return;
+		const editor = this.#definitionEditor;
+		this.#pendingOperations++;
+		try {
+			await open(agent.filePath);
+			await this.#reload();
+			if (this.#definitionEditor === editor && this.#definitionEditor?.dirty !== true) this.#clearCreateFlow();
+		} catch (error) {
+			this.#notice = error instanceof Error ? error.message : String(error);
+		} finally {
+			this.#pendingOperations--;
+			this.#requestRender();
+		}
 	}
 
 	#buildSidebar(): void {
 		const counts: Record<AgentSource, number> = { project: 0, user: 0, bundled: 0 };
 		for (const agent of this.#allAgents) counts[agent.source]++;
 		const entries: SidebarEntry[] = [
-			{ id: "all", kind: "all", label: "All agents", annotation: String(this.#allAgents.length) },
+			{
+				id: "all",
+				kind: "all",
+				label: t("overlays.agents_hub.all_agents"),
+				annotation: String(this.#allAgents.length),
+			},
 		];
 		const sources = (["project", "user", "bundled"] as const).filter(source => counts[source] > 0);
 		if (sources.length > 0) {
@@ -364,7 +453,7 @@ export class AgentsHubComponent implements Component {
 			}
 		}
 		entries.push({ id: "sep:actions", kind: "separator", label: "" });
-		entries.push({ id: "new", kind: "new", label: "New agent" });
+		entries.push({ id: "new", kind: "new", label: t("overlays.agents_hub.new_agent") });
 		this.#entries = entries;
 		this.#scopeEntries = entries.filter(entry => entry.kind !== "separator");
 		if (!entries.some(entry => entry.id === this.#activeEntryId)) this.#activeEntryId = "all";
@@ -410,7 +499,7 @@ export class AgentsHubComponent implements Component {
 	#toggleAgent(agent: HubAgent): void {
 		agent.disabled = !agent.disabled;
 		this.#deps.setAgentDisabled(agent.name, { disabled: agent.disabled });
-		this.#notice = `${agent.name} ${agent.disabled ? "disabled" : "enabled"}`;
+		this.#notice = `${agent.name} ${agent.disabled ? t("overlays.agents_hub.notice_disabled") : t("overlays.agents_hub.notice_enabled")}`;
 		this.#requestRender();
 	}
 
@@ -440,6 +529,7 @@ export class AgentsHubComponent implements Component {
 		}
 		this.#deps.setAgentOverride(property, agent.name, trimmed);
 		this.#notice = this.#describeProperty(agent, property);
+		if (!this.#createActive && this.#editingOriginal === agent) this.#clearCreateFlow(false);
 		this.#requestRender();
 	}
 
@@ -449,16 +539,28 @@ export class AgentsHubComponent implements Component {
 			case "model": {
 				const patterns = this.#deps.effectiveModelPatterns(agent);
 				const resolved = this.#deps.resolvePatterns(patterns);
-				const base = agent.overrideModel ?? (patterns.length > 0 ? patterns.join(",") : "session model");
-				return `${agent.name} model: ${base}${resolved ? ` → ${resolved}` : ""}`;
+				const base =
+					agent.overrideModel ??
+					(patterns.length > 0 ? patterns.join(",") : t("overlays.agents_hub.session_model"));
+				return t("overlays.agents_hub.model_notice", {
+					name: `${agent.name}`,
+					base: `${base}`,
+					value: `${resolved ? ` → ${resolved}` : ""}`,
+				});
 			}
 			case "prewalk": {
 				const pattern = this.#deps.effectivePrewalkPattern(agent);
-				return `${agent.name} prewalk: ${pattern ? `on (${pattern})` : "off"}`;
+				return t("overlays.agents_hub.prewalk_notice", {
+					name: `${agent.name}`,
+					value: `${pattern ? t("overlays.agents_hub.prewalk_on", { pattern: `${pattern}` }) : "off"}`,
+				});
 			}
 			case "advisor": {
 				const pattern = this.#deps.effectiveAdvisorPattern(agent);
-				return `${agent.name} advisor: ${pattern ? `on (${pattern})` : "off"}`;
+				return t("overlays.agents_hub.advisor_notice", {
+					name: `${agent.name}`,
+					value: `${pattern ? t("overlays.agents_hub.advisor_on", { pattern: `${pattern}` }) : "off"}`,
+				});
 			}
 		}
 	}
@@ -489,8 +591,8 @@ export class AgentsHubComponent implements Component {
 		const enabledChip: StripChip = {
 			label: agent.disabled ? "enable" : "disable",
 			styled: agent.disabled
-				? theme.fg("success", `${theme.status.enabled} enable`)
-				: theme.fg("dim", `${theme.status.disabled} disable`),
+				? theme.fg("success", t("overlays.agents_hub.enable_chip", { enabled: `${theme.status.enabled}` }))
+				: theme.fg("dim", t("overlays.agents_hub.disable_chip", { disabled: `${theme.status.disabled}` })),
 			action: { kind: "toggle" },
 		};
 		const propertyChip = (property: PropertyKind): StripChip => {
@@ -519,26 +621,26 @@ export class AgentsHubComponent implements Component {
 			active ? theme.fg("accent", `${theme.status.enabled} ${label}`) : theme.fg(color, label);
 		if (property === "model") {
 			chips.push({
-				label: "pick model…",
-				styled: theme.fg("accent", "pick model…"),
+				label: t("overlays.agents_hub.pick_model"),
+				styled: theme.fg("accent", t("overlays.agents_hub.pick_model")),
 				action: { kind: "pick", property },
 			});
 			chips.push({
-				label: "pattern…",
-				styled: theme.fg("muted", "pattern…"),
+				label: t("overlays.agents_hub.pattern"),
+				styled: theme.fg("muted", t("overlays.agents_hub.pattern")),
 				action: { kind: "pattern", property },
 			});
 			if (agent.overrideModel) {
 				chips.push({
-					label: "clear override",
-					styled: theme.fg("warning", "clear override"),
+					label: t("overlays.agents_hub.clear_override"),
+					styled: theme.fg("warning", t("overlays.agents_hub.clear_override")),
 					action: { kind: "set", property, value: undefined },
 				});
 			}
 		} else {
 			chips.push({
-				label: "agent default",
-				styled: mark("agent default", current === undefined),
+				label: t("overlays.agents_hub.agent_default"),
+				styled: mark(t("overlays.agents_hub.agent_default"), current === undefined),
 				action: { kind: "set", property, value: undefined },
 			});
 			chips.push({
@@ -552,13 +654,13 @@ export class AgentsHubComponent implements Component {
 				action: { kind: "set", property, value: "off" },
 			});
 			chips.push({
-				label: "pick model…",
-				styled: theme.fg("accent", "pick model…"),
+				label: t("overlays.agents_hub.pick_model"),
+				styled: theme.fg("accent", t("overlays.agents_hub.pick_model")),
 				action: { kind: "pick", property },
 			});
 			chips.push({
-				label: "pattern…",
-				styled: theme.fg("muted", "pattern…"),
+				label: t("overlays.agents_hub.pattern"),
+				styled: theme.fg("muted", t("overlays.agents_hub.pattern")),
 				action: { kind: "pattern", property },
 			});
 		}
@@ -663,35 +765,86 @@ export class AgentsHubComponent implements Component {
 	// ═══════════════════════════════════════════════════════════════════════
 
 	get #createActive(): boolean {
-		return this.#definitionEditor !== null;
+		return this.#definitionFocused;
 	}
 
-	#beginCreateFlow(agent?: HubAgent, draft?: AgentDefinitionDraft): void {
-		const previous = this.#restoringNavigation ? undefined : this.navigationSnapshot();
-		this.#keys.reset();
+	get #fullEditor(): boolean {
+		return this.#definitionFocused && (!this.#editingOriginal || !this.#definitionEditor?.rosterVisible);
+	}
+
+	#syncDefinitionEditor(): void {
+		if (this.#createActive) return;
+		const agent = this.#selectedAgent();
+		if (agent && agent !== this.#editingOriginal) this.#beginCreateFlow(agent, undefined, false);
+		else if (!agent && this.#definitionEditor) this.#clearCreateFlow(false);
+	}
+
+	#beginCreateFlow(agent?: HubAgent, draft?: AgentDefinitionDraft, focus = true): void {
+		const previous = !focus || this.#restoringNavigation ? undefined : this.navigationSnapshot();
+		if (focus) {
+			this.#keys.reset();
+			this.#search.focused = false;
+		}
+		this.#definitionFocused = focus;
+		if (agent && agent === this.#editingOriginal && draft === undefined && this.#definitionEditor) {
+			if (!this.#restoringNavigation && previous) this.onNavigationVisit?.("definition", previous);
+			return;
+		}
 		this.#editingOriginal = agent;
 		this.#definitionEditor?.dispose();
-		this.#definitionEditor = new AgentDefinitionEditor(this.#tui, {
-			...this.#deps.editor,
-			existing: this.#allAgents,
-			saveScopeEditable: !agent?.filePath || agent.source === "bundled",
-			save: async (definition, scope) => {
-				const filePath = await this.#deps.saveDefinition(scope, definition, agent);
-				this.#notice = `Saved agent ${definition.name} at ${shortenPath(filePath)}`;
-				await this.#reload();
+		this.#definitionEditor = new AgentDefinitionEditor(
+			this.#tui,
+			{
+				...this.#deps.editor,
+				browserSource: this.#deps.browserSource,
+				getAvailableModels: this.#deps.editor.getAvailableModels ?? this.#deps.getAvailableModels,
+				embedded: agent !== undefined,
+				openDefinitionFile: this.#canOpenDefinitionFile(agent) ? () => this.#openConfigFile(agent) : undefined,
+				existing: this.#allAgents,
+				saveScopeEditable: !agent?.filePath || agent.source === "bundled",
+				save: async (definition, scope, options) => {
+					const filePath = await this.#deps.saveDefinition(scope, definition, options?.asCopy ? undefined : agent);
+					this.#notice = t("overlays.agents_hub.agent_saved", {
+						name: `${definition.name}`,
+						filePath: `${shortenPath(filePath)}`,
+					});
+					await this.#reload();
+					const index = this.#rows.findIndex(
+						rowDef => rowDef.kind === "agent" && rowDef.agent.filePath === filePath,
+					);
+					if (index >= 0) this.#moveRow(index);
+				},
+				remove:
+					agent?.filePath && agent.source !== "bundled" && this.#deps.deleteDefinition
+						? async () => {
+								await this.#deps.deleteDefinition!(agent);
+								this.#notice = t("overlays.agents_hub.agent_deleted", {
+									name: `${agent.name}`,
+									value: `${shortenPath(agent.filePath!)}`,
+								});
+								await this.#reload();
+							}
+						: undefined,
+				createMissing: name => this.#beginCreateFlow(undefined, { name, description: "", systemPrompt: "" }),
+				inspect: this.#deps.inspectDefinition
+					? definition => this.#deps.inspectDefinition!(definition, agent)
+					: undefined,
 			},
-		}, draft ?? agent ?? { name: "", description: "", systemPrompt: "" }, () => {
-			this.#clearCreateFlow();
-			this.#requestRender();
-		}, agent?.source === "user" ? "user" : "project");
-		if (!this.#restoringNavigation) this.onNavigationVisit?.("definition", previous);
-		this.#requestRender();
+			draft ?? agent ?? { name: "", description: "", systemPrompt: "" },
+			() => {
+				this.#clearCreateFlow();
+				this.#requestRender();
+			},
+			agent?.source === "user" ? "user" : "project",
+		);
+		if (!this.#restoringNavigation && previous) this.onNavigationVisit?.("definition", previous);
 	}
 
 	#clearCreateFlow(visit = true): void {
 		const previous = visit && this.#createActive ? this.navigationSnapshot() : undefined;
 		this.#definitionEditor?.dispose();
 		this.#definitionEditor = null;
+		this.#definitionFocused = false;
 		this.#editingOriginal = undefined;
 		this.#keys.reset();
 		if (previous !== undefined && !this.#restoringNavigation) this.onNavigationVisit?.("", previous);
@@ -706,13 +859,17 @@ export class AgentsHubComponent implements Component {
 		const textFocused =
 			this.#strip?.kind === "pattern" ||
 			this.#createActive ||
-			(this.#assigning ? this.#browser.filterFocused : !this.#strip && !this.#createActive && this.#search.focused);
+			(this.#assigning ? this.#browser.filterFocused : !this.#strip && this.#search.focused);
 		if (!textFocused && this.#help.handleInput(data)) {
 			this.#keys.reset();
 			this.#requestRender();
 			return;
 		}
 		if (data.startsWith("\x1b[<")) {
+			if (this.#fullEditor) {
+				this.#definitionEditor?.handleInput(data);
+				return;
+			}
 			this.#keys.reset();
 			routeSgrMouseInput(data, event => this.#routeMouseEvent(event));
 			this.#requestRender();
@@ -726,7 +883,11 @@ export class AgentsHubComponent implements Component {
 		}
 
 		if (this.#createActive) {
-			this.#handleCreateInput(data);
+			if (!this.#fullEditor && this.#editingOriginal?.source === "bundled" && matchesKey(data, "ctrl+g")) {
+				void this.#openConfigFile(this.#editingOriginal);
+				return;
+			}
+			this.#definitionEditor?.handleInput(data);
 			this.#requestRender();
 			return;
 		}
@@ -770,6 +931,11 @@ export class AgentsHubComponent implements Component {
 		}
 		if (!this.#search.focused && matchesKey(data, "ctrl+r")) void this.#reload();
 		if (!this.#search.focused && matchesKey(data, "ctrl+g")) void this.#openConfigFile();
+		if (!this.#search.focused && matchesKey(data, "o")) {
+			const agent = this.#selectedAgent();
+			if (agent) this.#openAgentStrip(agent);
+			this.#requestRender();
+		}
 	}
 
 	#handleMenuAction(action: MenuNavAction): void {
@@ -800,7 +966,9 @@ export class AgentsHubComponent implements Component {
 				this.#keys.reset();
 				return;
 			case "horizontal":
-				this.#focus = action.delta < 0 ? "scope" : "list";
+				if (action.delta < 0) this.#focus = "scope";
+				else if (this.#focus === "scope") this.#focus = "list";
+				else if (this.#selectedAgent()) this.#beginCreateFlow(this.#selectedAgent());
 				return;
 			case "context":
 				this.#focus = this.#focus === "scope" ? "list" : "scope";
@@ -839,7 +1007,7 @@ export class AgentsHubComponent implements Component {
 			this.#beginCreateFlow();
 			return;
 		}
-		this.#openAgentStrip(rowDef.agent);
+		this.#beginCreateFlow(rowDef.agent);
 	}
 
 	#handleStripInput(data: string): void {
@@ -911,10 +1079,6 @@ export class AgentsHubComponent implements Component {
 		this.#closeStrip();
 	}
 
-	#handleCreateInput(data: string): void {
-		this.#definitionEditor?.handleInput(data);
-	}
-
 	#moveSidebar(delta: number, wrap = true): void {
 		const count = this.#scopeEntries.length;
 		if (count === 0) return;
@@ -944,7 +1108,7 @@ export class AgentsHubComponent implements Component {
 	// ═══════════════════════════════════════════════════════════════════════
 
 	#routeMouseEvent(event: SgrMouseEvent): boolean {
-		const { footerColumn, bodyHeight, contentLine, overSidebar, overBody, bodyLine } = this.#frame.locate(
+		const { footerColumn, contentColumn, contentLine, overSidebar, overBody, bodyLine } = this.#frame.locate(
 			event.row,
 			event.col,
 		);
@@ -961,51 +1125,49 @@ export class AgentsHubComponent implements Component {
 			if (overBody) this.#browser.routeMouse(event, bodyLine);
 			return true;
 		}
-		if (this.#createActive || this.#strip) return true;
-
+		if (this.#strip) return true;
+		if (overBody && this.#definitionEditor && bodyLine >= 0) {
+			if (event.leftClick && !this.#createActive) this.#beginCreateFlow(this.#selectedAgent());
+			return this.#definitionEditor.routeMouse({ ...event, row: bodyLine, col: contentColumn });
+		}
+		if (!overSidebar) return false;
+		const rosterRow = contentLine - this.#scopeHeight - this.#listRowStart + this.#listScroll;
+		if (event.motion) {
+			this.#rowHover = rosterRow >= 0 && rosterRow < this.#rows.length ? rosterRow : null;
+			return true;
+		}
+		if (this.#createActive) {
+			if (this.#definitionEditor?.busy || !event.leftClick) return true;
+			if (this.#definitionEditor?.dirty) {
+				this.#definitionEditor.handleInput("\x1b");
+				return true;
+			}
+			this.#clearCreateFlow();
+		}
 		if (event.wheel !== null) {
-			if (overSidebar) {
+			if (contentLine < this.#scopeHeight) {
 				this.#sidebarFollow = false;
-				this.#frame.scrollSidebar(event.wheel, bodyHeight, this.#entries.length);
-			} else if (overBody) {
-				this.#rowIndex = Math.max(0, Math.min(this.#rows.length - 1, this.#rowIndex + event.wheel));
+				this.#frame.scrollSidebar(event.wheel, this.#sidebarRowsLast, this.#entries.length);
+			} else {
+				this.#moveRow(this.#rowIndex + event.wheel);
 				this.#viewport.reveal();
 			}
 			return true;
 		}
-
-		if (event.motion) {
-			// Hover is stored as an absolute row index so paint and click agree.
-			const hoverRow = bodyLine - this.#listRowStart + this.#listScroll;
-			this.#rowHover = overBody && hoverRow >= 0 && hoverRow < this.#rows.length ? hoverRow : null;
-			return true;
-		}
-
 		if (!event.leftClick) return true;
-
-		if (overSidebar) {
-			const index = this.#frame.sidebarScroll + contentLine;
-			const clicked = this.#entries[index];
-			if (clicked && clicked.kind !== "separator") {
-				if (clicked.kind === "new") {
-					this.#beginCreateFlow();
-				} else {
-					this.#selectSidebar(this.#scopeEntries.findIndex(entry => entry.id === clicked.id));
-					this.#focus = "scope";
-				}
+		if (contentLine < this.#scopeHeight) {
+			const clicked = this.#entries[this.#frame.sidebarScroll + contentLine];
+			if (clicked?.kind === "new") this.#beginCreateFlow();
+			else if (clicked && clicked.kind !== "separator") {
+				this.#selectSidebar(this.#scopeEntries.findIndex(entry => entry.id === clicked.id));
+				this.#focus = "scope";
 			}
-			return true;
-		}
-		if (overBody) {
+		} else if (rosterRow >= 0 && rosterRow < this.#rows.length) {
 			this.#focus = "list";
-			const listLine = bodyLine - this.#listRowStart + this.#listScroll;
-			if (listLine >= 0 && listLine < this.#rows.length) {
-				if (listLine === this.#rowIndex) {
-					this.#activateRow(this.#rows[listLine]);
-				} else {
-					this.#rowIndex = listLine;
-					this.#viewport.reveal();
-				}
+			if (rosterRow === this.#rowIndex) this.#activateRow(this.#rows[rosterRow]);
+			else {
+				this.#moveRow(rosterRow);
+				this.#viewport.reveal();
 			}
 		}
 		return true;
@@ -1031,21 +1193,29 @@ export class AgentsHubComponent implements Component {
 		if (this.#loadError) return truncateToWidth(theme.fg("error", ` ${this.#loadError}`), width);
 		if (this.#assigning) {
 			const { agent, property } = this.#assigning;
-			const what = property === "model" ? "model override" : `${property} model`;
+			const what =
+				property === "model"
+					? t("overlays.agents_hub.model_override")
+					: t("overlays.agents_hub.property_model", { property: `${property}` });
 			return truncateToWidth(
 				theme.fg(
 					"accent",
-					` Picking ${what} for ${theme.bold(agent.name)} — ${formatKeyHint("enter")} assigns, ${editorKey("tui.select.cancel")} cancels`,
+					t("overlays.agents_hub.picking_model_hint", {
+						what: `${what}`,
+						bold: `${theme.bold(agent.name)}`,
+						value: `${formatKeyHint("enter")}`,
+						editorKey: `${editorKey("tui.select.cancel")}`,
+					}),
 				),
 				width,
 			);
 		}
-		if (this.#createActive) {
-			return truncateToWidth(theme.fg("accent", " New agent — describe it and let the architect draft it"), width);
-		}
 		if (this.#notice) return truncateToWidth(theme.fg("success", ` ${this.#notice}`), width);
 		const entry = this.#activeEntry();
-		const scopeLabel = entry.kind === "source" ? `${entry.label} agents` : "All agents";
+		const scopeLabel =
+			entry.kind === "source"
+				? t("overlays.agents_hub.source_agents", { label: `${entry.label}` })
+				: t("overlays.agents_hub.all_agents");
 		const count = this.#rows.filter(rowDef => rowDef.kind === "agent").length;
 		return truncateToWidth(theme.fg("muted", ` ${scopeLabel} · ${count}`), width);
 	}
@@ -1056,17 +1226,11 @@ export class AgentsHubComponent implements Component {
 		lines.push("");
 		this.#listRowStart = lines.length;
 
-		const detailRows = 4;
-		const visibleRows = Math.max(3, rows - lines.length - detailRows);
+		const visibleRows = Math.max(1, rows - lines.length);
 		const window = this.#viewport.layout(this.#rowCounts, this.#rowIndex, visibleRows);
 		this.#listScroll = window.startIndex;
 
-		let nameWidth = 0;
-		for (const rowDef of this.#rows) {
-			if (rowDef.kind === "agent") nameWidth = Math.max(nameWidth, visibleWidth(rowDef.agent.name));
-		}
-
-		const listFocused = this.#focus === "list";
+		const listFocused = this.#focus === "list" && !this.#createActive;
 		for (let i = window.startIndex; i < window.endIndex; i++) {
 			const rowDef = this.#rows[i];
 			if (!rowDef) continue;
@@ -1074,7 +1238,7 @@ export class AgentsHubComponent implements Component {
 			const hovered = i === this.#rowHover;
 			const cursor = selected && listFocused ? theme.fg("accent", theme.nav.cursor) : " ";
 			if (rowDef.kind === "new") {
-				let line = ` ${cursor} ${theme.fg(selected ? "accent" : "dim", "+ New agent…")}`;
+				let line = ` ${cursor} ${theme.fg(selected ? "accent" : "dim", t("overlays.agents_hub.add_agent"))}`;
 				if (hovered) line = theme.bg("selectedBg", line);
 				lines.push(truncateToWidth(line, width));
 				continue;
@@ -1083,26 +1247,14 @@ export class AgentsHubComponent implements Component {
 			const dot = agent.disabled
 				? theme.fg("dim", theme.status.disabled)
 				: theme.fg("success", theme.status.enabled);
-			const name = replaceTabs(agent.name).padEnd(nameWidth);
+			const name = sanitizeDisplaySingleLine(agent.name);
 			const nameStyled = agent.disabled
 				? theme.fg("dim", name)
 				: selected
 					? theme.bold(theme.fg("accent", name))
 					: name;
-			const badges: string[] = [];
-			if (agent.overrideModel) badges.push(theme.fg("warning", agent.overrideModel));
-			const prewalk = this.#deps.effectivePrewalkPattern(agent);
-			if (prewalk) badges.push(theme.fg("dim", `pre:${prewalk}`));
-			const advisor = this.#deps.effectiveAdvisorPattern(agent);
-			if (advisor) badges.push(theme.fg("dim", `adv:${advisor}`));
 			const sourceTag = theme.fg("dim", SOURCE_LABEL[agent.source].toLowerCase());
 			let line = ` ${cursor} ${dot} ${nameStyled}  ${sourceTag}`;
-			const right = badges.join("  ");
-			const rightWidth = visibleWidth(right);
-			const lineWidth = visibleWidth(line);
-			if (rightWidth > 0 && lineWidth + rightWidth + 2 <= width) {
-				line = `${line}${" ".repeat(width - lineWidth - rightWidth - 1)}${right}`;
-			}
 			line = truncateToWidth(line, width);
 			if (hovered) {
 				const w = visibleWidth(line);
@@ -1112,31 +1264,6 @@ export class AgentsHubComponent implements Component {
 			lines.push(line);
 		}
 
-		// Selected-agent detail block pinned to the bottom of the body pane.
-		while (lines.length < rows - detailRows) lines.push("");
-		const agent = this.#selectedAgent();
-		lines.push(theme.fg("border", "─".repeat(Math.max(1, width))));
-		if (agent) {
-			lines.push(truncateToWidth(` ${theme.fg("dim", replaceTabs(agent.description))}`, width));
-			const patterns = this.#deps.effectiveModelPatterns(agent);
-			const resolved = this.#deps.resolvePatterns(patterns);
-			const modelLine = `${theme.fg("muted", "model:")} ${patterns.length > 0 ? replaceTabs(patterns.join(",")) : theme.fg("dim", "(session model)")}${resolved ? ` ${theme.fg("dim", "→")} ${theme.fg("success", resolved)}` : ""}`;
-			lines.push(truncateToWidth(` ${modelLine}`, width));
-			const prewalk = this.#deps.effectivePrewalkPattern(agent);
-			const advisor = this.#deps.effectiveAdvisorPattern(agent);
-			const flagLine = [
-				`${theme.fg("muted", "prewalk:")} ${prewalk ? theme.fg("success", prewalk) : theme.fg("dim", "off")}`,
-				`${theme.fg("muted", "advisor:")} ${advisor ? theme.fg("success", advisor) : theme.fg("dim", "off")}`,
-				agent.filePath ? theme.fg("dim", shortenPath(agent.filePath)) : "",
-			]
-				.filter(Boolean)
-				.join("   ");
-			lines.push(truncateToWidth(` ${flagLine}`, width));
-		} else {
-			lines.push(theme.fg("dim", " Select an agent to inspect"));
-			lines.push("");
-			lines.push("");
-		}
 		return lines.slice(0, rows);
 	}
 
@@ -1146,21 +1273,39 @@ export class AgentsHubComponent implements Component {
 		if (this.#strip) {
 			if (this.#strip.kind === "pattern") {
 				const property = this.#strip.property;
-				const values = property === "model" ? "a model pattern" : '"on", "off", or a model pattern';
-				return `Enter ${values} (role aliases like @smol and :level suffixes work; empty clears) · ${cancel} back`;
+				const values =
+					property === "model" ? t("overlays.agents_hub.model_pattern") : t("overlays.agents_hub.pattern_values");
+				return t("overlays.agents_hub.enter_pattern_hint", { values: `${values}`, cancel: `${cancel}` });
 			}
-			return `${enter}/Space set · Tab context · ${cancel} back`;
+			return t("overlays.agents_hub.set_context_hint", { enter: `${enter}`, cancel: `${cancel}` });
 		}
-		if (this.#search.focused) return "Search · type to filter · Esc back to list";
+		if (this.#search.focused) return t("overlays.agents_hub.search_hint");
 		if (this.#assigning) {
-			return `${enter} pick · PgUp/Dn page · / search · ${cancel} back`;
+			return t("overlays.agents_hub.model_browser_hint", { enter: `${enter}`, cancel: `${cancel}` });
 		}
-		if (this.#createActive) return "Enter edit · r generate field · R / Ctrl-R with comment · Esc back";
+		if (this.#createActive) {
+			const fileHint =
+				this.#editingOriginal?.source === "bundled" ? ` · ${t("overlays.agents_hub.bundled_file_hint")}` : "";
+			return t("overlays.agents_hub.edit_field_hint", {
+				enter: `${enter}`,
+				fileHint: `${fileHint}`,
+				cancel: `${cancel}`,
+			});
+		}
 		if (this.#focus === "scope") {
-			return `Enter agents · / search · ${cancel} close`;
+			return t("overlays.agents_hub.scope_footer_hint", { cancel: `${cancel}` });
 		}
-		const edit = " · Ctrl-G edit definition";
-		return `${enter} configure · Space enable/disable · / search · Ctrl-R reload${edit} · ${cancel} close`;
+		const agent = this.#selectedAgent();
+		const fileHint = this.#canOpenDefinitionFile(agent)
+			? t("overlays.agents_hub.open_file_hint")
+			: agent?.source === "bundled"
+				? ` · ${t("overlays.agents_hub.bundled_file_hint")}`
+				: "";
+		return t("overlays.agents_hub.agent_footer_hint", {
+			enter: `${enter}`,
+			fileHint: `${fileHint}`,
+			cancel: `${cancel}`,
+		});
 	}
 
 	#renderFooter(width: number): string[] {
@@ -1170,7 +1315,7 @@ export class AgentsHubComponent implements Component {
 			this.#createActive ||
 			(this.#assigning ? this.#browser.filterFocused : this.#search.focused);
 		const lines = menuHintLines(
-			`${this.#footerHint()}${editing ? "" : " · ? help"}`,
+			editing ? this.#footerHint() : t("overlays.agents_hub.help_hint", { footerHint: `${this.#footerHint()}` }),
 			width,
 			editing ? "" : undefined,
 		).map(line => theme.fg("dim", line));
@@ -1180,8 +1325,19 @@ export class AgentsHubComponent implements Component {
 
 	#renderStrip(width: number, strip: StripState): string {
 		if (strip.kind === "pattern") {
-			const label = theme.fg("accent", `${strip.agent.name} ${strip.property} pattern:`);
-			const labelWidth = visibleWidth(`${strip.agent.name} ${strip.property} pattern:`);
+			const label = theme.fg(
+				"accent",
+				t("overlays.agents_hub.property_pattern_label", {
+					name: `${strip.agent.name}`,
+					property: `${strip.property}`,
+				}),
+			);
+			const labelWidth = visibleWidth(
+				t("overlays.agents_hub.property_pattern_label", {
+					name: `${strip.agent.name}`,
+					property: `${strip.property}`,
+				}),
+			);
 			const inputWidth = Math.max(8, Math.min(40, width - labelWidth - 4));
 			const inputLine = strip.input.render(inputWidth)[0] ?? "";
 			return truncateToWidth(`${label} ${inputLine}`, width);
@@ -1216,17 +1372,25 @@ export class AgentsHubComponent implements Component {
 	// ═══════════════════════════════════════════════════════════════════════
 
 	/**
-	 * The agent list (and its chip strips) is a `picker` sheet. The pattern
-	 * input and model browser stay the generic overlay; the rich definition editor
-	 * chooses its sheet mode according to the currently focused form or text dialog.
+	 * Field sub-screens and override strips use picker sheets; the landing
+	 * page uses native preferences where supported.
 	 */
 	nativeSheet(cx: DescribeContext): boolean {
-		return this.#definitionEditor ? this.#definitionEditor.nativeSheet(cx) : cx.supports("picker") && !this.#assigning && this.#strip?.kind !== "pattern";
+		if (this.#help.open) return false;
+		if (this.#fullEditor) return this.#definitionEditor?.nativeSheet(cx) ?? false;
+		if (cx.supports("prefs") && !this.#assigning && !this.#strip && !this.#search.focused) return cx.feature("aside");
+		if (this.#createActive) return this.#definitionEditor?.nativeSheet(cx) ?? false;
+		return cx.supports("picker") && !this.#assigning && this.#strip?.kind !== "pattern";
 	}
 
 	describe(cx: DescribeContext): NativeNode {
-		if (this.#definitionEditor) return this.#definitionEditor.describe(cx);
+		this.#syncDefinitionEditor();
+		if (this.#fullEditor && this.#definitionEditor) return this.#definitionEditor.describe(cx);
 		if (this.#help.open) return this.#help.describe();
+		if (cx.supports("prefs") && !this.#assigning && !this.#strip && !this.#search.focused)
+			return this.#describePrefs();
+		if (this.#createActive && this.#definitionEditor && cx.supports("picker"))
+			return this.#definitionEditor.describe(cx);
 		const sheet = this.nativeSheet(cx);
 		const cached = this.#nativeCache;
 		if (cached?.version === this.#nativeVersion && cached.sheet === sheet) return cached.node;
@@ -1241,8 +1405,16 @@ export class AgentsHubComponent implements Component {
 		footer.push(hintsRow(this.#footerHints()));
 		const described = describeHubFrame(
 			"omp.hub.agents",
-			"Agents",
-			describeHubSidebar(this.#entries, this.#activeEntryId, this.#sidebarStyle, "scopes"),
+			t("settings.option.sidebar.view.agents.label"),
+			node(
+				"col",
+				{ basis: 0.28, min: { w: "18ch" }, max: { w: "32ch" } },
+				[
+					describeHubSidebar(this.#entries, this.#activeEntryId, this.#sidebarStyle, "scopes"),
+					...this.#describeList(),
+				],
+				"roster",
+			),
 			this.#describeBody(),
 			node("col", { gap: "xs" }, footer, "footer"),
 		);
@@ -1250,8 +1422,143 @@ export class AgentsHubComponent implements Component {
 		return described;
 	}
 
+	#describePrefs(): NativeNode {
+		const editor = this.#definitionEditor;
+		const agent = this.#selectedAgent();
+		const pages: TspPrefsProps["pages"] = this.#rows.map(rowDef =>
+			rowDef.kind === "agent"
+				? {
+						id: listRowId(rowDef),
+						label: sanitizeDisplaySingleLine(rowDef.agent.name),
+						icon: rowDef.agent.disabled ? "pause" : "agent",
+						group: SOURCE_LABEL[rowDef.agent.source],
+					}
+				: { id: "new", label: t("overlays.agents_hub.new_agent_ellipsis"), icon: "plus" },
+		);
+		const rows: TspPrefsRow[] = agent
+			? [
+					{
+						id: "enabled",
+						label: t("overlays.agents_hub.enabled"),
+						control: { k: "switch", on: !agent.disabled },
+					},
+					{
+						id: "overrides",
+						label: t("overlays.agents_hub.settings_overrides"),
+						hint: t("overlays.agents_hub.overrides_hint"),
+						disabled: editor?.dirty ? t("overlays.agents_hub.save_or_discard") : undefined,
+						control: { k: "action", act: "edit", label: t("overlays.agents_hub.configure") },
+					},
+				]
+			: [
+					{
+						id: "create-agent",
+						label: t("overlays.agents_hub.create_agent"),
+						control: { k: "action", act: "edit", label: t("overlays.agents_hub.create_ellipsis") },
+					},
+				];
+		if (this.#activeEntryId !== "all") {
+			rows.push({
+				id: "all-agents",
+				label: t("overlays.agents_hub.show_all_agents"),
+				disabled: editor?.dirty ? t("overlays.agents_hub.save_or_discard") : undefined,
+				control: { k: "action", act: "edit", label: t("tui.ask.show") },
+			});
+		}
+		return node("prefs", {
+			title: editor?.dirty ? t("overlays.agents_hub.title_unsaved") : t("settings.option.sidebar.view.agents.label"),
+			pages,
+			page: listRowId(this.#rows[this.#rowIndex] ?? { kind: "new" }),
+			lead:
+				this.#loadError ??
+				editor?.detailNotice ??
+				this.#notice ??
+				(agent ? sanitizeDisplaySingleLine(agent.description) : undefined),
+			sections: [
+				...(editor?.detailSections() ?? []),
+				{ id: "roster", title: t("overlays.agents_hub.roster"), rows },
+			],
+			focus: this.#createActive ? editor?.selectedDetailItem : null,
+		});
+	}
+
+	#handlePrefsEvent(event: NativeUiEvent): boolean {
+		if (
+			this.#strip ||
+			this.#assigning ||
+			this.#search.focused ||
+			this.#help.open ||
+			(event.key !== "" && !event.key.endsWith("/definition-fields"))
+		)
+			return false;
+		const editor = this.#definitionEditor;
+		const agent = this.#selectedAgent();
+		if (editor?.busy) return true;
+		if (event.type === "action" && event.act === "page") {
+			const index = this.#rows.findIndex(rowDef => listRowId(rowDef) === event.value);
+			if (index < 0 || index === this.#rowIndex) return true;
+			if (editor?.dirty) {
+				editor.handleInput("\x1b");
+				return true;
+			}
+			if (this.#createActive) this.#clearCreateFlow(false);
+			this.#focus = "list";
+			this.#moveRow(index);
+			this.#viewport.reveal();
+			return true;
+		}
+		if (event.type === "change" && event.item === "enabled" && typeof event.value === "boolean") {
+			if (agent && event.value === agent.disabled) this.#toggleAgent(agent);
+			return true;
+		}
+		if (event.type === "action" && event.act === "close" && this.#createActive) {
+			editor?.handleNativeEvent(event);
+			return true;
+		}
+		const item =
+			event.type === "action" && event.act === "edit"
+				? event.value
+				: event.type === "activate" || event.type === "select"
+					? event.item
+					: undefined;
+		if (!item) return false;
+		if (item === "create-agent") {
+			if (event.type !== "select") this.#beginCreateFlow();
+			return true;
+		}
+		if (item === "overrides" || item === "all-agents") {
+			if (event.type !== "select" && !editor?.dirty) {
+				if (this.#createActive) this.#clearCreateFlow(false);
+				if (item === "overrides" && agent) this.#openAgentStrip(agent);
+				else if (item === "all-agents") this.#selectSidebar(0);
+			}
+			return true;
+		}
+		const field = editor
+			?.detailSections()
+			.flatMap(section => section.rows)
+			.find(rowDef => rowDef.id === item);
+		if (!editor || !field) return false;
+		if (field.disabled) return true;
+		if (!this.#createActive) this.#beginCreateFlow(agent);
+		editor.handleNativeEvent({ type: event.type === "select" ? "select" : "activate", key: "", item });
+		return true;
+	}
+
 	handleNativeEvent(event: NativeUiEvent): void {
-		if (this.#definitionEditor) { this.#definitionEditor.handleNativeEvent(event); return; }
+		this.#syncDefinitionEditor();
+		if (this.#fullEditor) {
+			this.#definitionEditor?.handleNativeEvent(event);
+			return;
+		}
+		if (this.#handlePrefsEvent(event)) {
+			this.#requestRender();
+			return;
+		}
+		if (this.#createActive) {
+			this.#definitionEditor?.handleNativeEvent(event);
+			return;
+		}
 		const target = event.key.slice(event.key.lastIndexOf("/") + 1);
 		const pick = pickerEvent(event);
 		if (pick) {
@@ -1338,6 +1645,9 @@ export class AgentsHubComponent implements Component {
 				return;
 			}
 			case "configure":
+				if (agent) this.#openAgentStrip(agent);
+				return;
+			case "edit-definition":
 				this.#activateRow(this.#rows[this.#rowIndex]);
 				return;
 			case "toggle":
@@ -1363,14 +1673,15 @@ export class AgentsHubComponent implements Component {
 		const counts: Record<AgentSource, number> = { project: 0, user: 0, bundled: 0 };
 		for (const agent of this.#allAgents) counts[agent.source]++;
 		const scopes: TspPickerScope[] = [
-			{ id: "all", label: "All agents", icon: "users", count: this.#allAgents.length },
+			{ id: "all", label: t("overlays.agents_hub.all_agents"), icon: "users", count: this.#allAgents.length },
 			...SOURCES.map((source): TspPickerScope => ({
 				id: `source:${source}`,
 				label: SOURCE_LABEL[source],
 				icon: source === "project" ? "folder" : source === "user" ? "user" : "box",
 				count: counts[source],
-				group: "Source",
-				disabled: counts[source] === 0 ? `No ${source} agents` : undefined,
+				group: t("overlays.agents_hub.source"),
+				disabled:
+					counts[source] === 0 ? t("overlays.agents_hub.no_source_agents", { source: `${source}` }) : undefined,
 			})),
 		];
 		const entry = this.#activeEntry();
@@ -1379,39 +1690,65 @@ export class AgentsHubComponent implements Component {
 		let actions: TspPickerAction[];
 		if (strip) {
 			actions = [
-				{ id: "apply", label: strip.property ? "Apply" : "Open", keys: ["enter"], primary: true },
-				{ id: "back", label: strip.property ? "Back" : "Cancel", keys: ["esc"], end: true },
+				{
+					id: "apply",
+					label: strip.property ? t("tui.theme.apply") : t("overlays.agents_hub.open"),
+					keys: ["enter"],
+					primary: true,
+				},
+				{
+					id: "back",
+					label: strip.property ? t("overlays.agents_hub.back") : t("tui.components.loader.cancel"),
+					keys: ["esc"],
+					end: true,
+				},
 			];
 		} else {
-			const noAgent = agent ? undefined : "Select an agent";
+			const noAgent = agent ? undefined : t("overlays.agents_hub.select_agent");
+			const canOpenFile = this.#canOpenDefinitionFile(agent);
 			actions = [
-				{ id: "configure", label: agent ? "Configure" : "Create", keys: ["enter"], primary: true },
+				{
+					id: "edit-definition",
+					label: agent ? t("overlays.agents_hub.edit_fields") : t("overlays.agents_hub.create"),
+					keys: ["enter"],
+					primary: true,
+				},
+				{ id: "configure", label: t("overlays.agents_hub.overrides"), keys: ["o"], disabled: noAgent },
 				{
 					id: "toggle",
-					label: "Toggle",
+					label: t("overlays.agents_hub.toggle"),
 					keys: ["space"],
 					on: agent ? !agent.disabled : undefined,
 					disabled: noAgent,
 				},
-				{ id: "model", label: "Model", disabled: noAgent },
-				{ id: "new", label: "New agent" },
-				{ id: "edit-file", label: "Edit definition", keys: ["ctrl", "g"], disabled: noAgent },
-				{ id: "reload", label: "Reload", keys: ["ctrl", "r"] },
-				{ ...CLOSE_ACTION, label: this.#search.focused ? "Back to list" : "Close" },
+				{ id: "model", label: t("settings.tab.model.label"), disabled: noAgent },
+				{ id: "new", label: t("overlays.agents_hub.new_agent") },
+				{
+					id: "edit-file",
+					label: t("overlays.agents_hub.open_file"),
+					keys: canOpenFile ? ["ctrl", "g"] : undefined,
+					disabled: canOpenFile
+						? undefined
+						: agent?.source === "bundled"
+							? t("overlays.agents_hub.bundled_file_hint")
+							: t("overlays.agents_hub.no_editable_file"),
+				},
+				{ id: "reload", label: t("overlays.agents_hub.reload"), keys: ["ctrl", "r"] },
+				{ ...CLOSE_ACTION, label: this.#search.focused ? t("tui.picker.back_to_list") : t("tui.picker.close") },
 			];
 		}
 		const selectedRow = this.#rows[this.#rowIndex];
 		return picker(
 			{
-				title: "Agents",
+				title: t("settings.option.sidebar.view.agents.label"),
 				subtitle: compileMenuRegex(this.#search.value)?.error ?? this.#notice ?? undefined,
 				icon: "users",
-				noun: "agents",
+				noun: t("tools.count.agent.many"),
 				size: "lg",
 				layout: "rows",
 				preview: "side",
 				...pickerQuery(this.#search.input),
-				placeholder: "Search agents…",
+				placeholder: t("overlays.agents_hub.search_agents"),
 				scopes,
 				scope: entry.kind === "source" ? entry.id : "all",
 				columns: entry.kind === "source" ? AGENT_COLUMNS : [...AGENT_COLUMNS, SOURCE_COLUMN],
@@ -1440,7 +1777,12 @@ export class AgentsHubComponent implements Component {
 
 	#pickerItem(rowDef: ListRow): TspPickerItem {
 		if (rowDef.kind === "new") {
-			return { id: listRowId(rowDef), label: "New agent…", icon: "plus", tone: "muted" };
+			return {
+				id: listRowId(rowDef),
+				label: t("overlays.agents_hub.new_agent_ellipsis"),
+				icon: "plus",
+				tone: "muted",
+			};
 		}
 		const agent = rowDef.agent;
 		const prewalk = this.#deps.effectivePrewalkPattern(agent);
@@ -1451,7 +1793,7 @@ export class AgentsHubComponent implements Component {
 			mono: true,
 			detail: sanitizeDisplaySingleLine(agent.description),
 			dot: agent.disabled ? "muted" : "success",
-			disabled: agent.disabled ? "Disabled · space to enable" : undefined,
+			disabled: agent.disabled ? t("overlays.agents_hub.disabled_hint") : undefined,
 			facts: {
 				model: agent.overrideModel ? agent.overrideModel : [span("auto", "dim")],
 				prewalk: prewalk ?? [span("off", "dim")],
@@ -1464,7 +1806,8 @@ export class AgentsHubComponent implements Component {
 	/** Chip text of a configuration strip, without the ANSI state glyphs (the chip's `on` carries state). */
 	#stripChipLabel(agent: HubAgent, chip: StripChip): string {
 		const action = chip.action;
-		if (action.kind === "toggle") return agent.disabled ? "Enable" : "Disable";
+		if (action.kind === "toggle")
+			return agent.disabled ? t("overlays.agents_hub.enable") : t("overlays.agents_hub.disable");
 		if (action.kind === "property") return `${action.property}: ${this.#propertySummary(agent, action.property)}`;
 		return chip.label;
 	}
@@ -1480,39 +1823,49 @@ export class AgentsHubComponent implements Component {
 		if (!rowDef) return [];
 		if (rowDef.kind === "new") {
 			return [
-				text("New agent", { role: "omp.picker.title" }),
-				md("Create or mix an agent definition, with rich fields, raw editing and generation in one editor."),
+				text(t("overlays.agents_hub.new_agent"), { role: "omp.picker.title" }),
+				md(t("overlays.agents_hub.new_agent_description")),
 			];
 		}
 		const agent = rowDef.agent;
 		const patterns = this.#deps.effectiveModelPatterns(agent);
 		const resolved = this.#deps.resolvePatterns(patterns);
-		const model: TspSpan[] = [patterns.length > 0 ? span(patterns.join(","), "mono") : span("session model", "dim")];
+		const model: TspSpan[] = [
+			patterns.length > 0 ? span(patterns.join(","), "mono") : span(t("overlays.agents_hub.session_model"), "dim"),
+		];
 		if (resolved) model.push(span(" → ", "dim"), span(resolved, "mono success"));
 		const prewalk = this.#deps.effectivePrewalkPattern(agent);
 		const advisor = this.#deps.effectiveAdvisorPattern(agent);
 		const facts: { k: string; v: TspSpan[] | string }[] = [
-			{ k: "Model", v: model },
-			{ k: "Prewalk", v: [prewalk ? span(prewalk, "mono") : span("off", "dim")] },
-			{ k: "Advisor", v: [advisor ? span(advisor, "mono") : span("off", "dim")] },
-			{ k: "Status", v: [agent.disabled ? span("Disabled", "warning") : span("Enabled", "success")] },
-			{ k: "Source", v: SOURCE_LABEL[agent.source] },
+			{ k: t("settings.tab.model.label"), v: model },
+			{ k: t("settings.group.prewalk"), v: [prewalk ? span(prewalk, "mono") : span("off", "dim")] },
+			{ k: t("settings.group.advisor"), v: [advisor ? span(advisor, "mono") : span("off", "dim")] },
+			{
+				k: t("overlays.agents_hub.status"),
+				v: [
+					agent.disabled
+						? span(t("settings.option.ask.timeout.0.label"), "warning")
+						: span(t("overlays.agents_hub.enabled"), "success"),
+				],
+			},
+			{ k: t("overlays.agents_hub.source"), v: SOURCE_LABEL[agent.source] },
 		];
 		if (agent.filePath) {
 			// Bundled agents live in the binary (`embedded:…`): nothing to open.
 			const href = agent.filePath.startsWith("/") ? { href: `file://${agent.filePath}` } : undefined;
-			facts.push({ k: "File", v: [span(shortenPath(agent.filePath), "path", href)] });
+			facts.push({ k: t("overlays.agents_hub.file"), v: [span(shortenPath(agent.filePath), "path", href)] });
 		}
 		const out: NativeChild[] = [
 			node("text", { text: agent.name, role: "omp.picker.title" }, undefined, "title"),
 			node("md", { text: agent.description }, undefined, "description"),
 			node("kv", { items: facts, layout: "grid" }, undefined, "facts"),
+			...this.#describeFieldSummary(),
 		];
 		if (agent.systemPrompt.trim()) {
 			out.push(
 				node(
 					"section",
-					{ head: "System prompt", role: "omp.agents.prompt" },
+					{ head: t("overlays.agents_hub.system_prompt"), role: "omp.agents.prompt" },
 					[code(agent.systemPrompt, { lang: "md", wrap: true })],
 					"prompt",
 				),
@@ -1529,7 +1882,31 @@ export class AgentsHubComponent implements Component {
 			this.#browser.setFocused(true);
 			children.push(this.#browser);
 		} else {
-			children.push(...this.#describeList());
+			const editor = this.#definitionEditor;
+			if (editor) {
+				children.push(
+					node(
+						"list",
+						{ selected: this.#createActive ? (editor.selectedDetailItem ?? null) : null, virtual: true, grow: 1 },
+						editor.detailSections().flatMap(section => [
+							node("text", { spans: [span(section.title, "muted")] }, undefined, section.id),
+							...section.rows.map(field =>
+								node(
+									"item",
+									{
+										label: field.label,
+										detail: field.control.k === "action" ? field.control.label : field.hint,
+										tone: field.disabled === undefined ? undefined : "muted",
+									},
+									undefined,
+									field.id,
+								),
+							),
+						]),
+						"definition-fields",
+					),
+				);
+			} else children.push(text([span(t("overlays.agents_hub.create_agent_hint"), "dim")]));
 		}
 		// Zero basis keeps the body within the space left of the sidebar.
 		return {
@@ -1541,13 +1918,21 @@ export class AgentsHubComponent implements Component {
 		if (this.#loadError) return [span(this.#loadError, "error")];
 		if (this.#assigning) {
 			const { agent, property } = this.#assigning;
-			const what = property === "model" ? "model override" : `${property} model`;
-			return [span(`Picking ${what} for `, "accent"), span(agent.name, "accent strong")];
+			const what =
+				property === "model"
+					? t("overlays.agents_hub.model_override")
+					: t("overlays.agents_hub.property_model", { property: `${property}` });
+			return [
+				span(t("overlays.agents_hub.picking_for", { what: `${what}` }), "accent"),
+				span(agent.name, "accent strong"),
+			];
 		}
-		if (this.#createActive) return [span("New agent — describe it and let the architect draft it", "accent")];
 		if (this.#notice) return [span(this.#notice, "success")];
 		const entry = this.#activeEntry();
-		const scopeLabel = entry.kind === "source" ? `${entry.label} agents` : "All agents";
+		const scopeLabel =
+			entry.kind === "source"
+				? t("overlays.agents_hub.source_agents", { label: `${entry.label}` })
+				: t("overlays.agents_hub.all_agents");
 		const count = this.#rows.filter(rowDef => rowDef.kind === "agent").length;
 		return [span(`${scopeLabel} · ${count}`, "muted")];
 	}
@@ -1556,7 +1941,11 @@ export class AgentsHubComponent implements Component {
 		const search = this.#search.focused
 			? node(
 					"input",
-					{ text: this.#search.value, cursor: this.#search.cursor, prompt: [span("Search: ", "muted")] },
+					{
+						text: this.#search.value,
+						cursor: this.#search.cursor,
+						prompt: [span(t("tui.components.search.prefix"), "muted")],
+					},
 					undefined,
 					"search",
 				)
@@ -1565,8 +1954,13 @@ export class AgentsHubComponent implements Component {
 					{
 						spans: [
 							this.#search.value
-								? span(`Search: ${sanitizeDisplaySingleLine(this.#search.value)} · / search`, "muted")
-								: span("/ search", "dim"),
+								? span(
+										t("overlays.agents_hub.search_value_hint", {
+											value: `${sanitizeDisplaySingleLine(this.#search.value)}`,
+										}),
+										"muted",
+									)
+								: span(t("tui.components.search.placeholder"), "dim"),
 						],
 						truncate: "end",
 					},
@@ -1575,7 +1969,7 @@ export class AgentsHubComponent implements Component {
 				);
 		const items = this.#rows.map(rowDef =>
 			rowDef.kind === "new"
-				? node("item", { label: [span("+ New agent…", "dim")] }, undefined, listRowId(rowDef))
+				? node("item", { label: [span(t("overlays.agents_hub.add_agent"), "dim")] }, undefined, listRowId(rowDef))
 				: this.#describeAgentItem(rowDef.agent),
 		);
 		const selectedRow = this.#rows[this.#rowIndex];
@@ -1587,12 +1981,12 @@ export class AgentsHubComponent implements Component {
 				virtual: true,
 				grow: 1,
 				tone: this.#focus === "list" ? "accent" : undefined,
-				aria: "Agents",
+				aria: t("settings.option.sidebar.view.agents.label"),
 			},
 			items,
 			"agents",
 		);
-		return [search, list, this.#describeDetail()];
+		return [search, list];
 	}
 
 	#describeAgentItem(agent: HubAgent): NativeNode {
@@ -1622,31 +2016,23 @@ export class AgentsHubComponent implements Component {
 		);
 	}
 
-	/** Selected-agent detail block under the list. */
-	#describeDetail(): NativeNode {
-		const agent = this.#selectedAgent();
-		if (!agent) {
-			return node("section", {}, [text([span("Select an agent to inspect", "dim")])], "detail");
-		}
-		const patterns = this.#deps.effectiveModelPatterns(agent);
-		const resolved = this.#deps.resolvePatterns(patterns);
-		const model: TspSpan[] = [patterns.length > 0 ? span(patterns.join(",")) : span("(session model)", "dim")];
-		if (resolved) model.push(span(" → ", "dim"), span(resolved, "success"));
-		const prewalk = this.#deps.effectivePrewalkPattern(agent);
-		const advisor = this.#deps.effectiveAdvisorPattern(agent);
-		const children: NativeChild[] = [
-			text([span(agent.description, "dim")], { wrap: "word", lines: 2 }),
-			node("kv", {
-				items: [
-					{ k: [span("model", "muted")], v: model },
-					{ k: [span("prewalk", "muted")], v: [prewalk ? span(prewalk, "success") : span("off", "dim")] },
-					{ k: [span("advisor", "muted")], v: [advisor ? span(advisor, "success") : span("off", "dim")] },
+	/** Field values for terminals that support picker sheets but not preferences. */
+	#describeFieldSummary(): NativeChild[] {
+		return (this.#definitionEditor?.detailSections() ?? []).map(section =>
+			node(
+				"section",
+				{ head: section.title },
+				[
+					node("kv", {
+						items: section.rows.map(field => ({
+							k: field.label,
+							v: field.control.k === "action" ? field.control.label : (field.hint ?? ""),
+						})),
+					}),
 				],
-				layout: "inline",
-			}),
-		];
-		if (agent.filePath) children.push(text([span(shortenPath(agent.filePath), "path dim")], { truncate: "middle" }));
-		return node("section", { head: [span(agent.name, "accent strong")] }, children, "detail");
+				section.id,
+			),
+		);
 	}
 
 	/** Styled spans of one footer chip, from its action rather than its ANSI label. */
@@ -1655,8 +2041,8 @@ export class AgentsHubComponent implements Component {
 		switch (action.kind) {
 			case "toggle":
 				return chip.label === "enable"
-					? [span(`${theme.status.enabled} enable`, "success")]
-					: [span(`${theme.status.disabled} disable`, "dim")];
+					? [span(t("overlays.agents_hub.enable_chip", { enabled: `${theme.status.enabled}` }), "success")]
+					: [span(t("overlays.agents_hub.disable_chip", { disabled: `${theme.status.disabled}` }), "dim")];
 			case "property":
 				return [span(action.property, "accent"), span(`: ${this.#propertySummary(agent, action.property)}`, "dim")];
 			case "set": {
@@ -1680,7 +2066,18 @@ export class AgentsHubComponent implements Component {
 			return node(
 				"row",
 				{ gap: "sm", align: "center" },
-				[text([span(`${strip.agent.name} ${strip.property} pattern:`, "accent")]), col([strip.input], { grow: 1 })],
+				[
+					text([
+						span(
+							t("overlays.agents_hub.property_pattern_label", {
+								name: `${strip.agent.name}`,
+								property: `${strip.property}`,
+							}),
+							"accent",
+						),
+					]),
+					col([strip.input], { grow: 1 }),
+				],
 				"pattern",
 			);
 		}
@@ -1714,40 +2111,61 @@ export class AgentsHubComponent implements Component {
 		const strip = this.#strip;
 		if (strip) {
 			if (strip.kind === "pattern") {
-				const values = strip.property === "model" ? "a model pattern" : '"on", "off", or a model pattern';
+				const values =
+					strip.property === "model"
+						? t("overlays.agents_hub.model_pattern")
+						: t("overlays.agents_hub.pattern_values");
 				return [
-					{ keys: ["enter"], label: `${values} (role aliases like @smol and :level suffixes work; empty clears)` },
-					cancel("back"),
+					{ keys: ["enter"], label: t("overlays.agents_hub.pattern_help", { values: `${values}` }) },
+					cancel(t("overlays.agents_hub.back_lower")),
 				];
 			}
 			return [
-				{ keys: ["up", "down"], label: "choose" },
-				{ keys: ["enter", "space"], label: "set" },
-				{ keys: ["left", "right"], label: "pane" },
-				cancel("back"),
+				{ keys: ["up", "down"], label: t("overlays.native_hint.choose") },
+				{ keys: ["enter", "space"], label: t("overlays.native_hint.set") },
+				{ keys: ["left", "right"], label: t("overlays.native_hint.pane") },
+				cancel(t("overlays.agents_hub.back_lower")),
 			];
 		}
 		if (this.#assigning) {
 			return [
-				{ keys: ["enter"], label: "pick" },
-				upDown("models"),
-				{ keys: ["/"], label: "search" },
-				cancel("cancel"),
+				{ keys: ["enter"], label: t("overlays.native_hint.pick") },
+				upDown(t("overlays.native_hint.models")),
+				{ keys: ["/"], label: t("overlays.agents_hub.search_lower") },
+				cancel(t("tui.ask.hint.cancel")),
 			];
 		}
-		if (this.#createActive) return [{ keys: ["r"], label: "generate field" }, { keys: ["shift+r"], label: "generate with comment" }, cancel("back")];
-		if (this.#search.focused) return [cancel("back to list")];
+		if (this.#createActive)
+			return [
+				{ keys: ["r"], label: t("overlays.agents_hub.generate_field") },
+				{ keys: ["shift+r"], label: t("overlays.agents_hub.generate_with_comment") },
+				this.#editingOriginal?.source === "bundled"
+					? { keys: [], label: t("overlays.agents_hub.bundled_file_hint") }
+					: undefined,
+				cancel(t("overlays.agents_hub.back_lower")),
+			];
+		if (this.#search.focused) return [cancel(t("overlays.agents_hub.back_to_list_lower"))];
 		if (this.#focus === "scope") {
-			return [upDown("scopes"), { keys: ["right", "enter"], label: "agents" }, cancel("close")];
+			return [
+				upDown(t("overlays.native_hint.scopes")),
+				{ keys: ["right", "enter"], label: t("tools.count.agent.many") },
+				cancel(t("settings.selector.close")),
+			];
 		}
+		const agent = this.#selectedAgent();
 		return [
-			{ keys: ["enter"], label: "configure" },
-			{ keys: ["space"], label: "enable/disable" },
-			upDown("rows"),
-			{ keys: ["/"], label: "search" },
-			{ keys: ["ctrl+r"], label: "reload" },
-			{ keys: ["ctrl+g"], label: "edit definition" },
-			cancel("close"),
+			{ keys: ["enter"], label: t("overlays.agents_hub.edit_fields_lower") },
+			{ keys: ["o"], label: t("overlays.native_hint.overrides") },
+			{ keys: ["space"], label: t("overlays.native_hint.enable_disable") },
+			upDown(t("overlays.native_hint.rows")),
+			{ keys: ["/"], label: t("overlays.agents_hub.search_lower") },
+			{ keys: ["ctrl+r"], label: t("overlays.native_hint.reload") },
+			this.#canOpenDefinitionFile(agent)
+				? { keys: ["ctrl+g"], label: t("overlays.agents_hub.open_file_lower") }
+				: agent?.source === "bundled"
+					? { keys: [], label: t("overlays.agents_hub.bundled_file_hint") }
+					: undefined,
+			cancel(t("settings.selector.close")),
 		];
 	}
 
@@ -1821,7 +2239,10 @@ export class AgentsHubComponent implements Component {
 						parent: this.#assignParent,
 					}
 				: undefined,
-			create: this.#definitionEditor ? { definition: this.#definitionEditor.definition, original: this.#editingOriginal } : undefined,
+			create:
+				this.#createActive && this.#definitionEditor
+					? { definition: this.#definitionEditor.definition, original: this.#editingOriginal }
+					: undefined,
 		};
 	}
 
@@ -1864,9 +2285,22 @@ export class AgentsHubComponent implements Component {
 	}
 
 	render(width: number): readonly string[] {
-		if (this.#definitionEditor) return this.#definitionEditor.render(width);
+		this.#syncDefinitionEditor();
+		if (this.#fullEditor && this.#definitionEditor) return this.#definitionEditor.render(width);
+		// The roster lives in the sidebar: widen it to the longest name and its source tag (` ❯ ● name  source`).
+		let sidebarFit = 0;
+		for (const rowDef of this.#rows) {
+			if (rowDef.kind !== "agent") continue;
+			const { agent } = rowDef;
+			sidebarFit = Math.max(
+				sidebarFit,
+				visibleWidth(sanitizeDisplaySingleLine(agent.name)) + SOURCE_LABEL[agent.source].length + 7,
+			);
+		}
 		return this.#help.render(
-			this.#frame.render(width, this.#terminalRows(), this.#entries, this.#renderFooter(width - 4)),
+			this.#frame.render(width, this.#terminalRows(), this.#entries, this.#renderFooter(width - 4), {
+				sidebarFit,
+			}),
 			width,
 		);
 	}

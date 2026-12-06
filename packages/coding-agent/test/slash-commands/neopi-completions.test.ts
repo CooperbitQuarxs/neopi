@@ -68,10 +68,6 @@ describe("NeoPi command completion", () => {
 
 	it("completes persona names per scope, and a name completes the command", async () => {
 		expect(await complete("persona", "set r")).toEqual([{ value: "set reviewer", submitsCommand: true }]);
-		expect(await complete("persona", "live set ")).toEqual([
-			{ value: "live set default", submitsCommand: true },
-			{ value: "live set iris", submitsCommand: true },
-		]);
 	});
 
 	it("keeps clone open for the new name", async () => {

@@ -16,8 +16,8 @@ type StartPendingSubmissionSpy = Mock<InteractiveModeContext["startPendingSubmis
 type FakeEditor = {
 	onEscape?: () => void;
 	onSubmit?: (text: string) => Promise<void>;
-	onClear?: () => void;
-	onExit?: () => void;
+	onCancel?: () => void;
+	onAgentMenu?: (data: string) => boolean | void;
 	onSuspend?: () => void;
 	onCycleThinkingLevel?: () => void;
 	onCycleModelForward?: () => void;
@@ -65,7 +65,7 @@ function createContext(): {
 		abort: Spy;
 		abortBash: Spy;
 		abortEval: Spy;
-		abortHandoff: Spy;
+		abortCompaction: Spy;
 		addMessageToChat: Spy;
 		cancelPendingSubmission: Spy;
 		clearEditor: Spy;
@@ -75,7 +75,7 @@ function createContext(): {
 		ensureLoadingAnimation: Spy;
 		handleBtwCommand: Spy;
 		handleBtwEscape: Spy;
-		handleOmfgEscape: Spy;
+		handleOmfgCancel: Spy;
 		hasActiveBtw: Spy;
 		hasActiveOmfg: Spy;
 		onInputCallback: Spy;
@@ -96,7 +96,7 @@ function createContext(): {
 	const abort = vi.fn();
 	const abortBash = vi.fn();
 	const abortEval = vi.fn();
-	const abortHandoff = vi.fn();
+	const abortCompaction = vi.fn();
 	const addMessageToChat = vi.fn();
 	const cancelPendingSubmission = vi.fn(() => false);
 	const clearQueue = vi.fn(() => ({ steering: [], followUp: [] }));
@@ -110,7 +110,7 @@ function createContext(): {
 	const handleBtwCommand = vi.fn(async () => true);
 	const handleBtwEscape = vi.fn(() => true);
 	const hasActiveBtw = vi.fn(() => false);
-	const handleOmfgEscape = vi.fn(() => true);
+	const handleOmfgCancel = vi.fn(() => true);
 	const hasActiveOmfg = vi.fn(() => false);
 	const handleCleanseEscape = vi.fn(() => true);
 	const hasActiveCleanse = vi.fn(() => false);
@@ -167,6 +167,7 @@ function createContext(): {
 				return () => {};
 			}),
 			addStartListener: vi.fn(),
+			getFocused: () => editor,
 		} as unknown as InteractiveModeContext["ui"],
 		loadingAnimation: undefined,
 		autoCompactionLoader: undefined,
@@ -176,11 +177,12 @@ function createContext(): {
 		session: {
 			isStreaming: false,
 			isCompacting: false,
-			isGeneratingHandoff: false,
+			isBackgroundCompacting: false,
 			isBashRunning: false,
 			isEvalRunning: false,
 			queuedMessageCount: 0,
 			messages: [],
+			captureSubmissionGuard: () => () => true,
 			extensionRunner: undefined,
 			customCommands: [],
 			promptTemplates: [],
@@ -200,10 +202,8 @@ function createContext(): {
 		} as unknown as InteractiveModeContext["session"],
 		viewSession: {
 			isCompacting: false,
-			isGeneratingHandoff: false,
 			isRetrying: false,
-			abortCompaction: vi.fn(),
-			abortHandoff,
+			abortCompaction,
 			abortRetry: vi.fn(),
 		} as unknown as InteractiveModeContext["viewSession"],
 		eventController: {
@@ -254,10 +254,13 @@ function createContext(): {
 		handleBtwEscape,
 		handleBtwCommand,
 		hasActiveBtw,
-		handleOmfgEscape,
+		handleOmfgCancel,
 		hasActiveOmfg,
 		handleCleanseEscape,
 		hasActiveCleanse,
+		cancelAsk: vi.fn(() => false),
+		handleBtwCancel: vi.fn(() => false),
+		handleCleanseCancel: vi.fn(() => false),
 		dismissCommandReport: vi.fn(() => false),
 		showTreeSelector: vi.fn(),
 		showUserMessageSelector: vi.fn(),
@@ -274,7 +277,7 @@ function createContext(): {
 			abort,
 			abortBash,
 			abortEval,
-			abortHandoff,
+			abortCompaction,
 			addMessageToChat,
 			cancelPendingSubmission,
 			clearQueue,
@@ -285,7 +288,7 @@ function createContext(): {
 			handleBtwCommand,
 			handleBtwEscape,
 			hasActiveBtw,
-			handleOmfgEscape,
+			handleOmfgCancel,
 			hasActiveOmfg,
 			onInputCallback,
 			prompt,
@@ -305,10 +308,8 @@ function createContext(): {
 
 type AbortViewSession = {
 	isCompacting: boolean;
-	isGeneratingHandoff: boolean;
 	isRetrying: boolean;
 	abortCompaction: Spy;
-	abortHandoff: Spy;
 	abortRetry: Spy;
 };
 
@@ -320,6 +321,7 @@ function abortViewSession(ctx: InteractiveModeContext): AbortViewSession {
 
 type MutableSessionState = InteractiveModeContext["session"] & {
 	isStreaming: boolean;
+	isBackgroundCompacting: boolean;
 };
 
 function mutableSessionState(ctx: InteractiveModeContext): MutableSessionState {
@@ -360,7 +362,7 @@ describe("InputController escape behavior", () => {
 		);
 		expect(spies.onInputCallback).toHaveBeenCalledWith(submission);
 
-		editor.onEscape?.();
+		editor.onCancel?.();
 		expect(spies.cancelPendingSubmission).toHaveBeenCalledTimes(1);
 		expect(spies.clearQueue).not.toHaveBeenCalled();
 		expect(spies.abort).not.toHaveBeenCalled();
@@ -414,6 +416,7 @@ describe("InputController escape behavior", () => {
 			const harness = ctx as unknown as SideCommandHarness;
 			harness.fileSlashCommands = new Set(commands.map(cmd => cmd.name));
 			harness.session.slashCommands = commands;
+			ctx.isKnownSlashCommand = text => ctx.fileSlashCommands.has(text.slice(1).split(/\s+/, 1)[0]!);
 			return harness;
 		}
 
@@ -514,6 +517,7 @@ describe("InputController escape behavior", () => {
 			withFileCommands(ctx, [sitrep]).session.extensionRunner = {
 				getCommand: (name: string) => (name === "sitrep" ? { name } : undefined),
 				hasHandlers: () => false,
+				getEvalBackendAliases: () => [],
 			};
 			Object.assign(editor, { clearDraft: vi.fn() });
 			const controller = new InputController(ctx);
@@ -645,7 +649,13 @@ describe("InputController escape behavior", () => {
 		const controller = new InputController(ctx);
 
 		controller.setupKeyHandlers();
+		editor.setText("draft");
 		editor.onEscape?.();
+		expect(editor.getText()).toBe("draft");
+		expect(spies.cancelPendingSubmission).not.toHaveBeenCalled();
+		expect(spies.clearQueue).not.toHaveBeenCalled();
+		expect(spies.abort).not.toHaveBeenCalled();
+		editor.onCancel?.();
 
 		expect(spies.cancelPendingSubmission).toHaveBeenCalledTimes(1);
 		expect(spies.clearQueue).toHaveBeenCalledTimes(1);
@@ -665,6 +675,9 @@ describe("InputController escape behavior", () => {
 
 		controller.setupKeyHandlers();
 		editor.onEscape?.();
+		expect(spies.abort).not.toHaveBeenCalled();
+		expect(pauseLoop).not.toHaveBeenCalled();
+		editor.onCancel?.();
 
 		expect(spies.abort).toHaveBeenCalledWith({ reason: USER_INTERRUPT_LABEL });
 		expect(pauseLoop).toHaveBeenCalledTimes(1);
@@ -679,14 +692,14 @@ describe("InputController escape behavior", () => {
 		const controller = new InputController(ctx);
 
 		controller.setupKeyHandlers();
-		editor.onEscape?.();
+		editor.onCancel?.();
 
 		expect(pauseLoop).toHaveBeenCalledTimes(1);
 		expect(spies.cancelPendingSubmission).toHaveBeenCalledTimes(1);
 		expect(spies.abort).not.toHaveBeenCalled();
 	});
 
-	it("hands a queued compaction back when Esc cancels a loop iteration still in setup", () => {
+	it("hands a queued compaction back when Ctrl+C cancels a loop iteration still in setup", () => {
 		const { ctx, editor } = createContext();
 		ctx.loopModeEnabled = true;
 		ctx.pauseLoop = vi.fn();
@@ -697,7 +710,7 @@ describe("InputController escape behavior", () => {
 		const controller = new InputController(ctx);
 
 		controller.setupKeyHandlers();
-		editor.onEscape?.();
+		editor.onCancel?.();
 
 		expect(ctx.yieldCompaction).toBeUndefined();
 		expect(ctx.compactionQueuedMessages).toEqual([]);
@@ -705,15 +718,16 @@ describe("InputController escape behavior", () => {
 		expect(editor.getText()).toContain("held behind it");
 	});
 
-	it("aborts active handoff generation before default Esc handling", () => {
+	it("cancels background compaction on Ctrl+C without interrupting the live turn", () => {
 		const { ctx, editor, spies } = createContext();
-		(ctx.viewSession as { isGeneratingHandoff: boolean }).isGeneratingHandoff = true;
+		mutableSessionState(ctx).isBackgroundCompacting = true;
+		mutableSessionState(ctx).isStreaming = true;
 		const controller = new InputController(ctx);
 
 		controller.setupKeyHandlers();
-		editor.onEscape?.();
+		editor.onCancel?.();
 
-		expect(spies.abortHandoff).toHaveBeenCalledTimes(1);
+		expect(spies.abortCompaction).toHaveBeenCalledTimes(1);
 		expect(ctx.showTreeSelector).not.toHaveBeenCalled();
 		expect(spies.abort).not.toHaveBeenCalled();
 	});
@@ -726,6 +740,8 @@ describe("InputController escape behavior", () => {
 
 		controller.setupKeyHandlers();
 		editor.onEscape?.();
+		expect(spies.abortBash).not.toHaveBeenCalled();
+		editor.onCancel?.();
 
 		expect(spies.abortBash).toHaveBeenCalledTimes(1);
 		expect(spies.abort).not.toHaveBeenCalled();
@@ -739,6 +755,8 @@ describe("InputController escape behavior", () => {
 
 		controller.setupKeyHandlers();
 		editor.onEscape?.();
+		expect(spies.abortEval).not.toHaveBeenCalled();
+		editor.onCancel?.();
 
 		expect(spies.abortEval).toHaveBeenCalledTimes(1);
 		expect(spies.abort).not.toHaveBeenCalled();
@@ -754,7 +772,7 @@ describe("InputController escape behavior", () => {
 		const controller = new InputController(ctx);
 
 		controller.setupKeyHandlers();
-		editor.onEscape?.();
+		editor.onCancel?.();
 
 		expect(firstTestEscapeHandler).toHaveBeenCalledTimes(1);
 		expect(latestTestEscapeHandler).toHaveBeenCalledTimes(1);
@@ -763,7 +781,7 @@ describe("InputController escape behavior", () => {
 		// abort below instead of being swallowed by stale registrations.
 		expect(ctx.mcpTestEscapeHandlers.size).toBe(0);
 
-		editor.onEscape?.();
+		editor.onCancel?.();
 
 		expect(firstTestEscapeHandler).toHaveBeenCalledTimes(1);
 		expect(latestTestEscapeHandler).toHaveBeenCalledTimes(1);
@@ -830,7 +848,7 @@ describe("InputController escape behavior", () => {
 
 	it("dismisses an active /btw panel before aborting maintenance", () => {
 		const { ctx, editor, spies } = createContext();
-		abortViewSession(ctx).isGeneratingHandoff = true;
+		abortViewSession(ctx).isCompacting = true;
 		spies.hasActiveBtw.mockReturnValue(true);
 		const controller = new InputController(ctx);
 
@@ -838,24 +856,26 @@ describe("InputController escape behavior", () => {
 		editor.onEscape?.();
 
 		expect(spies.handleBtwEscape).toHaveBeenCalledTimes(1);
-		expect(spies.abortHandoff).not.toHaveBeenCalled();
+		expect(spies.abortCompaction).not.toHaveBeenCalled();
 		expect(spies.abort).not.toHaveBeenCalled();
 	});
 
-	it("aborts an active streaming turn on the first Esc without asking for confirmation", () => {
+	it("aborts an active streaming turn on the first Ctrl+C without asking for confirmation", () => {
 		const { ctx, editor, spies } = createContext();
 		mutableSessionState(ctx).isStreaming = true;
 		const controller = new InputController(ctx);
 
 		controller.setupKeyHandlers();
 		editor.onEscape?.();
+		expect(spies.abort).not.toHaveBeenCalled();
+		editor.onCancel?.();
 
 		expect(spies.abort).toHaveBeenCalledTimes(1);
 		expect(spies.abort).toHaveBeenCalledWith({ reason: USER_INTERRUPT_LABEL });
 		expect(spies.showStatus).not.toHaveBeenCalledWith("Press Esc again within 2s to cancel streaming.");
 	});
 
-	it("aborts the submitted turn on the first Esc once the main session starts streaming", async () => {
+	it("aborts the submitted turn on the first Ctrl+C once the main session starts streaming", async () => {
 		const { ctx, editor, spies } = createContext();
 		const submission = createSubmission({ text: "fix issue #4921" });
 		spies.startPendingSubmission.mockReturnValue(submission);
@@ -867,7 +887,7 @@ describe("InputController escape behavior", () => {
 		mutableSessionState(ctx).isStreaming = true;
 		ctx.loadingAnimation = undefined;
 
-		editor.onEscape?.();
+		editor.onCancel?.();
 
 		expect(spies.cancelPendingSubmission).not.toHaveBeenCalled();
 		expect(spies.abort).toHaveBeenCalledTimes(1);
@@ -888,13 +908,11 @@ describe("InputController escape behavior", () => {
 	});
 
 	it("returns focused subagent view to main on Esc without aborting its active maintenance (#2819)", () => {
-		const { ctx, editor, spies } = createContext();
+		const { ctx, editor } = createContext();
 		Object.defineProperty(ctx, "focusedAgentId", { value: "Worker", configurable: true });
 		(ctx.viewSession as { isCompacting: boolean }).isCompacting = true;
-		(ctx.viewSession as { isGeneratingHandoff: boolean }).isGeneratingHandoff = true;
 		(ctx.viewSession as { isRetrying: boolean }).isRetrying = true;
 		(ctx.viewSession as unknown as { abortCompaction: Spy }).abortCompaction = vi.fn();
-		(ctx.viewSession as unknown as { abortHandoff: Spy }).abortHandoff = spies.abortHandoff;
 		(ctx.viewSession as unknown as { abortRetry: Spy }).abortRetry = vi.fn();
 		const controller = new InputController(ctx);
 
@@ -903,43 +921,35 @@ describe("InputController escape behavior", () => {
 
 		expect(ctx.unfocusSession).toHaveBeenCalledTimes(1);
 		expect(ctx.viewSession.abortCompaction as unknown as Spy).not.toHaveBeenCalled();
-		expect(spies.abortHandoff).not.toHaveBeenCalled();
 		expect(ctx.viewSession.abortRetry as unknown as Spy).not.toHaveBeenCalled();
 	});
 
-	it("aborts main-view maintenance on Esc normally", () => {
-		const { ctx, editor, spies } = createContext();
+	it("aborts main-view maintenance on Ctrl+C", () => {
+		const { ctx, editor } = createContext();
 		// Not focused:
 		expect(ctx.focusedAgentId).toBeUndefined();
 		(ctx.viewSession as { isCompacting: boolean }).isCompacting = true;
-		(ctx.viewSession as { isGeneratingHandoff: boolean }).isGeneratingHandoff = true;
 		(ctx.viewSession as { isRetrying: boolean }).isRetrying = true;
 		(ctx.viewSession as unknown as { abortCompaction: Spy }).abortCompaction = vi.fn();
-		(ctx.viewSession as unknown as { abortHandoff: Spy }).abortHandoff = spies.abortHandoff;
 		(ctx.viewSession as unknown as { abortRetry: Spy }).abortRetry = vi.fn();
 		const controller = new InputController(ctx);
 
 		controller.setupKeyHandlers();
-		editor.onEscape?.();
+		editor.onCancel?.();
 
 		expect(ctx.unfocusSession).not.toHaveBeenCalled();
 		expect(ctx.viewSession.abortCompaction as unknown as Spy).toHaveBeenCalledTimes(1);
-		expect(spies.abortHandoff).toHaveBeenCalledTimes(1);
 		expect(ctx.viewSession.abortRetry as unknown as Spy).toHaveBeenCalledTimes(1);
 	});
 
-	it("logs abort failures while treating maintenance Esc as handled", () => {
+	it("logs abort failures while treating maintenance Ctrl+C as handled", () => {
 		const debugSpy = vi.spyOn(logger, "debug").mockImplementation(() => {});
 		const { ctx, editor, spies } = createContext();
 		const viewSession = abortViewSession(ctx);
 		viewSession.isCompacting = true;
-		viewSession.isGeneratingHandoff = true;
 		viewSession.isRetrying = true;
 		viewSession.abortCompaction = vi.fn(() => {
 			throw new Error("compaction boom");
-		});
-		viewSession.abortHandoff = vi.fn(() => {
-			throw new Error("handoff boom");
 		});
 		viewSession.abortRetry = vi.fn(() => {
 			throw new Error("retry boom");
@@ -947,13 +957,11 @@ describe("InputController escape behavior", () => {
 		const controller = new InputController(ctx);
 
 		controller.setupKeyHandlers();
-		editor.onEscape?.();
+		editor.onCancel?.();
 
 		expect(viewSession.abortCompaction).toHaveBeenCalledTimes(1);
-		expect(viewSession.abortHandoff).toHaveBeenCalledTimes(1);
 		expect(viewSession.abortRetry).toHaveBeenCalledTimes(1);
 		expect(debugSpy).toHaveBeenCalledWith("Failed to abort compaction", { error: "compaction boom" });
-		expect(debugSpy).toHaveBeenCalledWith("Failed to abort handoff", { error: "handoff boom" });
 		expect(debugSpy).toHaveBeenCalledWith("Failed to abort retry", { error: "retry boom" });
 		expect(spies.abort).not.toHaveBeenCalled();
 	});
@@ -1002,13 +1010,13 @@ describe("InputController escape behavior", () => {
 		expect(spies.resetDisplay).not.toHaveBeenCalled();
 	});
 
-	it("ends a wait on background jobs on the first Esc instead of arming the rewind selector", () => {
+	it("ends a wait on background jobs on Ctrl+C instead of arming the rewind selector", () => {
 		const { ctx, editor, spies } = createContext();
 		spies.isAwaitingAsyncWork.mockReturnValue(true);
 		const controller = new InputController(ctx);
 
 		controller.setupKeyHandlers();
-		editor.onEscape?.();
+		editor.onCancel?.();
 
 		expect(spies.stopAwaitingAsyncWork).toHaveBeenCalledTimes(1);
 		expect(ctx.showUserMessageSelector).not.toHaveBeenCalled();
@@ -1030,7 +1038,7 @@ describe("InputController escape behavior", () => {
 		const controller = new InputController(ctx);
 
 		controller.setupKeyHandlers();
-		editor.onEscape?.();
+		editor.onCancel?.();
 
 		expect(spies.cancelPendingSubmission).toHaveBeenCalledTimes(1);
 		expect(spies.stopAwaitingAsyncWork).not.toHaveBeenCalled();
@@ -1045,7 +1053,7 @@ describe("InputController escape behavior", () => {
 		const controller = new InputController(ctx);
 
 		controller.setupKeyHandlers();
-		editor.onEscape?.();
+		editor.onCancel?.();
 
 		expect(spies.abortBash).toHaveBeenCalledTimes(1);
 		expect(spies.stopAwaitingAsyncWork).not.toHaveBeenCalled();
@@ -1099,6 +1107,19 @@ describe("InputController escape behavior", () => {
 		expect(spies.abort).not.toHaveBeenCalled();
 	});
 
+	it("leaves a waiting ask pending on Esc with an idle, empty composer (#818, upstream #21273 not ported)", () => {
+		const { ctx, editor } = createContext();
+		const cancelAsk = ctx.cancelAsk as Spy;
+		cancelAsk.mockReturnValue(true);
+		const controller = new InputController(ctx);
+
+		controller.setupKeyHandlers();
+		editor.onEscape?.();
+
+		expect(cancelAsk).not.toHaveBeenCalled();
+		expect(editor.getText()).toBe("");
+	});
+
 	it("does not treat the Esc after a text-preserving Esc as a double-Esc", () => {
 		const { ctx, editor } = createContext();
 		const controller = new InputController(ctx);
@@ -1125,21 +1146,21 @@ describe("InputController escape behavior", () => {
 		const controller = new InputController(ctx);
 
 		controller.setupKeyHandlers();
-		editor.onEscape?.();
+		editor.onCancel?.();
 
 		expect(clear).toHaveBeenCalledTimes(1);
 		expect(pauseLoop).not.toHaveBeenCalled();
 		expect(spies.abort).not.toHaveBeenCalled();
 	});
 
-	it("silences a still-audible vocalizer on Esc instead of opening the tree selector (#4521)", () => {
+	it("silences a still-audible vocalizer on Ctrl+C instead of opening the tree selector (#4521)", () => {
 		const clear = vi.spyOn(vocalizer, "clear").mockImplementation(() => {});
 		const isSpeaking = vi.spyOn(vocalizer, "isSpeaking").mockReturnValue(true);
 		const { ctx, editor, spies } = createContext();
 		const controller = new InputController(ctx);
 
 		controller.setupKeyHandlers();
-		editor.onEscape?.();
+		editor.onCancel?.();
 
 		expect(clear).toHaveBeenCalledTimes(1);
 		expect(ctx.showTreeSelector).not.toHaveBeenCalled();
@@ -1155,31 +1176,30 @@ describe("InputController escape behavior", () => {
 });
 
 describe("InputController Ctrl+C behavior", () => {
-	it("sync-flushes the session JSONL on first Ctrl+C (editor clear)", () => {
+	it("keeps an idle draft and never shuts down or flushes on repeated Ctrl+C", () => {
 		const { ctx, editor, spies } = createContext();
-		const controller = new InputController(ctx);
+		new InputController(ctx).setupKeyHandlers();
+		editor.setText("draft");
+		for (let i = 0; i < 4; i++) editor.onCancel?.();
 
-		controller.setupKeyHandlers();
-		editor.onClear?.(); // first Ctrl+C: clears editor
-
-		expect(spies.clearEditor).toHaveBeenCalledTimes(1);
-		expect(spies.flushSync).toHaveBeenCalledTimes(1);
+		expect(editor.getText()).toBe("draft");
+		expect(spies.clearEditor).not.toHaveBeenCalled();
+		expect(spies.flushSync).not.toHaveBeenCalled();
 		expect(spies.shutdown).not.toHaveBeenCalled();
 	});
 
-	it("sync-flushes the session JSONL on second Ctrl+C (shutdown)", () => {
+	it("flushes the session JSONL and shuts down only when confirming Shutdown Agent", () => {
 		const { ctx, editor, spies } = createContext();
-		const controller = new InputController(ctx);
-
-		controller.setupKeyHandlers();
-		editor.onClear?.(); // first Ctrl+C
-		editor.onClear?.(); // second Ctrl+C within 500ms → shutdown
-
+		const showAgentMenu = vi.fn<InteractiveModeContext["showAgentMenu"]>();
+		ctx.showAgentMenu = showAgentMenu;
+		new InputController(ctx).setupKeyHandlers();
+		editor.onAgentMenu?.("\x04");
+		expect(showAgentMenu).toHaveBeenCalledTimes(1);
+		expect(spies.shutdown).not.toHaveBeenCalled();
+		expect(spies.flushSync).not.toHaveBeenCalled();
+		showAgentMenu.mock.calls[0]![0]();
 		expect(spies.shutdown).toHaveBeenCalledTimes(1);
-		// flushSync fires on both presses; the first-press flush is the
-		// guarantee that the JSONL is on disk even if the user closes the
-		// terminal before the second press.
-		expect(spies.flushSync).toHaveBeenCalledTimes(2);
+		expect(spies.flushSync).toHaveBeenCalledTimes(1);
 	});
 });
 
