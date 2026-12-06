@@ -4558,6 +4558,17 @@ export class SelectorController {
 					requestRender: () => this.ctx.ui.requestRender(),
 					onClose: () => this.closeIrcViewer(),
 					maxRows: () => this.ctx.ui.terminal?.rows || process.stdout.rows || 40,
+					editDraft: async editor => {
+						const env = this.ctx.session.environment.snapshot();
+						await withExternalEditor(
+							this.ctx,
+							async command => {
+								const draft = await openInEditor(command, editor.getExpandedText(), { extension: ".md", env });
+								if (draft !== null) editor.setText(draft);
+							},
+							env,
+						);
+					},
 				}),
 			};
 		}
