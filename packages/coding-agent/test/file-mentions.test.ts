@@ -44,6 +44,7 @@ describe("extractFileMentions agent exclusion", () => {
 		// Only the occurrence that is itself an agent mention is excluded; a
 		// parenthesized same-name token is a file reference and stays.
 		expect(extractFileMentions("@Scout see (@Scout)", ["Scout"])).toEqual(["Scout"]);
+		expect(extractFileMentions("tell @Scout", ["Scout"])).toEqual([]);
 	});
 });
 
