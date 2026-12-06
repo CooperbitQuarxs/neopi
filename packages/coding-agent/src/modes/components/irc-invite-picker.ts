@@ -490,6 +490,7 @@ export class IrcInvitePickerComponent implements Component {
 			if (page.kind === "confirm") this.#runConfirmRow(room, page, true);
 			else if (event.item === "state") page.state = (page.state + 1) % STATES.length;
 			else if (event.item === "name" || event.item === "slug") {
+				if (!this.#confirmMatchingField(page)) return;
 				page.name.focused = event.item === "name";
 				page.slug.focused = event.item === "slug";
 			}
@@ -596,6 +597,7 @@ export class IrcInvitePickerComponent implements Component {
 	}
 
 	#openConfirmation(room: Room): void {
+		if (this.#search.focused) this.#search.setValue(this.#search.query);
 		this.#search.focused = false;
 		this.refresh();
 		if (room.marks.size === 0) return;
@@ -608,6 +610,7 @@ export class IrcInvitePickerComponent implements Component {
 	}
 
 	#openMatching(): void {
+		if (this.#search.focused) this.#search.setValue(this.#search.query);
 		this.#search.focused = false;
 		this.#page = {
 			kind: "matching",
@@ -619,13 +622,18 @@ export class IrcInvitePickerComponent implements Component {
 		};
 	}
 
-	#applyMatching(room: Room, page: Extract<Page, { kind: "matching" }>): void {
+	#confirmMatchingField(page: Extract<Page, { kind: "matching" }>): boolean {
 		const field = page.name.focused ? page.name : page.slug.focused ? page.slug : undefined;
 		if (field) {
-			if (compileMenuRegex(field.value)?.error) return;
+			if (compileMenuRegex(field.value)?.error) return false;
 			field.setValue(field.value);
 			field.focused = false;
 		}
+		return true;
+	}
+
+	#applyMatching(room: Room, page: Extract<Page, { kind: "matching" }>): void {
+		if (!this.#confirmMatchingField(page)) return;
 		const status = STATES[page.state];
 		const matchesName = containsMatcher(page.name.confirmedQuery);
 		const matchesSlug = containsMatcher(page.slug.confirmedQuery);

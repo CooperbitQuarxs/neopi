@@ -1557,8 +1557,12 @@ export class IrcClientComponent implements Component {
 	}
 
 	#blurSearch(): void {
-		this.#messageSearch.focused = false;
-		this.#search.focused = false;
+		// Keep the filter that produced the pointer target visible through select and activate.
+		for (const search of [this.#messageSearch, this.#search]) {
+			if (!search.focused) continue;
+			search.setValue(search.query);
+			search.focused = false;
+		}
 		this.#syncMessageSearch();
 	}
 

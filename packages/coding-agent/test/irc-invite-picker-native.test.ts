@@ -328,6 +328,10 @@ describe("IRC invite picker described natively", () => {
 		const click = (act: string) => picker.handleNativeEvent({ type: "action", key: `actions/${act}`, act, mods: [] });
 		click("match");
 		picker.handleNativeEvent({ type: "activate", key: "conditions", item: "state" });
+		picker.handleNativeEvent({ type: "activate", key: "conditions", item: "name" });
+		picker.handleNativeEvent({ type: "edit", key: "field", from: 0, to: 0, text: "Rue", cursor: 3, len: 0 });
+		picker.handleNativeEvent({ type: "activate", key: "conditions", item: "slug" });
+		expect(rows(listOf(picker.describe(cx), "conditions"))).toContain("Name contains | Rue");
 		click("apply-matching");
 		click("review");
 		picker.handleNativeEvent({ type: "activate", key: "confirm", item: "add" });

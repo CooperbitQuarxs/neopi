@@ -160,10 +160,10 @@ export class IrcClientFeed {
 		empty: string,
 	): NativeNode {
 		// The terminal owns the viewport here; a pending rows-only scroll must not leak into a later frame.
-		if (this.#page < 0) {
+		if (this.#page < 0 && entries.length > 0) {
 			this.#follow = false;
 			// Pin the last frame, not a message that arrived before this frame.
-			this.#selection ??= this.#displayedSelection;
+			this.#selection ??= this.#displayedSelection ?? ircEntryId(entries.at(-1)!);
 		}
 		const steps = this.#pendingLines === 0 ? this.#pendingPages : this.#page;
 		if (steps !== 0) {

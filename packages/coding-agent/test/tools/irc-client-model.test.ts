@@ -446,6 +446,40 @@ describe("IRC client", () => {
 			return view;
 		}
 
+		it("opens the message clicked under an unconfirmed replacement filter", async () => {
+			const view = mount();
+			try {
+				await send(view.bus, "A", "Shayna", "first");
+				await send(view.bus, "B", "Shayna", "second");
+				view.client.open("traffic");
+				view.press("/");
+				for (const key of "first") view.press(key);
+				view.press("\r");
+				view.press("/");
+				view.client.describe(cx);
+				view.client.handleNativeEvent({
+					type: "edit",
+					key: "search",
+					from: 0,
+					to: 5,
+					text: "second",
+					cursor: 6,
+					len: 5,
+				});
+				const [, path] = feedOf(view.client);
+				const target = view.model.entries(IRC_TRAFFIC_ID).at(-1)!;
+				view.client.handleNativeEvent({
+					type: "action",
+					key: `${path}/${ircFeedNodeKey(target)}`,
+					act: "open",
+					mods: [],
+				});
+				expect(view.model.selected).toBe(ircDmId("Shayna", "B"));
+			} finally {
+				view.dispose();
+			}
+		});
+
 		it("describes three panes, keeps the message cursor in view, and moves it with keys and PageUp alone", async () => {
 			const view = await councilView();
 			try {
