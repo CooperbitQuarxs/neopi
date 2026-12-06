@@ -49,6 +49,7 @@ import {
 } from "./agent-hub-types";
 import { agentColored } from "./agent-identity";
 import { USER_INTERRUPT_LABEL } from "../chat/messages";
+import { shortModelSlugsRevision } from "../render/model-slug";
 import { shortenPath, truncateToWidth } from "../render/render-utils";
 import { formatLocalDateTimeWithOffset } from "../chrome/local-date";
 import { getContextUsageLevel, getContextUsageTone } from "../chrome/context-thresholds";
@@ -76,6 +77,8 @@ import {
 	modelBadge,
 	modelBadgeSpans,
 	modelChip,
+	type ShortModelSlugs,
+	shortModelSlugsFor,
 	roleBadgeSpan,
 	type RosterRender,
 	sanitizeLine,
@@ -677,6 +680,9 @@ export class AgentHubOverlayComponent<TRecord extends AgentRecordLike = AgentRec
 	#statusScope: StatusScope = "all";
 	/** Current observer index and summary data, rebuilt on source changes rather than every paint. */
 	#observedById = new Map<string, ObservableSession>();
+	/** Short model labels of the current rows (`display.shortModelSlugs`), and the revision they were read at. */
+	#shortSlugs: ShortModelSlugs;
+	#shortSlugsRevision = -1;
 	#aggregate: AggregateMetrics = {
 		tokens: 0,
 		requests: 0,
@@ -1144,7 +1150,8 @@ export class AgentHubOverlayComponent<TRecord extends AgentRecordLike = AgentRec
 		const usePicker = cx.supports("picker");
 		const nativeTree = cx.supports("tree");
 		const meter = cx.supports("meter");
-		const variant = usePicker ? `picker:${meter}` : nativeTree ? "tree" : "list";
+		// Short model labels can change with no hub event (setting, catalogue), so they key the cached tree too.
+		const variant = `${usePicker ? `picker:${meter}` : nativeTree ? "tree" : "list"}:${shortModelSlugsRevision()}`;
 		if (this.#native && this.#nativeVariant === variant) return this.#native;
 		this.#nativeVariant = variant;
 		if (usePicker) {
@@ -1472,7 +1479,7 @@ export class AgentHubOverlayComponent<TRecord extends AgentRecordLike = AgentRec
 				title: t("overlays.agent_hub.spawned_by_2"),
 			});
 		}
-		const model = modelChip(ref, observed);
+		const model = modelChip(ref, observed, this.#currentShortSlugs());
 		const item: TspPickerItem = {
 			id: ref.id,
 			label: sanitizeDisplaySingleLine(ref.id),
@@ -1551,7 +1558,7 @@ export class AgentHubOverlayComponent<TRecord extends AgentRecordLike = AgentRec
 			out.push(node("text", { text: message, tone, wrap: "word" }, undefined, "notice"));
 		}
 		let model: TspSpan[] | undefined;
-		const chip = modelChip(ref, observed);
+		const chip = modelChip(ref, observed, this.#currentShortSlugs());
 		if (chip) {
 			model = [];
 			if (chip.fallback) model.push(span(t("overlays.agent_hub.fallback_prefix"), "warning"));
@@ -1825,7 +1832,7 @@ export class AgentHubOverlayComponent<TRecord extends AgentRecordLike = AgentRec
 		const spans: TspSpan[] = [];
 		const modelRole = observed?.progress?.modelRole ?? ref.history?.modelRole;
 		if (modelRole && this.#getRoleInfo) spans.push(roleBadgeSpan(modelRole, this.#getRoleInfo(modelRole)));
-		const model = modelBadgeSpans(ref, observed);
+		const model = modelBadgeSpans(ref, observed, this.#currentShortSlugs());
 		if (model) {
 			if (spans.length > 0) spans.push(span(theme.sep.dot, "dim"));
 			spans.push(...model);
@@ -2215,6 +2222,7 @@ export class AgentHubOverlayComponent<TRecord extends AgentRecordLike = AgentRec
 			this.#treeLastSiblingById.clear();
 			this.#treeMaxDepth = 0;
 		}
+		this.#shortSlugsRevision = -1;
 		const keptIndex = selectedId ? this.#rows.findIndex(ref => ref.id === selectedId) : -1;
 		this.#selectedRow = keptIndex >= 0 ? keptIndex : Math.min(this.#selectedRow, Math.max(0, this.#rows.length - 1));
 		this.#rosterRowCounts = [];
@@ -2658,6 +2666,16 @@ export class AgentHubOverlayComponent<TRecord extends AgentRecordLike = AgentRec
 		return this.#observedById.get(id) ?? this.#observers.getSession(id);
 	}
 
+	/** Short labels of the current rows, read again once the rows, the setting or a provider's prefix changed. */
+	#currentShortSlugs(): ShortModelSlugs {
+		const revision = shortModelSlugsRevision();
+		if (revision !== this.#shortSlugsRevision) {
+			this.#shortSlugsRevision = revision;
+			this.#shortSlugs = shortModelSlugsFor(this.#rows.map(ref => ({ ref, observed: this.#observableFor(ref.id) })));
+		}
+		return this.#shortSlugs;
+	}
+
 	#renderDetailPanel(
 		ref: TRecord | undefined,
 		width: number,
@@ -2699,7 +2717,7 @@ export class AgentHubOverlayComponent<TRecord extends AgentRecordLike = AgentRec
 		const modelDetails: string[] = [];
 		const modelRole = progress?.modelRole ?? ref.history?.modelRole;
 		if (modelRole && this.#getRoleInfo) modelDetails.push(formatRoleBadge(modelRole, this.#getRoleInfo(modelRole)));
-		const badge = modelBadge(ref, observed);
+		const badge = modelBadge(ref, observed, this.#currentShortSlugs());
 		if (badge) modelDetails.push(badge);
 		if (modelDetails.length > 0) add(modelDetails.join(theme.sep.dot));
 
@@ -2839,7 +2857,7 @@ export class AgentHubOverlayComponent<TRecord extends AgentRecordLike = AgentRec
 		if (modelRole && this.#getRoleInfo) {
 			meta.push(formatRoleBadge(modelRole, this.#getRoleInfo(modelRole)));
 		}
-		const badge = modelBadge(ref, observed);
+		const badge = modelBadge(ref, observed, this.#currentShortSlugs());
 		if (badge) meta.push(badge);
 		const right = meta.join(theme.sep.dot);
 
