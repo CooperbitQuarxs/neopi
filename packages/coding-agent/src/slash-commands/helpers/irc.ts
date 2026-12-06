@@ -1,6 +1,7 @@
 import { t } from "@oh-my-pi/pi-utils/i18n";
 import { IrcBus } from "../../irc/bus";
 import { IRC_EVERYONE, type IrcGroupRequest } from "../../irc/groups";
+import type { InteractiveModeContext } from "../../modes/types";
 import type { ParsedSlashCommand, TuiSlashCommandRuntime } from "../types";
 import { clearSubmittedText } from "./draft";
 import { parseSubcommand } from "./parse";
@@ -70,9 +71,22 @@ export async function handleIrcCommand(command: ParsedSlashCommand, runtime: Tui
 		ctx.showWarning(ircUsage());
 		return;
 	}
-	const results = await Promise.all([...peers].map(peer => ctx.sendAsIrcOperator(peer, body)));
-	for (const result of results) {
-		if (result.isError) ctx.showWarning(result.text);
-		else ctx.showStatus(result.text);
-	}
+	await sendOperatorDms(ctx, peers, body);
+}
+
+/** DM `body` from the operator to each of `peers` at once, reporting every delivery or failure. */
+export async function sendOperatorDms(
+	ctx: Pick<InteractiveModeContext, "sendAsIrcOperator" | "showStatus" | "showWarning">,
+	peers: Iterable<string>,
+	body: string,
+): Promise<void> {
+	const targets = [...peers];
+	const results = await Promise.allSettled(targets.map(peer => ctx.sendAsIrcOperator(peer, body)));
+	results.forEach((result, index) => {
+		if (result.status === "rejected") {
+			const reason = result.reason instanceof Error ? result.reason.message : String(result.reason);
+			ctx.showWarning(`${targets[index]}: ${reason}`);
+		} else if (result.value.isError) ctx.showWarning(result.value.text);
+		else ctx.showStatus(result.value.text);
+	});
 }

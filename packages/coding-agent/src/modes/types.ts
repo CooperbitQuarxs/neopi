@@ -34,6 +34,7 @@ import type {
 	PlanReviewRequestedEvent,
 } from "../extensibility/extensions/types";
 import type { Skill } from "../extensibility/skills";
+import type { ComposerAgentMentionSource } from "../irc/agent-mentions";
 import type { IrcClientOpenRequest, OperatorIrcClient } from "../irc/operator";
 import type { MCPManager } from "../mcp";
 import type { PlanApprovalDetails } from "../plan-mode/approved-plan";
@@ -265,6 +266,8 @@ export interface InteractiveModeContext {
 	readonly ircClient: OperatorIrcClient | undefined;
 	/** Send an IRC message as the operator (to a peer id or `all`); resolves with the delivery summary. */
 	sendAsIrcOperator(to: string, message: string, replyTo?: string): Promise<{ text: string; isError: boolean }>;
+	/** Agent Hub agents for composer `@` mentions; a sent mention DMs each one it names. */
+	readonly agentMentions?: ComposerAgentMentionSource;
 	/** Set while a tool-approval dialog owns the composer: its drafts steer the main session awaiting that approval, even from a focused agent's view. */
 	approvalOwnsComposer?: boolean;
 	/** The mounted dialog that currently hands typing to the composer, if any. */

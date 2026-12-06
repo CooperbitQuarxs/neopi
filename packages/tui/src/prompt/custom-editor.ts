@@ -24,6 +24,12 @@ import type { DescribeContext, NativeNode, NativeUiEvent } from "../native/node"
 import type { ComposerFacts, ComposerFactsSource } from "../status-line/types";
 import { allowsModelMentions, allowsSkillTokens, SKILL_TOKEN_RE } from "./skill-tokens";
 import {
+	AGENT_MENTION_RE,
+	agentMentionToken,
+	allowsAgentMentions,
+	resolveAgentMentionToken,
+} from "./agent-mention-syntax";
+import {
 	expandModelMentionTags,
 	MODEL_MENTION_RE,
 	modelMentionToken,
@@ -31,6 +37,7 @@ import {
 } from "./model-mention-syntax";
 import { isVideoPath } from "./video";
 import {
+	agentChipStyle,
 	attachmentSgr,
 	type ChipKind,
 	COMPOSER_TOKEN_REGEX,
@@ -746,6 +753,7 @@ export class CustomEditor extends Editor {
 				selector => this.resolveModelMention(selector) !== undefined,
 			),
 		);
+		this.#collapseAgentMentions(true);
 		this.#syncComposerTokenPattern();
 	}
 
@@ -765,6 +773,39 @@ export class CustomEditor extends Editor {
 
 	/** Host-owned session probe: maps a persisted model pseudonym back to its selector. */
 	modelMentionSelector: (agent: string) => string | undefined = () => undefined;
+
+	/**
+	 * Host-owned Agent Hub probe: the hub colour (hex) of an agent named `name` that a
+	 * mention can reach, else `undefined`. Only such agents collapse into `@` chips;
+	 * any other `@word` stays literal text.
+	 */
+	agentMentionColor: (name: string) => string | undefined = () => undefined;
+
+	/**
+	 * Register every completed `@Name` that names a reachable agent as an atomic chip whose
+	 * label and expansion are both `@Name`, so the draft text never changes. A token is
+	 * complete once whitespace follows it, unless `includeTrailing` (restored text) says the
+	 * buffer's last token is complete too.
+	 */
+	#collapseAgentMentions(includeTrailing = false): void {
+		const lines = this.getLines();
+		if (!lines.some(line => line.includes("@")) || !allowsAgentMentions(this.getText())) return;
+		let registered = false;
+		for (let i = 0; i < lines.length; i++) {
+			const line = lines[i];
+			if (!line.includes("@")) continue;
+			for (const match of line.matchAll(AGENT_MENTION_RE)) {
+				if (!includeTrailing && match.index + match[0].length === line.length && i === lines.length - 1) continue;
+				const mention = resolveAgentMentionToken(match[2], name => this.agentMentionColor(name) !== undefined);
+				if (!mention) continue;
+				const token = agentMentionToken(mention.name);
+				if (this.atoms.get(token) === token) continue;
+				this.registerAtom(token, token);
+				registered = true;
+			}
+		}
+		if (registered) this.#syncComposerTokenPattern();
+	}
 
 	#mentionChipFor(selector: string): { label: string; selector: string } | undefined {
 		const chip = this.resolveModelMention(selector);
@@ -954,8 +995,12 @@ export class CustomEditor extends Editor {
 			return;
 		}
 		const labels: string[] = [];
-		for (const [label, expansion] of this.atoms) if (expansion.startsWith("^")) labels.push(label);
-		const next = composerTokenRegex(labels);
+		const agents: string[] = [];
+		for (const [label, expansion] of this.atoms) {
+			if (expansion.startsWith("^")) labels.push(label);
+			else if (expansion.startsWith("@") && label === expansion) agents.push(label);
+		}
+		const next = composerTokenRegex(labels, agents);
 		if (next.source !== this.atomicTokenPattern.source) this.atomicTokenPattern = next;
 		this.#tokenPatternAtomsRevision = this.atomsRevision;
 		this.#tokenPattern = this.atomicTokenPattern;
@@ -1062,6 +1107,10 @@ export class CustomEditor extends Editor {
 					locateSource(label);
 					return modelChipStyle(label);
 				},
+				renderAgent: (label, name) => {
+					locateSource(label);
+					return agentChipStyle(label, this.agentMentionColor(name) ?? "");
+				},
 				renderReference: (value, kind, index, form) => {
 					locateSource(value);
 					if (form === "chip") {
@@ -1123,6 +1172,8 @@ export class CustomEditor extends Editor {
 				},
 				renderSkill: label => mark(label.length, "customMessageLabel strong"),
 				renderMention: label => mark(label.length, "statusLineModel strong"),
+				// TSP styles take theme tokens, not hex: the native chip uses the pill label colour.
+				renderAgent: label => mark(label.length, "customMessageLabel strong"),
 				renderReference: (value, kind, index) => {
 					const image = kind === "image" ? this.pendingImages[index - 1] : undefined;
 					return mark(value.length, "accent strong", image && this.#imageBlob(image));
@@ -2197,6 +2248,7 @@ export class CustomEditor extends Editor {
 		else this.pasteText(content);
 		this.#collapseSkillTokens();
 		this.#collapseModelMentions();
+		this.#collapseAgentMentions();
 		// No async paste was started; drain the queued trailing bytes ourselves.
 		this.#drainPendingInput();
 		return true;
@@ -2257,5 +2309,6 @@ export class CustomEditor extends Editor {
 		super.handleInput(data);
 		this.#collapseSkillTokens();
 		this.#collapseModelMentions();
+		this.#collapseAgentMentions();
 	}
 }

@@ -46,6 +46,7 @@ import {
 	MAIN_AGENT_ID,
 	canReviveAgent,
 	isAgentTranscriptReadOnly,
+	isHubRosterRef,
 } from "./agent-hub-types";
 import { agentColored } from "./agent-identity";
 import { USER_INTERRUPT_LABEL } from "../chat/messages";
@@ -2160,15 +2161,7 @@ export class AgentHubOverlayComponent<TRecord extends AgentRecordLike = AgentRec
 
 	/** Session roster refs: roots are separate sessions; the operator is the person viewing the hub. */
 	#sessionRefs(): TRecord[] {
-		return this.#registry
-			.list()
-			.filter(
-				ref =>
-					ref.id !== MAIN_AGENT_ID &&
-					ref.kind !== "main" &&
-					ref.kind !== "operator" &&
-					(this.#inSession?.(ref) ?? true),
-			);
+		return this.#registry.list().filter(ref => isHubRosterRef(ref) && (this.#inSession?.(ref) ?? true));
 	}
 
 	#refreshRows(): void {

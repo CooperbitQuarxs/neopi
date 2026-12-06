@@ -4,6 +4,7 @@
 
 ### Added
 
+- Composer `@` completion lists agents from a host-provided source ahead of file rows, frozen at the keypress, and draws a completed `@Name` as an atomic chip in that agent's colour ([#933](https://github.com/PsychedelicShayna/neopi/issues/933)).
 - Keybindings accept an ordered two-key sequence as one alternative, written space-separated (`"ctrl+\\ ctrl+n"`); hints and `/hotkeys` show both keys.
 
 ### Changed

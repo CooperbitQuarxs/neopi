@@ -10,6 +10,7 @@ import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensi
 import type { ExtensionFactory, InputEvent } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { buildSkillPromptMessage, type Skill } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
 import { CustomEditor } from "@oh-my-pi/pi-tui/prompt/custom-editor";
+import { runAsControlActor } from "@oh-my-pi/pi-coding-agent/control/actor";
 import { CommandController } from "@oh-my-pi/pi-coding-agent/modes/controllers/command-controller";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
 import { getEditorTheme } from "@oh-my-pi/pi-tui/theme/tui-adapters";
@@ -923,4 +924,69 @@ describe("interactive native input ingress", () => {
 		expect(downstream).not.toHaveBeenCalled();
 		expect(h.prompt).not.toHaveBeenCalled();
 	});
+});
+
+describe("composer @ agent mentions", () => {
+	function withMentions(h: Awaited<ReturnType<typeof createHarness>>) {
+		const send = vi.fn(async (to: string, _message: string) => ({ text: `sent to ${to}`, isError: false }));
+		Object.defineProperties(h.ctx, {
+			agentMentions: { value: { mentionable: (name: string) => ["Scout", "Worker", "focused-task"].includes(name) } },
+			sendAsIrcOperator: { value: send },
+			showWarning: { value: vi.fn() },
+		});
+		return send;
+	}
+
+	for (const [label, key] of [
+		["Enter", ENTER],
+		["Ctrl+Enter", FOLLOW_UP],
+	] as const) {
+		it(`${label} DMs each distinct mentioned agent the whole message and still prompts`, async () => {
+			const h = await createHarness(() => {});
+			const send = withMentions(h);
+			h.editor.setText("@Scout and @Worker, then @Scout again @nobody");
+			await h.pressSubmit(key);
+			expect(send.mock.calls).toEqual([
+				["Scout", "@Scout and @Worker, then @Scout again @nobody"],
+				["Worker", "@Scout and @Worker, then @Scout again @nobody"],
+			]);
+			expect(h.prompt).toHaveBeenCalledTimes(1);
+			expect(h.prompt.mock.calls[0]?.[0]).toBe("@Scout and @Worker, then @Scout again @nobody");
+		});
+
+		it(`${label} sends no DM for commands, local code, or a mention a hook added`, async () => {
+			const h = await createHarness(pi => {
+				pi.on("input", event => (event.text === "plain" ? { text: "@Scout plain" } : undefined));
+			});
+			const send = withMentions(h);
+			for (const text of ["!echo @Scout", "$~ print('@Scout')", "/nosuchcommand @Scout", "plain"]) {
+				h.editor.setText(text);
+				await h.pressSubmit(key);
+			}
+			expect(send).not.toHaveBeenCalled();
+		});
+
+		it(`${label} in a focused chat DMs the others it mentions but not the focused agent`, async () => {
+			const h = await createHarness(() => {});
+			const send = withMentions(h);
+			Object.defineProperties(h.ctx, {
+				focusedAgentId: { value: "focused-task" },
+				viewSession: { value: { isStreaming: true, prompt: vi.fn(async () => true) } },
+			});
+			h.editor.setText("@focused-task ask @Scout");
+			await h.pressSubmit(key);
+			expect(send.mock.calls.map(call => call[0])).toEqual(["Scout"]);
+		});
+
+		it(`${label} from a remote control client is not sent as the operator`, async () => {
+			const h = await createHarness(() => {});
+			const send = withMentions(h);
+			h.editor.setText("@Scout hi");
+			await runAsControlActor(
+				{ connectionId: "c", label: "control", humanAtAdmission: 0, humanNow: () => 0 },
+				() => h.pressSubmit(key),
+			);
+			expect(send).not.toHaveBeenCalled();
+		});
+	}
 });

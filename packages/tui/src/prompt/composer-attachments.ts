@@ -3,6 +3,7 @@ import { allowsModelMentions, allowsSkillTokens, SKILL_TOKEN_RE } from "./skill-
 import { MODEL_MENTION_RE, modelMentionToken, resolveModelMentionToken } from "./model-mention-syntax";
 import { SYMBOL_PRESETS } from "../theme/symbols";
 import { type ThemeColor, theme } from "../theme/theme";
+import { getSessionAccentAnsi } from "../theme/session-color";
 
 /** Attachment chip kinds staged in the composer: images, video previews, and large text pastes. */
 export type ChipKind = "image" | "video" | "paste";
@@ -43,6 +44,16 @@ export function skillChipStyle(label: string, restore = "\x1b[39m\x1b[49m"): str
 /** Soft-pill styling for a model mention, restoring the surrounding colors afterward. */
 export function modelChipStyle(label: string, restore = "\x1b[39m\x1b[49m"): string {
 	return chipPillStyle(label, "statusLineModel", restore);
+}
+
+/**
+ * Soft-pill styling for an `@agent` mention: the name bold in the agent's Agent Hub
+ * colour (`hex`) over the custom-message tint, restoring the surrounding colors afterward.
+ */
+export function agentChipStyle(label: string, hex: string, restore = "\x1b[39m\x1b[49m"): string {
+	if (typeof theme === "undefined") return label;
+	const fg = getSessionAccentAnsi(hex) ?? theme.getFgAnsi("customMessageLabel");
+	return `${theme.getBgAnsi("customMessageBg")}${fg}\x1b[1m${label}\x1b[22m${restore}`;
 }
 
 /** Every glyph a skill chip may start with, across all symbol presets. */
@@ -208,14 +219,20 @@ export function referencedAttachments(
 	return refs;
 }
 
-/** Add the registered model-chip labels to the composer placeholder matcher. */
-export function composerTokenRegex(mentionLabels: Iterable<string>): RegExp {
+/**
+ * Add the registered model-chip labels, and `@agent` mention labels as whole words
+ * (trailing prose punctuation allowed), to the composer placeholder matcher.
+ */
+export function composerTokenRegex(mentionLabels: Iterable<string>, agentLabels: Iterable<string> = []): RegExp {
 	const labels = [...new Set(mentionLabels)].sort((a, b) => b.length - a.length);
-	if (labels.length === 0) return COMPOSER_TOKEN_REGEX;
-	return new RegExp(
-		`${COMPOSER_TOKEN_REGEX.source}|(?<mention>${labels.map(label => RegExp.escape(label)).join("|")})`,
-		"gu",
-	);
+	const agents = [...new Set(agentLabels)].sort((a, b) => b.length - a.length);
+	if (labels.length === 0 && agents.length === 0) return COMPOSER_TOKEN_REGEX;
+	let source = COMPOSER_TOKEN_REGEX.source;
+	if (labels.length > 0) source += `|(?<mention>${labels.map(label => RegExp.escape(label)).join("|")})`;
+	if (agents.length > 0) {
+		source += `|(?<!\\S)(?<agent>${agents.map(label => RegExp.escape(label)).join("|")})(?=[.,;:!?]*(?:\\s|$))`;
+	}
+	return new RegExp(source, "gu");
 }
 
 const VISION_MARKER_REGEX = /\[(Image|Video) #([1-9]\d*)((?:,[^\]\n]*)?)\](?: attachment:\/\/(\2))?/g;
@@ -324,6 +341,8 @@ export interface PlaceholderRenderers {
 	renderSkill: (label: string, name: string) => string;
 	/** Renders one registered model mention chip. */
 	renderMention: (label: string) => string;
+	/** Renders one `@agent` mention chip; without it the mention renders as text. */
+	renderAgent?: (label: string, name: string) => string;
 }
 
 /** Renders text while treating expanded markers, attachment chips, skill chips, and model mentions as distinct references. */
@@ -343,7 +362,9 @@ export function renderPlaceholders(
 		matched = true;
 		if (match.index > last) result += renderers.renderText(text.slice(last, match.index));
 		const label = match[0];
-		if (match.groups?.mention !== undefined) {
+		if (match.groups?.agent !== undefined) {
+			result += renderers.renderAgent ? renderers.renderAgent(label, label.slice(1)) : renderers.renderText(label);
+		} else if (match.groups?.mention !== undefined) {
 			result += renderers.renderMention(label);
 		} else if (label.startsWith("[")) {
 			const kind: PlaceholderKind = match[1] === "Paste" ? "paste" : match[1] === "Video" ? "video" : "image";

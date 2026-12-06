@@ -242,6 +242,10 @@ export interface AutocompleteItem {
 	descriptionMatch?: boolean;
 	/** Enter submits typed input until the user navigates the popup; Tab can still accept this item. */
 	preserveInputOnSubmit?: boolean;
+	/** An `@` agent row: kept while the editor narrows file rows, and replaced from the frozen capture instead. */
+	agentMention?: boolean;
+	/** Listed but not selectable (an agent that cannot receive IRC); the description says why. */
+	disabled?: boolean;
 }
 
 type Awaitable<T> = T | Promise<T>;
@@ -326,6 +330,13 @@ export interface AutocompleteProvider {
 	 * shown mention popup never lags the typed text.
 	 */
 	trySyncModelMentionCompletion?(lines: string[], cursorLine: number, cursorCol: number): ModelMentionCompletion;
+	/** An `@` was just typed at the cursor: capture the agent roster its rows are drawn from, when it starts a mention. */
+	beginAtMention?(lines: string[], cursorLine: number, cursorCol: number): void;
+	/**
+	 * Synchronously list `@` agent rows for the token at the cursor, so narrowing a shown `@`
+	 * list never drops or lags them. Null outside an `@` token that can address agents.
+	 */
+	trySyncAgentMentionRows?(lines: string[], cursorLine: number, cursorCol: number): AutocompleteItem[] | null;
 	/**
 	 * Synchronously try to expand text immediately before the cursor (no async I/O).
 	 * Called after every single-character insert. Implementations MUST cheaply

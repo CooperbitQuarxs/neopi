@@ -26,6 +26,12 @@ import {
 	type ModelMentionCandidateSource,
 } from "./model-mention-autocomplete";
 import { subsequenceMatch, subsequenceScore } from "../autocomplete";
+import {
+	type AgentMentionAnchor,
+	type AgentMentionSource,
+	agentMentionPrefixAt,
+	allowsAgentMentions,
+} from "./agent-mention-syntax";
 
 let emojiAutocompleteEnabled = true;
 
@@ -56,6 +62,8 @@ interface PromptActionAutocompleteOptions {
 	internalUrlCaller?: () => InternalUrlCallerContext;
 	/** Session-scoped models available for `^` mentions. */
 	modelMentions?: ModelMentionCandidateSource;
+	/** Agent Hub agents offered ahead of files for `@` mentions, captured per typed `@`. */
+	agentMentions?: AgentMentionSource;
 	keybindings: KeybindingsManager;
 	copyCurrentLine: () => void;
 	copyPrompt: () => void;
@@ -64,6 +72,18 @@ interface PromptActionAutocompleteOptions {
 	moveCursorToMessageStart: () => void;
 	moveCursorToLineStart: () => void;
 	moveCursorToLineEnd: () => void;
+}
+
+/**
+ * File rows whose `@path` names a captured agent (listed or past the unfiltered cap) switch to
+ * the quoted `@"path"` form, so accepting the file never reads as a mention of that agent.
+ */
+function distinctFromAgents(files: AutocompleteItem[], source: AgentMentionSource): AutocompleteItem[] {
+	return files.map(file =>
+		file.value.startsWith("@") && !file.value.startsWith('@"') && source.knows(file.value.slice(1))
+			? { ...file, value: `@"${file.value.slice(1)}"` }
+			: file,
+	);
 }
 
 function isPromptActionItem(item: AutocompleteItem): item is PromptActionAutocompleteItem {
@@ -118,6 +138,7 @@ export class PromptActionAutocompleteProvider implements AutocompleteProvider {
 	#actions: PromptActionDefinition[];
 	#internalUrlCaller: () => InternalUrlCallerContext;
 	#modelMentions: ModelMentionCandidateSource | undefined;
+	#agentMentions: AgentMentionSource | undefined;
 
 	constructor(
 		commands: SlashCommand[],
@@ -126,11 +147,13 @@ export class PromptActionAutocompleteProvider implements AutocompleteProvider {
 		commandUsage?: (name: string) => number,
 		internalUrlCaller?: () => InternalUrlCallerContext,
 		modelMentions?: ModelMentionCandidateSource,
+		agentMentions?: AgentMentionSource,
 	) {
 		this.#commands = commands;
 		this.#baseProvider = new CombinedAutocompleteProvider(commands, basePath, { commandUsage });
 		this.#internalUrlCaller = internalUrlCaller ?? (() => ({ cwd: basePath }));
 		this.#modelMentions = modelMentions;
+		this.#agentMentions = agentMentions;
 		this.#actions = actions;
 	}
 
@@ -205,7 +228,60 @@ export class PromptActionAutocompleteProvider implements AutocompleteProvider {
 			if (emojiSuggestions) return emojiSuggestions;
 		}
 
-		return this.#baseProvider.getSuggestions(lines, cursorLine, cursorCol, signal, onPartial);
+		return this.#withAgentMentionRows(lines, cursorLine, cursorCol, signal, onPartial);
+	}
+
+	/** The `@` file lookup, with the captured agent rows for that `@` listed ahead of its file rows. */
+	async #withAgentMentionRows(
+		lines: string[],
+		cursorLine: number,
+		cursorCol: number,
+		signal: AbortSignal | undefined,
+		onPartial: ((suggestions: { items: AutocompleteItem[]; prefix: string }) => void) | undefined,
+	): Promise<{ items: AutocompleteItem[]; prefix: string } | null> {
+		// A superseded lookup must not touch the capture a newer `@` keypress just made.
+		if (signal?.aborted) return null;
+		const mention = this.#agentMentionToken(lines, cursorLine, cursorCol);
+		if (!mention) {
+			this.#agentMentions?.release();
+			return this.#baseProvider.getSuggestions(lines, cursorLine, cursorCol, signal, onPartial);
+		}
+		const source = this.#agentMentions!;
+		const agents = source.rows(mention.anchor, mention.query);
+		// The captured rows are ready now; the file walk may take a while.
+		if (agents.length > 0) onPartial?.({ items: agents, prefix: mention.prefix });
+		const files = await this.#baseProvider.getSuggestions(
+			lines,
+			cursorLine,
+			cursorCol,
+			signal,
+			onPartial &&
+				(partial =>
+					onPartial({ items: [...agents, ...distinctFromAgents(partial.items, source)], prefix: partial.prefix })),
+		);
+		if (files) return { items: [...agents, ...distinctFromAgents(files.items, source)], prefix: files.prefix };
+		return agents.length > 0 ? { items: agents, prefix: mention.prefix } : null;
+	}
+
+	/** The `@` token starting a word at the cursor, in a draft whose mentions address agents. */
+	#agentMentionToken(
+		lines: string[],
+		cursorLine: number,
+		cursorCol: number,
+	): { anchor: AgentMentionAnchor; query: string; prefix: string } | undefined {
+		if (!this.#agentMentions) return undefined;
+		const prefix = agentMentionPrefixAt((lines[cursorLine] || "").slice(0, cursorCol));
+		if (prefix === undefined || !allowsAgentMentions(lines.join("\n"))) return undefined;
+		return { anchor: { line: cursorLine, col: cursorCol - prefix.length }, query: prefix.slice(1), prefix };
+	}
+
+	beginAtMention(lines: string[], cursorLine: number, cursorCol: number): void {
+		if (this.#agentMentionToken(lines, cursorLine, cursorCol)?.query === "") this.#agentMentions!.capture();
+	}
+
+	trySyncAgentMentionRows(lines: string[], cursorLine: number, cursorCol: number): AutocompleteItem[] | null {
+		const mention = this.#agentMentionToken(lines, cursorLine, cursorCol);
+		return mention ? this.#agentMentions!.rows(mention.anchor, mention.query) : null;
 	}
 
 	#isInSlashCommandArguments(lines: string[], cursorLine: number, textBeforeCursor: string): boolean {
@@ -379,5 +455,6 @@ export function createPromptActionAutocompleteProvider(
 		options.commandUsage,
 		options.internalUrlCaller,
 		options.modelMentions,
+		options.agentMentions,
 	);
 }

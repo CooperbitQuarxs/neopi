@@ -92,9 +92,7 @@ export function createAgentHubRuntime(
 		// Local roster only: a collab guest mirrors the host's registry, whose
 		// transcript paths never sit under the guest's replica session.
 		inSession:
-			rootSessionFile && !options.remote
-				? ref => !ref.sessionFile || sessionFileBelongsToRoot(ref.sessionFile, rootSessionFile) || copied.has(ref)
-				: undefined,
+			rootSessionFile && !options.remote ? ref => isInHubSession(ref, rootSessionFile, copied) : undefined,
 		irc: options.irc ?? IrcBus.global(),
 		activity: options.activity ?? new AgentActivityIndex({ remote: options.remote }),
 		manageActivityLive: !options.activity,
@@ -107,6 +105,18 @@ export function createAgentHubRuntime(
 			}),
 		getRoleInfo: options.settings ? role => getRoleInfo(role, options.settings!) : undefined,
 	};
+}
+
+/**
+ * Whether the Agent Hub of `rootSessionFile` lists `ref`: a file-less ref, a transcript
+ * in that root's artifacts tree, or a verified fork copy found by its persisted scan.
+ */
+export function isInHubSession(
+	ref: AgentRecordLike,
+	rootSessionFile: string,
+	copied: ReadonlySet<AgentRecordLike>,
+): boolean {
+	return !ref.sessionFile || sessionFileBelongsToRoot(ref.sessionFile, rootSessionFile) || copied.has(ref);
 }
 
 /**

@@ -22,6 +22,7 @@ import {
 } from "@oh-my-pi/pi-tui/prompt/custom-editor";
 import { SPACE_HOLD_MECHANICAL_RUN, SPACE_HOLD_RELEASE_MS, SPACE_REPEAT_MAX_GAP_MS } from "@oh-my-pi/pi-tui/space-hold";
 import { getEditorTheme, initTheme, theme } from "@oh-my-pi/pi-tui/theme";
+import { getSessionAccentAnsi } from "@oh-my-pi/pi-tui/theme/session-color";
 
 function makeEditor(holdEnabled = true) {
 	const editor = new CustomEditor(getEditorTheme());
@@ -991,5 +992,49 @@ describe("magic-keyword shimmer honours tui.motion", () => {
 		vi.advanceTimersByTime(CustomEditor.SHIMMER_FRAME_MS * 4);
 		expect(repaint).toHaveBeenCalledTimes(0); // no sweep frames
 		editor.setShimmerRepaintHandler(undefined);
+	});
+});
+
+describe("CustomEditor agent mention chips", () => {
+	beforeAll(async () => {
+		await initTheme();
+	});
+
+	function makeAgentEditor() {
+		const editor = new CustomEditor(getEditorTheme());
+		editor.agentMentionColor = name => (name === "Scout" ? "#268bd2" : undefined);
+		return editor;
+	}
+
+	it("turns a completed @Name into one chip whose text and expansion are exactly @Name", () => {
+		const editor = makeAgentEditor();
+		for (const ch of "ask @Scout") editor.handleInput(ch);
+		expect(editor.atoms.has("@Scout")).toBe(false);
+		editor.handleInput(" ");
+		expect(editor.getText()).toBe("ask @Scout ");
+		expect(editor.getExpandedText()).toBe("ask @Scout ");
+		expect(editor.atoms.get("@Scout")).toBe("@Scout");
+
+		editor.handleInput("\x7f"); // trailing space
+		editor.handleInput("\x7f"); // whole chip
+		expect(editor.getText()).toBe("ask ");
+	});
+
+	it("draws the chip in the agent's colour and leaves unknown or path mentions literal", () => {
+		const editor = makeAgentEditor();
+		for (const ch of "@Scout @nobody @src/a.ts ") editor.handleInput(ch);
+		expect(editor.atoms.has("@nobody")).toBe(false);
+		expect(editor.atoms.has("@src/a.ts")).toBe(false);
+		const rendered = editor.render(80).join("\n");
+		expect(rendered).toContain(`${getSessionAccentAnsi("#268bd2")}\x1b[1m@Scout`);
+		expect(rendered).not.toMatch(/\x1b\[1m@nobody/);
+	});
+
+	it("re-collapses a restored draft that ends in a mention", () => {
+		const editor = makeAgentEditor();
+		editor.setCollapsedText("ping @Scout");
+		expect(editor.atoms.get("@Scout")).toBe("@Scout");
+		editor.handleInput("\x7f");
+		expect(editor.getText()).toBe("ping ");
 	});
 });

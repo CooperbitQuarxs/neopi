@@ -130,11 +130,13 @@ const AUTOCOMPLETE_SELECT_LIST_LAYOUT: SelectListLayoutOptions = {
  * `@` file lists are narrowed in place (`setFilter(liveToken)`) while a fresh
  * search runs, so a slow walk never leaves entries that contradict the typed
  * token on screen. An emptied list means the refresh is still pending; the
- * popup stays open but renders nothing until results arrive.
+ * popup stays open but renders nothing until results arrive. Agent rows match
+ * their own captured fields and are replaced from the provider instead.
  */
 const AT_FILE_SELECT_LIST_LAYOUT: SelectListLayoutOptions = {
 	...AUTOCOMPLETE_SELECT_LIST_LAYOUT,
-	filterItems: (items, token) => items.filter(item => atCompletionMatches(token, item.value)),
+	filterItems: (items, token) =>
+		items.filter(item => (item as AutocompleteItem).agentMention === true || atCompletionMatches(token, item.value)),
 };
 
 const SLASH_COMMAND_SELECT_LIST_LAYOUT: SelectListLayoutOptions = {
@@ -2348,7 +2350,9 @@ export class Editor implements Component, Focusable {
 
 				// If Tab was pressed, always apply the selection
 				if (kb.matchesCanonical(canonical, "tui.input.tab") || rightArrowAccepts) {
-					const selected = this.#autocompleteList.getSelectedItem();
+					// A disabled row (an agent that cannot be messaged) is never accepted, even when it is the only row.
+					const highlighted = this.#autocompleteList.getSelectedItem();
+					const selected = highlighted?.disabled ? null : highlighted;
 					// Check for stale autocomplete state due to buffer edits since last refresh
 					// (destructive keys or paste can outrun the async refresh).
 					const currentLine = this.#state.lines[this.#state.cursorLine] ?? "";
@@ -2412,7 +2416,8 @@ export class Editor implements Component, Focusable {
 				}
 				// Otherwise, apply the completion without submitting the surrounding draft.
 				else if (kb.matchesCanonical(canonical, "tui.input.submit") || data === "\n") {
-					const selected = this.#autocompleteList.getSelectedItem();
+					const highlighted = this.#autocompleteList.getSelectedItem();
+					const selected = highlighted?.disabled ? null : highlighted;
 					// Check for stale autocomplete state due to buffer edits since last refresh.
 					const currentLine = this.#state.lines[this.#state.cursorLine] ?? "";
 					const currentTextBeforeCursor = currentLine.slice(0, this.#state.cursorCol);
@@ -4352,6 +4357,11 @@ export class Editor implements Component, Focusable {
 			}
 		}
 
+		// Each `@` typed is a fresh mention gesture: the provider captures its agent rows now.
+		if (char === "@") {
+			this.#autocompleteProvider?.beginAtMention?.(this.#state.lines, this.#state.cursorLine, this.#state.cursorCol);
+		}
+
 		// Check if we should trigger or update autocomplete
 		if (!this.#autocompleteState) {
 			// Auto-trigger for "/" at the start of a submitted command or a mid-prompt skill lookup.
@@ -6062,12 +6072,24 @@ export class Editor implements Component, Focusable {
 		this.onAutocompleteUpdate?.();
 	}
 
-	/** Filter a shown `@` file list to the live `@` token until the async refresh replaces it. */
+	/**
+	 * Filter a shown `@` file list to the live `@` token until the async refresh replaces it.
+	 * Agent rows come synchronously from the provider's capture for this `@`, so an agent
+	 * matched only by slug or activity, or past the unfiltered cap, is never dropped meanwhile.
+	 */
 	#narrowAtFileList(): void {
-		if (!this.#autocompleteList || !this.#autocompletePrefix.startsWith("@")) return;
+		const list = this.#autocompleteList;
+		if (!list || !this.#autocompletePrefix.startsWith("@")) return;
 		const currentLine = this.#state.lines[this.#state.cursorLine] ?? "";
 		const token = extractAtFilePrefix(currentLine.slice(0, this.#state.cursorCol));
-		if (token !== null) this.#autocompleteList.setFilter(token);
+		if (token === null) return;
+		const agents = this.#autocompleteProvider?.trySyncAgentMentionRows?.(
+			this.#state.lines,
+			this.#state.cursorLine,
+			this.#state.cursorCol,
+		);
+		if (agents) list.setItems([...agents, ...list.items.filter(item => !(item as AutocompleteItem).agentMention)]);
+		list.setFilter(token);
 	}
 
 	#invalidateAutocompleteRequests(): void {

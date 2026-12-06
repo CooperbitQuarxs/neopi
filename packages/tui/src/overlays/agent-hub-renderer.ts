@@ -239,6 +239,30 @@ export function modelChip(ref: AgentRecordLike, observed: ObservableSession | un
 	};
 }
 
+/** A running agent's progress while its observer reports it active, else undefined. */
+export function liveAgentProgress(
+	ref: Pick<AgentRecordLike, "status">,
+	observed: ObservableSession | undefined,
+): ObservableSession["progress"] {
+	return ref.status === "running" && observed?.status === "active" && observed.progressAt !== undefined
+		? observed.progress
+		: undefined;
+}
+
+/**
+ * What an agent is doing now, as its roster line shows it: the running tool's
+ * intent, else its last intent or recorded activity while running, else its state.
+ */
+export function agentOperation(
+	ref: Pick<AgentRecordLike, "status" | "activity">,
+	live: ObservableSession["progress"],
+): string {
+	const current = live?.currentTool;
+	if (current) return live?.currentToolIntent ?? [current, live?.currentToolArgs].filter(Boolean).join(" ");
+	if (ref.status === "running") return live?.lastIntent ?? ref.activity ?? t(`overlays.agent_hub.${ref.status}`);
+	return t(`overlays.agent_hub.${ref.status}`);
+}
+
 /** Native spans of {@link modelBadge}. */
 export function modelBadgeSpans(ref: AgentRecordLike, observed: ObservableSession | undefined): TspSpan[] | undefined {
 	const badge = resolveModelBadge(ref, observed);
