@@ -11840,6 +11840,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			rawText: text,
 			onPromptQueued: options?.onPromptQueued,
 			excludeFileMentions: options?.excludeFileMentions,
+			onPromptDispatched: options?.onPromptDispatched,
 		});
 	}
 
@@ -11870,6 +11871,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				rawText: text,
 				onPromptQueued: options?.onPromptQueued,
 				excludeFileMentions: options?.excludeFileMentions,
+				onPromptDispatched: options?.onPromptDispatched,
 			});
 			return;
 		}
@@ -12035,6 +12037,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			rawText?: string;
 			/** See {@link PromptOptions.excludeFileMentions}; stored on the queued message. */
 			excludeFileMentions?: readonly string[];
+			/** Called once the message is pushed onto its queue; see {@link PromptOptions.onPromptDispatched}. */
+			onPromptDispatched?: () => void;
 			/** Already-normalized images and their companion vision description. */
 			preprocessed?: {
 				images?: ImageContent[];
@@ -12159,6 +12163,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			records.push(message);
 			this.#irc.queueAside(records);
 			options?.onPromptAdmitted?.();
+			options?.onPromptDispatched?.();
 			// The awaits above (image normalization / vision description) can span the run's
 			// settle, so the run may already be idle by the time the record lands in the aside
 			// queue with no loop left to drain it. Resuming here is a no-op while streaming and
@@ -12176,6 +12181,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		);
 		options?.onPromptQueued?.(queued);
 		options?.onPromptAdmitted?.();
+		options?.onPromptDispatched?.();
 		// joinActiveTurn admission must never start an autonomous turn: the
 		// live run owns delivery, and an idle queue stays put until the host
 		// decides what to do with its content.
