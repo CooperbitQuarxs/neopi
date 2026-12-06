@@ -1061,6 +1061,19 @@ describe("composer @ agent mentions", () => {
 			expect(send.mock.calls.map(call => call[0])).toEqual(["Scout"]);
 		});
 
+		it("Ctrl+Enter typed /queue during compaction holds its per-item mention intent", async () => {
+			const h = await createHarness(() => {});
+			const send = withMentions(h);
+			Object.assign(h.session, { isCompacting: true });
+			h.editor.setText("/queue ask @Scout");
+			await h.pressSubmit(FOLLOW_UP);
+			expect(send).not.toHaveBeenCalled();
+			const held = h.ctx.compactionQueuedMessages[0];
+			expect(held?.text).toBe("/queue ask @Scout");
+			held?.onDispatched?.();
+			expect(send.mock.calls.map(call => call[0])).toEqual(["Scout"]);
+		});
+
 		it(`${label} from a remote control client is not sent as the operator`, async () => {
 			const h = await createHarness(() => {});
 			const send = withMentions(h);

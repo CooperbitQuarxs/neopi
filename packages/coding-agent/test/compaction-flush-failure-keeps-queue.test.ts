@@ -440,4 +440,46 @@ describe("flushCompactionQueue failure", () => {
 		await live.abort();
 		await running.catch(() => {});
 	});
+	it("never fires a queued first held prompt's dispatch after the operator removes it during later delivery", async () => {
+		const { live, running } = await startStreamingSession();
+		const firstQueuedMessage = {
+			role: "user",
+			content: [{ type: "text", text: "typed first" }],
+			attribution: "user",
+			timestamp: Date.now(),
+		} as never;
+		live.agent.steer(firstQueuedMessage);
+		const firstGate = Promise.withResolvers<void>();
+		vi.spyOn(live, "prompt").mockImplementation(async (_text, options) => {
+			options?.onPromptQueued?.([firstQueuedMessage]);
+			options?.onPromptAdmitted?.();
+			options?.onPromptDispatched?.();
+			await firstGate.promise;
+			return true;
+		});
+		const steer = live.steer.bind(live);
+		const secondEntered = Promise.withResolvers<void>();
+		const secondGate = Promise.withResolvers<void>();
+		vi.spyOn(live, "steer").mockImplementationOnce(async (text, images, options) => {
+			secondEntered.resolve();
+			await secondGate.promise;
+			return steer(text, images, options);
+		});
+		const firstDispatched = vi.fn();
+		const typed: CompactionQueuedMessage[] = [
+			{ text: "typed first", mode: "steer", onDispatched: firstDispatched },
+			{ text: "typed second", mode: "steer" },
+		];
+		const ctx = flushContext(live, typed, () => {});
+		const flushing = new UiHelpers(ctx).flushCompactionQueue({ willRetry: false });
+		await secondEntered.promise;
+		live.clearQueue();
+		secondGate.resolve();
+		await flushing;
+		firstGate.resolve();
+		await Bun.sleep(1);
+		expect(firstDispatched).not.toHaveBeenCalled();
+		await live.abort();
+		await running.catch(() => {});
+	});
 });
