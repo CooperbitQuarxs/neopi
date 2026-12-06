@@ -52,19 +52,27 @@ export function quotedFileReferenceRanges(text: string): { start: number; end: n
 	return ranges;
 }
 
-/** Distinct agents mentioned in a plain prompt, in order of first mention. */
-export function mentionedAgents(text: string, isAgent: (name: string) => boolean): string[] {
+/** Every agent-mention occurrence in a plain prompt (the shared grammar: quoted file references excluded). */
+export function agentMentionOccurrences(
+	text: string,
+	isAgent: (name: string) => boolean,
+): { name: string; start: number; end: number }[] {
 	if (!text.includes("@") || !allowsAgentMentions(text)) return [];
 	const quoted = quotedFileReferenceRanges(text);
-	const names = new Set<string>();
+	const occurrences: { name: string; start: number; end: number }[] = [];
 	AGENT_MENTION_RE.lastIndex = 0;
 	for (const match of text.matchAll(AGENT_MENTION_RE)) {
 		const at = match.index + match[1]!.length;
 		if (quoted.some(range => at >= range.start && at < range.end)) continue;
 		const mention = resolveAgentMentionToken(match[2]!, isAgent);
-		if (mention) names.add(mention.name);
+		if (mention) occurrences.push({ name: mention.name, start: at, end: at + 1 + mention.name.length });
 	}
-	return [...names];
+	return occurrences;
+}
+
+/** Distinct agents mentioned in a plain prompt, in order of first mention. */
+export function mentionedAgents(text: string, isAgent: (name: string) => boolean): string[] {
+	return [...new Set(agentMentionOccurrences(text, isAgent).map(occurrence => occurrence.name))];
 }
 
 /** Position of an `@` in the composer buffer. */

@@ -1037,4 +1037,13 @@ describe("CustomEditor agent mention chips", () => {
 		editor.handleInput("\x7f");
 		expect(editor.getText()).toBe("ping ");
 	});
+
+	it("backspace in a quoted file reference deletes one character, not the whole reference", () => {
+		const editor = makeAgentEditor();
+		for (const ch of '@Scout @"notes.md"') editor.handleInput(ch);
+		editor.handleInput("\x7f");
+		expect(editor.getText()).toBe('@Scout @"notes.md');
+		editor.handleInput("\x7f");
+		expect(editor.getText()).toBe('@Scout @"notes.m');
+	});
 });

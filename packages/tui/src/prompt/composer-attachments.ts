@@ -231,7 +231,7 @@ export function composerTokenRegex(mentionLabels: Iterable<string>, agentLabels:
 	let source = COMPOSER_TOKEN_REGEX.source;
 	if (labels.length > 0) source += `|(?<mention>${labels.map(label => RegExp.escape(label)).join("|")})`;
 	if (agents.length > 0) {
-		source += `|(?<quotedRef>@(?:"[^"]+"|'[^']+'))|(?<!\\S)(?<agent>${agents.map(label => RegExp.escape(label)).join("|")})(?=[.,;:!?]*(?:\\s|$))`;
+		source += `|(?<!\\S)(?<agent>${agents.map(label => RegExp.escape(label)).join("|")})(?=[.,;:!?]*(?:\\s|$))`;
 	}
 	return new RegExp(source, "gu");
 }
@@ -364,9 +364,7 @@ export function renderPlaceholders(
 		matched = true;
 		if (match.index > last) result += renderers.renderText(text.slice(last, match.index));
 		const label = match[0];
-		if (match.groups?.quotedRef !== undefined) {
-			result += renderers.renderText(label);
-		} else if (
+		if (
 			match.groups?.agent !== undefined &&
 			quotedRefs.some(range => match.index >= range.start && match.index < range.end)
 		) {

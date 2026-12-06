@@ -1,5 +1,6 @@
 import { t } from "@oh-my-pi/pi-utils/i18n";
 import { getProjectDir } from "@oh-my-pi/pi-utils/dirs";
+import { quotedFileReferenceRanges } from "../prompt/agent-mention-syntax";
 import * as logger from "@oh-my-pi/pi-utils/logger";
 import {
 	type AutocompleteItem,
@@ -4647,6 +4648,7 @@ export class Editor implements Component, Focusable {
 	#atomicTokenAt(line: string, col: number): { start: number; end: number } | undefined {
 		const re = this.#getAtomicTokenRe();
 		if (re === undefined) return undefined;
+		const quoted = line.includes("@") ? quotedFileReferenceRanges(line) : [];
 		re.lastIndex = 0;
 		for (;;) {
 			const match = re.exec(line);
@@ -4657,6 +4659,7 @@ export class Editor implements Component, Focusable {
 			}
 			const start = match.index;
 			const end = start + match[0].length;
+			if (quoted.some(range => start >= range.start && start < range.end)) continue;
 			if (col < start) break;
 			if (col < end) return { start, end };
 		}
@@ -4668,6 +4671,7 @@ export class Editor implements Component, Focusable {
 	#spanCutsAtomicToken(line: string, from: number, to: number): boolean {
 		const re = this.#getAtomicTokenRe();
 		if (re === undefined) return false;
+		const quoted = line.includes("@") ? quotedFileReferenceRanges(line) : [];
 		re.lastIndex = 0;
 		for (;;) {
 			const match = re.exec(line);
@@ -4676,6 +4680,7 @@ export class Editor implements Component, Focusable {
 				re.lastIndex = match.index + 1;
 				continue;
 			}
+			if (quoted.some(range => match.index >= range.start && match.index < range.end)) continue;
 			if (match.index + match[0].length > from) return true;
 		}
 	}

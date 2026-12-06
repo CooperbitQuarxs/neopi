@@ -1442,23 +1442,26 @@ export class UiHelpers {
 			this.#parkLoopOnLocalConsume(message.text, forwarded);
 			return;
 		}
+		// Confirmed insertion only: onPromptQueued fires from the actual queue push;
+		// a resolved steer/followUp call that never queued must not count as dispatch.
+		const confirmQueued = (queued: readonly AgentMessage[]) => {
+			onQueued(queued);
+			if (queued.length > 0) onPlainQueued?.(message);
+		};
 		await this.ctx.withLocalSubmission(
 			message.text,
 			() =>
 				message.mode === "followUp"
 					? this.ctx.session.followUp(message.text, message.images, {
-							onPromptQueued: onQueued,
+							onPromptQueued: confirmQueued,
 							excludeFileMentions: message.excludeFileMentions,
 						})
 					: this.ctx.session.steer(message.text, message.images, {
-							onPromptQueued: onQueued,
+							onPromptQueued: confirmQueued,
 							excludeFileMentions: message.excludeFileMentions,
 						}),
 			{ imageCount: message.images?.length ?? 0 },
 		);
-		// On the session's real queue now, but this flush can still roll it back:
-		// the caller fires onDispatched only once that is no longer possible.
-		onPlainQueued?.(message);
 	}
 
 	isKnownSlashCommand(text: string): boolean {
@@ -1512,8 +1515,16 @@ export class UiHelpers {
 		const onPlainQueued = (held: CompactionQueuedMessage) => pendingDispatch.push(held);
 		let firstDispatched = false;
 		let deliveriesDone = false;
+		let firstRolledBack = false;
+		let firstDmFired = false;
+		const fireFirstDispatch = () => {
+			if (firstDmFired || !firstDispatched || firstRolledBack || !firstPrompt) return;
+			firstDmFired = true;
+			firstPrompt.onDispatched?.();
+		};
 		const firePendingDispatch = () => {
 			if (!firstDispatched || !deliveriesDone || restored) return;
+			fireFirstDispatch();
 			for (const held of pendingDispatch.splice(0)) held.onDispatched?.();
 		};
 		// The fire-and-forget first prompt belongs to the session once admitted (queued, or its turn
@@ -1544,6 +1555,8 @@ export class UiHelpers {
 			this.ctx.session.dropQueuedMessages(firstLeftOut ? deliveredByFlush : [...deliveredByFlush, ...firstQueued]);
 			const batch = firstLeftOut ? queuedMessages.filter(message => message !== firstPrompt) : queuedMessages;
 			this.ctx.compactionQueuedMessages = batch;
+			// The first prompt stays delivered when left out of the restored batch.
+			if (firstLeftOut) fireFirstDispatch();
 			reportFailure(batch.length, error);
 		};
 
@@ -1598,6 +1611,7 @@ export class UiHelpers {
 				// already started leaves the batch instead.
 				if (!restored || firstLeftOut) return;
 				if (firstAdmitted.length > 0) {
+					firstRolledBack = true;
 					this.ctx.session.dropQueuedMessages(firstAdmitted);
 				} else {
 					firstLeftOut = true;
@@ -1664,9 +1678,9 @@ export class UiHelpers {
 						onPromptQueued: onFirstQueued,
 						onPromptAdmitted: onFirstAdmitted,
 						onPromptDispatched: () => {
-							first.onDispatched?.();
 							firstDispatched = true;
-							firePendingDispatch();
+							if (firstLeftOut) fireFirstDispatch();
+							else firePendingDispatch();
 						},
 						excludeFileMentions: first.excludeFileMentions,
 					})

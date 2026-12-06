@@ -28,6 +28,7 @@ import { formatDimensionNote, resizeImage } from "./image-resize";
 import { VideoError, buildVideoContactSheetPng, formatVideoDetails, probeVideo, videoMimeForPath } from "./video";
 import { CONVERTIBLE_EXTENSIONS, convertFileWithMarkit } from "./markit";
 import { createVideoPreviewImage, isVideoPath } from "@oh-my-pi/pi-tui/prompt/video";
+import { agentMentionOccurrences } from "@oh-my-pi/pi-tui/prompt/agent-mention-syntax";
 
 /** Regex to match @filepath patterns in text */
 const FILE_MENTION_REGEX = /@(?:"([^"]+)"|'([^']+)'|([^\s@]+))/g;
@@ -178,6 +179,9 @@ async function buildDirectoryListing(absolutePath: string): Promise<{ output: st
 export function extractFileMentions(text: string, excludeUnquoted?: readonly string[]): string[] {
 	const matches = [...text.matchAll(FILE_MENTION_REGEX)];
 	const mentions: string[] = [];
+	const agentOccurrences = excludeUnquoted?.length
+		? agentMentionOccurrences(text, name => excludeUnquoted.includes(name))
+		: [];
 
 	for (const match of matches) {
 		const index = match.index ?? 0;
@@ -188,9 +192,9 @@ export function extractFileMentions(text: string, excludeUnquoted?: readonly str
 
 		const cleaned = match[1] !== undefined || match[2] !== undefined ? rawPath.trim() : sanitizeMentionPath(rawPath);
 		if (!cleaned) continue;
-		// A recognized unquoted agent mention is not a file reference; a quoted one still is.
-		if (match[3] !== undefined && excludeUnquoted?.includes(cleaned) && (index === 0 || /s/.test(text[index - 1]!)))
-			continue;
+		// Skip only occurrences that are themselves agent mentions (shared grammar);
+		// a same-named file-only token, quoted or not at a mention boundary, stays.
+		if (match[3] !== undefined && agentOccurrences.some(occurrence => occurrence.start === index)) continue;
 
 		mentions.push(cleaned);
 	}
