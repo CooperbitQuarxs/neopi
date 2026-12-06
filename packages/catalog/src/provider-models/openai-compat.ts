@@ -36,6 +36,7 @@ import {
 	type Api,
 	type FetchImpl,
 	type Model,
+	type ModelCatalogAvailability,
 	type ModelKind,
 	type ModelSpec,
 	type OpenAICompat,
@@ -589,6 +590,33 @@ function nanoGptPricingCost(pricing: unknown, fallback: TokenCost): TokenCost {
 		output: toPositiveNumber(pricing.completion, fallback.output),
 		cacheRead: perThousand(pricing.cacheReadInputPer1kTokens, fallback.cacheRead),
 		cacheWrite: perThousand(pricing.cacheWriteInputPer1kTokens, fallback.cacheWrite),
+	};
+}
+
+/**
+ * Explicit availability facts from NanoGPT's detailed roster. Only actual
+ * booleans are evidence; missing or malformed values stay unknown.
+ */
+function nanoGptCatalogAvailability(entry: OpenAICompatibleModelRecord, baseUrl: string) {
+	const subscription = isRecord(entry.subscription) ? entry.subscription : undefined;
+	const available = typeof entry.available === "boolean" ? entry.available : undefined;
+	const subscriptionIncluded = typeof subscription?.included === "boolean" ? subscription.included : undefined;
+	const unavailableReason =
+		typeof entry.unavailable_reason === "string"
+			? entry.unavailable_reason
+					.replace(/[\u0000-\u001f\u007f]+/g, " ")
+					.replace(/\s+/g, " ")
+					.trim()
+					.slice(0, 64) || undefined
+			: undefined;
+	if (available === undefined && subscriptionIncluded === undefined && unavailableReason === undefined) {
+		return undefined;
+	}
+	return {
+		baseUrl,
+		...(available === undefined ? {} : { available }),
+		...(subscriptionIncluded === undefined ? {} : { subscriptionIncluded }),
+		...(unavailableReason === undefined ? {} : { unavailableReason }),
 	};
 }
 
@@ -6643,11 +6671,42 @@ export function nanoGptModelManagerOptions(
 ): ModelManagerOptions<"openai-completions"> {
 	const apiKey = config?.apiKey;
 	const baseUrl = config?.baseUrl ?? "https://nano-gpt.com/api/v1";
+	const endpoint = URL.parse(baseUrl);
+	const publicBaseUrl =
+		endpoint &&
+		(endpoint.origin === "https://nano-gpt.com" || endpoint.origin === "https://api.nano-gpt.com") &&
+		!endpoint.username &&
+		!endpoint.password &&
+		!endpoint.search &&
+		!endpoint.hash &&
+		endpoint.pathname.replace(/\/+$/, "") === "/api/v1"
+			? `${endpoint.origin}/api/v1`
+			: undefined;
 	const resolveReference = createReferenceResolver(() =>
 		createBundledReferenceMap<"openai-completions">("nanogpt" as Parameters<typeof getBundledModels>[0]),
 	);
 	return {
 		providerId: "nanogpt",
+		...(apiKey &&
+			publicBaseUrl && {
+				fetchCatalogAvailability: async () => {
+					const facts = new Map<string, ModelCatalogAvailability>();
+					await fetchOpenAICompatibleModels({
+						api: "openai-completions",
+						provider: "nanogpt",
+						baseUrl: publicBaseUrl,
+						query: { detailed: "true" },
+						mapModel: (entry, defaults) => {
+							const availability = nanoGptCatalogAvailability(entry, publicBaseUrl);
+							if (availability) facts.set(defaults.id, availability);
+							return null;
+						},
+						fetch: config?.fetch,
+						redirect: "error",
+					});
+					return facts;
+				},
+			}),
 		...(apiKey && {
 			fetchDynamicModels: async () => {
 				// Track base IDs that have :thinking variants so we can mark them reasoning-capable.
@@ -6673,6 +6732,7 @@ export function nanoGptModelManagerOptions(
 							api: "openai-completions",
 							provider: "nanogpt",
 							cost: { ...mapped.cost, ...nanoGptPricingCost(entry.pricing, mapped.cost) },
+							catalogAvailability: nanoGptCatalogAvailability(entry, defaults.baseUrl),
 						};
 					},
 					filterModel: (_entry, model) => {
