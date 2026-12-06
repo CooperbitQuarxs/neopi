@@ -21,7 +21,14 @@ import { compileMenuRegex } from "@oh-my-pi/pi-tui/menu-search";
 import { EMPTY_NODE, item, node, span, stableKey } from "@oh-my-pi/pi-tui/native/describe";
 import { Memo } from "@oh-my-pi/pi-tui/native/memo";
 import type { DescribeContext, NativeNode, NativeUiEvent } from "@oh-my-pi/pi-tui/native/node";
-import { hintsRow, type NativeHint, overlayCard, selectList } from "@oh-my-pi/pi-tui/native/overlay";
+import {
+	actionBar,
+	actionButton,
+	hintsRow,
+	type NativeHint,
+	overlayCard,
+	selectList,
+} from "@oh-my-pi/pi-tui/native/overlay";
 import type { AgentStatus } from "@oh-my-pi/pi-tui/overlays/agent-hub-types";
 import { sanitizeDisplaySingleLine } from "@oh-my-pi/pi-tui/overlays/extensions/display-text";
 import { theme } from "@oh-my-pi/pi-tui/theme";
@@ -232,25 +239,10 @@ export class IrcInvitePickerComponent implements Component {
 			if (action?.kind === "search") this.#search.focused = true;
 			else if (action?.kind === "toggle") this.#toggleSelectedAgent(room);
 			else if (action?.kind === "confirm") {
-				this.refresh();
-				if (room.marks.size > 0) {
-					this.#page = {
-						kind: "confirm",
-						menu: actionMenu(CONFIRM_ROWS, "back"),
-						viewport: new MenuViewport(),
-						mode: "next-turn",
-					};
-				}
+				this.#openConfirmation(room);
 			} else if (!action && matchesKey(data, "c")) room.marks.clear();
 			else if (!action && matchesKey(data, "s")) {
-				this.#page = {
-					kind: "matching",
-					menu: actionMenu(CONDITIONS),
-					viewport: new MenuViewport(),
-					state: 0,
-					name: new MenuSearchField("", false, "retain"),
-					slug: new MenuSearchField("", false, "retain"),
-				};
+				this.#openMatching();
 			}
 			return;
 		}
@@ -263,20 +255,7 @@ export class IrcInvitePickerComponent implements Component {
 				page.menu.move(action.delta, true);
 				page.viewport.reveal();
 			} else if (action.kind === "confirm") {
-				const status = STATES[page.state];
-				const matchesName = containsMatcher(page.name.confirmedQuery);
-				const matchesSlug = containsMatcher(page.slug.confirmedQuery);
-				this.refresh();
-				for (const agent of this.#agents.items) {
-					if (
-						(status === "any" || agent.status === status) &&
-						matchesName(agent.name) &&
-						matchesSlug(agent.modelSlug)
-					) {
-						room.marks.add(agent.id);
-					}
-				}
-				this.#page = { kind: "list" };
+				this.#applyMatching(room, page);
 			} else if (field === "state" && (action.kind === "horizontal" || action.kind === "toggle")) {
 				const delta = action.kind === "horizontal" ? action.delta : 1;
 				page.state = (page.state + delta + STATES.length) % STATES.length;
@@ -382,6 +361,14 @@ export class IrcInvitePickerComponent implements Component {
 					);
 				}
 				children.push(...fieldNodes(search, editing, prefix, "search", vim), hints);
+				children.push(
+					actionBar([
+						actionButton(t("overlays.irc_invite.matching_title"), "match"),
+						actionButton(t("overlays.irc_invite.confirm_title"), "review", {
+							disabled: room.marks.size ? undefined : t("overlays.irc_invite.selected", { count: 0 }),
+						}),
+					]),
+				);
 				return card(children);
 			});
 		}
@@ -423,7 +410,7 @@ export class IrcInvitePickerComponent implements Component {
 					const prompt = `${t(`overlays.irc_invite.condition.${field}`)}: `;
 					children.push(...fieldNodes(page[field], editing, prompt, "field", vim));
 				}
-				children.push(hints);
+				children.push(actionBar([actionButton(t("overlays.irc_invite.apply_matching"), "apply-matching")]), hints);
 				return card(children);
 			});
 		}
@@ -473,6 +460,15 @@ export class IrcInvitePickerComponent implements Component {
 			}
 			return;
 		}
+		if (event.type === "action") {
+			if (this.#page.kind === "list" && event.act === "review") this.#openConfirmation(room);
+			else if (this.#page.kind === "list" && event.act === "match") this.#openMatching();
+			else if (this.#page.kind === "matching" && event.act === "apply-matching") {
+				this.#applyMatching(room, this.#page);
+			} else return;
+			this.#options.requestRender?.();
+			return;
+		}
 		if (event.type !== "select" && event.type !== "activate") return;
 		const page = this.#page;
 		const activate = event.type === "activate";
@@ -490,8 +486,14 @@ export class IrcInvitePickerComponent implements Component {
 		const moved = page.menu.setSelectedKey(event.item);
 		if (page.menu.selectedKey !== event.item) return;
 		if (moved) page.viewport.reveal();
-		if (activate && page.kind === "confirm") this.#runConfirmRow(room, page, true);
-		else if (!moved) return;
+		if (activate) {
+			if (page.kind === "confirm") this.#runConfirmRow(room, page, true);
+			else if (event.item === "state") page.state = (page.state + 1) % STATES.length;
+			else if (event.item === "name" || event.item === "slug") {
+				page.name.focused = event.item === "name";
+				page.slug.focused = event.item === "slug";
+			}
+		} else if (!moved) return;
 		this.#options.requestRender?.();
 	}
 
@@ -591,6 +593,49 @@ export class IrcInvitePickerComponent implements Component {
 	#renderChoice(fit: (text: string) => string, text: string, selected: boolean): string {
 		const fitted = fit(`${selected ? "> " : "  "}${text}`);
 		return selected ? theme.fg("accent", fitted) : fitted;
+	}
+
+	#openConfirmation(room: Room): void {
+		this.#search.focused = false;
+		this.refresh();
+		if (room.marks.size === 0) return;
+		this.#page = {
+			kind: "confirm",
+			menu: actionMenu(CONFIRM_ROWS, "back"),
+			viewport: new MenuViewport(),
+			mode: "next-turn",
+		};
+	}
+
+	#openMatching(): void {
+		this.#search.focused = false;
+		this.#page = {
+			kind: "matching",
+			menu: actionMenu(CONDITIONS),
+			viewport: new MenuViewport(),
+			state: 0,
+			name: new MenuSearchField("", false, "retain"),
+			slug: new MenuSearchField("", false, "retain"),
+		};
+	}
+
+	#applyMatching(room: Room, page: Extract<Page, { kind: "matching" }>): void {
+		const field = page.name.focused ? page.name : page.slug.focused ? page.slug : undefined;
+		if (field) {
+			if (compileMenuRegex(field.value)?.error) return;
+			field.setValue(field.value);
+			field.focused = false;
+		}
+		const status = STATES[page.state];
+		const matchesName = containsMatcher(page.name.confirmedQuery);
+		const matchesSlug = containsMatcher(page.slug.confirmedQuery);
+		this.refresh();
+		for (const agent of this.#agents.items) {
+			if ((status === "any" || agent.status === status) && matchesName(agent.name) && matchesSlug(agent.modelSlug)) {
+				room.marks.add(agent.id);
+			}
+		}
+		this.#page = { kind: "list" };
 	}
 
 	/** Space on the agent list: flip the mark of the agent under the cursor. */

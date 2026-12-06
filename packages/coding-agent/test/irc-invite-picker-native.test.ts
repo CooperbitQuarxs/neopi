@@ -323,6 +323,17 @@ describe("IRC invite picker described natively", () => {
 		expect(picker.isOpen).toBe(false);
 	});
 
+	it("completes a filtered invitation through Tern pointer actions", () => {
+		const { picker, confirmed } = openPicker();
+		const click = (act: string) => picker.handleNativeEvent({ type: "action", key: `actions/${act}`, act, mods: [] });
+		click("match");
+		picker.handleNativeEvent({ type: "activate", key: "conditions", item: "state" });
+		click("apply-matching");
+		click("review");
+		picker.handleNativeEvent({ type: "activate", key: "confirm", item: "add" });
+		expect(confirmed).toEqual([{ roomId: "dev", agentIds: ["rue"], noticeMode: "next-turn" }]);
+	});
+
 	it("a double-click on Go back returns to the list with the marks kept and nothing sent", () => {
 		const { picker, confirmed } = openPicker();
 		picker.handleInput(SPACE);

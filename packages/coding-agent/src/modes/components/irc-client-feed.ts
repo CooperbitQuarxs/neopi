@@ -76,7 +76,9 @@ export class IrcClientFeed {
 	#traffic = false;
 	/** Scroll requests forwarded to Tern for motions that move the view and not the selection. */
 	#nativeScroll: NativeScroll = { by: "end", n: 0 };
-	#nativeSelection: string | undefined;
+	#pendingPages = 0;
+	#pendingLines = 0;
+	#displayedSelection: string | undefined;
 	readonly #native = new Memo();
 
 	get following(): boolean {
@@ -92,11 +94,12 @@ export class IrcClientFeed {
 		this.#follow = !entryId;
 		if (!entryId) this.#nativeScroll = { by: "end", n: this.#nativeScroll.n + 1 };
 		this.#selection = entryId;
-		this.#nativeSelection = entryId;
+		this.#displayedSelection = entryId;
 		this.#reveal = !!entryId;
 		this.#anchor = undefined;
 		this.#offset = 0;
 		this.#page = 0;
+		this.#pendingPages = this.#pendingLines = 0;
 	}
 
 	selected(entries: readonly IrcLogEntry[]): IrcLogEntry | undefined {
@@ -110,7 +113,7 @@ export class IrcClientFeed {
 	/** Scroll the view a page without moving the selection (a preview has no cursor to move). */
 	scrollPage(delta: -1 | 1): void {
 		this.#page += delta * Math.max(1, this.#height - 1);
-		this.#nativeScroll = { by: delta < 0 ? "page-up" : "page-down", n: this.#nativeScroll.n + 1 };
+		this.#pendingPages += delta;
 	}
 
 	scrollHalfPage(delta: -1 | 1): void {
@@ -120,7 +123,7 @@ export class IrcClientFeed {
 	/** Scroll the view without moving the selection. */
 	scroll(delta: -1 | 1, lines = 1): void {
 		this.#page += delta * lines;
-		this.#nativeScroll = { by: delta < 0 ? "line-up" : "line-down", n: this.#nativeScroll.n + lines };
+		this.#pendingLines += delta * lines;
 	}
 
 	/**
@@ -160,12 +163,19 @@ export class IrcClientFeed {
 		if (this.#page < 0) {
 			this.#follow = false;
 			// Pin the last frame, not a message that arrived before this frame.
-			this.#selection ??= this.#nativeSelection;
+			this.#selection ??= this.#displayedSelection;
 		}
+		const steps = this.#pendingLines === 0 ? this.#pendingPages : this.#page;
+		if (steps !== 0) {
+			const by =
+				this.#pendingLines === 0 ? (steps < 0 ? "page-up" : "page-down") : steps < 0 ? "line-up" : "line-down";
+			this.#nativeScroll = { by, n: this.#nativeScroll.n + Math.abs(steps) };
+		}
+		this.#pendingPages = this.#pendingLines = 0;
 		this.#page = 0;
 		this.#traffic = traffic;
 		const selected = this.selected(entries);
-		this.#nativeSelection = selected && ircEntryId(selected);
+		this.#displayedSelection = selected && ircEntryId(selected);
 		this.#position = { index: selected ? entries.indexOf(selected) + 1 : 0, total: entries.length, below: 0 };
 		const selectedKey = selected ? ircFeedNodeKey(selected) : null;
 		return this.#native.get(
@@ -327,7 +337,12 @@ export class IrcClientFeed {
 		const maxTop = Math.max(0, starts.at(-1)! - height);
 		const anchor = this.#anchor ? entries.findIndex(entry => ircEntryId(entry) === this.#anchor?.id) : -1;
 		let top = this.#follow ? maxTop : anchor >= 0 ? starts[anchor]! + this.#anchor!.line : this.#offset;
+		const page = this.#page;
+		this.#page = 0;
+		this.#pendingPages = this.#pendingLines = 0;
+		if (maxTop > 0 && page < 0 && top + page < maxTop) this.#selection ??= this.#displayedSelection;
 		const selected = this.selected(entries);
+		this.#displayedSelection = selected && ircEntryId(selected);
 		if (this.#reveal && selected) {
 			const index = entries.indexOf(selected);
 			const start = starts[index]!;
@@ -336,8 +351,6 @@ export class IrcClientFeed {
 			this.#selection = ircEntryId(selected);
 		}
 		this.#reveal = false;
-		const page = this.#page;
-		this.#page = 0;
 		top = Math.max(0, Math.min(maxTop, top + page));
 		if (page !== 0) this.#follow = top === maxTop;
 		this.#offset = top;

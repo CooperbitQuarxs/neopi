@@ -1170,7 +1170,10 @@ export class IrcClientComponent implements Component {
 	 */
 	describe(cx: DescribeContext): NativeNode | null {
 		if (!this.#open) return null;
-		if (this.#invite.isOpen) return keyed(this.#invite.describe(cx, this.focused), "invite");
+		if (this.#invite.isOpen) {
+			this.#invite.refresh();
+			return keyed(this.#invite.describe(cx, this.focused), "invite");
+		}
 		this.#sidebarRows = Math.max(1, this.options.maxRows() - 4);
 		this.#refresh();
 		if (this.#popup) return this.#describePopup(this.#popup);
@@ -1548,7 +1551,9 @@ export class IrcClientComponent implements Component {
 		if (!this.#feed.selectNodeKey(entries, key)) return;
 		this.#region = "center";
 		this.#insert = false;
-		if (open && this.#model.selected === IRC_TRAFFIC_ID) this.#openTrafficEntry();
+		if (!open) return;
+		if (this.#model.selected === IRC_TRAFFIC_ID) this.#openTrafficEntry();
+		else if (this.#canSend(this.#model.selected)) this.#insert = true;
 	}
 
 	#blurSearch(): void {
