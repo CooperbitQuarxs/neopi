@@ -663,7 +663,12 @@ export class ModelPickerComponent implements Component {
 		const query = this.#browser.query;
 		const view = this.#browser.pickerOrder({
 			providers: false,
-			rest: mode === "role" ? null : t(`overlaysModel.modelPicker.group.${query.trim() ? "matches" : "all"}`),
+			rest:
+				mode === "role"
+					? null
+					: !query.trim() && this.#scope !== ALL_SCOPE
+						? t("overlaysModel.browser.models")
+						: t(`overlaysModel.modelPicker.group.${query.trim() ? "matches" : "all"}`),
 		});
 		const catalogue = this.#browser.pickerItems(this.#roleMode ? this.#quickRoleItems : this.#modelItems);
 		const current =
