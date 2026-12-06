@@ -12,6 +12,7 @@ import {
 	otherIrcDmPeer,
 } from "../../src/irc/client-model";
 import type { DescribeContext, NativeChild, NativeNode } from "@oh-my-pi/pi-tui/native/node";
+import { stableKey } from "@oh-my-pi/pi-tui/native/describe";
 import { ircFeedNodeKey } from "../../src/modes/components/irc-client-feed";
 import { type IrcClientAction, IrcClientComponent } from "../../src/modes/components/irc-client";
 import { AgentRegistry } from "../../src/registry/agent-registry";
@@ -328,10 +329,12 @@ describe("IRC client", () => {
 				});
 			}
 			view.client.open("resume");
-			view.press("/");
-			view.press("council");
-			view.press("\r");
-			view.press("\r");
+			view.client.render(120);
+			view.client.handleNativeEvent({
+				type: "activate",
+				key: "sidebar",
+				item: `s${stableKey(ircRoomId("council"))}`,
+			});
 			// Unjoined: Enter offers Spy first, which watches without joining.
 			view.press("\r");
 			const selected = () => {

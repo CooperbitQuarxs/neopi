@@ -58,6 +58,7 @@ it("ignores a click then activate on a member of a sidebar-previewed room", () =
 	});
 	try {
 		client.open();
+		client.describe(cx);
 		// Preview #beta from the sidebar without activating it.
 		client.handleNativeEvent({ type: "select", key: "sidebar", item: `s${stableKey("room:beta")}` });
 		const previewed = client.describe(cx);
