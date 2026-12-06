@@ -35,6 +35,17 @@ describe("IRC client feed", () => {
 		expect(after.p?.selected).toBe(before.p?.selected);
 	});
 
+	it("keeps following when opposite scroll motions cancel before the next frame", () => {
+		const feed = new IrcClientFeed();
+		feed.describe(entries, true, id => id, false, "");
+		feed.scroll(-1);
+		feed.scroll(1);
+		const next = [...entries, entry("m3", "alpha", "new arrival", 3)];
+		feed.describe(next, true, id => id, false, "");
+		expect(feed.following).toBe(true);
+		expect(feed.selected(next)).toBe(next[2]);
+	});
+
 	for (const mode of ["dark", "light"] as const) {
 		it(`separates messages and marks each with its sender's colour (${mode})`, () => {
 			setThemeInstance(createTheme(getBuiltinThemes()[mode]!, { mode: "truecolor" }));

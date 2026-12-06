@@ -109,7 +109,6 @@ export class IrcClientFeed {
 
 	/** Scroll the view a page without moving the selection (a preview has no cursor to move). */
 	scrollPage(delta: -1 | 1): void {
-		if (delta < 0) this.#selection ??= this.#nativeSelection;
 		this.#page += delta * Math.max(1, this.#height - 1);
 		this.#nativeScroll = { by: delta < 0 ? "page-up" : "page-down", n: this.#nativeScroll.n + 1 };
 	}
@@ -120,7 +119,6 @@ export class IrcClientFeed {
 
 	/** Scroll the view without moving the selection. */
 	scroll(delta: -1 | 1, lines = 1): void {
-		if (delta < 0) this.#selection ??= this.#nativeSelection;
 		this.#page += delta * lines;
 		this.#nativeScroll = { by: delta < 0 ? "line-up" : "line-down", n: this.#nativeScroll.n + lines };
 	}
@@ -159,10 +157,13 @@ export class IrcClientFeed {
 		empty: string,
 	): NativeNode {
 		// The terminal owns the viewport here; a pending rows-only scroll must not leak into a later frame.
-		if (this.#page < 0) this.#follow = false;
+		if (this.#page < 0) {
+			this.#follow = false;
+			// Pin the last frame, not a message that arrived before this frame.
+			this.#selection ??= this.#nativeSelection;
+		}
 		this.#page = 0;
 		this.#traffic = traffic;
-		// An upward motion pins the last frame, not a message that arrived before this frame.
 		const selected = this.selected(entries);
 		this.#nativeSelection = selected && ircEntryId(selected);
 		this.#position = { index: selected ? entries.indexOf(selected) + 1 : 0, total: entries.length, below: 0 };
