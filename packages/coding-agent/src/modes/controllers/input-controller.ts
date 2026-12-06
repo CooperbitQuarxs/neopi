@@ -1620,7 +1620,7 @@ export class InputController {
 				try {
 					slashResult = await executeBuiltinSlashCommand(
 						text,
-						{ ctx: this.ctx, input, draftDetached },
+						{ ctx: this.ctx, input, draftDetached, typedText: submittedText },
 						commandActor,
 					);
 				} catch (error) {
@@ -2494,7 +2494,13 @@ export class InputController {
 					if (draftDetached) this.#detachSideSubmission(draftText, images);
 					const result = await executeBuiltinSlashCommand(
 						text,
-						{ ctx: this.ctx, input, draftDetached, focusedSession: route.target === "view" ? target : undefined },
+						{
+							ctx: this.ctx,
+							input,
+							draftDetached,
+							typedText: text,
+							focusedSession: route.target === "view" ? target : undefined,
+						},
 						commandActor,
 						route.target === "home" ? target : undefined,
 					);
@@ -2935,6 +2941,7 @@ export class InputController {
 	async handleQueueCommand(
 		text: string,
 		detached?: Pick<SubmittedUserInput, "text" | "images" | "imageLinks">,
+		typedText?: string,
 	): Promise<void> {
 		const source = detached ?? {
 			images: this.ctx.editor.pendingImages,
@@ -2943,7 +2950,7 @@ export class InputController {
 		const images = source.images?.length ? [...source.images] : undefined;
 		const imageLinks = images && source.imageLinks?.length ? [...source.imageLinks] : undefined;
 		await this.#queueForYield(text, {
-			typedText: detached?.text,
+			typedText,
 			images,
 			imageLinks,
 			detachedText: detached?.text,
@@ -2985,12 +2992,18 @@ export class InputController {
 		}
 
 		const messages = splitMessages.length > 0 ? splitMessages : [""];
-		const typedItems =
-			options.typedText !== undefined
-				? splitQueuedMessages(parseQueueShorthand(options.typedText) ?? options.typedText)
-				: undefined;
-		const mentions = messages.map((m, i) =>
-			this.#mentionDispatch(typedItems ? (typedItems[i] ?? "") : m, focused ? this.ctx.focusedAgentId : undefined),
+		const typedSlash = options.typedText !== undefined ? parseSlashCommand(options.typedText) : undefined;
+		const typedBody =
+			options.typedText === undefined
+				? undefined
+				: (parseQueueShorthand(options.typedText) ??
+					(typedSlash?.name === "queue" ? typedSlash.args : options.typedText));
+		const typedItems = typedBody !== undefined ? splitQueuedMessages(typedBody) : undefined;
+		// No trusted typed draft, no mention: rewritten or programmatic queue text never authorizes a DM.
+		const mentions = messages.map((_m, i) =>
+			typedItems
+				? this.#mentionDispatch(typedItems[i] ?? "", focused ? this.ctx.focusedAgentId : undefined)
+				: undefined,
 		);
 		const originalDraft = this.ctx.editor.getText();
 		const images = options.images?.length ? [...options.images] : undefined;
@@ -3319,6 +3332,7 @@ export class InputController {
 					ctx: this.ctx,
 					input,
 					draftDetached: true,
+					typedText: typed,
 					followUp: origin,
 				});
 				if (slashResult === true) {

@@ -1405,7 +1405,7 @@ export class UiHelpers {
 	async #deliverQueuedMessage(
 		message: CompactionQueuedMessage,
 		onQueued: (queued: readonly AgentMessage[]) => void,
-		onPlainQueued?: (message: CompactionQueuedMessage) => void,
+		onPlainQueued?: (message: CompactionQueuedMessage, queued: readonly AgentMessage[]) => void,
 	): Promise<void> {
 		const builtin = await executeBuiltinSlashCommand(message.text, {
 			ctx: this.ctx,
@@ -1416,12 +1416,16 @@ export class UiHelpers {
 			return;
 		}
 		if (typeof builtin === "string") {
+			let builtinQueued: readonly AgentMessage[] = [];
 			const forwarded = await this.ctx.session.prompt(builtin, {
 				streamingBehavior: message.mode,
 				images: message.images,
-				onPromptQueued: onQueued,
+				onPromptQueued: queued => {
+					builtinQueued = queued;
+					onQueued(queued);
+				},
 				// Same commit decision as a plain queued item: a later rollback can drop this prompt.
-				onPromptDispatched: () => onPlainQueued?.(message),
+				onPromptDispatched: () => onPlainQueued?.(message, builtinQueued),
 				excludeFileMentions: message.excludeFileMentions,
 			});
 			this.#parkLoopOnLocalConsume(message.text, forwarded);
@@ -1447,7 +1451,7 @@ export class UiHelpers {
 		// a resolved steer/followUp call that never queued must not count as dispatch.
 		const confirmQueued = (queued: readonly AgentMessage[]) => {
 			onQueued(queued);
-			if (queued.length > 0) onPlainQueued?.(message);
+			if (queued.length > 0) onPlainQueued?.(message, queued);
 		};
 		await this.ctx.withLocalSubmission(
 			message.text,
@@ -1512,8 +1516,9 @@ export class UiHelpers {
 			deliveredByFlush.push(...queued);
 		};
 		let restored = false;
-		const pendingDispatch: CompactionQueuedMessage[] = [];
-		const onPlainQueued = (held: CompactionQueuedMessage) => pendingDispatch.push(held);
+		const pendingDispatch: { held: CompactionQueuedMessage; queued: readonly AgentMessage[] }[] = [];
+		const onPlainQueued = (held: CompactionQueuedMessage, queued: readonly AgentMessage[] = []) =>
+			pendingDispatch.push({ held, queued });
 		let firstDispatched = false;
 		let deliveriesDone = false;
 		let flushCommitted = false;
@@ -1527,7 +1532,16 @@ export class UiHelpers {
 		};
 		const firePendingDispatch = () => {
 			if (!flushCommitted || !deliveriesDone || laterRolledBack) return;
-			for (const held of pendingDispatch.splice(0)) held.onDispatched?.();
+			const stillQueued = new Set<AgentMessage>([
+				...this.ctx.session.agent.peekSteeringQueue(),
+				...this.ctx.session.agent.peekFollowUpQueue(),
+			]);
+			const consumed = new Set<AgentMessage>(this.ctx.session.messages);
+			for (const entry of pendingDispatch.splice(0)) {
+				// Operator-dequeued/restored held items left the queue unconsumed: no DM.
+				if (entry.queued.length > 0 && !entry.queued.some(m => stillQueued.has(m) || consumed.has(m))) continue;
+				entry.held.onDispatched?.();
+			}
 		};
 		const tryFireFirst = () => {
 			if (deliveriesDone && !restored) fireFirstDispatch();
