@@ -45,7 +45,7 @@ export function resolveAgentMentionToken(
 /** Complete quoted file references (`@"…"` / `@'…'`): `@name` inside them is path text, never a mention. */
 export function quotedFileReferenceRanges(text: string): { start: number; end: number }[] {
 	const ranges: { start: number; end: number }[] = [];
-	for (const match of text.matchAll(/(^|\s)@(?:"[^"]+"|'[^']+')/g)) {
+	for (const match of text.matchAll(/(^|[\s([{<"'`])@(?:"[^"]+"|'[^']+')/g)) {
 		const start = match.index + match[1]!.length;
 		ranges.push({ start, end: start + match[0].length - match[1]!.length });
 	}

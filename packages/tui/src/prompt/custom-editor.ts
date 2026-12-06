@@ -27,6 +27,7 @@ import {
 	AGENT_MENTION_RE,
 	agentMentionToken,
 	allowsAgentMentions,
+	quotedFileReferenceRanges,
 	resolveAgentMentionToken,
 } from "./agent-mention-syntax";
 import {
@@ -794,8 +795,11 @@ export class CustomEditor extends Editor {
 		for (let i = 0; i < lines.length; i++) {
 			const line = lines[i];
 			if (!line.includes("@")) continue;
+			const quoted = quotedFileReferenceRanges(line);
 			for (const match of line.matchAll(AGENT_MENTION_RE)) {
 				if (!includeTrailing && match.index + match[0].length === line.length && i === lines.length - 1) continue;
+				const at = match.index + match[1].length;
+				if (quoted.some(range => at >= range.start && at < range.end)) continue;
 				const mention = resolveAgentMentionToken(match[2], name => this.agentMentionColor(name) !== undefined);
 				if (!mention) continue;
 				const token = agentMentionToken(mention.name);

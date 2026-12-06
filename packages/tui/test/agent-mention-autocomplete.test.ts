@@ -199,5 +199,6 @@ describe("@ agent mentions in the composer", () => {
 		expect(mentionedAgents('@"Planning @Scout notes.md" @Worker hi', known)).toEqual(["Worker"]);
 		expect(mentionedAgents("@'Draft @Worker plan.txt' @Scout hi", known)).toEqual(["Scout"]);
 		expect(mentionedAgents('@"Scout"', known)).toEqual([]);
+		expect(mentionedAgents('see (@"Planning @Scout notes.md") @Worker', known)).toEqual(["Worker"]);
 	});
 });
