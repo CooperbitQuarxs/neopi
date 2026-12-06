@@ -26,6 +26,15 @@ const original = theme;
 afterEach(() => setThemeInstance(original));
 
 describe("IRC client feed", () => {
+	it("keeps the last displayed selection when a message arrives before the scroll frame", () => {
+		const feed = new IrcClientFeed();
+		const before = feed.describe(entries, true, id => id, false, "");
+		feed.scroll(-1);
+		const after = feed.describe([...entries, entry("m3", "alpha", "new arrival", 3)], true, id => id, false, "");
+		if (before.k !== "list" || after.k !== "list") throw new Error("expected native feed lists");
+		expect(after.p?.selected).toBe(before.p?.selected);
+	});
+
 	for (const mode of ["dark", "light"] as const) {
 		it(`separates messages and marks each with its sender's colour (${mode})`, () => {
 			setThemeInstance(createTheme(getBuiltinThemes()[mode]!, { mode: "truecolor" }));

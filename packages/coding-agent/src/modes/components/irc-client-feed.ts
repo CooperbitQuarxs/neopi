@@ -76,6 +76,7 @@ export class IrcClientFeed {
 	#traffic = false;
 	/** Scroll requests forwarded to Tern for motions that move the view and not the selection. */
 	#nativeScroll: NativeScroll = { by: "end", n: 0 };
+	#nativeSelection: string | undefined;
 	readonly #native = new Memo();
 
 	get following(): boolean {
@@ -91,6 +92,7 @@ export class IrcClientFeed {
 		this.#follow = !entryId;
 		if (!entryId) this.#nativeScroll = { by: "end", n: this.#nativeScroll.n + 1 };
 		this.#selection = entryId;
+		this.#nativeSelection = entryId;
 		this.#reveal = !!entryId;
 		this.#anchor = undefined;
 		this.#offset = 0;
@@ -107,6 +109,7 @@ export class IrcClientFeed {
 
 	/** Scroll the view a page without moving the selection (a preview has no cursor to move). */
 	scrollPage(delta: -1 | 1): void {
+		if (delta < 0) this.#selection ??= this.#nativeSelection;
 		this.#page += delta * Math.max(1, this.#height - 1);
 		this.#nativeScroll = { by: delta < 0 ? "page-up" : "page-down", n: this.#nativeScroll.n + 1 };
 	}
@@ -117,6 +120,7 @@ export class IrcClientFeed {
 
 	/** Scroll the view without moving the selection. */
 	scroll(delta: -1 | 1, lines = 1): void {
+		if (delta < 0) this.#selection ??= this.#nativeSelection;
 		this.#page += delta * lines;
 		this.#nativeScroll = { by: delta < 0 ? "line-up" : "line-down", n: this.#nativeScroll.n + lines };
 	}
@@ -158,10 +162,9 @@ export class IrcClientFeed {
 		if (this.#page < 0) this.#follow = false;
 		this.#page = 0;
 		this.#traffic = traffic;
-		// After an explicit upward scroll, pin the selection to the newest message seen so far:
-		// left unpinned it resolves to the latest entry each frame and a new arrival jumps the feed.
-		if (!this.#follow && !this.#selection && entries.length) this.#selection = ircEntryId(entries.at(-1)!);
+		// An upward motion pins the last frame, not a message that arrived before this frame.
 		const selected = this.selected(entries);
+		this.#nativeSelection = selected && ircEntryId(selected);
 		this.#position = { index: selected ? entries.indexOf(selected) + 1 : 0, total: entries.length, below: 0 };
 		const selectedKey = selected ? ircFeedNodeKey(selected) : null;
 		return this.#native.get(
