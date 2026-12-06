@@ -1410,6 +1410,8 @@ export class UiHelpers {
 		const builtin = await executeBuiltinSlashCommand(message.text, {
 			ctx: this.ctx,
 			input: message.images ? { images: message.images } : undefined,
+			// Held intent stays on the message; replayed text never authorizes a mention.
+			queueDispatched: () => onPlainQueued?.(message, []),
 		});
 		if (builtin === true) {
 			this.#parkLoopOnLocalConsume(message.text, false);
@@ -1527,6 +1529,16 @@ export class UiHelpers {
 		let firstDmFired = false;
 		const fireFirstDispatch = () => {
 			if (firstDmFired || !firstDispatched || firstRolledBack || !firstPrompt) return;
+			// A queued first prompt (live first turns have no queued copy) must still
+			// be queued or already consumed; operator-removed means no DM.
+			if (firstQueued.length > 0) {
+				const stillQueued = new Set<AgentMessage>([
+					...this.ctx.session.agent.peekSteeringQueue(),
+					...this.ctx.session.agent.peekFollowUpQueue(),
+				]);
+				const consumed = new Set<AgentMessage>(this.ctx.session.messages);
+				if (!firstQueued.some(m => stillQueued.has(m) || consumed.has(m))) return;
+			}
 			firstDmFired = true;
 			firstPrompt.onDispatched?.();
 		};

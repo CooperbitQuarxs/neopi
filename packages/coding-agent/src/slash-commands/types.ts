@@ -206,6 +206,8 @@ export interface TuiSlashCommandRuntime {
 	draftDetached?: boolean;
 	/** The submitted draft as typed, before input hooks rewrote it; only it can authorize agent mentions. */
 	typedText?: string;
+	/** Called only when a queued replay actually enqueues its prompt (compaction-flush delivery confirmation). */
+	queueDispatched?: () => void;
 	/** Submitted with the follow-up key from this conversation position: queue behind the active run
 	 *  rather than interrupt it. */
 	followUp?: ConversationPosition;

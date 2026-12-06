@@ -2942,6 +2942,7 @@ export class InputController {
 		text: string,
 		detached?: Pick<SubmittedUserInput, "text" | "images" | "imageLinks">,
 		typedText?: string,
+		onDispatched?: () => void,
 	): Promise<void> {
 		const source = detached ?? {
 			images: this.ctx.editor.pendingImages,
@@ -2949,13 +2950,20 @@ export class InputController {
 		};
 		const images = source.images?.length ? [...source.images] : undefined;
 		const imageLinks = images && source.imageLinks?.length ? [...source.imageLinks] : undefined;
-		await this.#queueForYield(text, {
+		const accepted = await this.#queueForYield(text, {
 			typedText,
 			images,
 			imageLinks,
 			detachedText: detached?.text,
 			focused: !detached && Boolean(this.ctx.focusedAgentId) && !this.ctx.approvalOwnsComposer,
 		});
+		if (accepted.length > 0) onDispatched?.();
+	}
+
+	/** Queue body of a typed draft: shorthand body, a typed /queue's args, or the draft itself. */
+	#typedQueueBody(typedText: string): string {
+		const slash = parseSlashCommand(typedText);
+		return parseQueueShorthand(typedText) ?? (slash?.name === "queue" ? slash.args : typedText);
 	}
 
 	async #queueForYield(
@@ -2992,12 +3000,7 @@ export class InputController {
 		}
 
 		const messages = splitMessages.length > 0 ? splitMessages : [""];
-		const typedSlash = options.typedText !== undefined ? parseSlashCommand(options.typedText) : undefined;
-		const typedBody =
-			options.typedText === undefined
-				? undefined
-				: (parseQueueShorthand(options.typedText) ??
-					(typedSlash?.name === "queue" ? typedSlash.args : options.typedText));
+		const typedBody = options.typedText !== undefined ? this.#typedQueueBody(options.typedText) : undefined;
 		const typedItems = typedBody !== undefined ? splitQueuedMessages(typedBody) : undefined;
 		// No trusted typed draft, no mention: rewritten or programmatic queue text never authorizes a DM.
 		const mentions = messages.map((_m, i) =>
@@ -3313,7 +3316,17 @@ export class InputController {
 			) {
 				return;
 			}
-			const heldMention = this.#mentionDispatch(typed);
+			const itemMentions = splitQueuedMessages(this.#typedQueueBody(typed))
+				.map(item => this.#mentionDispatch(item))
+				.filter(m => m !== undefined);
+			const heldMention = itemMentions.length
+				? {
+						onPromptDispatched: () => {
+							for (const m of itemMentions) m.onPromptDispatched();
+						},
+						excludeFileMentions: [...new Set(itemMentions.flatMap(m => m.excludeFileMentions))],
+					}
+				: undefined;
 			this.ctx.queueCompactionMessage(text, "followUp", images, {
 				preserveDraft: true,
 				...(heldMention && {

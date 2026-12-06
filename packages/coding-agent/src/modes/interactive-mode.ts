@@ -11187,8 +11187,9 @@ export class InteractiveMode implements InteractiveModeContext {
 		message: string,
 		detached?: Pick<SubmittedUserInput, "text" | "images" | "imageLinks">,
 		typedText?: string,
+		onDispatched?: () => void,
 	): Promise<void> {
-		return this.#inputController.handleQueueCommand(message, detached, typedText);
+		return this.#inputController.handleQueueCommand(message, detached, typedText, onDispatched);
 	}
 
 	handleBtwCommand(question: string, images?: ImageContent[], title?: string): Promise<boolean> {
