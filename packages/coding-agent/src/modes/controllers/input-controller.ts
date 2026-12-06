@@ -53,9 +53,10 @@ import { expandEmoticons } from "@oh-my-pi/pi-tui/prompt/emoji-autocomplete";
 import { setCachedImageDimensions } from "@oh-my-pi/pi-tui/prompt/image-references";
 import { createPromptActionAutocompleteProvider } from "@oh-my-pi/pi-tui/prompt/prompt-action-autocomplete";
 import { createModelMentionSource } from "@oh-my-pi/pi-tui/prompt/model-mention-autocomplete";
+import { mentionedAgents } from "@oh-my-pi/pi-tui/prompt/agent-mention-syntax";
 import { createModelBrowserSource } from "../model-browser-source";
 import { formatQueueShorthand, parseQueueShorthand, splitQueuedMessages } from "@oh-my-pi/pi-tui/prompt/queue-input";
-import type { ControlActor } from "../../control/actor";
+import { type ControlActor, currentControlActor } from "../../control/actor";
 import { invokeSkillCommandFromText, isKnownSkillCommand } from "../../modes/skill-command";
 import { parseFileSlashInvocation, renderFileSlashCommand } from "../../extensibility/slash-commands";
 import type { InteractiveModeContext, SubmittedUserInput } from "../../modes/types";
@@ -72,6 +73,7 @@ import { pickRecentFocusableAgentId } from "./session-focus-controller";
 import { executeBuiltinSlashCommand, lookupBuiltinSlashCommand } from "../../slash-commands/builtin-registry";
 import { focusedCommandRoute, type FocusedCommandEffect } from "../../slash-commands/focused-command-effects";
 import { restoreDetachedDraft } from "../../slash-commands/helpers/draft";
+import { sendOperatorDms } from "../../slash-commands/helpers/irc";
 import { parseSlashCommand } from "../../slash-commands/helpers/parse";
 import { isTinyLocalModelKey } from "../../tiny/models";
 import { tinyTitleClient } from "../../tiny/title-client";
@@ -1544,6 +1546,7 @@ export class InputController {
 			const queueBody = parseQueueShorthand(text);
 			if (queueBody !== undefined) {
 				const accepted = await this.#queueForYield(queueBody, {
+					typedText: submittedText,
 					historyText: !deferred && this.ctx.liveCallActive ? undefined : text,
 					images: inputImages,
 					imageLinks: inputImageLinks,
@@ -1617,7 +1620,7 @@ export class InputController {
 				try {
 					slashResult = await executeBuiltinSlashCommand(
 						text,
-						{ ctx: this.ctx, input, draftDetached },
+						{ ctx: this.ctx, input, draftDetached, typedText: submittedText },
 						commandActor,
 					);
 				} catch (error) {
@@ -1777,7 +1780,16 @@ export class InputController {
 			// Queue input during compaction
 			if (this.ctx.session.isCompacting) {
 				const images = inputImages && inputImages.length > 0 ? [...inputImages] : undefined;
-				this.ctx.queueCompactionMessage(text, "steer", images);
+				const heldMention = this.#mentionDispatch(submittedText);
+				this.ctx.queueCompactionMessage(
+					text,
+					"steer",
+					images,
+					heldMention && {
+						onDispatched: heldMention.onPromptDispatched,
+						excludeFileMentions: heldMention.excludeFileMentions,
+					},
+				);
 				// An inline `/loop` body queued here arms the loop only when it is
 				// an actual model prompt. Skill/bash/python bodies never reach this
 				// branch, but an extension-command body would otherwise be retained
@@ -1853,6 +1865,9 @@ export class InputController {
 			// Only the prompt about to reach the main agent, after hooks and the chain.
 			const liveEntryId = deferred ? undefined : this.#reserveLiveEntryId();
 
+			// Recipients come from what she typed: a hook, the chain or a prompt-returning command adds none.
+			// They are DMed only once the session actually dispatches this prompt (live or queued).
+			const mention = this.#mentionDispatch(submittedText);
 			// If streaming, use prompt() with steer behavior
 			// This handles extension commands (execute immediately), prompt template expansion, and queueing
 			if (this.ctx.session.isStreaming) {
@@ -1876,6 +1891,10 @@ export class InputController {
 								streamingBehavior: "steer",
 								images,
 								...(commandActor && { commandActor }),
+								...(mention && {
+									onPromptDispatched: mention.onPromptDispatched,
+									excludeFileMentions: mention.excludeFileMentions,
+								}),
 								...live.options,
 							}),
 						{ imageCount: images?.length ?? 0 },
@@ -1929,6 +1948,10 @@ export class InputController {
 						imageLinks: inputImageLinks,
 						streamingBehavior: "steer",
 						entryId: liveEntryId,
+						...(mention && {
+							onPromptDispatched: mention.onPromptDispatched,
+							excludeFileMentions: mention.excludeFileMentions,
+						}),
 					},
 					{ clearEditor: false },
 				);
@@ -1957,6 +1980,10 @@ export class InputController {
 								streamingBehavior: "steer",
 								images,
 								...(commandActor && { commandActor }),
+								...(mention && {
+									onPromptDispatched: mention.onPromptDispatched,
+									excludeFileMentions: mention.excludeFileMentions,
+								}),
 								...live.options,
 							}),
 						{
@@ -2360,6 +2387,35 @@ export class InputController {
 		);
 	}
 
+	/**
+	 * DM a plain prompt, as typed, to every distinct Agent Hub agent it `@`-mentions, waking
+	 * each; `except` (the agent the prompt itself goes to) gets none. Runs beside the
+	 * dispatch and reports each delivery like `/irc`. Eval/REPL input and remote-control
+	 * submissions (not typed by the operator, so not hers to send) never fan out.
+	 */
+	#mentionDispatch(
+		typed: string,
+		except?: string,
+	): { onPromptDispatched: () => void; excludeFileMentions: string[] } | undefined {
+		const source = this.ctx.agentMentions;
+		if (!source || !typed.includes("@") || currentControlActor()) return undefined;
+		if (parseReplEvalInput(typed.trim(), this.ctx.session.extensionRunner?.getEvalBackendAliases()) !== undefined) {
+			return undefined;
+		}
+		const recognized = mentionedAgents(typed, name => source.mentionable(name));
+		if (recognized.length === 0) return undefined;
+		const peers = recognized.filter(name => name !== except);
+		let sent = false;
+		return {
+			excludeFileMentions: recognized,
+			onPromptDispatched: () => {
+				if (sent) return;
+				sent = true;
+				if (peers.length > 0) void sendOperatorDms(this.ctx, peers, typed.trim());
+			},
+		};
+	}
+
 	/** Submit to the focused agent, except for explicitly confirmed host-owned commands. */
 	async #submitToFocusedSession(
 		text: string,
@@ -2438,7 +2494,13 @@ export class InputController {
 					if (draftDetached) this.#detachSideSubmission(draftText, images);
 					const result = await executeBuiltinSlashCommand(
 						text,
-						{ ctx: this.ctx, input, draftDetached, focusedSession: route.target === "view" ? target : undefined },
+						{
+							ctx: this.ctx,
+							input,
+							draftDetached,
+							typedText: text,
+							focusedSession: route.target === "view" ? target : undefined,
+						},
 						commandActor,
 						route.target === "home" ? target : undefined,
 					);
@@ -2504,9 +2566,21 @@ export class InputController {
 				// optimistically painting a user message for a locally consumed command.
 				await target.prompt(text, { streamingBehavior, images, ...(commandActor && { commandActor }) });
 			} else {
+				// The focused agent receives the prompt itself; anyone else it mentions gets a DM,
+				// but only once the target session actually dispatches the prompt.
+				const mention = commandPrompt ? undefined : this.#mentionDispatch(text, focusedId);
 				await this.ctx.withLocalSubmission(
 					text,
-					() => promptTarget.prompt(text, { streamingBehavior, images, ...(commandActor && { commandActor }) }),
+					() =>
+						promptTarget.prompt(text, {
+							streamingBehavior,
+							images,
+							...(commandActor && { commandActor }),
+							...(mention && {
+								onPromptDispatched: mention.onPromptDispatched,
+								excludeFileMentions: mention.excludeFileMentions,
+							}),
+						}),
 					{ imageCount: images?.length ?? 0 },
 				);
 			}
@@ -2867,6 +2941,7 @@ export class InputController {
 	async handleQueueCommand(
 		text: string,
 		detached?: Pick<SubmittedUserInput, "text" | "images" | "imageLinks">,
+		typedText?: string,
 	): Promise<void> {
 		const source = detached ?? {
 			images: this.ctx.editor.pendingImages,
@@ -2875,6 +2950,7 @@ export class InputController {
 		const images = source.images?.length ? [...source.images] : undefined;
 		const imageLinks = images && source.imageLinks?.length ? [...source.imageLinks] : undefined;
 		await this.#queueForYield(text, {
+			typedText,
 			images,
 			imageLinks,
 			detachedText: detached?.text,
@@ -2882,10 +2958,18 @@ export class InputController {
 		});
 	}
 
+	/** Queue body of a typed draft: shorthand body, a typed /queue's args, or the draft itself. */
+	#typedQueueBody(typedText: string): string {
+		const slash = parseSlashCommand(typedText);
+		return parseQueueShorthand(typedText) ?? (slash?.name === "queue" ? slash.args : typedText);
+	}
+
 	async #queueForYield(
 		text: string,
 		options: {
 			historyText?: string;
+			/** The draft as typed, before input hooks: mention intent comes from it, per split item. */
+			typedText?: string;
 			images?: ImageContent[];
 			focused?: boolean;
 			imageLinks?: (string | undefined)[];
@@ -2914,6 +2998,14 @@ export class InputController {
 		}
 
 		const messages = splitMessages.length > 0 ? splitMessages : [""];
+		const typedBody = options.typedText !== undefined ? this.#typedQueueBody(options.typedText) : undefined;
+		const typedItems = typedBody !== undefined ? splitQueuedMessages(typedBody) : undefined;
+		// No trusted typed draft, no mention: rewritten or programmatic queue text never authorizes a DM.
+		const mentions = messages.map((_m, i) =>
+			typedItems
+				? this.#mentionDispatch(typedItems[i] ?? "", focused ? this.ctx.focusedAgentId : undefined)
+				: undefined,
+		);
 		const originalDraft = this.ctx.editor.getText();
 		const images = options.images?.length ? [...options.images] : undefined;
 		const imageLinks = options.imageLinks
@@ -2926,10 +3018,13 @@ export class InputController {
 		if (!focused) this.releaseStaleYieldCompaction();
 		if (!focused && (this.ctx.session.isCompacting || this.ctx.yieldCompaction)) {
 			for (let index = 0; index < messages.length; index++) {
+				const held = mentions[index];
 				this.ctx.compactionQueuedMessages.push({
 					text: messages[index] ?? "",
+					literalPayload: true,
 					mode: "followUp",
 					images: index === 0 ? images : undefined,
+					...(held && { onDispatched: held.onPromptDispatched, excludeFileMentions: held.excludeFileMentions }),
 				});
 			}
 			this.ctx.updatePendingMessagesDisplay();
@@ -2960,6 +3055,10 @@ export class InputController {
 				// and hands the whole list back if the first never reaches the agent.
 				const [first = "", ...rest] = messages;
 				const followUps = rest.length > 0 ? rest : undefined;
+				const restDispatch = mentions
+					.slice(1)
+					.map(m => m && { onPromptDispatched: m.onPromptDispatched, excludeFileMentions: m.excludeFileMentions });
+				const followUpDispatch = followUps && restDispatch.some(Boolean) ? restDispatch : undefined;
 				const [firstEntryId, ...restEntryIds] = entryIds;
 				const followUpEntryIds = followUps && restEntryIds.length > 0 ? (restEntryIds as string[]) : undefined;
 				const disposeRest = rest.map(message => this.ctx.recordLocalSubmission(message));
@@ -2971,6 +3070,11 @@ export class InputController {
 							imageLinks,
 							streamingBehavior: "followUp",
 							followUps,
+							...(mentions[0] && {
+								onPromptDispatched: mentions[0].onPromptDispatched,
+								excludeFileMentions: mentions[0].excludeFileMentions,
+							}),
+							...(followUpDispatch && { followUpDispatch }),
 							...(firstEntryId !== undefined && { entryId: firstEntryId, followUpEntryIds }),
 						}),
 					);
@@ -2985,6 +3089,11 @@ export class InputController {
 									streamingBehavior: "followUp",
 									followUps,
 									throwOnDrop: true,
+									...(mentions[0] && {
+										onPromptDispatched: mentions[0].onPromptDispatched,
+										excludeFileMentions: mentions[0].excludeFileMentions,
+									}),
+									...(followUpDispatch && { followUpDispatch }),
 									...(firstEntryId !== undefined && {
 										entryId: firstEntryId,
 										followUpEntryIds,
@@ -3021,20 +3130,38 @@ export class InputController {
 					message,
 					async () => {
 						if (focused) {
+							const mention = mentions[queuedCount];
 							await target.prompt(message, {
 								images: queuedImages,
 								streamingBehavior: "followUp",
 								runCommands: false,
+								...(mention && {
+									onPromptDispatched: mention.onPromptDispatched,
+									excludeFileMentions: mention.excludeFileMentions,
+								}),
 							});
 						} else if (entryId !== undefined) {
+							const mention = mentions[queuedCount];
 							await main.followUp(message, queuedImages, {
 								entryId,
 								onPromptQueued: () => {
 									queued = true;
 								},
+								...(mention && {
+									onPromptDispatched: mention.onPromptDispatched,
+									excludeFileMentions: mention.excludeFileMentions,
+								}),
 							});
 						} else {
-							await main.followUp(message, queuedImages);
+							const mention = mentions[queuedCount];
+							if (mention) {
+								await main.followUp(message, queuedImages, {
+									onPromptDispatched: mention.onPromptDispatched,
+									excludeFileMentions: mention.excludeFileMentions,
+								});
+							} else {
+								await main.followUp(message, queuedImages);
+							}
 						}
 					},
 					{ imageCount: queuedImages?.length ?? 0 },
@@ -3150,7 +3277,7 @@ export class InputController {
 			} finally {
 				hooksDone.resolve();
 			}
-			await this.#dispatchFollowUp(text, images, imageLinks, origin, admitted);
+			await this.#dispatchFollowUp(text, images, imageLinks, origin, admitted, draft);
 		} finally {
 			admitted();
 		}
@@ -3163,6 +3290,8 @@ export class InputController {
 		imageLinks: (string | undefined)[] | undefined,
 		origin: ConversationPosition,
 		admitted: () => void,
+		/** The draft as typed: only its mentions are DMed, never ones a hook or command added. */
+		typed: string,
 	): Promise<void> {
 		// Ctrl+Enter detached the draft before the first await, so a side command
 		// has no editor state left to release; a render failure hands it back.
@@ -3186,7 +3315,42 @@ export class InputController {
 			) {
 				return;
 			}
-			this.ctx.queueCompactionMessage(text, "followUp", images, { preserveDraft: true });
+			const postSlash = parseSlashCommand(text);
+			if (postSlash?.name === "queue") {
+				const deliveryItems = splitQueuedMessages(postSlash.args);
+				if (deliveryItems.length > 0) {
+					const typedItems = splitQueuedMessages(this.#typedQueueBody(typed));
+					deliveryItems.forEach((item, index) => {
+						const m = this.#mentionDispatch(typedItems[index] ?? "");
+						this.ctx.compactionQueuedMessages.push({
+							text: item,
+							literalPayload: true,
+							mode: "followUp",
+							images: index === 0 ? images : undefined,
+							...(m && { onDispatched: m.onPromptDispatched, excludeFileMentions: m.excludeFileMentions }),
+						});
+					});
+					this.ctx.editor.addToHistory(text);
+					this.ctx.updatePendingMessagesDisplay();
+					this.ctx.showStatus(
+						deliveryItems.length === 1
+							? translate("overlays.input_controller.queued_after_compaction")
+							: translate("overlays.input_controller.queued_after_compaction_count", {
+									length: `${deliveryItems.length}`,
+								}),
+					);
+					this.ctx.ui.requestRender();
+					return;
+				}
+			}
+			const heldMention = this.#mentionDispatch(this.#typedQueueBody(typed));
+			this.ctx.queueCompactionMessage(text, "followUp", images, {
+				preserveDraft: true,
+				...(heldMention && {
+					onDispatched: heldMention.onPromptDispatched,
+					excludeFileMentions: heldMention.excludeFileMentions,
+				}),
+			});
 			return;
 		}
 
@@ -3198,6 +3362,7 @@ export class InputController {
 					ctx: this.ctx,
 					input,
 					draftDetached: true,
+					typedText: typed,
 					followUp: origin,
 				});
 				if (slashResult === true) {
@@ -3234,13 +3399,21 @@ export class InputController {
 			this.ctx.showError(error instanceof Error ? error.message : String(error));
 		};
 
+		const mention = this.#mentionDispatch(typed);
 		if (this.ctx.session.isStreaming) {
 			this.ctx.editor.addToHistory(text);
 			try {
 				await this.ctx.withLocalSubmission(
 					text,
 					() => {
-						const pending = this.ctx.session.prompt(text, { streamingBehavior: "followUp", images });
+						const pending = this.ctx.session.prompt(text, {
+							streamingBehavior: "followUp",
+							images,
+							...(mention && {
+								onPromptDispatched: mention.onPromptDispatched,
+								excludeFileMentions: mention.excludeFileMentions,
+							}),
+						});
 						admitted();
 						return pending;
 					},
@@ -3260,7 +3433,13 @@ export class InputController {
 			await this.ctx.withLocalSubmission(
 				text,
 				() => {
-					const pending = this.ctx.session.prompt(text, { images });
+					const pending = this.ctx.session.prompt(text, {
+						images,
+						...(mention && {
+							onPromptDispatched: mention.onPromptDispatched,
+							excludeFileMentions: mention.excludeFileMentions,
+						}),
+					});
 					admitted();
 					return pending;
 				},
@@ -4072,6 +4251,7 @@ export class InputController {
 				registry: this.ctx.session.modelRegistry,
 				scopedModels: () => this.ctx.session.scopedModels.map(s => s.model),
 			}),
+			agentMentions: this.ctx.agentMentions,
 			// This TUI host uses the default registry; the receiving session can change with focus.
 			internalUrlCaller: () => {
 				const manager = this.ctx.viewSession.sessionManager;

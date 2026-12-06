@@ -105,6 +105,20 @@ function containsMatcher(pattern: string): (text: string) => boolean {
 }
 
 /**
+ * The invite picker's agent filter: fuzzy (or `/regex/`) over name and full model
+ * slug, and over the activity when one is given. Composer `@` mentions match the same way.
+ */
+export function ircAgentMatcher(
+	pattern: string,
+): (agent: { name: string; modelSlug: string; activity?: string }) => boolean {
+	const query = new FuzzyQuery(pattern);
+	return agent =>
+		query.match(agent.name).matches ||
+		query.match(agent.modelSlug).matches ||
+		(agent.activity !== undefined && query.match(agent.activity).matches);
+}
+
+/**
  * A search field's nodes: an `input` keyed `key` while it is edited, then what `MenuSearchField.render`
  * puts beside the text: the invalid-regex error, else the keys the field owns while it is edited.
  */
@@ -142,8 +156,9 @@ export class IrcInvitePickerComponent implements Component {
 		getKey: agent => agent.id,
 		getSearchText: agent => agent.name,
 		filter: (agents, pattern) => {
-			const query = new FuzzyQuery(pattern);
-			return agents.filter(agent => query.match(agent.name).matches || query.match(agent.modelSlug).matches);
+			const matches = ircAgentMatcher(pattern);
+			// Members may carry `activity`; the picker matches name and slug only.
+			return agents.filter(agent => matches({ name: agent.name, modelSlug: agent.modelSlug }));
 		},
 	});
 	readonly #native = new Memo();

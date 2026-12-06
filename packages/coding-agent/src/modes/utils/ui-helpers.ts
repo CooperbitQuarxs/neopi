@@ -1372,10 +1372,16 @@ export class UiHelpers {
 		text: string,
 		mode: "steer" | "followUp",
 		images?: ImageContent[],
-		options?: { preserveDraft?: boolean },
+		options?: { preserveDraft?: boolean; onDispatched?: () => void; excludeFileMentions?: readonly string[] },
 	): void {
 		const queuedImages = images && images.length > 0 ? images : undefined;
-		this.ctx.compactionQueuedMessages.push({ text, mode, images: queuedImages } as CompactionQueuedMessage);
+		this.ctx.compactionQueuedMessages.push({
+			text,
+			mode,
+			images: queuedImages,
+			onDispatched: options?.onDispatched,
+			excludeFileMentions: options?.excludeFileMentions,
+		} as CompactionQueuedMessage);
 		if (options?.preserveDraft) this.ctx.editor.addToHistory(text);
 		else this.ctx.editor.clearDraft(text);
 		this.ctx.updatePendingMessagesDisplay();
@@ -1399,46 +1405,71 @@ export class UiHelpers {
 	async #deliverQueuedMessage(
 		message: CompactionQueuedMessage,
 		onQueued: (queued: readonly AgentMessage[]) => void,
+		onPlainQueued?: (message: CompactionQueuedMessage, queued: readonly AgentMessage[]) => void,
 	): Promise<void> {
-		const builtin = await executeBuiltinSlashCommand(message.text, {
-			ctx: this.ctx,
-			input: message.images ? { images: message.images } : undefined,
-		});
+		const builtin = message.literalPayload
+			? false
+			: await executeBuiltinSlashCommand(message.text, {
+					ctx: this.ctx,
+					input: message.images ? { images: message.images } : undefined,
+				});
 		if (builtin === true) {
 			this.#parkLoopOnLocalConsume(message.text, false);
 			return;
 		}
 		if (typeof builtin === "string") {
+			let builtinQueued: readonly AgentMessage[] = [];
 			const forwarded = await this.ctx.session.prompt(builtin, {
 				streamingBehavior: message.mode,
 				images: message.images,
-				onPromptQueued: onQueued,
+				onPromptQueued: queued => {
+					builtinQueued = queued;
+					onQueued(queued);
+				},
+				// Same commit decision as a plain queued item: a later rollback can drop this prompt.
+				onPromptDispatched: () => onPlainQueued?.(message, builtinQueued),
+				excludeFileMentions: message.excludeFileMentions,
 			});
 			this.#parkLoopOnLocalConsume(message.text, forwarded);
 			return;
 		}
 		if (
-			await invokeSkillCommandFromText(this.ctx, message.text, message.mode, {
+			!message.literalPayload &&
+			(await invokeSkillCommandFromText(this.ctx, message.text, message.mode, {
 				propagateErrors: true,
 				queueOnly: true,
 				images: message.images,
 				onPromptQueued: onQueued,
-			})
+			}))
 		) {
 			return;
 		}
-		if (this.ctx.isKnownSlashCommand(message.text)) {
+		if (!message.literalPayload && this.ctx.isKnownSlashCommand(message.text)) {
 			// No `streamingBehavior`: this prompt never queues (a busy session rejects it).
 			const forwarded = await this.ctx.session.prompt(message.text);
 			this.#parkLoopOnLocalConsume(message.text, forwarded);
 			return;
 		}
+		// Confirmed insertion only: onPromptQueued fires from the actual queue push;
+		// a resolved steer/followUp call that never queued must not count as dispatch.
+		const confirmQueued = (queued: readonly AgentMessage[]) => {
+			onQueued(queued);
+			if (queued.length > 0) onPlainQueued?.(message, queued);
+		};
 		await this.ctx.withLocalSubmission(
 			message.text,
 			() =>
 				message.mode === "followUp"
-					? this.ctx.session.followUp(message.text, message.images, { onPromptQueued: onQueued })
-					: this.ctx.session.steer(message.text, message.images, { onPromptQueued: onQueued }),
+					? this.ctx.session.followUp(message.text, message.images, {
+							...(message.literalPayload && { runCommands: false, expandPromptTemplates: false }),
+							onPromptQueued: confirmQueued,
+							excludeFileMentions: message.excludeFileMentions,
+						})
+					: this.ctx.session.steer(message.text, message.images, {
+							...(message.literalPayload && { runCommands: false, expandPromptTemplates: false }),
+							onPromptQueued: confirmQueued,
+							excludeFileMentions: message.excludeFileMentions,
+						}),
 			{ imageCount: message.images?.length ?? 0 },
 		);
 	}
@@ -1490,6 +1521,46 @@ export class UiHelpers {
 			deliveredByFlush.push(...queued);
 		};
 		let restored = false;
+		const pendingDispatch: { held: CompactionQueuedMessage; queued: readonly AgentMessage[] }[] = [];
+		const onPlainQueued = (held: CompactionQueuedMessage, queued: readonly AgentMessage[] = []) =>
+			pendingDispatch.push({ held, queued });
+		let firstDispatched = false;
+		let deliveriesDone = false;
+		let flushCommitted = false;
+		let laterRolledBack = false;
+		let firstRolledBack = false;
+		let firstDmFired = false;
+		const fireFirstDispatch = () => {
+			if (firstDmFired || !firstDispatched || firstRolledBack || !firstPrompt) return;
+			// A queued first prompt (live first turns have no queued copy) must still
+			// be queued or already consumed; operator-removed means no DM.
+			if (firstQueued.length > 0) {
+				const stillQueued = new Set<AgentMessage>([
+					...this.ctx.session.agent.peekSteeringQueue(),
+					...this.ctx.session.agent.peekFollowUpQueue(),
+				]);
+				const consumed = new Set<AgentMessage>(this.ctx.session.messages);
+				if (!firstQueued.some(m => stillQueued.has(m) || consumed.has(m))) return;
+			}
+			firstDmFired = true;
+			firstPrompt.onDispatched?.();
+		};
+		const firePendingDispatch = () => {
+			if (!flushCommitted || !deliveriesDone || laterRolledBack) return;
+			const stillQueued = new Set<AgentMessage>([
+				...this.ctx.session.agent.peekSteeringQueue(),
+				...this.ctx.session.agent.peekFollowUpQueue(),
+			]);
+			const consumed = new Set<AgentMessage>(this.ctx.session.messages);
+			for (const entry of pendingDispatch.splice(0)) {
+				// Operator-dequeued/restored held items left the queue unconsumed: no DM.
+				if (entry.queued.length > 0 && !entry.queued.some(m => stillQueued.has(m) || consumed.has(m))) continue;
+				entry.held.onDispatched?.();
+			}
+		};
+		const tryFireFirst = () => {
+			if (deliveriesDone && !restored) fireFirstDispatch();
+		};
 		// The fire-and-forget first prompt belongs to the session once admitted (queued, or its turn
 		// started): a restore then leaves it out of the batch, and keeps its queued messages, instead
 		// of sending it again on the next flush — unless the prompt itself fails.
@@ -1514,33 +1585,44 @@ export class UiHelpers {
 			// A `rest` delivery and the fire-and-forget first prompt can both fail; restore once.
 			if (restored) return;
 			restored = true;
+			laterRolledBack = true;
 			firstLeftOut = firstAdmitted !== undefined && !firstFailed;
 			this.ctx.session.dropQueuedMessages(firstLeftOut ? deliveredByFlush : [...deliveredByFlush, ...firstQueued]);
 			const batch = firstLeftOut ? queuedMessages.filter(message => message !== firstPrompt) : queuedMessages;
 			this.ctx.compactionQueuedMessages = batch;
+			// The first prompt stays delivered when left out of the restored batch.
+			if (firstLeftOut) fireFirstDispatch();
 			reportFailure(batch.length, error);
 		};
 
 		try {
 			if (options?.willRetry) {
+				flushCommitted = true;
 				for (const message of queuedMessages) {
-					await this.#deliverQueuedMessage(message, onDelivered);
+					await this.#deliverQueuedMessage(message, onDelivered, onPlainQueued);
 				}
+				deliveriesDone = true;
+				firePendingDispatch();
+				tryFireFirst();
 				this.ctx.updatePendingMessagesDisplay();
 				return;
 			}
 
 			let firstPromptIndex = -1;
 			for (let i = 0; i < queuedMessages.length; i++) {
-				if (!this.ctx.isKnownSlashCommand(queuedMessages[i].text)) {
+				if (queuedMessages[i].literalPayload || !this.ctx.isKnownSlashCommand(queuedMessages[i].text)) {
 					firstPromptIndex = i;
 					break;
 				}
 			}
 			if (firstPromptIndex === -1) {
+				flushCommitted = true;
 				for (const message of queuedMessages) {
-					await this.#deliverQueuedMessage(message, onDelivered);
+					await this.#deliverQueuedMessage(message, onDelivered, onPlainQueued);
 				}
+				deliveriesDone = true;
+				firePendingDispatch();
+				tryFireFirst();
 				return;
 			}
 
@@ -1553,7 +1635,7 @@ export class UiHelpers {
 				// preCommands are all slash commands; #deliverQueuedMessage handles
 				// that branch (no local-submission marking needed since slash
 				// commands don't generate a matching user message_start).
-				await this.#deliverQueuedMessage(message, onDelivered);
+				await this.#deliverQueuedMessage(message, onDelivered, onPlainQueued);
 			}
 
 			const onFirstQueued = (queued: readonly AgentMessage[]) => {
@@ -1566,6 +1648,7 @@ export class UiHelpers {
 				// already started leaves the batch instead.
 				if (!restored || firstLeftOut) return;
 				if (firstAdmitted.length > 0) {
+					firstRolledBack = true;
 					this.ctx.session.dropQueuedMessages(firstAdmitted);
 				} else {
 					firstLeftOut = true;
@@ -1608,7 +1691,7 @@ export class UiHelpers {
 			// are rebuilt as user-attributed custom messages so queued `/skill:` text
 			// is not sent as a literal prompt after compaction.
 			let promptPromise: Promise<unknown>;
-			if (isKnownSkillCommand(this.ctx, first.text)) {
+			if (!first.literalPayload && isKnownSkillCommand(this.ctx, first.text)) {
 				const built = await buildSkillCommandPrompt(this.ctx, first.text, first.mode, first.images);
 				promptPromise = built
 					? this.ctx.session
@@ -1619,6 +1702,8 @@ export class UiHelpers {
 							})
 							.then(sent => {
 								if (sent === false) onFirstDropped();
+								flushCommitted = true;
+								firePendingDispatch();
 							}, onFirstFailed)
 					: Promise.resolve();
 			} else {
@@ -1629,6 +1714,13 @@ export class UiHelpers {
 						images: first.images,
 						onPromptQueued: onFirstQueued,
 						onPromptAdmitted: onFirstAdmitted,
+						onPromptDispatched: () => {
+							firstDispatched = true;
+							if (firstLeftOut) fireFirstDispatch();
+							else tryFireFirst();
+						},
+						excludeFileMentions: first.excludeFileMentions,
+						...(first.literalPayload && { runCommands: false, expandPromptTemplates: false }),
 					})
 					.catch((error: unknown) => {
 						disposeFirstPrompt();
@@ -1637,7 +1729,7 @@ export class UiHelpers {
 			}
 
 			for (const message of rest) {
-				await this.#deliverQueuedMessage(message, onDelivered);
+				await this.#deliverQueuedMessage(message, onDelivered, onPlainQueued);
 				// The first prompt failed while the rest was still being delivered: the whole batch is
 				// back in the compaction queue, so take back what was delivered since and stop.
 				if (restored) {
@@ -1645,11 +1737,19 @@ export class UiHelpers {
 					return;
 				}
 			}
+			deliveriesDone = true;
+			firePendingDispatch();
+			tryFireFirst();
 			this.ctx.updatePendingMessagesDisplay();
 			// The dispatch above bypasses `getUserInput`, so nothing would schedule
 			// the next loop iteration for a prompt queued during compaction.
 			if (this.ctx.loopModeEnabled) this.ctx.armLoopAutoSubmit();
-			void promptPromise;
+			// Commit point for later held messages: the first prompt has settled
+			// (dispatched, soft-dropped, or failed) and no rollback removed them.
+			void promptPromise.then(() => {
+				flushCommitted = true;
+				firePendingDispatch();
+			});
 		} catch (error) {
 			restoreQueue(error);
 		}

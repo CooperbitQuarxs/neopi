@@ -167,9 +167,12 @@ import planModeApprovedPrompt from "../prompts/system/plan-mode-approved.md" wit
 import planModeCompactInstructionsPrompt from "../prompts/system/plan-mode-compact-instructions.md" with { type: "text" };
 import {
 	type AgentHubRegistry,
+	type AgentRecordLike,
 	canReviveAgent,
 	isAgentTranscriptReadOnly,
+	isHubRosterRef,
 } from "@oh-my-pi/pi-tui/overlays/agent-hub-types";
+import { agentColorHex } from "@oh-my-pi/pi-tui/overlays/agent-identity";
 import { AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
 import {
 	type IrcClientOpenRequest,
@@ -182,7 +185,8 @@ import { cfgIrcOperatorHandle, DEFAULT_IRC_OPERATOR_HANDLE } from "../irc/settin
 import { executeSend } from "../irc/messaging";
 import { registerPersistedSubagents } from "../registry/persisted-agents";
 import type { AgentCostSnapshot } from "@oh-my-pi/pi-tui/overlays/agent-hub-projection";
-import { sumSubagentTreeCost } from "./agent-hub-runtime";
+import { isInHubSession, sumSubagentTreeCost } from "./agent-hub-runtime";
+import { type ComposerAgentMentionSource, createAgentMentionSource } from "../irc/agent-mentions";
 import {
 	type AgentSession,
 	type AgentSessionEvent,
@@ -2302,6 +2306,32 @@ export class InteractiveMode implements InteractiveModeContext {
 		return this.#ircClient;
 	}
 	/**
+	 * The Agent Hub's agents for composer `@` mentions, with what the side panel shows
+	 * each doing. Empty while the operator is not an IRC participant: a mention DMs.
+	 */
+	readonly agentMentions: ComposerAgentMentionSource = createAgentMentionSource({
+		roster: () => {
+			if (!this.#ircOperatorId || this.collabGuest) return [];
+			const registry = AgentRegistry.global();
+			const root = registry.rootForSession(this.session);
+			const file = this.sessionManager.getSessionFile();
+			const rootSessionFile = file?.endsWith(".jsonl") ? file : undefined;
+			const copied =
+				this.#hubCopiedRefs.root === rootSessionFile ? this.#hubCopiedRefs.refs : new Set<AgentRecordLike>();
+			return registry
+				.list()
+				.filter(
+					ref =>
+						isHubRosterRef(ref) &&
+						registry.isInRootTree(ref.id, root) &&
+						(!rootSessionFile || isInHubSession(ref, rootSessionFile, copied)),
+				)
+				.map(ref => ({ ref, observed: this.#observerRegistry.getSession(ref.id) }));
+		},
+	});
+	/** Verified fork copies the persisted scan of `root` found; the Agent Hub lists them too. */
+	#hubCopiedRefs: { root: string | undefined; refs: Set<AgentRecordLike> } = { root: undefined, refs: new Set() };
+	/**
 	 * Send an IRC message as the operator: to a peer id or `all`, optionally as a
 	 * reply. Resolves with the delivery summary the hub tool would report.
 	 */
@@ -2738,6 +2768,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.editor.skillFilePath = name => this.skillCommands.get(`skill:${name}`)?.filePath;
 		this.editor.resolveModelMention = selector => this.#resolveModelMentionChip(selector);
 		this.editor.modelMentionSelector = agent => this.session.modelMentions.find(m => m.agent === agent)?.selector;
+		this.editor.agentMentionColor = name =>
+			this.agentMentions.mentionable(name) ? agentColorHex(theme, name) : undefined;
 		this.editor.fileHyperlink = (filePath, text) => fileHyperlink(filePath, text, { line: 1 });
 		this.#ownsStartedUi = wasStarted;
 		this.keybindings = KeybindingsManager.inMemory();
@@ -4844,6 +4876,12 @@ export class InteractiveMode implements InteractiveModeContext {
 			followUps?: string[];
 			entryId?: string;
 			followUpEntryIds?: string[];
+			onPromptDispatched?: () => void;
+			excludeFileMentions?: readonly string[];
+			followUpDispatch?: readonly (
+				| { onPromptDispatched?: () => void; excludeFileMentions?: readonly string[] }
+				| undefined
+			)[];
 		},
 		options?: { preserveDraft?: boolean; clearEditor?: boolean },
 	): SubmittedUserInput {
@@ -4857,6 +4895,9 @@ export class InteractiveMode implements InteractiveModeContext {
 			followUps: input.followUps,
 			entryId: input.entryId,
 			followUpEntryIds: input.followUpEntryIds,
+			onPromptDispatched: input.onPromptDispatched,
+			excludeFileMentions: input.excludeFileMentions,
+			followUpDispatch: input.followUpDispatch,
 			cancelled: false,
 			started: false,
 		};
@@ -5806,8 +5847,11 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (!rootSessionFile || this.#subagentCostHydratedRoot === rootSessionFile) return;
 		if (!this.sessionManager.isSessionOnDisk()) return;
 		this.#subagentCostHydratedRoot = rootSessionFile;
+		const copied = new Set<AgentRecordLike>();
+		this.#hubCopiedRefs = { root: rootSessionFile, refs: copied };
 		registerPersistedSubagents(AgentRegistry.global(), rootSessionFile, {
 			shouldContinue: () => this.sessionManager.getSessionFile() === rootSessionFile,
+			onCopiedRef: ref => copied.add(ref),
 		}).catch(error => {
 			logger.warn("Persisted subagent cost hydration failed", { rootSessionFile, error: String(error) });
 		});
@@ -9703,6 +9747,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		nextEditor.skillFilePath = name => this.skillCommands.get(`skill:${name}`)?.filePath;
 		nextEditor.resolveModelMention = selector => this.#resolveModelMentionChip(selector);
 		nextEditor.modelMentionSelector = agent => this.session.modelMentions.find(m => m.agent === agent)?.selector;
+		nextEditor.agentMentionColor = previousEditor.agentMentionColor;
 		nextEditor.fileHyperlink = (filePath, text) => fileHyperlink(filePath, text, { line: 1 });
 		nextEditor.onAutocompleteCancel = () => {
 			this.ui.requestRender(true);
@@ -11156,8 +11201,9 @@ export class InteractiveMode implements InteractiveModeContext {
 	handleQueueCommand(
 		message: string,
 		detached?: Pick<SubmittedUserInput, "text" | "images" | "imageLinks">,
+		typedText?: string,
 	): Promise<void> {
-		return this.#inputController.handleQueueCommand(message, detached);
+		return this.#inputController.handleQueueCommand(message, detached, typedText);
 	}
 
 	handleBtwCommand(question: string, images?: ImageContent[], title?: string): Promise<boolean> {
