@@ -19,6 +19,7 @@ import {
 import { bottomBorder, row, topBorder } from "@oh-my-pi/pi-tui/chrome/overlay-box";
 import { formatKeyHints } from "@oh-my-pi/pi-tui/key-hint-format";
 import { compileMenuRegex } from "@oh-my-pi/pi-tui/menu-search";
+import { parseSgrMouse } from "@oh-my-pi/pi-tui/mouse";
 import { agentColored } from "@oh-my-pi/pi-tui/overlays/agent-identity";
 import { statusGlyph, statusGlyphSpan } from "@oh-my-pi/pi-tui/overlays/agent-hub-renderer";
 import { col, compact, item, keyed, list, node, span, stableKey, text } from "@oh-my-pi/pi-tui/native/describe";
@@ -113,6 +114,7 @@ interface ClientOptions {
 	viewerKeys?: readonly KeyId[];
 	trafficKeys?: readonly KeyId[];
 	quickReplyKeys?: readonly KeyId[];
+	editDraft?(editor: CustomEditor): Promise<void>;
 }
 
 type Page = "quick" | "dms" | "roster";
@@ -177,6 +179,11 @@ export class IrcClientComponent implements Component {
 	});
 	readonly #rosterView = new MenuViewport();
 	readonly #search = new MenuSearchField();
+	readonly #messageSearch = new MenuSearchField();
+	#messageMatches: { entries: readonly IrcLogEntry[]; query: string; result: readonly IrcLogEntry[] } | undefined;
+	#messageQuery = "";
+	#feedHit: { left: number; right: number; bottom: number } | undefined;
+	#editingDraft = false;
 	readonly #feed = new IrcClientFeed();
 	readonly #previewFeed = new IrcClientFeed();
 	readonly #editors = new Map<IrcConversationId, CustomEditor>();
@@ -287,11 +294,47 @@ export class IrcClientComponent implements Component {
 		this.#invite.close();
 		this.#search.focused = false;
 		this.#search.setValue("");
+		this.#messageSearch.focused = false;
+		this.#messageSearch.setValue("");
+		this.#syncMessageSearch();
 		this.#previewEnabled = false;
 	}
 
 	#name(id: string): string {
 		return id === this.#host.operatorId ? this.#host.operatorName : (this.#names.get(id) ?? id);
+	}
+
+	#syncMessageSearch(): void {
+		const query = this.#messageSearch.value;
+		if (query === this.#messageQuery) return;
+		this.#messageQuery = query;
+		this.#messageMatches = undefined;
+		this.#feed.reset();
+	}
+
+	#entries(id = this.#model.selected): readonly IrcLogEntry[] {
+		const entries = this.#model.entries(id);
+		if (id !== this.#model.selected || !this.#messageQuery) return entries;
+		const query = this.#messageQuery;
+		const cached = this.#messageMatches;
+		if (cached?.entries === entries && cached.query === query) return cached.result;
+		const match = matcher(query);
+		const result = entries.filter(({ message }) =>
+			match(`${sanitizeDisplaySingleLine(this.#name(message.from))}: ${message.groupText ?? message.body}`),
+		);
+		this.#messageMatches = { entries, query, result };
+		return result;
+	}
+
+	async #editDraft(editor: CustomEditor): Promise<void> {
+		if (this.#busy || this.#editingDraft || !this.options.editDraft) return;
+		this.#editingDraft = true;
+		try {
+			await this.options.editDraft(editor);
+		} finally {
+			this.#editingDraft = false;
+			if (this.#open) this.options.requestRender();
+		}
 	}
 
 	#title(id: IrcConversationId): string {
@@ -728,6 +771,25 @@ export class IrcClientComponent implements Component {
 
 	#handleInput(data: string): void {
 		this.#notice = undefined;
+		if (data.startsWith("\x1b[<")) {
+			const event = parseSgrMouse(data);
+			const hit = this.#feedHit;
+			if (
+				event &&
+				event.wheel !== null &&
+				!event.release &&
+				hit &&
+				!this.#popup &&
+				!this.#invite.isOpen &&
+				event.row >= 2 &&
+				event.row < hit.bottom &&
+				event.col >= hit.left &&
+				event.col < hit.right
+			) {
+				(this.#preview() ? this.#previewFeed : this.#feed).scroll(event.wheel, 3);
+			}
+			return;
+		}
 		if (this.options.viewerKeys?.some(key => matchesKey(data, key))) {
 			this.options.onClose();
 			return;
@@ -753,6 +815,11 @@ export class IrcClientComponent implements Component {
 			} else if (!this.#busy) popup.input.handleInput(data);
 			return;
 		}
+		if (this.#messageSearch.focused) {
+			this.#messageSearch.handleInput(data);
+			this.#syncMessageSearch();
+			return;
+		}
 		if (this.#search.focused) {
 			this.#search.handleInput(data);
 			this.#previewEnabled = true;
@@ -773,7 +840,7 @@ export class IrcClientComponent implements Component {
 		}
 		if (this.options.quickReplyKeys?.some(key => matchesKey(data, key))) {
 			if (!isKeyRepeat(data) && this.#region === "center" && this.#page !== "roster") {
-				const entry = this.#feed.selected(this.#model.entries());
+				const entry = this.#feed.selected(this.#entries());
 				const id = entry && this.#replyConversation(entry);
 				if (entry && id) {
 					this.#activate(id, false, id === ircEntryConversationId(entry) ? ircEntryId(entry) : undefined);
@@ -787,12 +854,25 @@ export class IrcClientComponent implements Component {
 		if (this.#insert && !(listFocused && this.#canSend(this.#model.selected))) this.#insert = false;
 		// Only insert mode hands keys to the composer; in normal mode nothing reaches the draft.
 		const editor = this.#insert ? this.#editor(this.#model.selected) : undefined;
-		if (action && action !== "pending" && action.kind === "page" && this.#page !== "roster") {
-			// The message list pages its selection; a sidebar preview or an unfocused list just scrolls.
-			if (this.#preview()) this.#previewFeed.scrollPage(action.delta);
-			else if (listFocused) this.#feed.page(this.#model.entries(), action.delta);
-			else this.#feed.scrollPage(action.delta);
-			return;
+		if (action && action !== "pending" && this.#page !== "roster") {
+			if (action.kind === "page") {
+				if (this.#preview()) this.#previewFeed.scrollPage(action.delta);
+				else if (listFocused) this.#feed.page(this.#entries(), action.delta);
+				else this.#feed.scrollPage(action.delta);
+				return;
+			}
+			// In navigation, page the visible feed without first leaving the sidebar.
+			if (!editor && (listFocused || this.#region === "sidebar")) {
+				if (action.kind === "halfPage") {
+					if (listFocused) this.#feed.halfPage(this.#entries(), action.delta);
+					else (this.#preview() ? this.#previewFeed : this.#feed).scrollHalfPage(action.delta);
+					return;
+				}
+				if (action.kind === "scroll") {
+					(this.#preview() ? this.#previewFeed : this.#feed).scroll(action.delta);
+					return;
+				}
+			}
 		}
 		if (
 			action &&
@@ -809,6 +889,9 @@ export class IrcClientComponent implements Component {
 			else if (editor) {
 				this.#insert = false;
 				this.#keys.reset();
+			} else if (this.#messageSearch.value && this.#region === "center") {
+				this.#messageSearch.setValue("");
+				this.#syncMessageSearch();
 			} else if (this.#search.value) {
 				this.#search.setValue("");
 				this.#refresh();
@@ -825,14 +908,17 @@ export class IrcClientComponent implements Component {
 			return;
 		}
 		if (editor) {
-			if (!this.#busy && !(isKeyRepeat(data) && kb.matches(data, "tui.input.submit"))) editor.handleInput(data);
+			if (kb.matches(data, "app.editor.external")) {
+				if (!isKeyRepeat(data)) void this.#editDraft(editor);
+			} else if (!this.#busy && !this.#editingDraft && !(isKeyRepeat(data) && kb.matches(data, "tui.input.submit")))
+				editor.handleInput(data);
 			return;
 		}
 		if (action === "pending") {
 			// The message list answers a lone `g` at once; menus elsewhere keep Vim's `gg`.
 			if (listFocused) {
 				this.#keys.reset();
-				this.#feed.select(this.#model.entries(), 0);
+				this.#feed.select(this.#entries(), 0);
 			}
 			return;
 		}
@@ -882,7 +968,11 @@ export class IrcClientComponent implements Component {
 			else this.#shortcuts(data, selected?.type === "conversation" ? selected.key : target);
 			return;
 		}
-		const entries = this.#model.entries();
+		const entries = this.#entries();
+		if (action?.kind === "search") {
+			this.#messageSearch.focused = true;
+			return;
+		}
 		const compose = matchesKey(data, "i") || (action?.kind === "confirm" && target !== IRC_TRAFFIC_ID);
 		if (compose) {
 			if (this.#canSend(target)) this.#insert = true;
@@ -898,8 +988,6 @@ export class IrcClientComponent implements Component {
 								: label("read_only");
 			}
 		} else if (action?.kind === "move") this.#feed.move(entries, action.delta);
-		else if (action?.kind === "halfPage") this.#feed.halfPage(entries, action.delta);
-		else if (action?.kind === "scroll") this.#feed.scroll(action.delta);
 		else if (action?.kind === "boundary")
 			this.#feed.select(entries, action.edge === "first" ? 0 : entries.length - 1);
 		else if (action?.kind === "confirm" && target === IRC_TRAFFIC_ID) this.#openTrafficEntry();
@@ -933,7 +1021,7 @@ export class IrcClientComponent implements Component {
 
 	/** Enter on a Traffic message: open the conversation it belongs to, at that message. */
 	#openTrafficEntry(): void {
-		const entries = this.#model.entries();
+		const entries = this.#entries();
 		const entry = this.#feed.selected(entries);
 		if (!entry) return;
 		const id = ircEntryConversationId(entry);
@@ -956,6 +1044,7 @@ export class IrcClientComponent implements Component {
 	}
 
 	render(width: number): readonly string[] {
+		this.#feedHit = undefined;
 		if (!this.#open || width < 5) return [];
 		const height = Math.max(5, this.options.maxRows());
 		this.#sidebarRows = height - 4;
@@ -977,6 +1066,7 @@ export class IrcClientComponent implements Component {
 		const sideOnly = inner < 2 * MIN_PANE_WIDTH + 1 && showSidebar;
 		const membersOnly = showMembers && inner < 3 * MIN_PANE_WIDTH + 2;
 		const centerWidth = Math.max(1, inner - sidebarWidth - membersWidth - Number(showSidebar) - Number(showMembers));
+		const centerLeft = 1 + sidebarWidth + Number(showSidebar);
 		const columns: { region: Region; width: number; lines: readonly string[] }[] = [];
 		if (showSidebar && !membersOnly) {
 			const columnWidth = sideOnly ? inner : sidebarWidth;
@@ -989,7 +1079,7 @@ export class IrcClientComponent implements Component {
 				lines:
 					this.#page === "roster"
 						? this.#renderRoster(centerWidth, mainRows)
-						: this.#renderConversation(id, room, centerWidth, mainRows, preview),
+						: this.#renderConversation(id, room, centerWidth, mainRows, preview, centerLeft),
 			});
 		}
 		if (showMembers) {
@@ -1001,7 +1091,15 @@ export class IrcClientComponent implements Component {
 			});
 		}
 		// Only the activated conversation at the live edge marks arrivals read.
-		if (!sideOnly && !membersOnly && this.focused && this.#page !== "roster" && !preview && this.#feed.following) {
+		if (
+			!sideOnly &&
+			!membersOnly &&
+			this.focused &&
+			this.#page !== "roster" &&
+			!preview &&
+			!this.#messageQuery &&
+			this.#feed.following
+		) {
 			this.#model.markRead();
 		}
 		const vertical = theme.fg("border", theme.boxRound.vertical);
@@ -1020,14 +1118,15 @@ export class IrcClientComponent implements Component {
 			}
 			lines.push(line);
 		}
-		const hint = this.#search.focused
-			? this.#search.render(Math.max(1, inner - 2), SEARCH_THEME)
+		const search = this.#messageSearch.focused ? this.#messageSearch : this.#search;
+		const hint = search.focused
+			? search.render(Math.max(1, inner - 2), SEARCH_THEME)
 			: theme.fg("dim", this.#hints(room));
+		const query =
+			this.#region === "center" && this.#page !== "roster" ? this.#messageSearch.value : this.#search.value;
 		lines.push(
 			row(
-				this.#page !== "roster" && !this.#search.focused && this.#search.value
-					? `${label("search")}: ${sanitizeDisplaySingleLine(this.#search.value)}  ${hint}`
-					: hint,
+				!search.focused && query ? `${label("search")}: ${sanitizeDisplaySingleLine(query)}  ${hint}` : hint,
 				width,
 			),
 		);
@@ -1069,6 +1168,10 @@ export class IrcClientComponent implements Component {
 		const showSidebar = cx.cols >= 2 * MIN_PANE_WIDTH + 1 || this.#region === "sidebar";
 		const showMembers =
 			(cx.cols >= 3 * MIN_PANE_WIDTH + 2 && (room?.members.length ?? 0) > 0) || this.#region === "members";
+		const search = this.#messageSearch.focused ? this.#messageSearch : this.#search;
+		const query =
+			this.#region === "center" && this.#page !== "roster" ? this.#messageSearch.value : this.#search.value;
+		const regexError = search.focused ? compileMenuRegex(search.value)?.error : undefined;
 		const center =
 			this.#page === "roster"
 				? this.#describeRoster()
@@ -1078,29 +1181,33 @@ export class IrcClientComponent implements Component {
 			keyed(col([center], { grow: 1, basis: 0, role: "omp.irc.center", gap: "sm" }), "center"),
 			showMembers && this.#describeMembers(room),
 		]);
-		if (this.focused && this.#page !== "roster" && !preview && this.#feed.following) this.#model.markRead();
-		const status = this.#error ?? (this.#busy ? label("working") : this.#notice);
+		if (this.focused && this.#page !== "roster" && !preview && !this.#messageQuery && this.#feed.following)
+			this.#model.markRead();
+		const status = regexError
+			? t("tui.components.search.invalid_regex", { error: regexError })
+			: (this.#error ?? (this.#busy ? label("working") : this.#notice));
 		return node("col", { role: "omp.irc.client", gap: "sm", grow: 1 }, [
 			node("row", { justify: "between", align: "center" }, [text([span("IRC", "title")]), escCloseButton()], "head"),
-			node("row", { gap: "lg", align: "stretch", grow: 1, role: "omp.irc.panes" }, panes, "panes"),
-			...compact([
-				this.#page !== "roster" && !this.#search.focused && this.#search.value
-					? keyed(
-							text([span(`${label("search")}: ${sanitizeDisplaySingleLine(this.#search.value)}`, "accent")]),
-							"query",
-						)
-					: undefined,
-				this.#search.focused
-					? node(
+			...(search.focused
+				? [
+						node(
 							"input",
-							{ text: this.#search.value, cursor: this.#search.cursor, prompt: [span("/", "muted")] },
+							{ text: search.value, cursor: search.cursor, sendable: false, prompt: [span("/", "muted")] },
 							undefined,
 							"search",
-						)
+						),
+					]
+				: []),
+			node("row", { gap: "lg", align: "stretch", grow: 1, role: "omp.irc.panes" }, panes, "panes"),
+			...compact([
+				!search.focused && query
+					? keyed(text([span(`${label("search")}: ${sanitizeDisplaySingleLine(query)}`, "accent")]), "query")
 					: undefined,
 				status
 					? keyed(
-							text([span(status, this.#error ? "error" : this.#notice ? "warning" : "muted")], { wrap: "word" }),
+							text([span(status, regexError || this.#error ? "error" : this.#notice ? "warning" : "muted")], {
+								wrap: "word",
+							}),
 							"status",
 						)
 					: undefined,
@@ -1213,7 +1320,7 @@ export class IrcClientComponent implements Component {
 		showSidebar: boolean,
 		showMembers: boolean,
 	): NativeNode {
-		const entries = this.#model.entries(id);
+		const entries = this.#entries(id);
 		const canSend = !preview && this.#canSend(id);
 		const traffic = id === IRC_TRAFFIC_ID;
 		const listFocused = this.focused && this.#region === "center" && !preview;
@@ -1246,10 +1353,10 @@ export class IrcClientComponent implements Component {
 		feed.measure(Math.max(MIN_PANE_WIDTH, cx.cols - sides), Math.floor(this.options.maxRows() * 0.66));
 		const messages = feed.describe(
 			entries,
-			listFocused && !this.#insert,
+			listFocused && !this.#insert && !this.#messageSearch.focused,
 			name => this.#name(name),
 			traffic,
-			label("no_messages"),
+			label(!preview && this.#messageQuery ? "no_matches" : "no_messages"),
 		);
 		const { index, total } = feed.position;
 		const children: NativeChild[] = [
@@ -1260,6 +1367,7 @@ export class IrcClientComponent implements Component {
 		if (canSend) {
 			const editor = this.#editor(id);
 			editor.focused = listFocused && this.#insert;
+			editor.nativeKeyPassthrough = !editor.focused;
 			editor.setVimMode(getMenuSearchVimMode());
 			children.push(editor);
 		} else if (!traffic) {
@@ -1347,13 +1455,25 @@ export class IrcClientComponent implements Component {
 			this.#invite.handleNativeEvent({ ...event, key });
 			return;
 		}
+		if (leafKey(event.key) === "search" && (event.type === "edit" || event.type === "undo")) {
+			const search = this.#messageSearch.focused ? this.#messageSearch : this.#search;
+			if (search.focused) search.input.handleNativeEvent(event);
+			if (search === this.#search) {
+				this.#previewEnabled = true;
+				this.#refresh();
+			}
+			this.#syncMessageSearch();
+			return;
+		}
 		if (event.type === "action") {
+			this.#blurSearch();
 			if (event.act === "close") this.options.onClose();
 			else if (event.act === "pick" || event.act === "open")
 				this.#pickMessage(leafKey(event.key), event.act === "open");
 			return;
 		}
 		if (event.type !== "select" && event.type !== "activate") return;
+		this.#blurSearch();
 		const activate = event.type === "activate" && !this.#busy;
 		const popup = this.#popup;
 		switch (leafKey(event.key)) {
@@ -1406,11 +1526,17 @@ export class IrcClientComponent implements Component {
 	/** A click on a message selects it as `j`/`k` would; a double-click then opens it as Enter does. */
 	#pickMessage(key: string, open: boolean): void {
 		if (this.#page === "roster" || this.#preview()) return;
-		const entries = this.#model.entries();
+		const entries = this.#entries();
 		if (!this.#feed.selectNodeKey(entries, key)) return;
 		this.#region = "center";
 		this.#insert = false;
 		if (open && this.#model.selected === IRC_TRAFFIC_ID) this.#openTrafficEntry();
+	}
+
+	#blurSearch(): void {
+		this.#messageSearch.focused = false;
+		this.#search.focused = false;
+		this.#syncMessageSearch();
 	}
 
 	#hints(room: IrcClientRoom | undefined): string {
@@ -1427,6 +1553,8 @@ export class IrcClientComponent implements Component {
 			confirm: formatKeyHints(kb.getKeys("tui.select.confirm")),
 			search: formatKeyHints(kb.getKeys("tui.select.search")),
 			submit: formatKeyHints(kb.getKeys("tui.input.submit")),
+			external: formatKeyHints(kb.getKeys("app.editor.external")),
+			scroll: `${formatKeyHints(kb.getKeys("tui.select.scrollUp"))}/${formatKeyHints(kb.getKeys("tui.select.scrollDown"))}`,
 			cancel: formatKeyHints(kb.getKeys("tui.select.cancel")),
 		};
 		if (this.#region === "members")
@@ -1435,9 +1563,11 @@ export class IrcClientComponent implements Component {
 		if (this.#region === "sidebar")
 			return `${label("hint.sidebar", keys)}${this.#host.canCreate ? `  ${label("hint.create")}` : ""}${room && supports(room, "invite") ? `  ${label("hint.invite")}` : ""}`;
 		const id = this.#model.selected;
-		if (this.#insert) return label("hint.compose", keys);
-		if (this.#canSend(id)) return label("hint.normal", keys);
-		const hint = label(id === IRC_TRAFFIC_ID ? "hint.traffic" : "hint.read_only", keys);
+		if (this.#insert)
+			return `${label("hint.compose", keys)}${this.options.editDraft && keys.external ? ` · ${label("hint.external", keys)}` : ""}`;
+		const scroll = getMenuSearchVimMode() ? ` · ${label("hint.scroll", keys)}` : "";
+		if (this.#canSend(id)) return `${label("hint.normal", keys)}${scroll}`;
+		const hint = `${label(id === IRC_TRAFFIC_ID ? "hint.traffic" : "hint.read_only", keys)}${scroll}`;
 		const reply = formatKeyHints(this.options.quickReplyKeys ?? []);
 		return reply ? `${hint} · ${label("hint.quick_reply", { reply })}` : hint;
 	}
@@ -1539,8 +1669,9 @@ export class IrcClientComponent implements Component {
 		width: number,
 		height: number,
 		preview: boolean,
+		left: number,
 	): string[] {
-		const entries = this.#model.entries(id);
+		const entries = this.#entries(id);
 		const canSend = !preview && this.#canSend(id);
 		const traffic = id === IRC_TRAFFIC_ID;
 		const listFocused = this.focused && this.#region === "center" && !preview;
@@ -1582,9 +1713,11 @@ export class IrcClientComponent implements Component {
 		const feed = preview ? this.#previewFeed : this.#feed;
 		// One row reports where the selection sits and what lies below it.
 		const budget = Math.max(1, height - 2 - composer.length);
-		const showMessageCursor = listFocused && !this.#insert;
+		this.#feedHit = { left, right: left + width, bottom: budget + 2 };
+		const showMessageCursor = listFocused && !this.#insert && !this.#messageSearch.focused;
 		const lines = feed.render(entries, width, budget, showMessageCursor, id => this.#name(id), traffic);
-		if (!entries.length) lines.push(theme.fg("dim", ` ${label("no_messages")}`));
+		if (!entries.length)
+			lines.push(theme.fg("dim", ` ${label(!preview && this.#messageQuery ? "no_matches" : "no_messages")}`));
 		while (lines.length < budget) lines.push("");
 		const { index, total, below } = feed.position;
 		const where = total ? theme.fg("dim", label("position", { index, total })) : "";

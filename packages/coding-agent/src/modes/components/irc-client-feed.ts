@@ -89,6 +89,7 @@ export class IrcClientFeed {
 
 	reset(entryId?: string): void {
 		this.#follow = !entryId;
+		if (!entryId) this.#nativeScroll = { by: "end", n: this.#nativeScroll.n + 1 };
 		this.#selection = entryId;
 		this.#reveal = !!entryId;
 		this.#anchor = undefined;
@@ -110,10 +111,14 @@ export class IrcClientFeed {
 		this.#nativeScroll = { by: delta < 0 ? "page-up" : "page-down", n: this.#nativeScroll.n + 1 };
 	}
 
-	/** Scroll the view one line without moving the selection. */
-	scroll(delta: -1 | 1): void {
-		this.#page += delta;
-		this.#nativeScroll = { by: delta < 0 ? "line-up" : "line-down", n: this.#nativeScroll.n + 1 };
+	scrollHalfPage(delta: -1 | 1): void {
+		this.scroll(delta, Math.max(1, Math.floor(this.#height / 2)));
+	}
+
+	/** Scroll the view without moving the selection. */
+	scroll(delta: -1 | 1, lines = 1): void {
+		this.#page += delta * lines;
+		this.#nativeScroll = { by: delta < 0 ? "line-up" : "line-down", n: this.#nativeScroll.n + lines };
 	}
 
 	/**
@@ -150,6 +155,7 @@ export class IrcClientFeed {
 		empty: string,
 	): NativeNode {
 		// The terminal owns the viewport here; a pending rows-only scroll must not leak into a later frame.
+		if (this.#page < 0) this.#follow = false;
 		this.#page = 0;
 		this.#traffic = traffic;
 		const selected = this.selected(entries);
@@ -314,7 +320,7 @@ export class IrcClientFeed {
 		const maxTop = Math.max(0, starts.at(-1)! - height);
 		const anchor = this.#anchor ? entries.findIndex(entry => ircEntryId(entry) === this.#anchor?.id) : -1;
 		let top = this.#follow ? maxTop : anchor >= 0 ? starts[anchor]! + this.#anchor!.line : this.#offset;
-		let selected = this.selected(entries);
+		const selected = this.selected(entries);
 		if (this.#reveal && selected) {
 			const index = entries.indexOf(selected);
 			const start = starts[index]!;
@@ -327,11 +333,6 @@ export class IrcClientFeed {
 		this.#page = 0;
 		top = Math.max(0, Math.min(maxTop, top + page));
 		if (page !== 0) this.#follow = top === maxTop;
-		if (page && traffic) {
-			const index = starts.findIndex((start, index) => start < top + height && starts[index + 1]! > top);
-			selected = this.#follow ? entries.at(-1) : entries[index];
-			this.#selection = !this.#follow && selected ? ircEntryId(selected) : undefined;
-		}
 		this.#offset = top;
 		const firstHidden = starts.findIndex((start, index) => index < entries.length && start >= top + height);
 		this.#position = {

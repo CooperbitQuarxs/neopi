@@ -328,7 +328,6 @@ describe("IRC client", () => {
 				});
 			}
 			view.client.open("resume");
-			view.press("\x1b");
 			view.press("/");
 			view.press("council");
 			view.press("\r");
@@ -377,6 +376,28 @@ describe("IRC client", () => {
 			expect(view.close).not.toHaveBeenCalled();
 		} finally {
 			setMenuSearchVimMode(false);
+			view.dispose();
+		}
+	});
+
+	it("filters Traffic by sender and body, and opens the selected match's conversation", async () => {
+		const view = mount();
+		try {
+			await send(view.bus, "A", "Shayna", "ready from A");
+			await send(view.bus, "A", "Shayna", "not a match");
+			await send(view.bus, "B", "Shayna", "ready from B");
+			view.client.open("traffic");
+			view.press("/");
+			for (const key of "/^A: ready") view.press(key);
+			view.press("\r");
+			const rows = () => Bun.stripANSI(view.client.render(120).join("\n"));
+			expect(rows()).toContain("ready from A");
+			expect(rows()).not.toContain("ready from B");
+			expect(rows()).not.toContain("not a match");
+			view.press("\r");
+			expect(view.model.selected).toBe(ircDmId("Shayna", "A"));
+			expect(rows()).toContain("not a match");
+		} finally {
 			view.dispose();
 		}
 	});
