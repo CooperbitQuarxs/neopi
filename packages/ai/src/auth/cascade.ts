@@ -744,6 +744,20 @@ export class KeyCascade implements KeysApi {
 		if (!reference || reference.startsWith("!")) return;
 		return apiKeyAccountKey({ key: $envExact(reference) || reference });
 	}
+	/**
+	 * Opaque observation identity for a stored row. API-key rows include the key
+	 * material, so rotating an env-backed row starts fresh; command-backed or
+	 * unpeekable rows have no provable identity.
+	 */
+	storedIdentity(provider: string, credentialId: number): string | undefined {
+		const entry = this.#deps.pool.entries(provider).find(row => row.id === credentialId);
+		if (!entry) return;
+		if (entry.credential.type !== "api_key") return `stored:${credentialId}`;
+		const reference = entry.credential.key;
+		if (reference.startsWith("!")) return;
+		const key = this.#deps.overrides.peekConfigValue(reference);
+		return key ? `stored:${credentialId}:${apiKeyAccountKey({ key })}` : undefined;
+	}
 
 	setRuntime(provider: string, apiKey: string): void {
 		this.#deps.overrides.setRuntime(provider, apiKey);

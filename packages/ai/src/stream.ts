@@ -1246,8 +1246,18 @@ type AuthRetryFailure = {
 	attempt?: ObservedProviderAttempt;
 };
 
-function providerCredentialIdentity(apiKey: string | undefined, credentialId: number | undefined): string {
-	if (credentialId !== undefined) return `stored:${credentialId}`;
+function providerCredentialIdentity(
+	apiKey: string | undefined,
+	credentialId: number | undefined,
+	oauthIdentity?: OAuthRequestIdentity,
+): string {
+	// OAuth rows are one account across token refreshes; a stored API key row can
+	// point at rotating material (env reference), so its identity includes the key.
+	if (credentialId !== undefined) {
+		return oauthIdentity || !apiKey
+			? `stored:${credentialId}`
+			: `stored:${credentialId}:${apiKeyAccountKey({ key: apiKey })}`;
+	}
 	return apiKey && apiKey !== NO_AUTH_SENTINEL ? apiKeyAccountKey({ key: apiKey }) : "keyless";
 }
 
@@ -1256,11 +1266,12 @@ function describeProviderAttempt(
 	apiKey: string | undefined,
 	credentialId: number | undefined,
 	send: ProviderSendReceipt,
+	oauthIdentity?: OAuthRequestIdentity,
 ): ObservedProviderAttempt {
 	const { api, model, stopReason, stopDetails, errorId, errorStatus, errorMessage } = message;
 	return {
 		...stampProviderSettlement(),
-		credential: providerCredentialIdentity(apiKey, credentialId),
+		credential: providerCredentialIdentity(apiKey, credentialId, oauthIdentity),
 		refusal: send.refusal,
 		message: {
 			api,
@@ -1439,6 +1450,14 @@ function hasCredentialHeader(headers: Record<string, string> | undefined): boole
 	return headers !== undefined && Object.keys(headers).some(name => CREDENTIAL_HEADER.test(name));
 }
 
+/**
+ * The credential string is an envelope (JSON, encoded token); the wire bearer
+ * is derived from it, so exact-echo redaction of the envelope cannot remove it.
+ */
+function hasStructuredCredential(model: Model<Api>): boolean {
+	return model.api === "google-gemini-cli" || model.api === "kiro-api";
+}
+
 function streamSimpleRequest<TApi extends Api>(
 	model: Model<TApi>,
 	context: Context,
@@ -1471,7 +1490,7 @@ function streamSimpleRequest<TApi extends Api>(
 			let emittedReplayUnsafeEvent = false;
 			const observation = providerObservationScope.getStore();
 			const canObserve = observableAuth && apiKey !== AUTHENTICATED_SENTINEL;
-			const send: ProviderSendReceipt = { sent: false };
+			const send: ProviderSendReceipt = { sent: false, opaqueWireAuth: hasStructuredCredential(model) };
 			let attempt: ObservedProviderAttempt | undefined;
 			const flushBuffered = (): void => {
 				emitBufferedEvents(outer, bufferedEvents);
@@ -1508,6 +1527,7 @@ function streamSimpleRequest<TApi extends Api>(
 							apiKey,
 							credentialId,
 							send,
+							oauthIdentity,
 						);
 					}
 					if (!emittedReplayUnsafeEvent && event.type === "start") {
@@ -1556,6 +1576,7 @@ function streamSimpleRequest<TApi extends Api>(
 						apiKey,
 						credentialId,
 						send,
+						oauthIdentity,
 					);
 				}
 				if (
@@ -1641,7 +1662,7 @@ function streamSimpleRequest<TApi extends Api>(
 				if (nextKey === undefined) break;
 				if (
 					failure.attempt &&
-					failure.attempt.credential !== providerCredentialIdentity(nextKey, nextCredentialId)
+					failure.attempt.credential !== providerCredentialIdentity(nextKey, nextCredentialId, nextOAuthIdentity)
 				) {
 					providerObservationScope.getStore()?.abandoned(failure.attempt);
 				}
@@ -1674,7 +1695,7 @@ function streamSimpleRequest<TApi extends Api>(
 	if (!observation || outerSend || !observableAuth || callerAuthOverride) {
 		return withProbedThinking(model, context, requestOptions, streamSimpleDispatch);
 	}
-	const send: ProviderSendReceipt = { sent: false };
+	const send: ProviderSendReceipt = { sent: false, opaqueWireAuth: hasStructuredCredential(model) };
 	const bearer = typeof requestOptions.apiKey === "string" ? requestOptions.apiKey : getEnvApiKey(model.provider);
 	const inner = providerSendScope.run(send, () =>
 		withProbedThinking(model, context, requestOptions, streamSimpleDispatch),
@@ -1697,6 +1718,7 @@ function streamSimpleRequest<TApi extends Api>(
 							bearer,
 							requestOptions.credentialId,
 							send,
+							requestOptions.oauthIdentity,
 						),
 					);
 				}
@@ -1723,6 +1745,7 @@ function streamSimpleRequest<TApi extends Api>(
 						bearer,
 						requestOptions.credentialId,
 						send,
+						requestOptions.oauthIdentity,
 					),
 				);
 			}

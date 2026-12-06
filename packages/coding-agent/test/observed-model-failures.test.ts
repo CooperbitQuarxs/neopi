@@ -37,6 +37,43 @@ test("rowless credential bindings are not inherited by fresh sessions", () => {
 	expect(store.bindingFor("session-b", "provider")).toBeUndefined();
 });
 
+test("picker reads ignore evidence for header auth, removed credentials and rotated stored keys", () => {
+	const model = buildModel({
+		provider: "fixture-read",
+		api: "openai-completions",
+		id: "fixture",
+		name: "Fixture",
+		baseUrl: "http://127.0.0.1:1/v1",
+		reasoning: false,
+		input: ["text"],
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: 4096,
+		maxTokens: 256,
+	});
+	const store = new ObservedModelFailures(() => 10);
+	const route = observedRoute(model);
+	const external = "key:opaque-a";
+	store.bind("s", model.provider, external, 10);
+	store.settle({ ...route, credential: external }, { order: 1, at: 10, reason: "failure" });
+	const runtime = { complete: true, identities: ["runtime"] };
+	expect(store.reasonForModel(model, "s", runtime, external)).toBe("failure");
+	// Header auth now sends a different credential than the one the reason belongs to.
+	expect(
+		store.reasonForModel({ ...model, headers: { Authorization: "Bearer b" } }, "s", runtime, external),
+	).toBeUndefined();
+	// The external key was removed; an empty eligible list is not a keyless route.
+	expect(store.reasonForModel(model, "s", { complete: true, identities: [] })).toBeUndefined();
+
+	const rowA = "stored:7:key:a";
+	store.settle({ ...route, credential: rowA }, { order: 2, at: 10, reason: "row failure" });
+	const rows = { complete: true, identities: [7] };
+	expect(store.reasonForModel(model, "s", rows, undefined, () => rowA)).toBe("row failure");
+	// Same row, rotated env material: the old key's failure does not carry over.
+	expect(store.reasonForModel(model, "s", rows, undefined, () => "stored:7:key:b")).toBeUndefined();
+	// Unprovable material (command-backed row) shows nothing.
+	expect(store.reasonForModel(model, "s", rows, undefined, () => undefined)).toBeUndefined();
+});
+
 test("unmapped provider errors redact credentials before compaction", () => {
 	const reason = compactObservedError(
 		"\u001b[31mDenied https://a:b@host/path?tenantTicket=opaque\nAuthorization: Basic dXNlcjpwYXNz",

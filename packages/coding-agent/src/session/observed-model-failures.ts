@@ -167,13 +167,23 @@ export class ObservedModelFailures {
 		sessionId: string,
 		eligible: { complete: boolean; identities: readonly (number | string)[] },
 		externalIdentity?: string,
+		storedIdentity?: (credentialId: number) => string | undefined,
 	): string | undefined {
 		this.#prune();
+		// Header auth replaces the resolver's credential on the wire, so evidence
+		// recorded under that credential says nothing about this route now.
+		if (model.resolveHeaders || hasCredentialHeader(model.headers)) return;
 		const route = observedRoute(model);
 		const own = this.bindingFor(sessionId, model.provider);
 		const ids = eligible.identities;
-		if (!ids.length || (ids.length === 1 && typeof ids[0] === "string")) {
-			if (!own || own.startsWith("stored:")) return;
+		if (!ids.length) {
+			// Only a proven keyless route keeps evidence once every credential is gone.
+			return own === "keyless"
+				? displayReason(this.#outcomes.get(this.#key({ ...route, credential: own }))?.reason)
+				: undefined;
+		}
+		if (ids.length === 1 && typeof ids[0] === "string") {
+			if (!own || own.startsWith("stored:") || own === "keyless") return;
 			if ((ids[0] === "runtime" || ids[0] === "config") && own !== externalIdentity) return;
 			if (ids[0] === "env") {
 				const key = getEnvApiKey(model.provider);
@@ -185,7 +195,9 @@ export class ObservedModelFailures {
 		let latest: Outcome | undefined;
 		for (const id of ids) {
 			if (typeof id !== "number") return;
-			const outcome = this.#outcomes.get(this.#key({ ...route, credential: `stored:${id}` }));
+			const credential = storedIdentity?.(id);
+			if (!credential) return;
+			const outcome = this.#outcomes.get(this.#key({ ...route, credential }));
 			if (!outcome?.reason) return;
 			if (!latest || outcome.order > latest.order) latest = outcome;
 		}
@@ -196,6 +208,12 @@ export class ObservedModelFailures {
 		this.#prune();
 		return displayReason(this.#outcomes.get(this.#key(identity))?.reason);
 	}
+}
+
+const CREDENTIAL_HEADER = /^(?:authorization|proxy-authorization|api-key|x-api-key|x-goog-api-key|cookie)$/i;
+
+function hasCredentialHeader(headers: Record<string, string> | undefined): boolean {
+	return headers !== undefined && Object.keys(headers).some(name => CREDENTIAL_HEADER.test(name));
 }
 
 /** Provider text is scrubbed before compaction; callers remove exact credential echoes first. */

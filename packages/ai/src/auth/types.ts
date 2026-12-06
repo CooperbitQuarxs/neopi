@@ -1066,6 +1066,8 @@ export interface KeysApi {
 	runtimeIdentity?(provider: string): string | undefined;
 	/** Opaque identity for a literal or environment-backed provider config; never runs commands. */
 	configIdentity?(provider: string, sessionId?: string): string | undefined;
+	/** Opaque observation identity for a stored row; never runs commands. */
+	storedIdentity?(provider: string, credentialId: number): string | undefined;
 	/**
 	 * True when the provider has stored credentials but none of them carries
 	 * auth — i.e. its only credential is the KDL `empty-fallback` keyless-mode

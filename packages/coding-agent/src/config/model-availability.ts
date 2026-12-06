@@ -234,6 +234,7 @@ export function sessionModelAvailability(
 							eligible.identities[0] === "config"
 								? auth.keys.configIdentity?.(model.provider, currentSessionId)
 								: auth.keys.runtimeIdentity?.(model.provider),
+							id => auth.keys.storedIdentity?.(model.provider, id),
 						);
 						return reason ? { source: "observed", reason } : undefined;
 					},
