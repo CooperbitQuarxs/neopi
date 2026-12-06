@@ -1546,6 +1546,7 @@ export class InputController {
 			const queueBody = parseQueueShorthand(text);
 			if (queueBody !== undefined) {
 				const accepted = await this.#queueForYield(queueBody, {
+					typedText: submittedText,
 					historyText: !deferred && this.ctx.liveCallActive ? undefined : text,
 					images: inputImages,
 					imageLinks: inputImageLinks,
@@ -2942,6 +2943,7 @@ export class InputController {
 		const images = source.images?.length ? [...source.images] : undefined;
 		const imageLinks = images && source.imageLinks?.length ? [...source.imageLinks] : undefined;
 		await this.#queueForYield(text, {
+			typedText: detached?.text,
 			images,
 			imageLinks,
 			detachedText: detached?.text,
@@ -2953,6 +2955,8 @@ export class InputController {
 		text: string,
 		options: {
 			historyText?: string;
+			/** The draft as typed, before input hooks: mention intent comes from it, per split item. */
+			typedText?: string;
 			images?: ImageContent[];
 			focused?: boolean;
 			imageLinks?: (string | undefined)[];
@@ -2981,7 +2985,13 @@ export class InputController {
 		}
 
 		const messages = splitMessages.length > 0 ? splitMessages : [""];
-		const mentions = messages.map(m => this.#mentionDispatch(m, focused ? this.ctx.focusedAgentId : undefined));
+		const typedItems =
+			options.typedText !== undefined
+				? splitQueuedMessages(parseQueueShorthand(options.typedText) ?? options.typedText)
+				: undefined;
+		const mentions = messages.map((m, i) =>
+			this.#mentionDispatch(typedItems ? (typedItems[i] ?? "") : m, focused ? this.ctx.focusedAgentId : undefined),
+		);
 		const originalDraft = this.ctx.editor.getText();
 		const images = options.images?.length ? [...options.images] : undefined;
 		const imageLinks = options.imageLinks

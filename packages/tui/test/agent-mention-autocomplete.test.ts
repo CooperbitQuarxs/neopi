@@ -202,6 +202,16 @@ describe("@ agent mentions in the composer", () => {
 		expect(mentionedAgents('see (@"Planning @Scout notes.md") @Worker', known)).toEqual(["Worker"]);
 	});
 
+	it("drops open agent rows synchronously when a quote makes the token file-only", async () => {
+		const { source } = fakeSource([{ name: "Scout", activity: "idle" }]);
+		const editor = makeEditor(source);
+		editor.handleInput("@");
+		await untilPopup(editor);
+		expect(popupText(editor)).toContain("Scout");
+		editor.handleInput('"');
+		expect(popupText(editor)).not.toContain("Scout");
+	});
+
 	it("offers no agent rows inside an unfinished quoted file reference", async () => {
 		const { source } = fakeSource([{ name: "Scout", activity: "idle" }]);
 		const provider = makeProvider(source);
