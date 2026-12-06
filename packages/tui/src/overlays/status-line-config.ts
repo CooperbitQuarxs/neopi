@@ -14,6 +14,7 @@ import { type Component, getKeybindings, matchesKey, routeSgrMouseInput, truncat
 import { extractPrintableText } from "../keys";
 import { sanitizeDisplaySingleLine } from "./extensions/display-text";
 import {
+	isIrcUnreadSegmentId,
 	isStatusLineSegmentId,
 	parseUsageBarSegmentId,
 	STATUS_LINE_SEGMENT_IDS,
@@ -21,8 +22,10 @@ import {
 	type StatusLineSegmentId,
 } from "../status-line/schema";
 import {
+	DEFAULT_IRC_UNREAD_TEMPLATES,
 	DEFAULT_LIVE_METER_TEMPLATE,
 	DEFAULT_USAGE_BAR_TEMPLATE,
+	IRC_UNREAD_TEMPLATE_TOKENS,
 	LIVE_METER_TEMPLATE_TOKENS,
 	limitUsageBarTemplate,
 	USAGE_BAR_TEMPLATE_TOKENS,
@@ -183,6 +186,15 @@ const SEGMENT_DESCRIPTIONS: Record<BuiltinStatusLineSegmentId, string> = {
 	get vim() {
 		return t("overlays.status_line_config.desc_vim");
 	},
+	get irc_unread() {
+		return t("overlays.status_line_config.desc_irc_unread");
+	},
+	get irc_unread_k() {
+		return t("overlays.status_line_config.desc_irc_unread");
+	},
+	get irc_unread_hex() {
+		return t("overlays.status_line_config.desc_irc_unread");
+	},
 };
 
 type Side = "left" | "right";
@@ -195,6 +207,7 @@ type ListLine =
 
 function segmentLabel(id: StatusLineSegmentId): string {
 	if (id === "live_meter") return t("overlays.status_line_config.live_audio_meter");
+	if (isIrcUnreadSegmentId(id)) return t(`overlays.status_line_config.${id}`);
 	const bar = parseUsageBarSegmentId(id);
 	if (bar) return usageBarLabel(bar);
 	if (id === "pi") return t("overlays.status_line_config.brand");
@@ -230,11 +243,9 @@ export function sameStatusLineLayout(a: StatusLineLayout, b: StatusLineLayout): 
 }
 
 function defaultWidgetTemplate(id: string): string | undefined {
-	return id === "live_meter"
-		? DEFAULT_LIVE_METER_TEMPLATE
-		: parseUsageBarSegmentId(id)
-			? DEFAULT_USAGE_BAR_TEMPLATE
-			: undefined;
+	if (id === "live_meter") return DEFAULT_LIVE_METER_TEMPLATE;
+	if (isIrcUnreadSegmentId(id)) return DEFAULT_IRC_UNREAD_TEMPLATES[id];
+	return parseUsageBarSegmentId(id) ? DEFAULT_USAGE_BAR_TEMPLATE : undefined;
 }
 
 /** Keep only templates that differ from the widget default. */
@@ -1031,12 +1042,19 @@ export class StatusLineConfigOverlayComponent implements Component {
 			);
 		} else if (defaultWidgetTemplate(id)) {
 			const meter = id === "live_meter";
-			const tokens = meter ? LIVE_METER_TEMPLATE_TOKENS : USAGE_BAR_TEMPLATE_TOKENS;
+			const irc = isIrcUnreadSegmentId(id);
+			const tokens = meter
+				? LIVE_METER_TEMPLATE_TOKENS
+				: irc
+					? IRC_UNREAD_TEMPLATE_TOKENS
+					: USAGE_BAR_TEMPLATE_TOKENS;
 			lines.push(
 				...wrap(
 					meter
 						? t("overlays.status_line_config.meter_description")
-						: t("overlays.status_line_config.quota_description"),
+						: irc
+							? t("overlays.status_line_config.desc_irc_unread")
+							: t("overlays.status_line_config.quota_description"),
 				),
 				"",
 				theme.fg(this.#focus === "template" ? "accent" : "muted", t("overlays.status_line_config.template")),

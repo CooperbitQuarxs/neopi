@@ -180,6 +180,7 @@ import {
 	operatorIrcLogSource,
 	registerIrcOperator,
 } from "../irc/operator";
+import { bindIrcUnreadStatus } from "../irc/client-model";
 import { cfgIrcOperatorHandle, DEFAULT_IRC_OPERATOR_HANDLE } from "../irc/settings";
 import { executeSend } from "../irc/messaging";
 import { registerPersistedSubagents } from "../registry/persisted-agents";
@@ -280,6 +281,7 @@ import {
 } from "@oh-my-pi/pi-tui/tools/todo";
 import { vocalizer } from "../tts/vocalizer";
 import { applyFileLinkSetting, applyHyperlinkSetting, fileHyperlink } from "@oh-my-pi/pi-tui/render/hyperlink";
+import { activeShortModelSlugs, setModelIdPrefixSource, shortModelSlugOf } from "@oh-my-pi/pi-tui/render/model-slug";
 import {
 	extensionLinkClicksAvailable,
 	extensionLinksRouted,
@@ -506,6 +508,7 @@ import {
 	cfgDisplayShellVisualization,
 	cfgDisplayShowTokenUsage,
 	cfgDisplayShowTurnTime,
+	cfgDisplayShortModelSlugs,
 	cfgDisplaySubagentLivePreview,
 	cfgGitEnabled,
 	cfgLoopConditionTimeoutMs,
@@ -620,6 +623,7 @@ const cfgLiveUiSettings = combine({
 	"sidebar.agents.filters": cfgSidebarAgentFilters,
 	"sidebar.agents.order": cfgSidebarAgentOrder,
 	"display.subagentLivePreview": cfgDisplaySubagentLivePreview,
+	"display.shortModelSlugs": cfgDisplayShortModelSlugs,
 	"compaction.idleEnabled": cfgCompactionIdleEnabled,
 	"compaction.idleThresholdTokens": cfgCompactionIdleThresholdTokens,
 	"compaction.idleTimeoutSeconds": cfgCompactionIdleTimeoutSeconds,
@@ -1452,6 +1456,9 @@ export function renderSubagentHudLines(
 	const dot = formatStatusIcon("running", theme);
 	const items = running.slice(0, layout.itemRows);
 	const showModelBadge = isFeedModelBadgeEnabled();
+	const modelIdentity = (session: ObservableSession): string | undefined =>
+		session.progress?.resolvedModelIdentity ?? session.progress?.resolvedModel;
+	const shortSlugs = showModelBadge ? activeShortModelSlugs(items.map(modelIdentity)) : undefined;
 	const outerIndent = " ";
 	const itemLineCounts = new Map<ObservableSession, number>();
 	const rows = renderTreeList(
@@ -1472,7 +1479,7 @@ export function renderSubagentHudLines(
 				const titleBudget = Math.max(0, rowWidth - visibleWidth(`${dot} ${displayId}${badge}`));
 				const modelBadge = showModelBadge
 					? formatFeedModelBadge(
-							session.progress?.resolvedModelIdentity ?? session.progress?.resolvedModel,
+							shortModelSlugOf(shortSlugs, modelIdentity(session)),
 							session.progress?.resolvedThinkingLevel,
 							session.progress?.advisor,
 							theme,
@@ -3357,6 +3364,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		// Let the transient todo tool result light up pending todos executed by a
 		// live subagent, matching the sticky HUD's active set (#5873).
 		setActiveTodoDescriptionsProvider(() => this.#getActiveSubagentDescriptions());
+		setModelIdPrefixSource(provider => this.session.modelRegistry.chatModelIdPrefix(provider));
 
 		// Load initial todos
 		await logger.time("InteractiveMode.init:todos", () => this.#loadTodoList());
@@ -5159,8 +5167,9 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.#sidePanelController.applySettings();
 		}
 		if (any("sidebar.agents.autoscroll", "sidebar.agents.filters", "sidebar.agents.order")) this.ui.requestRender();
-		if (any("display.subagentLivePreview")) {
+		if (any("display.subagentLivePreview", "display.shortModelSlugs")) {
 			this.#renderSubagentList();
+			if (any("display.shortModelSlugs") && this.#trayShown()) this.#tray.refresh();
 			this.ui.requestRender();
 		}
 		const composerPrediction = this.#eventController.composerPrediction;
@@ -9264,8 +9273,10 @@ export class InteractiveMode implements InteractiveModeContext {
 		// The visible transcript can belong to a focused child. IRC actions and
 		// the operator's state remain bound to the owning primary conversation.
 		const session = this.session;
+		let releaseUnreadStatus: (() => void) | undefined;
 		const resetClient = () => {
 			this.#selectorController.disposeIrcViewer();
+			releaseUnreadStatus?.();
 			this.#ircClient?.dispose();
 			this.#ircClient = new OperatorIrcClient(root, session, {
 				operatorName: handle,
@@ -9273,6 +9284,9 @@ export class InteractiveMode implements InteractiveModeContext {
 				requestRender: () => this.ui.requestRender(),
 				reconcileOverlay: () => this.#selectorController.reconcileIrcViewer(),
 			});
+			releaseUnreadStatus = bindIrcUnreadStatus(this.#ircClient.model, this.statusLine, () =>
+				this.ui.requestRender(),
+			);
 		};
 		IrcBus.restoreGroupsForRoot(root);
 		const releaseOperator = this.#releaseIrcOperator;
@@ -9297,6 +9311,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			unsubscribe();
 			unsubscribeRelay();
 			this.#selectorController.disposeIrcViewer();
+			releaseUnreadStatus?.();
 			this.#ircClient?.dispose();
 			this.#ircClient = undefined;
 			releaseOperator?.();

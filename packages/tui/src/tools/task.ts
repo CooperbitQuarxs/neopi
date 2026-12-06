@@ -46,6 +46,7 @@ import {
 	truncateToWidth,
 	formatMoreItems,
 } from "../render/render-utils";
+import { activeShortModelSlugs, shortModelSlugOf, shortModelSlugsRevision } from "../render/model-slug";
 import { renderStatusLine } from "../render/index";
 import { framedToolCard } from "../render/tool-card";
 import { formatOutputInline, renderJsonTreeLines } from "./json-tree";
@@ -281,6 +282,18 @@ const yieldSectionsMemo = new WeakMap<object, SnapshotMemoEntry<string[]>>();
 const completedReviewMemo = new WeakMap<object, SnapshotMemoEntry<string[] | null>>();
 const recentOutputMemo = new WeakMap<object, SnapshotMemoEntry<string[]>>();
 const agentResultMemo = new WeakMap<object, SnapshotMemoEntry<string[]>>();
+
+/** Short model labels (`display.shortModelSlugs`) of one list of task rows, keyed by model identity. */
+type ShortSlugs = ReadonlyMap<string, string> | undefined;
+
+/** {@link ShortSlugs} for the rows one task card or nested call lists together. */
+function shortSlugsOf(...lists: (readonly (AgentProgress | SingleResult)[] | undefined)[]): ShortSlugs {
+	const identities: (string | undefined)[] = [];
+	for (const rows of lists) {
+		if (rows) for (const row of rows) identities.push(row.resolvedModelIdentity ?? row.resolvedModel);
+	}
+	return activeShortModelSlugs(identities);
+}
 
 /** Formats sanitized task identifiers as hierarchy breadcrumbs. */
 export function formatTaskId(id: string): string {
@@ -747,6 +760,7 @@ function renderAgentProgress(
 	nestedDepth = 0,
 	nowMs = Date.now(),
 	maxWidth = Number.POSITIVE_INFINITY,
+	short?: ShortSlugs,
 ): string[] {
 	const lines: string[] = [];
 
@@ -765,7 +779,7 @@ function renderAgentProgress(
 			id: formatTaskId(progress.id),
 			agentId: progress.id,
 			width: maxWidth,
-			model: progress.resolvedModelIdentity ?? progress.resolvedModel,
+			model: shortModelSlugOf(short, progress.resolvedModelIdentity ?? progress.resolvedModel),
 			thinkingLevel: progress.resolvedThinkingLevel,
 			advisor: progress.advisor,
 			spinnerFrame,
@@ -1077,6 +1091,7 @@ function renderAgentResult(
 	seenNestedTasks?: WeakSet<object>,
 	nestedDepth = 0,
 	maxWidth = Number.POSITIVE_INFINITY,
+	short?: ShortSlugs,
 ): string[] {
 	const lines: string[] = [];
 
@@ -1120,7 +1135,7 @@ function renderAgentResult(
 	const badges = `${roleBadge}${statusBadge}`;
 	const modelBadge = isFeedModelBadgeEnabled()
 		? formatFeedModelBadge(
-				result.resolvedModelIdentity ?? result.resolvedModel,
+				shortModelSlugOf(short, result.resolvedModelIdentity ?? result.resolvedModel),
 				result.resolvedThinkingLevel,
 				result.advisor,
 				theme,
@@ -1480,6 +1495,7 @@ export function renderResult(
 		const frozen = options.renderContext?.frozen === true;
 		const nowMs = options.renderContext?.nowMs ?? Date.now();
 		const lines: string[] = [];
+		const short = shortSlugsOf(details.progress, details.results);
 
 		// Result rows win once any exist; progress rows for spawns without a
 		// result (a mixed call's async subset) render as a supplement below.
@@ -1509,6 +1525,7 @@ export function renderResult(
 						0,
 						nowMs,
 						contentWidth,
+						short,
 					),
 				);
 			}
@@ -1517,8 +1534,19 @@ export function renderResult(
 			const visible = expanded ? ordered : selectCollapsedResults(ordered);
 			for (const res of visible) {
 				lines.push(
-					...memoBySnapshot(agentResultMemo, res, [expanded, theme, contentWidth, isFeedModelBadgeEnabled()], () =>
-						renderAgentResult(res, "", "  ", expanded, theme, undefined, 0, contentWidth),
+					...memoBySnapshot(
+						agentResultMemo,
+						res,
+						[
+							expanded,
+							theme,
+							contentWidth,
+							isFeedModelBadgeEnabled(),
+							// Nested rows follow the setting; this row also follows its own list's collisions.
+							shortModelSlugsRevision(),
+							shortModelSlugOf(short, res.resolvedModelIdentity ?? res.resolvedModel),
+						],
+						() => renderAgentResult(res, "", "  ", expanded, theme, undefined, 0, contentWidth, short),
 					),
 				);
 			}
@@ -1555,6 +1583,7 @@ export function renderResult(
 						0,
 						nowMs,
 						contentWidth,
+						short,
 					),
 				);
 			}
@@ -1706,9 +1735,12 @@ export function renderNestedTaskResults(
 		const ordered = orderResultsForDisplay(details.results);
 		const visible = expanded ? ordered : selectCollapsedResults(ordered);
 		const hiddenCount = ordered.length - visible.length;
+		const short = shortSlugsOf(details.results);
 		visible.forEach((result, index) => {
 			const { prefix, continuePrefix } = nestedMarkers(hiddenCount === 0 && index === visible.length - 1, theme);
-			lines.push(...renderAgentResult(result, prefix, continuePrefix, expanded, theme, seen, depth + 1, maxWidth));
+			lines.push(
+				...renderAgentResult(result, prefix, continuePrefix, expanded, theme, seen, depth + 1, maxWidth, short),
+			);
 		});
 		if (hiddenCount > 0) {
 			const { prefix } = nestedMarkers(true, theme);
@@ -1751,10 +1783,11 @@ function renderNestedTaskTree(
 			const ordered = orderResultsForDisplay(details.results);
 			const visible = expanded ? ordered : selectCollapsedResults(ordered);
 			const hiddenCount = ordered.length - visible.length;
+			const short = shortSlugsOf(details.results);
 			visible.forEach((result, index) => {
 				const { prefix, continuePrefix } = nestedMarkers(hiddenCount === 0 && index === visible.length - 1, theme);
 				lines.push(
-					...renderAgentResult(result, prefix, continuePrefix, expanded, theme, seen, depth + 1, maxWidth),
+					...renderAgentResult(result, prefix, continuePrefix, expanded, theme, seen, depth + 1, maxWidth, short),
 				);
 			});
 			if (hiddenCount > 0) {
@@ -1769,6 +1802,7 @@ function renderNestedTaskTree(
 			const ordered = orderProgressForDisplay(inflight);
 			const visible = expanded ? ordered : ordered.slice(Math.max(0, ordered.length - COLLAPSED_AGENT_LIMIT));
 			const hiddenCount = ordered.length - visible.length;
+			const short = shortSlugsOf(inflight);
 			visible.forEach((prog, index) => {
 				const { prefix, continuePrefix } = nestedMarkers(hiddenCount === 0 && index === visible.length - 1, theme);
 				lines.push(
@@ -1784,6 +1818,7 @@ function renderNestedTaskTree(
 						depth + 1,
 						nowMs,
 						maxWidth,
+						short,
 					),
 				);
 			});
@@ -1912,7 +1947,12 @@ function agentNode(
 	return node("agent", props, compact(children), key);
 }
 
-function describeProgressAgent(progress: AgentProgress, state: AgentDescribeState, depth: number): NativeNode {
+function describeProgressAgent(
+	progress: AgentProgress,
+	state: AgentDescribeState,
+	depth: number,
+	short: ShortSlugs,
+): NativeNode {
 	const { nowMs } = state;
 	const running = progress.status === "running";
 	const status: TspAgentProps["status"] =
@@ -1948,7 +1988,7 @@ function describeProgressAgent(progress: AgentProgress, state: AgentDescribeStat
 			agent: progress.agent || undefined,
 			task: stage ? (summary ? [span(summary), span(` · ${stage}`, "muted")] : stage) : summary || undefined,
 			status,
-			model: progress.resolvedModelIdentity ?? progress.resolvedModel,
+			model: shortModelSlugOf(short, progress.resolvedModelIdentity ?? progress.resolvedModel),
 			thinking: thinkingToken(progress.resolvedThinkingLevel),
 			tool,
 			stats: {
@@ -1987,7 +2027,12 @@ function describeProgressAgent(progress: AgentProgress, state: AgentDescribeStat
 	);
 }
 
-function describeResultAgent(result: SingleResult, state: AgentDescribeState, depth: number): NativeNode {
+function describeResultAgent(
+	result: SingleResult,
+	state: AgentDescribeState,
+	depth: number,
+	short: ShortSlugs,
+): NativeNode {
 	const { warning, rest } = extractMissingYieldWarning(result.output);
 	const aborted = result.aborted ?? false;
 	const mergeFailed = !aborted && result.exitCode === 0 && !!result.error;
@@ -2009,7 +2054,7 @@ function describeResultAgent(result: SingleResult, state: AgentDescribeState, de
 			agent: result.agent || undefined,
 			task: taskSummary(result.description || result.assignment || result.task) || undefined,
 			status,
-			model: result.resolvedModelIdentity ?? result.resolvedModel,
+			model: shortModelSlugOf(short, result.resolvedModelIdentity ?? result.resolvedModel),
 			thinking: thinkingToken(result.resolvedThinkingLevel),
 			tool: null,
 			stats: {
@@ -2058,9 +2103,12 @@ function describeResultAgent(result: SingleResult, state: AgentDescribeState, de
 /** Agent nodes for one snapshot: settled results, then progress rows that have no result yet. */
 function describeAgents(details: TaskToolDetails, state: AgentDescribeState, depth: number): NativeNode[] {
 	const results = details.results ?? [];
-	const agents = orderResultsForDisplay(results).map(res => describeResultAgent(res, state, depth));
+	const short = shortSlugsOf(details.progress, results);
+	const agents = orderResultsForDisplay(results).map(res => describeResultAgent(res, state, depth, short));
 	for (const progress of orderProgressForDisplay(details.progress ?? [])) {
-		if (!results.some(res => res.id === progress.id)) agents.push(describeProgressAgent(progress, state, depth));
+		if (!results.some(res => res.id === progress.id)) {
+			agents.push(describeProgressAgent(progress, state, depth, short));
+		}
 	}
 	return agents;
 }
@@ -2225,7 +2273,7 @@ export const taskToolRenderer = {
 	): NativeToolView | undefined {
 		return taskResultMemo.get(
 			result,
-			[getLocale(), options.renderContext?.nowMs, options.expanded, options.json],
+			[getLocale(), options.renderContext?.nowMs, options.expanded, options.json, shortModelSlugsRevision()],
 			() => describeTaskResult(result, options, args),
 		);
 	},

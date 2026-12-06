@@ -35,7 +35,12 @@ import { node, span } from "../native/describe";
 import { thinkingLevelToken } from "../theme/theme-class";
 import type { StatusLineSession } from "./host";
 import type { RenderedSegment, SegmentContext, SegmentView, StatusLineSegment, StatusLineSegmentId } from "./types";
-import { type BuiltinStatusLineSegmentId, parseUsageBarSegmentId, type UsageBarSelector } from "./schema";
+import {
+	type BuiltinStatusLineSegmentId,
+	type IrcUnreadSegmentId,
+	parseUsageBarSegmentId,
+	type UsageBarSelector,
+} from "./schema";
 
 export type { SegmentContext } from "./types";
 
@@ -1605,6 +1610,58 @@ const usageSegment: StatusLineSegment = {
 	},
 };
 
+/** Placeholders an `irc_unread*` template may contain; all other text renders literally. */
+export const IRC_UNREAD_TEMPLATE_TOKENS = ["n", "k1", "k2", "hex"] as const;
+export type IrcUnreadTemplateToken = (typeof IRC_UNREAD_TEMPLATE_TOKENS)[number];
+export const DEFAULT_IRC_UNREAD_TEMPLATES: Record<IrcUnreadSegmentId, string> = {
+	irc_unread: "{n}",
+	irc_unread_k: "{k1}k",
+	irc_unread_hex: "0x{hex}",
+};
+
+/** One number form: decimal, thousands rounded to one or two decimals, or uppercase hexadecimal. */
+export function formatIrcUnread(count: number, form: IrcUnreadTemplateToken): string {
+	switch (form) {
+		case "n":
+			return `${count}`;
+		case "k1":
+			return (Math.round(count / 100) / 10).toFixed(1);
+		case "k2":
+			return (Math.round(count / 10) / 100).toFixed(2);
+		case "hex":
+			return count.toString(16).toUpperCase();
+	}
+}
+
+/** The segment's text and colour; null while nothing is unviewed. */
+function ircUnreadPiece(id: IrcUnreadSegmentId, ctx: SegmentContext): { text: string; color: ThemeColor } | null {
+	const status = ctx.ircUnread;
+	if (!status || status.count <= 0) return null;
+	// `statusLine.segmentOptions` is a free-form record; anything but non-blank text falls back to the default.
+	const configured: unknown = ctx.options.ircUnread?.templates?.[id];
+	const template = typeof configured === "string" && configured.trim() ? configured : DEFAULT_IRC_UNREAD_TEMPLATES[id];
+	let text = "";
+	for (const part of parseBarTemplate(template, IRC_UNREAD_TEMPLATE_TOKENS)) {
+		text += "text" in part ? part.text : formatIrcUnread(status.count, part.token);
+	}
+	// The IRC client's own unread colour, until the client is opened.
+	return text ? { text, color: status.fresh ? "accent" : "muted" } : null;
+}
+
+function ircUnreadSegment(id: IrcUnreadSegmentId): StatusLineSegment {
+	return {
+		id,
+		render(ctx) {
+			const piece = ircUnreadPiece(id, ctx);
+			return piece ? { content: theme.fg(piece.color, piece.text), visible: true } : { content: "", visible: false };
+		},
+		describe(ctx) {
+			const piece = ircUnreadPiece(id, ctx);
+			return piece ? segView([span(piece.text, piece.color)]) : null;
+		},
+	};
+}
+
 // ═══════════════════════════════════════════════════════════════════════════
 // Segment Registry
 // ═══════════════════════════════════════════════════════════════════════════
@@ -1647,6 +1704,9 @@ export const SEGMENTS: Record<BuiltinStatusLineSegmentId, StatusLineSegment> = {
 	collab: collabSegment,
 	stream: streamSegment,
 	vim: vimSegment,
+	irc_unread: ircUnreadSegment("irc_unread"),
+	irc_unread_k: ircUnreadSegment("irc_unread_k"),
+	irc_unread_hex: ircUnreadSegment("irc_unread_hex"),
 };
 
 export function renderSegment(id: StatusLineSegmentId, ctx: SegmentContext): RenderedSegment {
