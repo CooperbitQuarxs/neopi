@@ -152,7 +152,7 @@ describe("native task", () => {
 			};
 			const model = () => {
 				const view = taskToolRenderer.describeResult(result, { ...opts, isPartial: true });
-				return (nodes(view?.body).find(n => n.k === "agent")?.p as TspAgentProps).model;
+				return (nodes(view?.body).find(n => n.k === "agent")?.p as TspAgentProps | undefined)?.model;
 			};
 			expect(model()).toBe("anthropic/claude-fable-5-2");
 			setShortModelSlugsEnabled(true);

@@ -65,7 +65,7 @@ export function shortModelSlugs(
 		rows.set(selector, [provider, `${provider}/${text}`]);
 	}
 	// Each round lengthens every clashing row one step (short, qualified, full selector); full selectors are distinct.
-	for (let changed = true; changed; ) {
+	for (let changed = true; changed;) {
 		changed = false;
 		// Text → its one provider, or `null` once a second provider shows the same text.
 		const owners = new Map<string, string | null>();

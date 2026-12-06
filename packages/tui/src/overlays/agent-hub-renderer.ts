@@ -181,7 +181,12 @@ function resolveSelectorBadge(
 	const explicitLevel = colon >= 0 ? parseThinkingLevel(cleanResolved.slice(colon + 1)) : undefined;
 	const selector = explicitLevel !== undefined ? cleanResolved.slice(0, colon) : cleanResolved;
 	if (preserveProvider) return { model: selector, level: explicitLevel ?? fallbackLevel, fallback };
-	return { model: selector.slice(selector.indexOf("/") + 1), selector, level: explicitLevel ?? fallbackLevel, fallback };
+	return {
+		model: selector.slice(selector.indexOf("/") + 1),
+		selector,
+		level: explicitLevel ?? fallbackLevel,
+		fallback,
+	};
 }
 
 /**

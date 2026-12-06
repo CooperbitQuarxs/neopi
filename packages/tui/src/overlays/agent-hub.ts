@@ -1150,7 +1150,8 @@ export class AgentHubOverlayComponent<TRecord extends AgentRecordLike = AgentRec
 		const usePicker = cx.supports("picker");
 		const nativeTree = cx.supports("tree");
 		const meter = cx.supports("meter");
-		const variant = usePicker ? `picker:${meter}` : nativeTree ? "tree" : "list";
+		// Short model labels can change with no hub event (setting, catalogue), so they key the cached tree too.
+		const variant = `${usePicker ? `picker:${meter}` : nativeTree ? "tree" : "list"}:${shortModelSlugsRevision()}`;
 		if (this.#native && this.#nativeVariant === variant) return this.#native;
 		this.#nativeVariant = variant;
 		if (usePicker) {

@@ -275,15 +275,15 @@ it("gives room members a short model slug only while display.shortModelSlugs is 
 		});
 
 		// Two providers that would read the same in one room both keep their provider.
-		expect((await bus.group("Fable", { op: "add", group: room, members: ["Mirror"], notice: "silent" })).isError).not.toBe(
-			true,
-		);
+		expect(
+			(await bus.group("Fable", { op: "add", group: room, members: ["Mirror"], notice: "silent" })).isError,
+		).not.toBe(true);
 		expect(await slugs()).toMatchObject({
 			Astra: ["openai-codex/gpt-6.2-astra:high", "openai-codex/6.2-astra:high"],
 			Mirror: ["mirror/6.2-astra:high", "mirror/6.2-astra:high"],
 		});
 
-		cfgDisplayShortModelSlugs.set(settings, false);
+		cfgDisplayShortModelSlugs.override(settings, false);
 		expect(await slugs()).toMatchObject({
 			Fable: ["claude-fable-5-2", undefined],
 			Astra: ["openai-codex/gpt-6.2-astra:high", undefined],

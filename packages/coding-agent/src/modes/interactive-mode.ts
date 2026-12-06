@@ -276,11 +276,7 @@ import {
 } from "@oh-my-pi/pi-tui/tools/todo";
 import { vocalizer } from "../tts/vocalizer";
 import { applyFileLinkSetting, applyHyperlinkSetting, fileHyperlink } from "@oh-my-pi/pi-tui/render/hyperlink";
-import {
-	activeShortModelSlugs,
-	setModelIdPrefixSource,
-	shortModelSlugOf,
-} from "@oh-my-pi/pi-tui/render/model-slug";
+import { activeShortModelSlugs, setModelIdPrefixSource, shortModelSlugOf } from "@oh-my-pi/pi-tui/render/model-slug";
 import {
 	extensionLinkClicksAvailable,
 	extensionLinksRouted,
