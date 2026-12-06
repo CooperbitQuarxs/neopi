@@ -627,6 +627,8 @@ export interface FollowUpOptions {
 	onPromptQueued?: PromptOptions["onPromptQueued"];
 	/** See {@link PromptOptions.excludeFileMentions}; carried with the queued message until it runs. */
 	excludeFileMentions?: PromptOptions["excludeFileMentions"];
+	/** Fires once this message is pushed onto its queue. See {@link PromptOptions.onPromptDispatched}. */
+	onPromptDispatched?: () => void;
 }
 
 /** Options for AgentSession.steer(). */
@@ -641,6 +643,8 @@ export interface SteerOptions {
 	onPromptQueued?: PromptOptions["onPromptQueued"];
 	/** See {@link PromptOptions.excludeFileMentions}; carried with the queued message until it runs. */
 	excludeFileMentions?: PromptOptions["excludeFileMentions"];
+	/** Fires once this message is pushed onto its queue. See {@link PromptOptions.onPromptDispatched}. */
+	onPromptDispatched?: () => void;
 }
 
 /** Options for AgentSession.sendUserMessage(). */

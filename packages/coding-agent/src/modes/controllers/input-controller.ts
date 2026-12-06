@@ -2981,6 +2981,7 @@ export class InputController {
 		}
 
 		const messages = splitMessages.length > 0 ? splitMessages : [""];
+		const mentions = messages.map(m => this.#mentionDispatch(m, focused ? this.ctx.focusedAgentId : undefined));
 		const originalDraft = this.ctx.editor.getText();
 		const images = options.images?.length ? [...options.images] : undefined;
 		const imageLinks = options.imageLinks
@@ -2993,10 +2994,12 @@ export class InputController {
 		if (!focused) this.releaseStaleYieldCompaction();
 		if (!focused && (this.ctx.session.isCompacting || this.ctx.yieldCompaction)) {
 			for (let index = 0; index < messages.length; index++) {
+				const held = mentions[index];
 				this.ctx.compactionQueuedMessages.push({
 					text: messages[index] ?? "",
 					mode: "followUp",
 					images: index === 0 ? images : undefined,
+					...(held && { onDispatched: held.onPromptDispatched, excludeFileMentions: held.excludeFileMentions }),
 				});
 			}
 			this.ctx.updatePendingMessagesDisplay();
@@ -3038,6 +3041,10 @@ export class InputController {
 							imageLinks,
 							streamingBehavior: "followUp",
 							followUps,
+							...(mentions[0] && {
+								onPromptDispatched: mentions[0].onPromptDispatched,
+								excludeFileMentions: mentions[0].excludeFileMentions,
+							}),
 							...(firstEntryId !== undefined && { entryId: firstEntryId, followUpEntryIds }),
 						}),
 					);
@@ -3052,6 +3059,10 @@ export class InputController {
 									streamingBehavior: "followUp",
 									followUps,
 									throwOnDrop: true,
+									...(mentions[0] && {
+										onPromptDispatched: mentions[0].onPromptDispatched,
+										excludeFileMentions: mentions[0].excludeFileMentions,
+									}),
 									...(firstEntryId !== undefined && {
 										entryId: firstEntryId,
 										followUpEntryIds,
@@ -3088,20 +3099,38 @@ export class InputController {
 					message,
 					async () => {
 						if (focused) {
+							const mention = mentions[queuedCount];
 							await target.prompt(message, {
 								images: queuedImages,
 								streamingBehavior: "followUp",
 								runCommands: false,
+								...(mention && {
+									onPromptDispatched: mention.onPromptDispatched,
+									excludeFileMentions: mention.excludeFileMentions,
+								}),
 							});
 						} else if (entryId !== undefined) {
+							const mention = mentions[queuedCount];
 							await main.followUp(message, queuedImages, {
 								entryId,
 								onPromptQueued: () => {
 									queued = true;
 								},
+								...(mention && {
+									onPromptDispatched: mention.onPromptDispatched,
+									excludeFileMentions: mention.excludeFileMentions,
+								}),
 							});
 						} else {
-							await main.followUp(message, queuedImages);
+							const mention = mentions[queuedCount];
+							if (mention) {
+								await main.followUp(message, queuedImages, {
+									onPromptDispatched: mention.onPromptDispatched,
+									excludeFileMentions: mention.excludeFileMentions,
+								});
+							} else {
+								await main.followUp(message, queuedImages);
+							}
 						}
 					},
 					{ imageCount: queuedImages?.length ?? 0 },

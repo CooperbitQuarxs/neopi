@@ -67,7 +67,11 @@ async function createHarness(factory: ExtensionFactory) {
 		isCompacting: false,
 		queuedMessageCount: 0,
 		prompt,
-		followUp: vi.fn(async (_text: string, _images?: ImageContent[]) => {}),
+		followUp: vi.fn(
+			async (_text: string, _images?: ImageContent[], options?: { onPromptDispatched?: () => void }) => {
+				options?.onPromptDispatched?.();
+			},
+		),
 		buildUserSkillPrompt: buildSkillPromptMessage,
 		promptCustomMessage: vi.fn(async () => true),
 		abort: vi.fn(async () => {
@@ -1014,6 +1018,14 @@ describe("composer @ agent mentions", () => {
 			expect(send.mock.calls.map(call => call[0])).toEqual(["Worker"]);
 			// The recognized unquoted mention is excluded from file auto-read; the quoted path is not in the exclusion list.
 			expect(h.prompt.mock.calls[0]?.[1]?.excludeFileMentions).toEqual(["Worker"]);
+		});
+
+		it(`${label} queue shorthand DMs a mentioned agent once queued`, async () => {
+			const h = await createHarness(() => {});
+			const send = withMentions(h);
+			h.editor.setText("-> ask @Scout");
+			await h.pressSubmit(key);
+			expect(send.mock.calls.map(call => call[0])).toEqual(["Scout"]);
 		});
 
 		it(`${label} from a remote control client is not sent as the operator`, async () => {

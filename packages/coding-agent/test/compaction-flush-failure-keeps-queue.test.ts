@@ -372,4 +372,46 @@ describe("flushCompactionQueue failure", () => {
 		await live.abort();
 		await running.catch(() => {});
 	});
+	it("fires a later held message's dispatch after a soft first-prompt admission failure", async () => {
+		const { live, running } = await startStreamingSession();
+		vi.spyOn(live, "prompt").mockResolvedValue(true);
+		const secondDispatched = vi.fn();
+		const typed: CompactionQueuedMessage[] = [
+			{ text: "typed first", mode: "steer" },
+			{ text: "typed second", mode: "steer", onDispatched: secondDispatched },
+		];
+		const ctx = flushContext(live, typed, () => {});
+		await new UiHelpers(ctx).flushCompactionQueue({ willRetry: false });
+		await Bun.sleep(1);
+		expect(secondDispatched).toHaveBeenCalledTimes(1);
+		await live.abort();
+		await running.catch(() => {});
+	});
+
+	it("never fires a later held message's dispatch when the first prompt rejects late", async () => {
+		const { live, running } = await startStreamingSession();
+		const gate = Promise.withResolvers<void>();
+		vi.spyOn(live, "prompt").mockImplementation(async (_text, options) => {
+			options?.onPromptQueued?.([]);
+			options?.onPromptAdmitted?.();
+			options?.onPromptDispatched?.();
+			await gate.promise;
+			throw new Error("late failure");
+		});
+		const secondDispatched = vi.fn();
+		const typed: CompactionQueuedMessage[] = [
+			{ text: "typed first", mode: "steer" },
+			{ text: "typed second", mode: "steer", onDispatched: secondDispatched },
+		];
+		const reported = Promise.withResolvers<void>();
+		const ctx = flushContext(live, typed, () => reported.resolve());
+		await new UiHelpers(ctx).flushCompactionQueue({ willRetry: false });
+		expect(secondDispatched).not.toHaveBeenCalled();
+		gate.resolve();
+		await reported.promise;
+		expect(secondDispatched).not.toHaveBeenCalled();
+		expect(ctx.compactionQueuedMessages.map(m => m.text)).toContain("typed second");
+		await live.abort();
+		await running.catch(() => {});
+	});
 });

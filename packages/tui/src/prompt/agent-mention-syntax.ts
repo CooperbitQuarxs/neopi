@@ -70,6 +70,18 @@ export function agentMentionOccurrences(
 	return occurrences;
 }
 
+/** Whether the end of `textBeforeCursor` lies inside a quoted file reference, finished or still being typed. */
+export function insideQuotedFileReference(textBeforeCursor: string): boolean {
+	const end = textBeforeCursor.length;
+	for (const match of textBeforeCursor.matchAll(/(^|[\s([{<"'`])@(["'])/g)) {
+		const start = match.index + match[1]!.length;
+		const close = textBeforeCursor.indexOf(match[2]!, start + 2);
+		if (close === -1) return true;
+		if (end <= close + 1) return true;
+	}
+	return false;
+}
+
 /** Distinct agents mentioned in a plain prompt, in order of first mention. */
 export function mentionedAgents(text: string, isAgent: (name: string) => boolean): string[] {
 	return [...new Set(agentMentionOccurrences(text, isAgent).map(occurrence => occurrence.name))];

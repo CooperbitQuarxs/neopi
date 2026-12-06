@@ -201,4 +201,23 @@ describe("@ agent mentions in the composer", () => {
 		expect(mentionedAgents('@"Scout"', known)).toEqual([]);
 		expect(mentionedAgents('see (@"Planning @Scout notes.md") @Worker', known)).toEqual(["Worker"]);
 	});
+
+	it("offers no agent rows inside an unfinished quoted file reference", async () => {
+		const { source } = fakeSource([{ name: "Scout", activity: "idle" }]);
+		const provider = makeProvider(source);
+		const line = 'read @"Planning @Sc';
+		const result = await provider.getSuggestions([line], 0, line.length);
+		expect(result?.items.map(item => item.value) ?? []).not.toContain("@Scout");
+	});
+
+	it("quotes a file row whose name resolves to an agent after punctuation stripping", async () => {
+		fs.writeFileSync(path.join(tempDir.path(), "Scout!"), "x");
+		const { source } = fakeSource([{ name: "Scout", activity: "idle" }]);
+		const provider = makeProvider(source);
+		provider.beginAtMention?.(["@"], 0, 1);
+		const result = await provider.getSuggestions(["@Scout!"], 0, 7);
+		const values = result?.items.map(item => item.value) ?? [];
+		expect(values).toContain('@"Scout!"');
+		expect(values).not.toContain("@Scout!");
+	});
 });

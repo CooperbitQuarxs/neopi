@@ -1515,6 +1515,8 @@ export class UiHelpers {
 		const onPlainQueued = (held: CompactionQueuedMessage) => pendingDispatch.push(held);
 		let firstDispatched = false;
 		let deliveriesDone = false;
+		let flushCommitted = false;
+		let laterRolledBack = false;
 		let firstRolledBack = false;
 		let firstDmFired = false;
 		const fireFirstDispatch = () => {
@@ -1523,9 +1525,11 @@ export class UiHelpers {
 			firstPrompt.onDispatched?.();
 		};
 		const firePendingDispatch = () => {
-			if (!firstDispatched || !deliveriesDone || restored) return;
-			fireFirstDispatch();
+			if (!flushCommitted || !deliveriesDone || laterRolledBack) return;
 			for (const held of pendingDispatch.splice(0)) held.onDispatched?.();
+		};
+		const tryFireFirst = () => {
+			if (deliveriesDone && !restored) fireFirstDispatch();
 		};
 		// The fire-and-forget first prompt belongs to the session once admitted (queued, or its turn
 		// started): a restore then leaves it out of the batch, and keeps its queued messages, instead
@@ -1551,6 +1555,7 @@ export class UiHelpers {
 			// A `rest` delivery and the fire-and-forget first prompt can both fail; restore once.
 			if (restored) return;
 			restored = true;
+			laterRolledBack = true;
 			firstLeftOut = firstAdmitted !== undefined && !firstFailed;
 			this.ctx.session.dropQueuedMessages(firstLeftOut ? deliveredByFlush : [...deliveredByFlush, ...firstQueued]);
 			const batch = firstLeftOut ? queuedMessages.filter(message => message !== firstPrompt) : queuedMessages;
@@ -1562,12 +1567,13 @@ export class UiHelpers {
 
 		try {
 			if (options?.willRetry) {
-				firstDispatched = true;
+				flushCommitted = true;
 				for (const message of queuedMessages) {
 					await this.#deliverQueuedMessage(message, onDelivered, onPlainQueued);
 				}
 				deliveriesDone = true;
 				firePendingDispatch();
+				tryFireFirst();
 				this.ctx.updatePendingMessagesDisplay();
 				return;
 			}
@@ -1580,12 +1586,13 @@ export class UiHelpers {
 				}
 			}
 			if (firstPromptIndex === -1) {
-				firstDispatched = true;
+				flushCommitted = true;
 				for (const message of queuedMessages) {
 					await this.#deliverQueuedMessage(message, onDelivered, onPlainQueued);
 				}
 				deliveriesDone = true;
 				firePendingDispatch();
+				tryFireFirst();
 				return;
 			}
 
@@ -1665,7 +1672,7 @@ export class UiHelpers {
 							})
 							.then(sent => {
 								if (sent === false) onFirstDropped();
-								firstDispatched = true;
+								flushCommitted = true;
 								firePendingDispatch();
 							}, onFirstFailed)
 					: Promise.resolve();
@@ -1680,7 +1687,7 @@ export class UiHelpers {
 						onPromptDispatched: () => {
 							firstDispatched = true;
 							if (firstLeftOut) fireFirstDispatch();
-							else firePendingDispatch();
+							else tryFireFirst();
 						},
 						excludeFileMentions: first.excludeFileMentions,
 					})
@@ -1701,11 +1708,17 @@ export class UiHelpers {
 			}
 			deliveriesDone = true;
 			firePendingDispatch();
+			tryFireFirst();
 			this.ctx.updatePendingMessagesDisplay();
 			// The dispatch above bypasses `getUserInput`, so nothing would schedule
 			// the next loop iteration for a prompt queued during compaction.
 			if (this.ctx.loopModeEnabled) this.ctx.armLoopAutoSubmit();
-			void promptPromise;
+			// Commit point for later held messages: the first prompt has settled
+			// (dispatched, soft-dropped, or failed) and no rollback removed them.
+			void promptPromise.then(() => {
+				flushCommitted = true;
+				firePendingDispatch();
+			});
 		} catch (error) {
 			restoreQueue(error);
 		}

@@ -29,6 +29,8 @@ import { subsequenceMatch, subsequenceScore } from "../autocomplete";
 import {
 	type AgentMentionAnchor,
 	type AgentMentionSource,
+	resolveAgentMentionToken,
+	insideQuotedFileReference,
 	agentMentionPrefixAt,
 	allowsAgentMentions,
 } from "./agent-mention-syntax";
@@ -80,7 +82,9 @@ interface PromptActionAutocompleteOptions {
  */
 function distinctFromAgents(files: AutocompleteItem[], source: AgentMentionSource): AutocompleteItem[] {
 	return files.map(file =>
-		file.value.startsWith("@") && !file.value.startsWith('@"') && source.knows(file.value.slice(1))
+		file.value.startsWith("@") &&
+		!file.value.startsWith('@"') &&
+		resolveAgentMentionToken(file.value.slice(1), name => source.knows(name)) !== undefined
 			? { ...file, value: `@"${file.value.slice(1)}"` }
 			: file,
 	);
@@ -270,7 +274,9 @@ export class PromptActionAutocompleteProvider implements AutocompleteProvider {
 		cursorCol: number,
 	): { anchor: AgentMentionAnchor; query: string; prefix: string } | undefined {
 		if (!this.#agentMentions) return undefined;
-		const prefix = agentMentionPrefixAt((lines[cursorLine] || "").slice(0, cursorCol));
+		const beforeCursor = (lines[cursorLine] || "").slice(0, cursorCol);
+		if (insideQuotedFileReference(beforeCursor)) return undefined;
+		const prefix = agentMentionPrefixAt(beforeCursor);
 		if (prefix === undefined || !allowsAgentMentions(lines.join("\n"))) return undefined;
 		return { anchor: { line: cursorLine, col: cursorCol - prefix.length }, query: prefix.slice(1), prefix };
 	}
