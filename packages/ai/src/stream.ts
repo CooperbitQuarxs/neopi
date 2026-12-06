@@ -1433,6 +1433,12 @@ function forwardBedrockUserAgent(
 	return modelUserAgent === undefined ? callerHeaders : { ...callerHeaders, "User-Agent": modelUserAgent };
 }
 
+const CREDENTIAL_HEADER = /^(?:authorization|proxy-authorization|api-key|x-api-key|x-goog-api-key|cookie)$/i;
+
+function hasCredentialHeader(headers: Record<string, string> | undefined): boolean {
+	return headers !== undefined && Object.keys(headers).some(name => CREDENTIAL_HEADER.test(name));
+}
+
 function streamSimpleRequest<TApi extends Api>(
 	model: Model<TApi>,
 	context: Context,
@@ -1658,8 +1664,14 @@ function streamSimpleRequest<TApi extends Api>(
 		);
 	}
 
+	// Model or caller headers can replace the wire credential on any provider
+	// (e.g. `x-goog-api-key`, `Authorization`), so the selected key is no longer
+	// evidence about who the provider answered.
+	const callerAuthOverride = hasCredentialHeader(model.headers) || hasCredentialHeader(requestOptions.headers);
+	const outerSend = providerSendScope.getStore();
+	if (outerSend && callerAuthOverride) outerSend.unattributable = true;
 	const observation = providerObservationScope.getStore();
-	if (!observation || providerSendScope.getStore() || !observableAuth) {
+	if (!observation || outerSend || !observableAuth || callerAuthOverride) {
 		return withProbedThinking(model, context, requestOptions, streamSimpleDispatch);
 	}
 	const send: ProviderSendReceipt = { sent: false };

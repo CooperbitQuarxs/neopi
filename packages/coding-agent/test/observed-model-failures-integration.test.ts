@@ -176,6 +176,13 @@ test("shows a terminal provider failure in Recent and search, then clears it on 
 			await session.waitForIdle();
 			expect(headerAttempted).toBe(true);
 			expect(registry.observedModelFailures.reasonFor(identity)).toBe(fallbackReason);
+			// Provider-specific credential headers (Google's `x-goog-api-key`) override the wire key too.
+			rejection = "Goog header rejected";
+			await session.setModelTemporary({ ...model, headers: { "X-Goog-Api-Key": headerKey } });
+			await session.prompt("Try a provider-specific key header");
+			await session.waitForIdle();
+			expect(registry.observedModelFailures.reasonFor(identity)).toBe(fallbackReason);
+			rejection = "Primary failed again";
 			await session.setModelTemporary(model);
 			activeKey = "fixture-other-account";
 			auth.keys.setRuntime(provider, activeKey);
