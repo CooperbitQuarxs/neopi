@@ -1419,7 +1419,9 @@ export class IrcClientComponent implements Component {
 						{
 							selected: selected ? `p${stableKey(selected)}` : null,
 							empty: [span(label(room ? "no_members" : "no_room_selected"), "dim")],
-							actions: { click: "select", dblclick: "activate" },
+							// Preview members are read-only: advertising actions would invite a click
+							// whose select packet drops the preview before any activate packet arrives.
+							...(this.#preview() ? {} : { actions: { click: "select", dblclick: "activate" } as const }),
 							grow: 1,
 						},
 						"members",
@@ -1524,10 +1526,11 @@ export class IrcClientComponent implements Component {
 				return;
 			}
 			case "members": {
+				// Preview members are non-actionable: even the select half of a click would switch
+				// region, drop the preview, and make a later activate resolve the active room.
+				if (this.#preview()) return;
 				const member = this.#members.visibleItems.find(candidate => `p${stableKey(candidate.id)}` === event.item);
 				if (!member) return;
-				// Resolve the room while the sidebar preview still names it; switching region first
-				// would resolve the active room and offer its moderation for this member.
 				const room = this.#room(this.#displayId() ?? this.#model.selected);
 				this.#members.setSelectedKey(member.id);
 				this.#region = "members";
