@@ -1405,6 +1405,7 @@ export class UiHelpers {
 	async #deliverQueuedMessage(
 		message: CompactionQueuedMessage,
 		onQueued: (queued: readonly AgentMessage[]) => void,
+		onPlainQueued?: (message: CompactionQueuedMessage) => void,
 	): Promise<void> {
 		const builtin = await executeBuiltinSlashCommand(message.text, {
 			ctx: this.ctx,
@@ -1455,8 +1456,9 @@ export class UiHelpers {
 						}),
 			{ imageCount: message.images?.length ?? 0 },
 		);
-		// On the session's real queue now; a restore before this point never fired it.
-		message.onDispatched?.();
+		// On the session's real queue now, but this flush can still roll it back:
+		// the caller fires onDispatched only once that is no longer possible.
+		onPlainQueued?.(message);
 	}
 
 	isKnownSlashCommand(text: string): boolean {
@@ -1506,6 +1508,14 @@ export class UiHelpers {
 			deliveredByFlush.push(...queued);
 		};
 		let restored = false;
+		const pendingDispatch: CompactionQueuedMessage[] = [];
+		const onPlainQueued = (held: CompactionQueuedMessage) => pendingDispatch.push(held);
+		let firstDispatched = false;
+		let deliveriesDone = false;
+		const firePendingDispatch = () => {
+			if (!firstDispatched || !deliveriesDone || restored) return;
+			for (const held of pendingDispatch.splice(0)) held.onDispatched?.();
+		};
 		// The fire-and-forget first prompt belongs to the session once admitted (queued, or its turn
 		// started): a restore then leaves it out of the batch, and keeps its queued messages, instead
 		// of sending it again on the next flush — unless the prompt itself fails.
@@ -1539,9 +1549,12 @@ export class UiHelpers {
 
 		try {
 			if (options?.willRetry) {
+				firstDispatched = true;
 				for (const message of queuedMessages) {
-					await this.#deliverQueuedMessage(message, onDelivered);
+					await this.#deliverQueuedMessage(message, onDelivered, onPlainQueued);
 				}
+				deliveriesDone = true;
+				firePendingDispatch();
 				this.ctx.updatePendingMessagesDisplay();
 				return;
 			}
@@ -1554,9 +1567,12 @@ export class UiHelpers {
 				}
 			}
 			if (firstPromptIndex === -1) {
+				firstDispatched = true;
 				for (const message of queuedMessages) {
-					await this.#deliverQueuedMessage(message, onDelivered);
+					await this.#deliverQueuedMessage(message, onDelivered, onPlainQueued);
 				}
+				deliveriesDone = true;
+				firePendingDispatch();
 				return;
 			}
 
@@ -1569,7 +1585,7 @@ export class UiHelpers {
 				// preCommands are all slash commands; #deliverQueuedMessage handles
 				// that branch (no local-submission marking needed since slash
 				// commands don't generate a matching user message_start).
-				await this.#deliverQueuedMessage(message, onDelivered);
+				await this.#deliverQueuedMessage(message, onDelivered, onPlainQueued);
 			}
 
 			const onFirstQueued = (queued: readonly AgentMessage[]) => {
@@ -1635,6 +1651,8 @@ export class UiHelpers {
 							})
 							.then(sent => {
 								if (sent === false) onFirstDropped();
+								firstDispatched = true;
+								firePendingDispatch();
 							}, onFirstFailed)
 					: Promise.resolve();
 			} else {
@@ -1645,7 +1663,11 @@ export class UiHelpers {
 						images: first.images,
 						onPromptQueued: onFirstQueued,
 						onPromptAdmitted: onFirstAdmitted,
-						onPromptDispatched: first.onDispatched,
+						onPromptDispatched: () => {
+							first.onDispatched?.();
+							firstDispatched = true;
+							firePendingDispatch();
+						},
 						excludeFileMentions: first.excludeFileMentions,
 					})
 					.catch((error: unknown) => {
@@ -1655,7 +1677,7 @@ export class UiHelpers {
 			}
 
 			for (const message of rest) {
-				await this.#deliverQueuedMessage(message, onDelivered);
+				await this.#deliverQueuedMessage(message, onDelivered, onPlainQueued);
 				// The first prompt failed while the rest was still being delivered: the whole batch is
 				// back in the compaction queue, so take back what was delivered since and stop.
 				if (restored) {
@@ -1663,6 +1685,8 @@ export class UiHelpers {
 					return;
 				}
 			}
+			deliveriesDone = true;
+			firePendingDispatch();
 			this.ctx.updatePendingMessagesDisplay();
 			// The dispatch above bypasses `getUserInput`, so nothing would schedule
 			// the next loop iteration for a prompt queued during compaction.

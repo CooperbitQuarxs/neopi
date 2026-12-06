@@ -189,7 +189,8 @@ export function extractFileMentions(text: string, excludeUnquoted?: readonly str
 		const cleaned = match[1] !== undefined || match[2] !== undefined ? rawPath.trim() : sanitizeMentionPath(rawPath);
 		if (!cleaned) continue;
 		// A recognized unquoted agent mention is not a file reference; a quoted one still is.
-		if (match[3] !== undefined && excludeUnquoted?.includes(cleaned)) continue;
+		if (match[3] !== undefined && excludeUnquoted?.includes(cleaned) && (index === 0 || /s/.test(text[index - 1]!)))
+			continue;
 
 		mentions.push(cleaned);
 	}
