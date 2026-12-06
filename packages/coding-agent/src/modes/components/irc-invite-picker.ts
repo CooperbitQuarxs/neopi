@@ -119,9 +119,7 @@ function fieldNodes(field: MenuSearchField, editing: boolean, prompt: string, ke
 			escape: t(vim && insert ? "tui.components.search.normal" : "tui.components.search.cancel"),
 		});
 		// The catalog entry continues a line; here it stands alone.
-		nodes.push(
-			node("text", { spans: [span(keys.replace(/^\s*·\s*/, ""), "muted")] }, undefined, `${key}-keys`),
-		);
+		nodes.push(node("text", { spans: [span(keys.replace(/^\s*·\s*/, ""), "muted")] }, undefined, `${key}-keys`));
 	}
 	return nodes;
 }
@@ -302,8 +300,7 @@ export class IrcInvitePickerComponent implements Component {
 		const hints = this.#describeHints(page.kind, vim);
 		const { checked, unchecked } = theme.checkbox;
 		const mark = (on: boolean) => span(`${on ? checked : unchecked} `, on ? "success" : "dim");
-		const muted = (content: string, key: string) =>
-			node("text", { spans: [span(content, "muted")] }, undefined, key);
+		const muted = (content: string, key: string) => node("text", { spans: [span(content, "muted")] }, undefined, key);
 		// The room stays in the head on every page; a sub-page names its step in the body.
 		const card = (children: readonly NativeNode[]) =>
 			overlayCard(
