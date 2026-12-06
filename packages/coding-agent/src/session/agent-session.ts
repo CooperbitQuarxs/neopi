@@ -11960,7 +11960,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// and be reported `injected`. Refuse instead — the host keeps its
 		// content and resubmits through session/prompt.
 		if (this.#clientPromptInFlightCount === 0) return false;
-		if (options?.runCommands !== false && text.startsWith("/")) {
+		if (text.startsWith("/")) {
 			this.#throwIfExtensionCommand(text);
 		}
 		// Park-until-live: a steer that lands while the owning prompt is
