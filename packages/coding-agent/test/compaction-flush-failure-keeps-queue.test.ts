@@ -414,4 +414,30 @@ describe("flushCompactionQueue failure", () => {
 		await live.abort();
 		await running.catch(() => {});
 	});
+	it("never fires a later held message's dispatch after the operator dequeues it before the first prompt settles", async () => {
+		const { live, running } = await startStreamingSession();
+		const gate = Promise.withResolvers<void>();
+		vi.spyOn(live, "prompt").mockImplementation(async (_text, options) => {
+			options?.onPromptQueued?.([]);
+			options?.onPromptAdmitted?.();
+			options?.onPromptDispatched?.();
+			await gate.promise;
+			return true;
+		});
+		const secondDispatched = vi.fn();
+		const typed: CompactionQueuedMessage[] = [
+			{ text: "typed first", mode: "steer" },
+			{ text: "typed second", mode: "steer", onDispatched: secondDispatched },
+		];
+		const ctx = flushContext(live, typed, () => {});
+		await new UiHelpers(ctx).flushCompactionQueue({ willRetry: false });
+		expect(live.getQueuedMessages().steering).toEqual(["typed second"]);
+		// Operator takes the queued message back before the first prompt settles.
+		live.clearQueue();
+		gate.resolve();
+		await Bun.sleep(1);
+		expect(secondDispatched).not.toHaveBeenCalled();
+		await live.abort();
+		await running.catch(() => {});
+	});
 });

@@ -66,6 +66,8 @@ async function createHarness(factory: ExtensionFactory) {
 		isStreaming: true,
 		isCompacting: false,
 		queuedMessageCount: 0,
+		customCommands: [],
+		promptTemplates: [],
 		prompt,
 		followUp: vi.fn(
 			async (_text: string, _images?: ImageContent[], options?: { onPromptDispatched?: () => void }) => {
@@ -137,7 +139,8 @@ async function createHarness(factory: ExtensionFactory) {
 	ctx.queueCompactionMessage = (text, mode, images, options) =>
 		helpers.queueCompactionMessage(text, mode, images, options);
 	const controller = new InputController(ctx);
-	ctx.handleQueueCommand = (message, detached) => controller.handleQueueCommand(message, detached);
+	ctx.handleQueueCommand = (message, detached, typedText) =>
+		controller.handleQueueCommand(message, detached, typedText);
 	controller.setupKeyHandlers();
 	controller.setupEditorSubmitHandler();
 	const onSubmit = editor.onSubmit;
@@ -1028,6 +1031,26 @@ describe("composer @ agent mentions", () => {
 			h.editor.setText("-> summarize");
 			await h.pressSubmit(key);
 			expect(send).not.toHaveBeenCalled();
+		});
+
+		it(`${label} a hook-returned /queue still queues but never DMs a recipient it introduced`, async () => {
+			const h = await createHarness(pi => {
+				pi.on("input", event => (event.text === "summarize" ? { text: "/queue summarize @Scout" } : undefined));
+			});
+			const send = withMentions(h);
+			h.editor.setText("summarize");
+			await h.pressSubmit(key);
+			expect(send).not.toHaveBeenCalled();
+			expect(h.session.followUp.mock.calls.map(call => call[0])).toContain("summarize @Scout");
+		});
+
+		it(`${label} operator-typed /queue still DMs its mentioned agent`, async () => {
+			const h = await createHarness(() => {});
+			const send = withMentions(h);
+			h.editor.setText("/queue ask @Scout");
+			await h.pressSubmit(key);
+			expect(send.mock.calls.map(call => call[0])).toEqual(["Scout"]);
+			expect(h.session.followUp.mock.calls.map(call => call[0])).toContain("ask @Scout");
 		});
 
 		it(`${label} queue shorthand DMs a mentioned agent once queued`, async () => {
