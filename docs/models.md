@@ -17,6 +17,12 @@ inherit the ordinary context limit. These controls replace the per-role budget
 rows in Settings and keep the existing
 `roleSettings.<role>["compaction.thresholdTokens"]` keys and stored values.
 
+If a provider request still fails after recovery, the model picker can show
+the reason in Recent and search results. The reason does not block selection
+or change routing. It expires within 24 hours or clears when the same model,
+route, and credential produce a usable reply, including a tool call. Provider
+restrictions are shown separately from these in-process observations.
+
 ### Model folders
 
 The fullscreen `/model` picker (also Alt+P) and `/roles` share a **Folders**
@@ -1085,6 +1091,8 @@ Consumers add another role by registering a `deck-<name>` key through the existi
 Assigning a non-default role in `/roles` normally saves its selector without switching the active conversation model. A workload uses the role when invoked; assigning `plan` does not itself enter plan mode, and calling `todo` does not itself select the plan model. While plan mode is active, changing the `plan` role reapplies its model. Assigning `default` normally also switches the active model, unless a higher-priority settings layer overrides the edited assignment. The session-only model picker changes the active model without rewriting role assignments.
 
 `/model [selector]` opens the fullscreen **Big Pickle** session-only picker by default, the same as Alt+P, or switches directly when given a selector. Choose **Small picker** in Settings → Model → **Session model picker** (`models.sessionPicker: small`) for the compact view. Both sizes support pressing Alt+P again to target the temporary Task-role override. Focused subagent selection continues to use its compact session-only picker. Selectors accept fuzzy model IDs, `provider/id`, `@role`, and an optional `:level` thinking suffix. Selecting a model changes only the active conversation, not the saved default or role mappings. `/roles [session|project|global]` and Alt+M open the role-management hub. `/models` is a hidden alias for `/roles`; `/switch` is a hidden alias for `/model`. A hidden alias appears with its command's description when the typed command text is a literal prefix of that alias and no visible command name or ordinary alias shares that prefix. Fuzzy name and description matches do not suppress it.
+
+In a provider scope, the picker lists **Recent**, **Models**, then **Unavailable or recently failed** when those groups have entries. A recent model appears only once. Models with a reason remain searchable and selectable; on narrow screens the reason gives way to the model slug and stats.
 
 Opening `/model` or `/roles` and moving the sidebar highlight do not trigger discovery. In an interactive session, the catalog refreshes one provider at a time in the background, in most-recently-used model order. `models.catalogRefreshCycleMinutes` defaults to 120; the usual delay is the cycle divided by the number of providers. Neighboring small or fast catalogs can refresh just six seconds apart, with the saved time returned at the end of the cycle.
 

@@ -1,3 +1,4 @@
+import { ObservedModelFailures } from "../session/observed-model-failures";
 import * as path from "node:path";
 import type { ApiKeyResolver, FetchImpl, ResolvedApiKey, UsageProvider } from "@oh-my-pi/pi-ai";
 import {
@@ -95,6 +96,7 @@ import {
 	invalidateCommandConfig,
 	isCommandConfigValue,
 	resolveConfigHeaders,
+	peekConfigValue,
 	resolveConfigValue,
 } from "./resolve-config-value";
 import {
@@ -497,6 +499,17 @@ export type ResolvedRequestAuth =
  * Model registry - loads and manages models, resolves API keys via AuthStorage.
  */
 export class ModelRegistry {
+	#observationCredentials: AuthStorage["credentials"] | undefined;
+	#observedModelFailures: ObservedModelFailures | undefined;
+
+	get observedModelFailures(): ObservedModelFailures {
+		const credentials = this.authStorage.credentials;
+		if (credentials !== this.#observationCredentials || !this.#observedModelFailures) {
+			this.#observationCredentials = credentials;
+			this.#observedModelFailures = new ObservedModelFailures();
+		}
+		return this.#observedModelFailures;
+	}
 	#models: Model<Api>[] = [];
 	#unprojectedModels: Model<Api>[] = [];
 	/**
@@ -882,7 +895,7 @@ export class ModelRegistry {
 		this.#cacheDbPath =
 			options?.cacheDbPath ?? (modelsPath ? path.join(path.dirname(modelsPath), "models.db") : undefined);
 		this.#trackModelSightings = !this.#owner && (!isBunTestRuntime() || this.#cacheDbPath !== undefined);
-		if (!this.#owner) this.authStorage.keys.setResolver(resolveConfigValue);
+		if (!this.#owner) this.authStorage.keys.setResolver(resolveConfigValue, peekConfigValue);
 		// Load config and cache-backed layers synchronously in the constructor.
 		this.#loadModels();
 		if (this.#trackModelSightings) {
@@ -2364,6 +2377,10 @@ export class ModelRegistry {
 							provider: customModel.provider,
 							api: customModel.api,
 							baseUrl: customModel.baseUrl,
+							catalogAvailability:
+								customModel.baseUrl === existingModel.baseUrl && customModel.api === existingModel.api
+									? existingModel.catalogAvailability
+									: undefined,
 						},
 						customModel,
 						"replace",

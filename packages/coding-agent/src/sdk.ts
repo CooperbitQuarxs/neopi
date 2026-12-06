@@ -287,6 +287,14 @@ import {
 } from "./session/retry-fallback-chains";
 import { describeUsageFallback } from "./session/retry-fallback-reason";
 import { kUsageLimitRequestProvider } from "./session/turn-recovery";
+import { providerObservationScope, type ObservedProviderAttempt } from "@oh-my-pi/pi-ai/utils/request-receipt";
+import {
+	observedAssistantAttempts,
+	observedFailureReason,
+	observedRoute,
+	type ObservedModelFailures,
+	type ObservedRequestIdentity,
+} from "./session/observed-model-failures";
 import { getReadableCompactionEntry, getRestorableSessionModels } from "./session/session-context";
 import { completionRecord } from "./session/model-usage-journal";
 import { SessionManager } from "./session/session-manager";
@@ -5649,6 +5657,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// toggles; per-turn coordinator close never touches it.
 		const speculativeToolExecution = createSpeculativeToolExecutionConfig(settings, toolSession, extensionRunner);
 		let mainRequestProvider: string | undefined;
+		let observedAttempt:
+			| (ObservedProviderAttempt & ObservedRequestIdentity & { wireModel: string; store: ObservedModelFailures })
+			| undefined;
 
 		agent = new Agent({
 			initialState: {
@@ -5680,6 +5691,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			getApiKey: effectiveGetApiKey,
 			streamFn: (streamModel, context, streamOptions) => {
 				mainRequestProvider = undefined;
+				observedAttempt = undefined;
 				options.assertDispatchModel?.(streamModel);
 				// The loop checks the cap before each request, but a side request can finish
 				// in between: refuse here, as this run's refusal, before announcing a dispatch.
@@ -5718,14 +5730,39 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				// slot: the prompt cache entry's lifetime starts there, not here.
 				const onPayload = merged.onPayload;
 				mainRequestProvider = streamModel.provider;
-				const stream = primaryStreamFn(streamModel, context, {
-					...merged,
-					...(fallbackCreditRedemption !== undefined ? { fallbackCreditRedemption } : {}),
-					onPayload: (payload, payloadModel, signal) => {
-						session.markPromptCacheDispatched(context);
-						return onPayload?.(payload, payloadModel, signal);
+				const route = observedRoute(streamModel);
+				const store = modelRegistry.observedModelFailures;
+				const stream = providerObservationScope.run(
+					{
+						settled: attempt => {
+							observedAttempt = {
+								...route,
+								...attempt,
+								wireModel: modelForVariantRequest(streamModel).id,
+								store,
+							};
+							store.bind(session.sessionId, streamModel.provider, attempt.credential, attempt.at);
+						},
+						abandoned: attempt => {
+							if (merged.signal?.aborted) return;
+							const reason = observedFailureReason(attempt);
+							if (reason)
+								store.settle(
+									{ ...route, credential: attempt.credential },
+									{ order: attempt.order, at: attempt.at, reason },
+								);
+						},
 					},
-				});
+					() =>
+						primaryStreamFn(streamModel, context, {
+							...merged,
+							...(fallbackCreditRedemption !== undefined ? { fallbackCreditRedemption } : {}),
+							onPayload: (payload, payloadModel, signal) => {
+								session.markPromptCacheDispatched(context);
+								return onPayload?.(payload, payloadModel, signal);
+							},
+						}),
+				);
 				// A request that waited for a provider slot is checked again when it goes out.
 				if (stream instanceof Promise) {
 					stream.catch(error => {
@@ -5802,11 +5839,13 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// for the finalized message, including errors synthesized after a stream throws.
 		agent.subscribe(event => {
 			if (event.type === "message_end" && event.message.role === "assistant" && mainRequestProvider !== undefined) {
+				if (observedAttempt) observedAssistantAttempts.set(event.message, observedAttempt);
 				(event.message as typeof event.message & { [kUsageLimitRequestProvider]?: string })[
 					kUsageLimitRequestProvider
 				] = mainRequestProvider;
 			} else if (event.type === "turn_end" || event.type === "agent_end") {
 				mainRequestProvider = undefined;
+				observedAttempt = undefined;
 			}
 		});
 		// Shell-like calls bound the windows in which scripts, formatters, and codegen changed

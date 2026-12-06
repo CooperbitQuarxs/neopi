@@ -1530,6 +1530,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	readonly #interactivePrompts: boolean;
 	/** Newest usage reports, cached by fetchUsageReports. */
 	#usageReports: UsageReport[] | undefined;
+	#modelAvailabilityUsageGeneration = -1;
+	#modelAvailabilityUsageReports: readonly UsageReport[] | undefined;
+	#modelAvailabilityUsageAttempt = 0;
+
+	get modelAvailabilityUsageReports(): readonly UsageReport[] | undefined {
+		return this.#modelAvailabilityUsageGeneration === this.#modelRegistry.authStorage.credentials.generation
+			? this.#modelAvailabilityUsageReports
+			: undefined;
+	}
 	#usageFallbackConfirmer: UsageFallbackConfirmer | undefined;
 	#usagePreflightAbortControllers = new Set<AbortController>();
 	/** In-flight vision descriptions that gate prompt admission; abort() cancels them. */
@@ -6324,6 +6333,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				compactionResult = await compactionTask;
 				checkedCompaction = true;
 				if (compactionResult.continuationScheduled || compactionResult.automaticContinuationBlocked) {
+					if (!compactionResult.continuationScheduled) this.#recovery.recordTerminalProviderFailure(msg);
 					// Early return skips the error tail; persist the terminal 413 so the JSONL records why the goal stopped (#9235).
 					if (
 						compactionResult.automaticContinuationBlocked &&
@@ -17861,6 +17871,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	async fetchUsageReports(signal?: AbortSignal): Promise<UsageReport[] | null> {
 		const authStorage = this.#modelRegistry.authStorage;
 		if (!authStorage.usage.reports) return null;
+		const generation = authStorage.credentials.generation;
+		const attempt = ++this.#modelAvailabilityUsageAttempt;
+		this.#modelAvailabilityUsageReports = undefined;
 		const reports = await authStorage.usage.reports({
 			baseUrlResolver: provider => {
 				if (provider === "google-antigravity") {
@@ -17875,6 +17888,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			},
 			signal,
 		});
+		if (attempt === this.#modelAvailabilityUsageAttempt) {
+			this.#modelAvailabilityUsageGeneration = generation;
+			this.#modelAvailabilityUsageReports = reports ?? undefined;
+		}
 		// Every fresh usage snapshot doubles as the salvage-sweep heartbeat: the
 		// status line calls this every 5 minutes while the TUI is open.
 		if (reports) {

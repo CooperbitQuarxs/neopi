@@ -1,3 +1,4 @@
+import { providerSendScope } from "../utils/request-receipt";
 import { toClinePassWireModelId } from "@oh-my-pi/pi-catalog/cline-pass-model-id";
 import type { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { toFirepassWireModelId, toFireworksWireModelId } from "@oh-my-pi/pi-catalog/fireworks-model-id";
@@ -377,6 +378,18 @@ export function resolveOpenAIRequestSetup(
 		setHeaderIfAbsent(headers, "User-Agent", USER_AGENT);
 	}
 	const requestHeaders = { ...headers };
+	const receipt = providerSendScope.getStore();
+	if (receipt) {
+		// Request setup can replace the route or let explicit headers override the
+		// selected key. Neither outcome is evidence about the model/credential row.
+		if (
+			baseUrl?.replace(/\/+$/, "") !== model.baseUrl?.replace(/\/+$/, "") ||
+			apiKey !== rawApiKey ||
+			Object.keys(requestHeaders).some(name => /^(?:authorization|api-key|x-api-key)$/i.test(name))
+		) {
+			receipt.unattributable = true;
+		}
+	}
 	// A keyless provider (`auth: none` in models.yml) resolves to the `N/A`
 	// sentinel rather than a real key. Injecting `Authorization: Bearer N/A`
 	// breaks custom endpoints that authenticate via their own headers (e.g.
@@ -3872,6 +3885,8 @@ export async function processResponsesStream<TApi extends Api>(
 				);
 			}
 		} else if (event.type === "response.refusal.delta") {
+			const receipt = providerSendScope.getStore();
+			if (receipt) receipt.refusal = true;
 			const entry = lookupOpenItem(event);
 			if (entry?.item.type === "message" && entry.block.type === "text") {
 				appendMessageTextDelta(
@@ -3885,6 +3900,8 @@ export async function processResponsesStream<TApi extends Api>(
 				);
 			}
 		} else if (event.type === "response.output_text.done" || event.type === "response.refusal.done") {
+			const receipt = providerSendScope.getStore();
+			if (receipt && event.type === "response.refusal.done") receipt.refusal = true;
 			const entry = lookupOpenItem(event);
 			if (entry?.item.type === "message" && entry.block.type === "text") {
 				applyMessageTextDone(
@@ -3951,6 +3968,8 @@ export async function processResponsesStream<TApi extends Api>(
 				}
 				closeOpenItem(event.output_index, item.id, entry);
 			} else if (item.type === "message") {
+				const receipt = providerSendScope.getStore();
+				if (receipt && item.content?.some(part => part.type === "refusal")) receipt.refusal = true;
 				const block = entry?.block.type === "text" ? entry.block : undefined;
 				const text = finalizeMessageText(item, block?.text ?? "");
 				const textSignature = encodeTextSignatureV1(item.id, item.phase ?? undefined);
