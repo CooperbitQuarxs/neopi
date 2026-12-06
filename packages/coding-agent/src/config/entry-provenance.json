@@ -227,6 +227,7 @@
 				"chronicler.recall.branchFloor",
 				"chronicler.notices",
 				"customPersonalities",
+				"display.shortModelSlugs",
 				"language",
 				"live.persona",
 				"models.catalogProviderStalenessMinutes",

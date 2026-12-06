@@ -175,6 +175,7 @@ import { Settings, settings } from "./settings";
 
 import { startCatalogRefresh } from "./catalog-refresh";
 import { createModelFolderMatcher } from "@oh-my-pi/pi-tui/overlays/model-folder-rules";
+import { chatModelIdPrefix } from "@oh-my-pi/pi-tui/render/model-slug";
 import { cfgCatalogRefreshCycleMinutes, cfgDisabledProviders, cfgModelFolders } from "./model-settings";
 import {
 	applyModelFacts,
@@ -523,6 +524,7 @@ export class ModelRegistry {
 	#internedStaticModels: Map<string, Model<Api>> = new Map();
 	#providerLookupSnapshots: Map<string, Model<Api>[]> = new Map();
 	#fullKindSnapshots = new WeakMap<Model<Api>[], Partial<Record<ModelKind, Model<Api>[]>>>();
+	#chatIdPrefixes = new WeakMap<Model<Api>[], Map<string, string>>();
 	#customProviderApiKeys: Map<string, string> = new Map();
 	// Every command-backed (`!cmd`) config value a provider carries — apiKey plus
 	// provider/model-override header values — keyed by provider. The 401 auth
@@ -4748,6 +4750,28 @@ export class ModelRegistry {
 		return this.#withModelVariants(this.#modelsForProviderLookup(provider)).filter(
 			model => model.provider.toLowerCase() === normalizedProvider,
 		);
+	}
+
+	/**
+	 * Prefix every chat model id of `provider` shares, for `display.shortModelSlugs`. Read from
+	 * the same snapshot as {@link getProviderModels} and kept until that snapshot is replaced.
+	 * Model Variants do not count: their generated `variant--…` ids share nothing with the
+	 * provider's own, so one variant would otherwise show the whole provider in full.
+	 */
+	chatModelIdPrefix(provider: string): string {
+		const normalizedProvider = provider.trim().toLowerCase();
+		const catalog = this.#modelsForProviderLookup(provider);
+		let prefixes = this.#chatIdPrefixes.get(catalog);
+		if (!prefixes) {
+			prefixes = new Map();
+			this.#chatIdPrefixes.set(catalog, prefixes);
+		}
+		let prefix = prefixes.get(normalizedProvider);
+		if (prefix === undefined) {
+			prefix = chatModelIdPrefix(catalog.filter(model => model.provider.toLowerCase() === normalizedProvider));
+			prefixes.set(normalizedProvider, prefix);
+		}
+		return prefix;
 	}
 
 	/**

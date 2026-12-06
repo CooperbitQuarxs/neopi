@@ -21,6 +21,7 @@ import { setEditorGapComposerShape } from "@oh-my-pi/pi-tui/prompt/editor-top-ga
 import { setEmojiAutocompleteEnabled } from "@oh-my-pi/pi-tui/prompt/prompt-action-autocomplete";
 import { WORD_COMPLETION_METHODS } from "@oh-my-pi/pi-tui/prompt/word-completion";
 import { applyHyperlinkSetting } from "@oh-my-pi/pi-tui/render/hyperlink";
+import { setShortModelSlugsEnabled } from "@oh-my-pi/pi-tui/render/model-slug";
 import { setInlineImageMaxColumns, setInlineImageMaxRows } from "@oh-my-pi/pi-tui/render/render-utils";
 import { setShimmerMode } from "@oh-my-pi/pi-tui/theme/shimmer";
 import {
@@ -1069,6 +1070,20 @@ export const cfgDisplaySubagentLivePreview = register({
 		description: "Show each pinned subagent's current (or most recent) tool call beneath its row",
 	},
 });
+export const cfgDisplayShortModelSlugs = register({
+	id: "display.shortModelSlugs",
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "appearance",
+		group: "Display",
+		label: "Short Model Slugs",
+		description:
+			"Show models in agent lists without their provider and the prefix every chat model of that provider shares. Typed or copied selectors stay in full",
+	},
+});
+effect(cfgDisplayShortModelSlugs, setShortModelSlugsEnabled);
+
 export const cfgDisplaySmoothStreaming = register({
 	id: "display.smoothStreaming",
 	type: "boolean",
