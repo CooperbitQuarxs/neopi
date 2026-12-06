@@ -1069,9 +1069,33 @@ describe("composer @ agent mentions", () => {
 			await h.pressSubmit(FOLLOW_UP);
 			expect(send).not.toHaveBeenCalled();
 			const held = h.ctx.compactionQueuedMessages[0];
-			expect(held?.text).toBe("/queue ask @Scout");
+			expect(held?.text).toBe("ask @Scout");
+			expect(held?.excludeFileMentions).toEqual(["Scout"]);
 			held?.onDispatched?.();
 			expect(send.mock.calls.map(call => call[0])).toEqual(["Scout"]);
+		});
+
+		it("Ctrl+Enter multi-item /queue during compaction holds per-item intent; plain numbered prose stays one dispatch", async () => {
+			const h = await createHarness(() => {});
+			const send = withMentions(h);
+			Object.assign(h.session, { isCompacting: true });
+			h.editor.setText("/queue\n1. ask @Scout\n2. ask @Worker");
+			await h.pressSubmit(FOLLOW_UP);
+			expect(h.ctx.compactionQueuedMessages.map(m => m.text)).toEqual(["ask @Scout", "ask @Worker"]);
+			// Partial admission: only the first item's dispatch fires its own DM.
+			h.ctx.compactionQueuedMessages[0]?.onDispatched?.();
+			expect(send.mock.calls.map(call => call[0])).toEqual(["Scout"]);
+			h.ctx.compactionQueuedMessages[1]?.onDispatched?.();
+			expect(send.mock.calls.map(call => call[0])).toEqual(["Scout", "Worker"]);
+
+			const prose = await createHarness(() => {});
+			const proseSend = withMentions(prose);
+			Object.assign(prose.session, { isCompacting: true });
+			prose.editor.setText("1. @Scout inspect A\n2. @Scout inspect B");
+			await prose.pressSubmit(FOLLOW_UP);
+			expect(prose.ctx.compactionQueuedMessages).toHaveLength(1);
+			prose.ctx.compactionQueuedMessages[0]?.onDispatched?.();
+			expect(proseSend.mock.calls).toEqual([["Scout", "1. @Scout inspect A\n2. @Scout inspect B"]]);
 		});
 
 		it(`${label} from a remote control client is not sent as the operator`, async () => {

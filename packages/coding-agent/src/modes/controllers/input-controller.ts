@@ -2942,7 +2942,6 @@ export class InputController {
 		text: string,
 		detached?: Pick<SubmittedUserInput, "text" | "images" | "imageLinks">,
 		typedText?: string,
-		onDispatched?: () => void,
 	): Promise<void> {
 		const source = detached ?? {
 			images: this.ctx.editor.pendingImages,
@@ -2950,14 +2949,13 @@ export class InputController {
 		};
 		const images = source.images?.length ? [...source.images] : undefined;
 		const imageLinks = images && source.imageLinks?.length ? [...source.imageLinks] : undefined;
-		const accepted = await this.#queueForYield(text, {
+		await this.#queueForYield(text, {
 			typedText,
 			images,
 			imageLinks,
 			detachedText: detached?.text,
 			focused: !detached && Boolean(this.ctx.focusedAgentId) && !this.ctx.approvalOwnsComposer,
 		});
-		if (accepted.length > 0) onDispatched?.();
 	}
 
 	/** Queue body of a typed draft: shorthand body, a typed /queue's args, or the draft itself. */
@@ -3316,17 +3314,34 @@ export class InputController {
 			) {
 				return;
 			}
-			const itemMentions = splitQueuedMessages(this.#typedQueueBody(typed))
-				.map(item => this.#mentionDispatch(item))
-				.filter(m => m !== undefined);
-			const heldMention = itemMentions.length
-				? {
-						onPromptDispatched: () => {
-							for (const m of itemMentions) m.onPromptDispatched();
-						},
-						excludeFileMentions: [...new Set(itemMentions.flatMap(m => m.excludeFileMentions))],
-					}
-				: undefined;
+			const postSlash = parseSlashCommand(text);
+			if (postSlash?.name === "queue") {
+				const deliveryItems = splitQueuedMessages(postSlash.args);
+				if (deliveryItems.length > 0) {
+					const typedItems = splitQueuedMessages(this.#typedQueueBody(typed));
+					deliveryItems.forEach((item, index) => {
+						const m = this.#mentionDispatch(typedItems[index] ?? "");
+						this.ctx.compactionQueuedMessages.push({
+							text: item,
+							mode: "followUp",
+							images: index === 0 ? images : undefined,
+							...(m && { onDispatched: m.onPromptDispatched, excludeFileMentions: m.excludeFileMentions }),
+						});
+					});
+					this.ctx.editor.addToHistory(text);
+					this.ctx.updatePendingMessagesDisplay();
+					this.ctx.showStatus(
+						deliveryItems.length === 1
+							? translate("overlays.input_controller.queued_after_compaction")
+							: translate("overlays.input_controller.queued_after_compaction_count", {
+									length: `${deliveryItems.length}`,
+								}),
+					);
+					this.ctx.ui.requestRender();
+					return;
+				}
+			}
+			const heldMention = this.#mentionDispatch(this.#typedQueueBody(typed));
 			this.ctx.queueCompactionMessage(text, "followUp", images, {
 				preserveDraft: true,
 				...(heldMention && {
