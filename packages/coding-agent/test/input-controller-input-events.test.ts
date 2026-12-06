@@ -930,10 +930,16 @@ describe("composer @ agent mentions", () => {
 	function withMentions(h: Awaited<ReturnType<typeof createHarness>>) {
 		const send = vi.fn(async (to: string, _message: string) => ({ text: `sent to ${to}`, isError: false }));
 		Object.defineProperties(h.ctx, {
-			agentMentions: { value: { mentionable: (name: string) => ["Scout", "Worker", "focused-task"].includes(name) } },
+			agentMentions: {
+				value: { mentionable: (name: string) => ["Scout", "Worker", "focused-task"].includes(name) },
+			},
 			sendAsIrcOperator: { value: send },
 			showWarning: { value: vi.fn() },
+			handleBashCommand: { value: vi.fn(async () => {}) },
+			slashCommandNames: { value: [] },
+			handleEvalCommand: { value: vi.fn(async () => {}) },
 		});
+		Object.assign(h.session, { isBashRunning: false, isEvalLanguageRunning: () => false });
 		return send;
 	}
 
@@ -982,9 +988,8 @@ describe("composer @ agent mentions", () => {
 			const h = await createHarness(() => {});
 			const send = withMentions(h);
 			h.editor.setText("@Scout hi");
-			await runAsControlActor(
-				{ connectionId: "c", label: "control", humanAtAdmission: 0, humanNow: () => 0 },
-				() => h.pressSubmit(key),
+			await runAsControlActor({ connectionId: "c", label: "control", humanAtAdmission: 0, humanNow: () => 0 }, () =>
+				h.pressSubmit(key),
 			);
 			expect(send).not.toHaveBeenCalled();
 		});

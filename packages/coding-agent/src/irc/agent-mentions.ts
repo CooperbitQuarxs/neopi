@@ -97,7 +97,10 @@ export function createAgentMentionSource(options: {
 			capture = { agents: captureRoster(options.roster()) };
 		},
 		rows(anchor, query) {
-			if (!capture || (capture.anchor && (capture.anchor.line !== anchor.line || capture.anchor.col !== anchor.col))) {
+			if (
+				!capture ||
+				(capture.anchor && (capture.anchor.line !== anchor.line || capture.anchor.col !== anchor.col))
+			) {
 				capture = { anchor, agents: captureRoster(options.roster()) };
 			}
 			capture.anchor ??= anchor;

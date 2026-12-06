@@ -91,8 +91,7 @@ export function createAgentHubRuntime(
 			: ref => (owns(ref.id) ? liveAdvisorRestart(registry, ref) : undefined),
 		// Local roster only: a collab guest mirrors the host's registry, whose
 		// transcript paths never sit under the guest's replica session.
-		inSession:
-			rootSessionFile && !options.remote ? ref => isInHubSession(ref, rootSessionFile, copied) : undefined,
+		inSession: rootSessionFile && !options.remote ? ref => isInHubSession(ref, rootSessionFile, copied) : undefined,
 		irc: options.irc ?? IrcBus.global(),
 		activity: options.activity ?? new AgentActivityIndex({ remote: options.remote }),
 		manageActivityLive: !options.activity,

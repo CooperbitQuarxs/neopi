@@ -34,21 +34,20 @@ function fakeSource(roster: FakeAgent[]) {
 			snapshot = { agents: take() };
 		},
 		rows(anchor, query) {
-			if (!snapshot || (snapshot.anchor && snapshot.anchor.col !== anchor.col)) snapshot = { anchor, agents: take() };
+			if (!snapshot || (snapshot.anchor && snapshot.anchor.col !== anchor.col))
+				snapshot = { anchor, agents: take() };
 			snapshot.anchor ??= anchor;
 			const needle = query.toLowerCase();
 			const matches = snapshot.agents.filter(
 				agent => !needle || `${agent.name} ${agent.activity}`.toLowerCase().includes(needle),
 			);
-			return (needle ? matches : matches.slice(0, 10)).map(
-				(agent): AutocompleteItem => ({
-					value: `@${agent.name}`,
-					label: `@${agent.name}`,
-					description: agent.activity,
-					agentMention: true,
-					...(agent.disabled && { disabled: true }),
-				}),
-			);
+			return (needle ? matches : matches.slice(0, 10)).map((agent): AutocompleteItem => ({
+				value: `@${agent.name}`,
+				label: `@${agent.name}`,
+				description: agent.activity,
+				agentMention: true,
+				...(agent.disabled && { disabled: true }),
+			}));
 		},
 		knows(name) {
 			return snapshot?.agents.some(agent => agent.name === name) ?? false;
@@ -111,7 +110,12 @@ describe("@ agent mentions in the composer", () => {
 		const { source } = fakeSource([{ name: "Scout", activity: "reading" }]);
 		const editor = makeEditor(source);
 		editor.handleInput("@");
-		await untilPopup(editor);
+		// Agent rows arrive before the file walk; wait for the file row too.
+		while (!popupText(editor).includes("notes.md")) {
+			const { promise, resolve } = Promise.withResolvers<void>();
+			editor.onAutocompleteUpdate = resolve;
+			await promise;
+		}
 		expect(popupText(editor).indexOf("@Scout")).toBeLessThan(popupText(editor).indexOf("notes.md"));
 		editor.handleInput("\t");
 		expect(editor.getText()).toBe("@Scout ");
@@ -184,10 +188,7 @@ describe("@ agent mentions in the composer", () => {
 
 	it("reads each distinct mentioned agent once, only from plain prompts", () => {
 		const known = (name: string) => name === "Scout" || name === "Worker";
-		expect(mentionedAgents("@Scout and @Worker, then @Scout. @nobody @src/a.ts", known)).toEqual([
-			"Scout",
-			"Worker",
-		]);
+		expect(mentionedAgents("@Scout and @Worker, then @Scout. @nobody @src/a.ts", known)).toEqual(["Scout", "Worker"]);
 		expect(mentionedAgents("key=@Scout", known)).toEqual([]);
 		expect(mentionedAgents("/irc Scout hi @Worker", known)).toEqual([]);
 		expect(mentionedAgents("!echo @Scout", known)).toEqual([]);
