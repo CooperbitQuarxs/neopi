@@ -30,7 +30,9 @@ import { BUNDLED_ENVELOPES, BUNDLED_ROLES, moaPartsPartial } from "./envelopes";
 import { formatMixtureIssue } from "./findings";
 import { isMixtureModel, MixtureCatalog } from "./provider";
 import { discoverRegistrableMixtures, type MixtureRegistrationContext } from "./registration";
+import { assistantText } from "./request";
 import { allowedModels } from "./resolve";
+import type { AgentContext } from "./run-store";
 import {
 	cfgMoaBudgetUsd,
 	cfgMoaHardBudgetUsd,
@@ -53,6 +55,8 @@ interface MixtureWebEditorOptions extends MixtureRegistrationContext {
 	isCurrent?: () => boolean;
 	/** The mixture name the invoking session currently runs, if any. */
 	selectedMixture?: () => string | undefined;
+	/** What each agent member of a mixture retains in the invoking session's conversation. */
+	agentContexts?: (mixture: string, path: string) => ReadonlyMap<string, AgentContext> | undefined;
 	onSaved?: (message: string) => void;
 }
 
@@ -179,6 +183,7 @@ function bundled(presets: Readonly<Record<string, string>>): Record<string, stri
 /** A capability URL bound to exactly one invoking workspace. Request bodies never choose the cwd or a path. */
 export function startMixtureWebEditor(options: MixtureWebEditorOptions): MixtureWebEditor {
 	const { cwd, agentDir, registry, settings, initialScope = "project", isCurrent, selectedMixture, onSaved } = options;
+	const { agentContexts } = options;
 	const context: MixtureRegistrationContext = { cwd, agentDir, registry, settings };
 	let projectDir = cwd;
 	try {
@@ -249,6 +254,32 @@ export function startMixtureWebEditor(options: MixtureWebEditorOptions): Mixture
 		const scope = catalogScope();
 		scope.setRoster(roster);
 		return scope.roster().map(mixture => ({ name: mixture.definition.name, revision: mixture.revision }));
+	}
+
+	/** Each agent's own exchanges, oldest first: the envelope it was sent and what it answered. */
+	async function agentTranscript(id: string | null, mixture: string | null, member: string | null) {
+		if (!agentContexts || !mixture || !member) return null;
+		const source = await sourceById(id);
+		if (!source) return null;
+		const { mixtures } = await discoverMixtures(cwd, agentDir);
+		const winner = mixtures.find(entry => entry.definition.name === mixture);
+		if (!winner || winner.path !== source.path) return null;
+		if (!winner.definition.members.some(node => node.id === member && node.kind === "agent")) return null;
+		if (!current()) return null;
+		const context = agentContexts(mixture, source.path)?.get(member);
+		if (!context) return null;
+		const turns: { request: string; answer: string }[] = [];
+		for (let index = 0; index + 1 < context.messages.length; index += 2) {
+			const request = context.messages[index]!;
+			const text =
+				request.role !== "user"
+					? ""
+					: typeof request.content === "string"
+						? request.content
+						: request.content.flatMap(block => (block.type === "text" ? [block.text] : [])).join("\n");
+			turns.push({ request: text, answer: assistantText(context.messages[index + 1]!) });
+		}
+		return { id: member, dropped: context.dropped, turns };
 	}
 
 	function bootstrap() {
@@ -457,6 +488,14 @@ export function startMixtureWebEditor(options: MixtureWebEditorOptions): Mixture
 						if (!source) return webError(locale, 404, "sourceNotEditable");
 						return json(snapshotJson(await loadMixtureSource(source, context), locale));
 					}
+					if (route === "mixtures/agents")
+						return json({
+							agent: await agentTranscript(
+								url.searchParams.get("source"),
+								url.searchParams.get("name"),
+								url.searchParams.get("member"),
+							),
+						});
 					return webError(locale, 404, "notFound");
 				}
 				const draft = request.method === "POST" && route === "mixtures/draft";

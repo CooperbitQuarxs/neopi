@@ -125,6 +125,7 @@ import { ASYNC_NOTIFY_MESSAGE_TYPE } from "@oh-my-pi/pi-tui/chat/messages";
 import { formatUsageResetWindow } from "@oh-my-pi/pi-tui/overlays/usage-display";
 import type { MixtureSessionEvent, SessionMixtureHost } from "../moa/host";
 import { isMixtureModel } from "../moa/provider";
+import type { AgentContext } from "../moa/run-store";
 import type { MixtureRun, ResolvedMixture } from "../moa/types";
 import { loadAdvisorTranscriptCosts } from "../advisor";
 import {
@@ -1300,6 +1301,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				| "commitWorkspaceMove"
 				| "resolveRun"
 				| "configAgentDir"
+				| "agentContexts"
 		  >
 		| undefined;
 	#activeToolExecutionUpdates = new Map<string, Extract<AgentSessionEvent, { type: "tool_execution_update" }>>();
@@ -4908,6 +4910,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#mixtureHost?.runs.runs() ?? [];
 	}
 
+	/** What each agent member of a mixture retains in this conversation, for the editor's transcript view. */
+	mixtureAgentContexts(name: string, path?: string): ReadonlyMap<string, AgentContext> | undefined {
+		return this.#mixtureHost?.agentContexts(name, path);
+	}
+
 	/** Reset all held runs and persist a lifecycle boundary for each. */
 	resetMixtureRuns(): { mixture: string; runId: string }[] {
 		return this.#mixtureHost?.resetRuns() ?? [];
@@ -4930,6 +4937,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			| "observeCatalog"
 			| "resolveRun"
 			| "configAgentDir"
+			| "agentContexts"
 		>,
 	): void {
 		this.#mixtureHost = host;

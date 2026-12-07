@@ -302,7 +302,7 @@ const world = $("world"),
 	canvas = $("canvas");
 let wireGeo = new Map(),
 	pillGeo = [];
-const kindIcon = n => (isModel(n) ? "spark" : "scale");
+const kindIcon = n => (isAgent(n) ? "layers" : isModel(n) ? "spark" : "scale");
 const verdictWord = n =>
 	({
 		noul: T("verdict.kind.noul"),
@@ -436,6 +436,7 @@ function cardEl(n) {
 			class: cls(
 				"node",
 				model ? "model" : "verdict",
+				isAgent(n) && "agent",
 				n.id === mix.entry && "start",
 				selIs("node", n.id) && "sel",
 				multi.has(n.id) && "multi",
@@ -446,7 +447,11 @@ function cardEl(n) {
 			role: "button",
 			style: { width: W + "px" },
 			"aria-label":
-				(model ? T("card.aria.model", { id: n.id }) : T("card.aria.verdict", { id: n.id })) +
+				(isAgent(n)
+					? T("card.aria.agent", { id: n.id })
+					: model
+						? T("card.aria.model", { id: n.id })
+						: T("card.aria.verdict", { id: n.id })) +
 				(n.id === mix.entry ? ", " + T("card.aria.start") : ""),
 		},
 		h(
@@ -471,6 +476,10 @@ function cardEl(n) {
 				? h(
 						"div",
 						{ class: "nmeta" },
+						isAgent(n) && [
+							h("span", { class: "role", title: T("card.agent.title") }, T("card.agent")),
+							h("span", { class: "dot" }, "·"),
+						],
 						h(
 							"span",
 							{ title: res.state === "ok" ? T("card.resolves.title", { model: res.res }) : null },
@@ -917,7 +926,7 @@ function select(next, { keepTab, section } = {}) {
 	sel = next;
 	multi.clear();
 	focusSection = section ?? null;
-	if (!keepTab && tab !== "toml") tab = "inspect";
+	if (!keepTab && (tab !== "toml" || (next?.kind === "node" && isAgent(node(next.id))))) tab = "inspect";
 	const opened = !!next && !panelOpen;
 	if (opened) panelOpen = true;
 	render();
