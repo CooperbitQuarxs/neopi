@@ -139,7 +139,7 @@ export const stateDefs = {
 		id: "string",
 		"description?": "string",
 		"show?": "'always' | 'never' | 'final'",
-		"kind?": "'model'",
+		"kind?": "'model' | 'agent'",
 		model: "string",
 		"role?": "string",
 		"systemPrompt?": "string",

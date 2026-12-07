@@ -7,7 +7,12 @@
 let liveList = [];
 function live(tag, attrs, fn) {
 	const el = h(tag, attrs),
-		update = () => el.replaceChildren(...[fn()].flat(Infinity).filter(x => x != null && x !== false && x !== ""));
+		update = () => {
+			const restore = attrs?.["data-memory-live"] != null && el.contains(document.activeElement) &&
+				document.activeElement.matches(".pacts button");
+			el.replaceChildren(...[fn()].flat(Infinity).filter(x => x != null && x !== false && x !== ""));
+			if (restore) el.querySelector(".pacts button")?.focus({ preventScroll: true });
+		};
 	update();
 	liveList.push(update);
 	return el;
@@ -968,7 +973,11 @@ function panelMixture() {
 									"data-nav": "",
 									onclick: () => select({ kind: "node", id: n.id }),
 								},
-								h("span", { class: cls("kind", !isModel(n) && "v") }, icon(kindIcon(n), 11)),
+								h(
+									"span",
+									{ class: cls("kind", !isModel(n) && "v", isAgent(n) && "a") },
+									icon(kindIcon(n), 11),
+								),
 								h("b", {}, n.id),
 								n.id === mix.entry && h("span", { class: "tag local" }, T("members.start")),
 								limitTarget() === n && h("span", { class: "tag" }, T("members.onLimit")),
@@ -1651,6 +1660,57 @@ function toolsRow(n) {
 		),
 	);
 }
+/* What an agent holds, as NeoPi has it for the session that opened this editor: read once per selection,
+   and again when asked. The text is the agent's own; nothing here is part of the draft. */
+let memory;
+async function loadMemory(key, id) {
+	const request = { key, revision: JSON.stringify(sources.map(s => [s.id, s.hash, s.mixtures])), held: null, status: "loading" };
+	memory = request;
+	const res = await api.agent(cur.sid, mix.name, id);
+	if (memory !== request || selKey() !== key || !panelOpen) return;
+	request.held = res.ok ? res.data?.agent : null;
+	request.status = res.ok ? "empty" : "unavailable";
+	const section = $("pbody").querySelector('[data-sec="memory"]');
+	if (section) {
+		const restore = section.contains(document.activeElement) && document.activeElement.matches(".pacts button");
+		const next = memorySection(node(id));
+		section.replaceWith(next);
+		if (restore) next.querySelector(".pacts button")?.focus({ preventScroll: true });
+	}
+}
+function memorySection(n) {
+	const key = selKey();
+	const dirty = fileDirty(cur.sid);
+	if (dirty || !panelOpen) memory = undefined;
+	else if (memory?.key !== key || memory.revision !== JSON.stringify(sources.map(s => [s.id, s.hash, s.mixtures])))
+		void loadMemory(key, n.id);
+	const held = memory?.held,
+		turns = held?.turns ?? [];
+	return sec(
+		T("memory.title"),
+		{ id: "memory", n: memory?.status === "empty" ? turns.length : null, aside: T("memory.aside") },
+		h("p", { class: "hint" }, T("memory.explain")),
+		dirty && h("p", { class: "hint" }, T("memory.unsaved")),
+		held?.dropped ? h("p", { class: "hint" }, TN("memory.dropped", held.dropped)) : null,
+		turns.length
+			? h(
+					"div",
+					{ class: "memory" },
+					turns.map((turn, i) =>
+						h(
+							"div",
+							{ class: "turn" },
+							h("small", {}, T("memory.request", { n: i + 1 + (held.dropped ?? 0) })),
+							h("div", { class: "tpl" }, turn.request),
+							h("small", {}, T("memory.answer")),
+							h("div", { class: "tpl read" }, turn.answer),
+						),
+					),
+				)
+			: !dirty && h("p", { class: "hint" }, T("memory." + (memory?.status ?? "loading"))),
+		!dirty && actions(act("loop", T("memory.refresh"), () => void loadMemory(key, n.id), { nav: true })),
+	);
+}
 function panelModel(n) {
 	const start = n.id === mix.entry,
 		lt = limitTarget() === n,
@@ -1662,8 +1722,8 @@ function panelModel(n) {
 			h(
 				"div",
 				{ class: "eyebrow" },
-				icon("spark", 11),
-				T("model.eyebrow"),
+				icon(kindIcon(n), 11),
+				isAgent(n) ? T("model.eyebrow.agent") : T("model.eyebrow"),
 				start && h("span", { class: "badge start" }, T("model.badge.start")),
 				lt && h("span", { class: "badge onlimit" }, T("model.badge.limit")),
 			),
@@ -1679,6 +1739,7 @@ function panelModel(n) {
 			),
 		),
 		live("div", {}, () => issueList(issuesFor("node", n.id))),
+		isAgent(n) && live("div", { "data-memory-live": "" }, () => memorySection(n)),
 		sec(T("model.who"), { id: "model" }, modelPicker(n)),
 		promptSection(n),
 		sec(T("after.title"), { id: "after", aside: T("after.aside") }, stopCard(n), pathsCard(n)),
@@ -2767,6 +2828,8 @@ function renderPanel() {
 	panel.classList.toggle("shut", !panelOpen || !mix);
 	panel.inert = !panelOpen || !mix;
 	$("reopen").hidden = panelOpen || !mix;
+	if (!mix || !panelOpen || sel?.kind !== "node" || !isAgent(node(sel.id)) || tab === "toml" || multi.size)
+		memory = undefined;
 	if (!mix) {
 		body.replaceChildren();
 		return;
@@ -2791,7 +2854,9 @@ function renderPanel() {
 				},
 				n
 					? isModel(n)
-						? T("tab.model")
+						? isAgent(n)
+							? T("tab.agent")
+							: T("tab.model")
 						: T("tab.verdict")
 					: e
 						? T("tab.path")

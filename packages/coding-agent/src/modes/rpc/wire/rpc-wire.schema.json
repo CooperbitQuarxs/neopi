@@ -3584,7 +3584,11 @@
 					"type": "string"
 				},
 				"kind": {
-					"const": "model"
+					"enum": [
+						"model",
+						"agent"
+					],
+					"type": "string"
 				},
 				"role": {
 					"type": "string"

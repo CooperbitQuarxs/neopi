@@ -3184,7 +3184,7 @@ pub struct MixtureModelMember {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub show: Option<MixtureModelMemberShow>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub kind: Option<LitModel>,
+	pub kind: Option<MixtureModelMemberKind>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub role: Option<String>,
 	#[serde(rename = "systemPrompt", default, skip_serializing_if = "Option::is_none")]
@@ -8440,23 +8440,20 @@ impl MixtureModelMemberShow {
 	}
 }
 
-/// The constant `"model"`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub struct LitModel;
-
-impl Serialize for LitModel {
-	fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-		serializer.serialize_str("model")
-	}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum MixtureModelMemberKind {
+	#[serde(rename = "model")]
+	Model,
+	#[serde(rename = "agent")]
+	Agent,
 }
 
-impl<'de> Deserialize<'de> for LitModel {
-	fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-		let value = Value::deserialize(deserializer)?;
-		if value.as_str() == Some("model") {
-			Ok(Self)
-		} else {
-			Err(D::Error::custom(format!("expected \"model\", got {value}")))
+impl MixtureModelMemberKind {
+	/// Wire value.
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::Model => "model",
+			Self::Agent => "agent",
 		}
 	}
 }
