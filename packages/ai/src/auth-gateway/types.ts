@@ -1,4 +1,5 @@
 import type { Effort } from "@oh-my-pi/pi-catalog/effort";
+import type { AuthGatewayAdminHook } from "./admin";
 import type { AuthGatewayClient } from "./clients";
 import type {
 	AssistantMessage,
@@ -182,6 +183,11 @@ export interface AuthGatewayServerOptions {
 	trustProxyHeaders?: boolean;
 	/** Version surfaced on `/healthz`. */
 	version?: string;
+	/**
+	 * The owner's admin page at `/admin`, backed by this hook. Served only when
+	 * the gateway has a bearer token of its own; only that token reaches it.
+	 */
+	admin?: AuthGatewayAdminHook;
 }
 
 export interface AuthGatewayServerHandle {

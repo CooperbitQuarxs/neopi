@@ -13,6 +13,7 @@
  *   GET  /v1/usage                         → aggregated provider usage (5-min per-credential cache via AuthStorage)
  *   GET  /v1/credentials/check             → per-credential auth probe (diagnose 401s in a multi-account pool)
  *   GET  /v1/models                        → list known models from the registry
+ *   POST /v1/models/refresh                → force live discovery, optional `{ "provider" }` (gateway bearer only)
  *   POST /v1/chat/completions              → OpenAI chat-completions in/out
  *   POST /v1/messages                      → Anthropic messages in/out
  *   POST /v1/responses                     → OpenAI Responses in/out
@@ -31,7 +32,7 @@
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { clampThinkingLevelForModel, getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
 import { type ModelKind, modelKind } from "@oh-my-pi/pi-catalog/types";
-import { logger } from "@oh-my-pi/pi-utils";
+import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import { USAGE_REPORT_TTL_MS } from "../auth/sqlite-credential-store";
 import { isUsageLimitExhausted } from "../auth/usage-report";
 import { classifyGatewayError } from "../error/gateway";
@@ -45,8 +46,9 @@ import { resolveUsedFraction } from "../usage";
 import { deterministicUuid } from "../utils/deterministic-id";
 import { parseBind } from "../utils/parse-bind";
 import { resolvePeer } from "../utils/resolve-peer";
+import { type AuthGatewayAdminContext, handleAuthGatewayAdmin, isAuthGatewayAdminPath } from "./admin";
 import { applyCallerTrust } from "./caller-options";
-import { type AuthGatewayClientScope, AuthGatewayClientTable } from "./clients";
+import { type AuthGatewayClient, type AuthGatewayClientScope, AuthGatewayClientTable } from "./clients";
 import {
 	type AuthGatewayBootOptions,
 	type AuthGatewayRouteOptions,
@@ -60,6 +62,7 @@ import {
 	resolveGatewayApiKey,
 } from "./dispatch";
 import {
+	codedErrorResponse,
 	corsHeaders,
 	gatewayResponseHeaders,
 	hasMisplacedBearer,
@@ -70,6 +73,7 @@ import {
 	resolveClientIdentity,
 	withCors,
 } from "./http";
+import { AuthGatewayRefusalLog, recordModelRefusals } from "./refusals";
 import { handleEmbeddings } from "./routes/embeddings";
 import { handleImageEdits, handleImageGenerations } from "./routes/images";
 import { handleRerank } from "./routes/rerank";
@@ -78,6 +82,7 @@ import { handleSystemOne } from "./routes/systemone";
 import { handleTranscriptions } from "./routes/transcriptions";
 import { handleVideoContent, handleVideoPoll, handleVideoSubmit } from "./routes/video";
 import { AuthGatewaySessionStateStore } from "./session-state";
+import { AuthGatewaySpendLedger, type AuthGatewaySpendReservation } from "./spend";
 import type {
 	AuthGatewayAccount,
 	AuthGatewayAccountWindow,
@@ -433,6 +438,8 @@ async function handleFormatEndpoint(
 		client: bootOpts.client?.name,
 	});
 	streamOpts.providerSessionState = lease.states;
+	// The credential the turn finally ran on, after any rotation, for the drain meter.
+	let ranOn = apiKey.credentialId;
 	streamOpts.apiKey = buildGatewayApiKeyResolver(
 		bootOpts,
 		model,
@@ -441,7 +448,10 @@ async function handleFormatEndpoint(
 		controller.signal,
 		route.label,
 		peer,
-		resolved => lease.updateAccount(resolveGatewayAccount(resolved)),
+		resolved => {
+			lease.updateAccount(resolveGatewayAccount(resolved));
+			ranOn = resolved.credentialId;
+		},
 	);
 
 	logger.info("auth-gateway request", {
@@ -459,7 +469,10 @@ async function handleFormatEndpoint(
 		try {
 			if (controller.signal.aborted) return clientClosedResponse(route);
 			const message = await completeSimple(model, parsed.context, streamOpts);
-			recordGatewayUsage(bootOpts.storage, model, client, message.usage, message.timestamp || undefined);
+			recordGatewayUsage(bootOpts, model, client, message.usage, {
+				at: message.timestamp || undefined,
+				credentialId: ranOn,
+			});
 			if (message.stopReason === "aborted" || message.stopReason === "error") {
 				const errorMessage =
 					message.errorMessage ??
@@ -497,14 +510,16 @@ async function handleFormatEndpoint(
 		}
 	}
 
-	// A streamed turn outlives this function, so the lease, and a scoped
-	// client's hold on its account restriction, travel with the event stream and
-	// are released when the turn settles. Until that handoff happens, the
-	// `finally` below owns them.
+	// A streamed turn outlives this function, so the lease, a scoped client's
+	// hold on its account restriction, and its spend reservation travel with
+	// the event stream and are released when the turn settles (after its usage
+	// is charged). Until that handoff happens, the `finally` below owns them.
 	const clientHold = bootOpts.client?.retain();
+	const spendHold = bootOpts.spendReservation?.retain();
 	const settle = (): void => {
 		lease.release();
 		clientHold?.();
+		spendHold?.();
 	};
 	let streamOwnsLease = false;
 	try {
@@ -521,7 +536,10 @@ async function handleFormatEndpoint(
 		void events
 			.result()
 			.then(message =>
-				recordGatewayUsage(bootOpts.storage, model, client, message.usage, message.timestamp || undefined),
+				recordGatewayUsage(bootOpts, model, client, message.usage, {
+					at: message.timestamp || undefined,
+					credentialId: ranOn,
+				}),
 			)
 			.catch(() => {})
 			.finally(settle);
@@ -640,6 +658,8 @@ async function handlePiNative(
 		cursorExternalToolExecutor: true,
 		providerSessionState: lease.states,
 	};
+	// The credential the turn finally ran on, after any rotation, for the drain meter.
+	let ranOn = apiKey.credentialId;
 	normalizeGatewayThinking(model, streamOpts);
 	if (bootOpts.fetch) streamOpts.fetch = bootOpts.fetch;
 	streamOpts.apiKey = buildGatewayApiKeyResolver(
@@ -650,7 +670,10 @@ async function handlePiNative(
 		controller.signal,
 		"pi-native",
 		peer,
-		resolved => lease.updateAccount(resolveGatewayAccount(resolved)),
+		resolved => {
+			lease.updateAccount(resolveGatewayAccount(resolved));
+			ranOn = resolved.credentialId;
+		},
 	);
 	if (model.compat && "supportsSamplingParams" in model.compat && model.compat.supportsSamplingParams === false) {
 		delete streamOpts.temperature;
@@ -685,7 +708,10 @@ async function handlePiNative(
 		try {
 			if (controller.signal.aborted) return aborted();
 			const message = await completeSimple(model, parsed.context, streamOpts);
-			recordGatewayUsage(bootOpts.storage, model, client, message.usage, message.timestamp || undefined);
+			recordGatewayUsage(bootOpts, model, client, message.usage, {
+				at: message.timestamp || undefined,
+				credentialId: ranOn,
+			});
 			if (message.stopReason === "aborted" || message.stopReason === "error") {
 				const errorMessage =
 					message.errorMessage ??
@@ -719,14 +745,16 @@ async function handlePiNative(
 		}
 	}
 
-	// A streamed turn outlives this function, so the lease, and a scoped
-	// client's hold on its account restriction, travel with the event stream and
-	// are released when the turn settles. Until that handoff happens, the
-	// `finally` below owns them.
+	// A streamed turn outlives this function, so the lease, a scoped client's
+	// hold on its account restriction, and its spend reservation travel with
+	// the event stream and are released when the turn settles (after its usage
+	// is charged). Until that handoff happens, the `finally` below owns them.
 	const clientHold = bootOpts.client?.retain();
+	const spendHold = bootOpts.spendReservation?.retain();
 	const settle = (): void => {
 		lease.release();
 		clientHold?.();
+		spendHold?.();
 	};
 	let streamOwnsLease = false;
 	try {
@@ -743,7 +771,10 @@ async function handlePiNative(
 		void events
 			.result()
 			.then(message =>
-				recordGatewayUsage(bootOpts.storage, model, client, message.usage, message.timestamp || undefined),
+				recordGatewayUsage(bootOpts, model, client, message.usage, {
+					at: message.timestamp || undefined,
+					credentialId: ranOn,
+				}),
 			)
 			.catch(() => {})
 			.finally(settle);
@@ -852,6 +883,38 @@ function handleModelsList(opts: AuthGatewayRouteOptions): Response {
 	return json(200, { object: "list", data });
 }
 
+/** Why a scoped client cannot force `/v1/models/refresh`: discovery runs for the whole gateway. */
+const GATEWAY_REFRESH_ROUTE = "client tokens cannot force gateway-wide model discovery";
+
+/**
+ * `POST /v1/models/refresh`: force the host's live discovery for the provider
+ * named in an optional `{ "provider": "<id>" }` body, or for every served
+ * provider, and answer what it rediscovered.
+ */
+async function handleModelsRefresh(opts: AuthGatewayRouteOptions, req: Request): Promise<Response> {
+	const { refreshModels } = opts;
+	if (!refreshModels) return json(404, { error: "This gateway does not support model refresh" });
+	const text = await req.text();
+	let provider: string | undefined;
+	if (text.trim() !== "") {
+		let body: unknown;
+		try {
+			body = JSON.parse(text);
+		} catch (error) {
+			return json(400, { error: `Invalid request body: ${String(error)}` });
+		}
+		if (!isRecord(body)) return json(400, { error: "Request body must be a JSON object" });
+		const value = body.provider;
+		if (value !== undefined && (typeof value !== "string" || value === "")) {
+			return json(400, { error: '"provider" must be a non-empty string' });
+		}
+		provider = value;
+	}
+	const refreshed = await refreshModels(provider);
+	if (!refreshed) return json(404, { error: `Unknown provider: ${provider}` });
+	return json(200, refreshed, { "Cache-Control": "no-store" });
+}
+
 /** A secret-free, per-row account catalogue for authenticated NeoProxy sources. */
 async function handleNeoProxyAccounts(opts: AuthGatewayRouteOptions, signal: AbortSignal): Promise<Response> {
 	await opts.storage.credentials.revalidate();
@@ -945,6 +1008,7 @@ const LOGGABLE_PATHS: Record<string, true> = {
 	"/v1/rerank": true,
 	"/v1/videos": true,
 	"/v1/models": true,
+	"/v1/models/refresh": true,
 	"/v1/neoproxy/accounts": true,
 };
 
@@ -975,14 +1039,21 @@ const GATEWAY_WIDE_ROUTE = "client tokens cannot read gateway-wide usage or cred
  * Route options for a request from scoped `client`. Its models narrow
  * `resolveModel` and `listModels`, so every route refuses a model outside them
  * as unknown before any credential lookup; `client` itself binds the
- * request's credential lookups (see `dispatch.ts`).
+ * request's credential lookups (see `dispatch.ts`), and `spendReservation`,
+ * the request's admission under the client's money cap, is what its usage
+ * settles against.
  */
-function scopeRouteOptions(opts: AuthGatewayRouteOptions, client: AuthGatewayClientScope): AuthGatewayRouteOptions {
-	if (!client.limitsModels) return { ...opts, client };
+function scopeRouteOptions(
+	opts: AuthGatewayRouteOptions,
+	client: AuthGatewayClientScope,
+	spendReservation: AuthGatewaySpendReservation | undefined,
+): AuthGatewayRouteOptions {
+	if (!client.limitsModels) return { ...opts, client, spendReservation };
 	const { resolveModel, listModels } = opts;
 	return {
 		...opts,
 		client,
+		spendReservation,
 		resolveModel: (id, options) => {
 			const accepts = (model: Model<Api>): boolean => client.allows(model) && (options?.accepts?.(model) ?? true);
 			const model = resolveModel(id, { ...options, accepts });
@@ -993,16 +1064,89 @@ function scopeRouteOptions(opts: AuthGatewayRouteOptions, client: AuthGatewayCli
 	};
 }
 
+/** Encodes an error in one route's own envelope. */
+type RouteErrorEncoder = (status: number, type: string, message: string) => Response;
+
+/**
+ * The error envelope of a route that spends money upstream, or `undefined` for
+ * one that does not (catalog, health, video polls whose job was paid for at
+ * submit). Only these routes admit a capped client against its spend cap.
+ */
+function spendingRouteErrorEncoder(method: string, pathname: string): RouteErrorEncoder | undefined {
+	if (method !== "POST") return undefined;
+	const formatRoute = FORMAT_ROUTES[pathname];
+	if (formatRoute) return formatRoute.module.formatError;
+	switch (pathname) {
+		case "/v1/pi/stream":
+		case "/v1/systemone":
+		case "/alpha/decisions":
+			return noStoreErrorResponse;
+		case "/v1/images/generations":
+		case "/v1/images":
+		case "/v1/images/edits":
+		case "/v1/audio/speech":
+		case "/v1/audio/transcriptions":
+		case "/v1/embeddings":
+		case "/v1/rerank":
+		case "/v1/videos":
+			return codedErrorResponse;
+		default:
+			return undefined;
+	}
+}
+
 /**
  * The gateway's routes over `hostOpts`, owning their per-session provider state:
- * two routers in one process never share (or tear down) each other's.
+ * two routers in one process never share (or tear down) each other's. Without
+ * a `spendLedger` the router keeps an in-memory one, so a capped client is
+ * capped on every transport.
  */
 export function createAuthGatewayRouter(hostOpts: AuthGatewayRouteOptions): AuthGatewayRouter {
 	const sessionStates = new AuthGatewaySessionStateStore();
+	const spendLedger = hostOpts.spendLedger ?? new AuthGatewaySpendLedger();
+	const baseOpts: AuthGatewayRouteOptions = hostOpts.spendLedger ? hostOpts : { ...hostOpts, spendLedger };
 	const route = async (req: Request, peer: string, client?: AuthGatewayClientScope): Promise<Response> => {
 		const pathname = new URL(req.url).pathname;
-		const scopedOpts = client ? scopeRouteOptions(hostOpts, client) : hostOpts;
 		const credentialId = req.headers.get(NEOPROXY_CREDENTIAL_HEADER);
+		const refuse = (status: number, type: string, message: string, model?: string): void => {
+			if (!client) return;
+			baseOpts.refusals?.record({ client: client.name, model, route: loggablePath(pathname), status, type, message });
+		};
+		if (client && (pathname === "/v1/neoproxy/accounts" || credentialId !== null)) {
+			refuse(403, "permission_error", "NeoProxy account sharing requires the gateway bearer");
+			return json(403, { error: "NeoProxy account sharing requires the gateway bearer" });
+		}
+		// Admission: synchronous, before the route reads the body, resolves a
+		// model or credential, or calls upstream. The reservation is released in
+		// the `finally` below on every exit; a streamed turn holds its own.
+		let spendReservation: AuthGatewaySpendReservation | undefined;
+		if (client?.spend) {
+			const encodeError = spendingRouteErrorEncoder(req.method, pathname);
+			if (encodeError) {
+				const admitted = spendLedger.admit(client.name, client.spend);
+				if ("status" in admitted) {
+					logger.info("auth-gateway spend cap refused", {
+						client: client.name,
+						path: loggablePath(pathname),
+						peer,
+						status: admitted.status,
+					});
+					refuse(admitted.status, admitted.type, admitted.message);
+					return encodeError(admitted.status, admitted.type, admitted.message);
+				}
+				spendReservation = admitted;
+			}
+		}
+		const scoped = client ? scopeRouteOptions(baseOpts, client, spendReservation) : baseOpts;
+		const scopedOpts: AuthGatewayRouteOptions =
+			client && baseOpts.refusals
+				? {
+						...scoped,
+						resolveModel: recordModelRefusals(scoped.resolveModel, baseOpts.resolveModel, (model, message) =>
+							refuse(404, "invalid_request_error", message, model),
+						),
+					}
+				: scoped;
 		const opts: AuthGatewayRouteOptions =
 			credentialId === null
 				? scopedOpts
@@ -1017,9 +1161,6 @@ export function createAuthGatewayRouter(hostOpts: AuthGatewayRouteOptions): Auth
 						},
 					};
 		try {
-			if (client && (pathname === "/v1/neoproxy/accounts" || credentialId !== null)) {
-				return json(403, { error: "NeoProxy account sharing requires the gateway bearer" });
-			}
 			if (req.method === "GET" && pathname === "/v1/neoproxy/accounts") {
 				return await handleNeoProxyAccounts(opts, req.signal);
 			}
@@ -1027,7 +1168,10 @@ export function createAuthGatewayRouter(hostOpts: AuthGatewayRouteOptions): Auth
 			// Same shape as the broker's `/v1/usage`, so widget/llm-git speak to either with the
 			// same client struct.
 			if (req.method === "GET" && pathname === "/v1/usage") {
-				if (client) return json(403, { error: GATEWAY_WIDE_ROUTE });
+				if (client) {
+					refuse(403, "permission_error", GATEWAY_WIDE_ROUTE);
+					return json(403, { error: GATEWAY_WIDE_ROUTE });
+				}
 				return await handleUsage(opts, req.signal);
 			}
 
@@ -1035,7 +1179,10 @@ export function createAuthGatewayRouter(hostOpts: AuthGatewayRouteOptions): Auth
 			// pool is producing 401s. Aggregated `/v1/usage` silently drops failed
 			// credentials, so we need a separate endpoint that captures errors.
 			if (req.method === "GET" && pathname === "/v1/credentials/check") {
-				if (client) return json(403, { error: GATEWAY_WIDE_ROUTE });
+				if (client) {
+					refuse(403, "permission_error", GATEWAY_WIDE_ROUTE);
+					return json(403, { error: GATEWAY_WIDE_ROUTE });
+				}
 				return await handleCredentialsCheck(opts, req.signal);
 			}
 
@@ -1104,6 +1251,13 @@ export function createAuthGatewayRouter(hostOpts: AuthGatewayRouteOptions): Auth
 			if (req.method === "GET" && pathname === "/v1/models") {
 				return handleModelsList(opts);
 			}
+			if (req.method === "POST" && pathname === "/v1/models/refresh") {
+				if (client) {
+					refuse(403, "permission_error", GATEWAY_REFRESH_ROUTE);
+					return json(403, { error: GATEWAY_REFRESH_ROUTE });
+				}
+				return await handleModelsRefresh(opts, req);
+			}
 
 			// Route-table miss: no format module to defer to, so we emit a
 			// plain JSON 404 rather than guessing at a protocol-specific envelope.
@@ -1116,6 +1270,8 @@ export function createAuthGatewayRouter(hostOpts: AuthGatewayRouteOptions): Auth
 				error: String(error),
 			});
 			return json(500, { error: "internal error" });
+		} finally {
+			spendReservation?.release();
 		}
 	};
 	return { route, close: () => sessionStates.close() };
@@ -1129,7 +1285,31 @@ export function startAuthGateway(opts: AuthGatewayBootOptions): AuthGatewayServe
 	// A client table, even an empty one, keeps bearer auth on without a gateway token.
 	let requireBearer = tokens.size > 0 || opts.clients !== undefined;
 	const version = opts.version;
-	const router = createAuthGatewayRouter(opts);
+	// Owned here rather than inside the router so the admin page reads the same ledger and log.
+	const spendLedger = opts.spendLedger ?? new AuthGatewaySpendLedger();
+	const refusals = opts.refusals ?? new AuthGatewayRefusalLog();
+	const routeOpts: AuthGatewayBootOptions = { ...opts, spendLedger, refusals };
+	const router = createAuthGatewayRouter(routeOpts);
+	const setClients = (list: readonly AuthGatewayClient[]): void => {
+		clients.set(list);
+		requireBearer = true;
+	};
+	// Admin needs an owner token: with `--no-auth` there is none, so `/admin` is just an unknown route.
+	const admin: AuthGatewayAdminContext | undefined =
+		opts.admin && tokens.size > 0
+			? {
+					hook: opts.admin,
+					ownerTokens: tokens,
+					authenticateClient: token => clients.authenticate(token),
+					clientScope: name => clients.byName(name),
+					applyClients: setClients,
+					spendLedger,
+					refusals,
+					resolveForClient: (client, modelId) =>
+						scopeRouteOptions(routeOpts, client, undefined).resolveModel(modelId),
+					listModels: opts.listModels,
+				}
+			: undefined;
 
 	const server = Bun.serve({
 		hostname: bind.hostname,
@@ -1146,6 +1326,12 @@ export function startAuthGateway(opts: AuthGatewayBootOptions): AuthGatewayServe
 			}
 			if (req.method === "GET" && pathname === "/healthz") {
 				return withCors(json(200, { ok: true, version }), req);
+			}
+			if (admin && isAuthGatewayAdminPath(pathname)) {
+				if (hasMisplacedBearer(req, url, tokens)) {
+					return json(400, { error: "gateway bearer token outside Authorization" });
+				}
+				return await handleAuthGatewayAdmin(req, pathname, admin);
 			}
 			const requiresAccountAuth =
 				pathname === "/v1/neoproxy/accounts" || req.headers.has(NEOPROXY_CREDENTIAL_HEADER);
@@ -1200,9 +1386,6 @@ export function startAuthGateway(opts: AuthGatewayBootOptions): AuthGatewayServe
 			router.close();
 			clients.close();
 		},
-		setClients: list => {
-			clients.set(list);
-			requireBearer = true;
-		},
+		setClients,
 	};
 }
