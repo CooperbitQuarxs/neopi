@@ -237,6 +237,7 @@ export function resolveMixture(input: MixtureDefinition, ctx: ResolveMixtureCont
 			rolePrompt: rolePrompt ?? "",
 			toolPolicy,
 			inherit: member.inherit ?? toolPolicy !== false,
+			agent: member.kind === "agent" ? true : undefined,
 			show,
 		};
 	});

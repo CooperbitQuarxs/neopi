@@ -6,7 +6,16 @@
  */
 import { type } from "@oh-my-pi/omptype";
 import type { FetchImpl, Provider } from "./types";
-export type UsageUnit = "percent" | "tokens" | "requests" | "credits" | "usd" | "minutes" | "bytes" | "unknown";
+export type UsageUnit =
+	| "percent"
+	| "tokens"
+	| "images"
+	| "requests"
+	| "credits"
+	| "usd"
+	| "minutes"
+	| "bytes"
+	| "unknown";
 
 export type UsageStatus = "ok" | "warning" | "exhausted" | "unknown";
 
@@ -163,6 +172,12 @@ export function usageSubscriptionPlan(report: Pick<UsageReport, "metadata"> | nu
 	return typeof plan === "string" && plan.trim() ? plan.trim() : undefined;
 }
 
+/** Whether the provider explicitly permits this credential to spend paid balance. */
+export function usagePaidSpendAllowed(report: Pick<UsageReport, "metadata"> | null | undefined): boolean | undefined {
+	const allowed = report?.metadata?.paidSpendAllowed;
+	return typeof allowed === "boolean" ? allowed : undefined;
+}
+
 /**
  * Resolve a limit's used fraction (0..1; >1 means overage) from whichever
  * amount fields the provider populated. Precedence mirrors the usage UIs:
@@ -294,7 +309,7 @@ export interface ClientUsageSummary {
 // ─── Zod schemas (wire-shape validation for the broker `/v1/usage` endpoint) ─
 
 export const usageUnitSchema = type(
-	"'percent' | 'tokens' | 'requests' | 'credits' | 'usd' | 'minutes' | 'bytes' | 'unknown'",
+	"'percent' | 'tokens' | 'images' | 'requests' | 'credits' | 'usd' | 'minutes' | 'bytes' | 'unknown'",
 );
 export const usageStatusSchema = type("'ok' | 'warning' | 'exhausted' | 'unknown'");
 

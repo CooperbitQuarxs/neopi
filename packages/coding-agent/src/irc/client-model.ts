@@ -1,4 +1,5 @@
 import type { IrcLogEntry, IrcLogSource } from "@oh-my-pi/pi-tui/tools/irc";
+import type { IrcUnreadSource } from "@oh-my-pi/pi-tui/status-line/types";
 
 export const IRC_TRAFFIC_ID = "traffic";
 type IrcRoomId = `room:${string}`;
@@ -68,6 +69,8 @@ export interface IrcClientSnapshot {
 	readonly lastConversation: IrcConversationId;
 	readonly pinned: readonly IrcConversationId[];
 	readonly read: readonly string[];
+	/** Read in Traffic but not yet viewed in their own conversation; absent in older snapshots. */
+	readonly skimmed?: readonly string[];
 	readonly notifications?: readonly (readonly [IrcConversationId, IrcNotificationLevel])[];
 }
 
@@ -108,6 +111,7 @@ const NO_ENTRIES: readonly IrcLogEntry[] = [];
 /** Operator's per-session read/selection state over the existing bus ledger. */
 export class IrcClientModel {
 	readonly #read: Set<string>;
+	readonly #skimmed: Set<string>;
 	readonly #pinned: Set<IrcConversationId>;
 	readonly #listeners = new Set<() => void>();
 	readonly #pendingNotifications = new Set<string>();
@@ -119,6 +123,15 @@ export class IrcClientModel {
 	#conversations = new Map<IrcConversationId, IrcLogEntry[]>();
 	#lastConversation: IrcConversationId;
 	#selected: IrcConversationId;
+	/**
+	 * Messages from others not yet viewed in their own conversation, per conversation,
+	 * kept only while {@link trackUnviewed} is on. A running tally, not a ledger scan:
+	 * the ledger keeps only its newest entries.
+	 */
+	readonly #unviewed = new Map<IrcConversationId, number>();
+	#unviewedTotal = 0;
+	#trackingUnviewed = false;
+	#arrivedSinceOpen = false;
 	#open = false;
 
 	constructor(
@@ -127,6 +140,7 @@ export class IrcClientModel {
 	) {
 		const { snapshot, operatorId } = options;
 		this.#read = new Set(snapshot?.read);
+		this.#skimmed = new Set(snapshot?.skimmed);
 		this.#pinned = new Set(snapshot?.pinned);
 		this.#notificationLevels = new Map(snapshot?.notifications);
 		this.#lastConversation = snapshot?.lastConversation ?? IRC_TRAFFIC_ID;
@@ -155,6 +169,7 @@ export class IrcClientModel {
 			}
 		}
 		this.#open = true;
+		this.#arrivedSinceOpen = false;
 		this.#pendingNotifications.clear();
 		this.select(target ?? (mode === "traffic" ? IRC_TRAFFIC_ID : (notified ?? this.#lastConversation)));
 		return this.#selected;
@@ -204,6 +219,36 @@ export class IrcClientModel {
 		return count;
 	}
 
+	/**
+	 * Start or stop counting unviewed messages. Starting seeds the count from the
+	 * ledger's entries that are unread, or were read only in Traffic; from then on
+	 * it keeps climbing past the ledger's entry cap. Stopping discards it.
+	 */
+	trackUnviewed(enabled: boolean): void {
+		if (enabled === this.#trackingUnviewed) return;
+		this.#trackingUnviewed = enabled;
+		this.#unviewed.clear();
+		this.#unviewedTotal = 0;
+		this.#arrivedSinceOpen = false;
+		if (!enabled) return;
+		for (const entry of this.#traffic) {
+			if (this.#isUnread(entry) || this.#skimmed.has(ircEntryId(entry))) this.#countUnviewed(entry);
+		}
+	}
+
+	/**
+	 * Messages from others not yet viewed in their own conversation, messages
+	 * between other agents included; 0 while {@link trackUnviewed} is off.
+	 */
+	unviewed(): number {
+		return this.#unviewedTotal;
+	}
+
+	/** While tracking: a message from someone else arrived with the client closed, and it has not been opened since. */
+	get arrivedSinceOpen(): boolean {
+		return this.#arrivedSinceOpen;
+	}
+
 	/** Pinned first, then by newest activity; current room names also supply rooms with no messages. */
 	conversations(rooms: readonly string[] = []): IrcClientConversation[] {
 		// Reverse the ledger projection for recency without sorting by wall clock (which can repeat or regress).
@@ -211,6 +256,8 @@ export class IrcClientModel {
 		for (let i = this.#traffic.length - 1; i >= 0; i--) ids.add(ircEntryConversationId(this.#traffic[i]!));
 		for (const room of rooms) ids.add(ircRoomId(room));
 		for (const id of this.#pinned) ids.add(id);
+		// A counted conversation whose entries the ledger dropped stays listed, so viewing it can clear its count.
+		for (const id of this.#unviewed.keys()) ids.add(id);
 		const pinned: IrcClientConversation[] = [];
 		const recent: IrcClientConversation[] = [];
 		for (const id of ids) {
@@ -276,6 +323,7 @@ export class IrcClientModel {
 			lastConversation: this.#lastConversation,
 			pinned: [...this.#pinned],
 			read: [...this.#read],
+			skimmed: [...this.#skimmed],
 			notifications: [...this.#notificationLevels],
 		};
 	}
@@ -322,6 +370,15 @@ export class IrcClientModel {
 			const { entry } = row;
 			traffic.push(entry);
 			const id = ircEntryConversationId(entry);
+			if (
+				this.#trackingUnviewed &&
+				mode !== "hydrate" &&
+				!this.#rows.has(key) &&
+				entry.message.from !== this.options.operatorId
+			) {
+				this.#countUnviewed(entry);
+				if (mode === "closed") this.#arrivedSinceOpen = true;
+			}
 			if (id !== IRC_TRAFFIC_ID) {
 				const entries = conversations.get(id);
 				if (entries) entries.push(entry);
@@ -335,6 +392,9 @@ export class IrcClientModel {
 		for (const key of this.#read) {
 			if (!rows.has(key)) this.#read.delete(key);
 		}
+		for (const key of this.#skimmed) {
+			if (!rows.has(key)) this.#skimmed.delete(key);
+		}
 		this.#rows = rows;
 		this.#observedLegs = observedLegs;
 		this.#traffic = traffic;
@@ -345,11 +405,29 @@ export class IrcClientModel {
 		return entry.message.from !== this.options.operatorId && !this.#read.has(ircEntryId(entry));
 	}
 
+	#countUnviewed(entry: IrcLogEntry): void {
+		const id = ircEntryConversationId(entry);
+		this.#unviewed.set(id, (this.#unviewed.get(id) ?? 0) + 1);
+		this.#unviewedTotal++;
+	}
+
 	#readConversation(id: IrcConversationId): boolean {
-		let changed = false;
+		const unviewed = this.#unviewed.get(id);
+		let changed = unviewed !== undefined;
+		if (unviewed !== undefined) {
+			this.#unviewed.delete(id);
+			this.#unviewedTotal -= unviewed;
+		}
 		for (const entry of this.entries(id)) {
+			const key = ircEntryId(entry);
+			// Traffic shows every conversation's messages; the other views are the conversation itself.
+			if (id !== IRC_TRAFFIC_ID) {
+				if (this.#skimmed.delete(key)) changed = true;
+			} else if (this.#isUnread(entry) && ircEntryConversationId(entry) !== IRC_TRAFFIC_ID) {
+				this.#skimmed.add(key);
+			}
 			if (!this.#isUnread(entry)) continue;
-			this.#read.add(ircEntryId(entry));
+			this.#read.add(key);
 			changed = true;
 		}
 		return changed;
@@ -362,4 +440,34 @@ export class IrcClientModel {
 	#emit(): void {
 		for (const listener of this.#listeners) listener();
 	}
+}
+
+/** The status line's side of the `irc_unread*` segments. */
+export interface IrcUnreadStatusSink {
+	setIrcUnreadSource(source: IrcUnreadSource | undefined): void;
+	ircUnreadChanged(): boolean;
+}
+
+/**
+ * Feed the status line's unread counter from `model` and repaint when a shown
+ * value moves. The model counts only while the sink has a segment showing it.
+ * Returns the detach.
+ */
+export function bindIrcUnreadStatus(
+	model: IrcClientModel,
+	sink: IrcUnreadStatusSink,
+	requestRender: () => void,
+): () => void {
+	sink.setIrcUnreadSource({
+		track: enabled => model.trackUnviewed(enabled),
+		read: () => ({ count: model.unviewed(), fresh: model.arrivedSinceOpen }),
+	});
+	const unsubscribe = model.subscribe(() => {
+		if (sink.ircUnreadChanged()) requestRender();
+	});
+	return () => {
+		unsubscribe();
+		sink.setIrcUnreadSource(undefined);
+		model.trackUnviewed(false);
+	};
 }

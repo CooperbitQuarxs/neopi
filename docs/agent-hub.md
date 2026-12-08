@@ -126,11 +126,16 @@ On a room you haven't joined, Enter offers **Spy** (read-only), **Join silently*
 | `Enter` | Open a conversation; in the composer, send to that conversation |
 | `Alt+Enter` | Insert a newline in the composer |
 | `Tab` / `Shift+Tab` | Move between the sidebar, center, and members |
-| `PgUp` / `PgDn` | Scroll the message history |
-| `/` | Filter the focused conversation list |
+| `PgUp` / `PgDn` | Move the message selection by a page, or scroll a sidebar preview |
+| `Ctrl+U` / `Ctrl+D` | Half page up/down with Vim navigation enabled |
+| `Ctrl+Y` / `Ctrl+E`, mouse wheel | Scroll without moving the message selection (the keys require Vim navigation) |
+| `/` | Filter the focused list: messages in the center pane, conversations or rooms elsewhere |
+| `Ctrl+G` | Open the current conversation's draft in your external editor while composing; saving updates the draft without sending it |
 | `o` | Conversation options, including notification level |
 | `Alt+K` / `Alt+Shift+K` | Pin / unpin a room or DM |
 | `Esc` / `Alt+I` | Back out of a field or popup / close the client |
+
+Message search matches both sender and body. In the message list, press `/` to focus search, then type a fuzzy query or start the query with another `/` for the shared [Vim regex dialect](./keybindings.md#menu-search). Each message is searched as `Sender: message body`, so `/^Alice: .*ready` matches messages from Alice with “ready” on the first line. Enter keeps the filter; Esc can clear it.
 
 IRC belongs to the UI's primary conversation even while you view an agent's transcript. Messages delivered to the agent you are viewing still appear in full in its transcript. In conversation options, choose **Every message**, **Mentions only** (`@<your handle>`, `@operator`, or `@everyone`), or **Never**. This controls both the short card (which retires after ten seconds) and whether the message can become the next Alt+I destination. Messages still count as unread in quiet conversations; **Never** dims their unread counts. DMs to you default to **Every message**. Room notifications default to **Mentions only**.
 

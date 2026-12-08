@@ -33,7 +33,7 @@ import {
 	usageCacheIdentity,
 	usageRequest,
 } from "./usage-cache";
-import type { UsageCache, UsageRequestDescriptor } from "./usage-cache";
+import type { LocalUsageSource, UsageCache, UsageRequestDescriptor } from "./usage-cache";
 import type { CredentialPool } from "./pool";
 import type { RankingStrategyResolver } from "../usage/registry";
 import { mergeRefreshedOrganizationScope, OAUTH_REFRESH_SKEW_MS } from "./refresh";
@@ -124,6 +124,16 @@ type UsageReportsOptions = {
 	signal?: AbortSignal;
 };
 
+const localUsageSources = new WeakMap<UsageReport, { source: LocalUsageSource; current: () => boolean }[]>();
+
+/** Credential attribution is local-only and never serialized onto the usage report. */
+export function isCurrentLocalUsageReport(report: UsageReport, source: LocalUsageSource): boolean {
+	return (
+		localUsageSources.get(report)?.some(attribution => attribution.source === source && attribution.current()) ===
+		true
+	);
+}
+
 /**
  * Copy of `report` carrying the durable row id of the stored credential the
  * probe ran as (`metadata.credentialId`). API-key accounts have no OAuth
@@ -133,9 +143,18 @@ type UsageReportsOptions = {
  * requests (env/runtime keys, broker aggregates).
  */
 function tagReportCredentialId(report: UsageReport | null, request: UsageRequestDescriptor): UsageReport | null {
-	if (!report || request.credentialId === undefined) return report;
-	if (report.metadata?.credentialId === request.credentialId) return report;
-	return { ...report, metadata: { ...report.metadata, credentialId: request.credentialId } };
+	if (!report) return report;
+	if (
+		!request.localSources &&
+		(request.credentialId === undefined || report.metadata?.credentialId === request.credentialId)
+	)
+		return report;
+	const copy =
+		request.credentialId === undefined
+			? { ...report }
+			: { ...report, metadata: { ...report.metadata, credentialId: request.credentialId } };
+	if (request.localSources) localUsageSources.set(copy, request.localSources);
+	return copy;
 }
 
 /** Usage reports: per-credential cached fetches, aggregate reports, header ingestion, history. */
@@ -392,7 +411,9 @@ export class UsageService implements UsageApi {
 
 		const failure = this.#deps.cache.get<null>(failureKey);
 		if (failure && failure.expiresAt > now) {
-			return this.#deps.cache.lastGood(cacheKey);
+			return this.providerFor(request.provider)?.retainLastGoodOnFailure === false
+				? null
+				: this.#deps.cache.lastGood(cacheKey);
 		}
 
 		// Invalidation must not fork an already-running credential probe. Share it;
@@ -756,19 +777,56 @@ export class UsageService implements UsageApi {
 				continue;
 			}
 
-			if (entries.length === 0) {
-				const runtimeKey = this.#deps.overrides.runtimeKey(providerId);
-				const extensionUsageKeyConfig = this.#runtimeUsageProviderOverrides.get(provider)?.apiKey,
+			// Inference sends a runtime or NanoGPT config override before any stored
+			// row (KeyCascade.#resolve), so for NanoGPT probe that key even when rows
+			// exist; each stored row still reports its own account.
+			const runtimeKey = this.#deps.overrides.runtimeKey(providerId);
+			const config = provider === "nanogpt" ? this.#deps.overrides.configKey(provider) : undefined;
+			let overrideRequest: UsageRequestDescriptor | undefined;
+			let overrideKey: string | undefined;
+			if (entries.length === 0 || (provider === "nanogpt" && (runtimeKey !== undefined || config !== undefined))) {
+				const extensionUsageKeyConfig =
+						entries.length === 0 ? this.#runtimeUsageProviderOverrides.get(provider)?.apiKey : undefined,
 					extensionUsageKey = extensionUsageKeyConfig
 						? await this.#deps.overrides.resolve(extensionUsageKeyConfig)
-						: undefined,
-					envKey = getEnvApiKey(providerId);
-				const apiKey = runtimeKey ?? extensionUsageKey ?? envKey;
-				if (!apiKey) continue;
-				const request = usageRequest(provider, { type: "api_key", apiKey }, baseUrl);
-				if (providerImpl.supports && !providerImpl.supports(request)) continue;
-				requests.push(request);
-				continue;
+						: undefined;
+				const envKey = config === undefined && entries.length === 0 ? getEnvApiKey(providerId) : undefined;
+				overrideKey =
+					runtimeKey ??
+					extensionUsageKey ??
+					(config !== undefined ? await this.#deps.overrides.resolve(config) : envKey);
+				if (overrideKey) {
+					const apiKey = overrideKey;
+					const request = usageRequest(provider, { type: "api_key", apiKey }, baseUrl);
+					if (runtimeKey !== undefined) {
+						request.localSources = [
+							{
+								source: "runtime",
+								current: () => this.#deps.overrides.runtimeKey(providerId) === runtimeKey,
+							},
+						];
+					} else if (extensionUsageKey === undefined && config !== undefined) {
+						request.localSources = [
+							{
+								source: "config",
+								current: () =>
+									this.#deps.overrides.configKey(providerId) === config &&
+									this.#deps.overrides.peekConfigValue(config) === apiKey &&
+									this.#runtimeUsageProviderOverrides.get(provider)?.apiKey === extensionUsageKeyConfig,
+							},
+						];
+					} else if (extensionUsageKey === undefined && envKey !== undefined) {
+						request.localSources = [
+							{
+								source: "env",
+								current: () =>
+									getEnvApiKey(providerId) === envKey &&
+									this.#runtimeUsageProviderOverrides.get(provider)?.apiKey === extensionUsageKeyConfig,
+							},
+						];
+					}
+					if (!providerImpl.supports || providerImpl.supports(request)) overrideRequest = request;
+				}
 			}
 
 			for (const entry of entries) {
@@ -783,6 +841,23 @@ export class UsageService implements UsageApi {
 					const apiKey = await this.#deps.overrides.resolve(credential.key);
 					if (!apiKey) continue;
 					request = usageRequest(provider, { type: "api_key", apiKey }, baseUrl);
+					request.localSources = [
+						{
+							source: entry.id,
+							current: () => {
+								const current = this.#deps.pool.entries(provider).find(row => row.id === entry.id)?.credential;
+								return (
+									current?.type === "api_key" && this.#deps.overrides.peekConfigValue(current.key) === apiKey
+								);
+							},
+						},
+					];
+					// The row already probes this material: fetch once, but keep the
+					// override's own labels so the picker still sees its policy.
+					if (apiKey === overrideKey && overrideRequest) {
+						request.localSources.push(...(overrideRequest.localSources ?? []));
+						overrideRequest = undefined;
+					}
 				} else {
 					request = oauthUsageRequest(provider, credential, baseUrl);
 				}
@@ -790,6 +865,7 @@ export class UsageService implements UsageApi {
 				request.credentialId = entry.id;
 				requests.push(request);
 			}
+			if (overrideRequest) requests.push(overrideRequest);
 		}
 
 		return requests;

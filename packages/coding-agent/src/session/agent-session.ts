@@ -125,6 +125,7 @@ import { ASYNC_NOTIFY_MESSAGE_TYPE } from "@oh-my-pi/pi-tui/chat/messages";
 import { formatUsageResetWindow } from "@oh-my-pi/pi-tui/overlays/usage-display";
 import type { MixtureSessionEvent, SessionMixtureHost } from "../moa/host";
 import { isMixtureModel } from "../moa/provider";
+import type { AgentContext } from "../moa/run-store";
 import type { MixtureRun, ResolvedMixture } from "../moa/types";
 import { loadAdvisorTranscriptCosts } from "../advisor";
 import {
@@ -574,7 +575,7 @@ import {
 	resolvePromptCacheTier,
 } from "./cache-warmer";
 import { type ObservedPromptCacheEntry, promptCacheStatus } from "./prompt-cache-status";
-import { PromptFollowUps } from "./prompt-follow-ups";
+import { PromptFollowUps, type PromptFollowUpDispatch } from "./prompt-follow-ups";
 import type { PromptCacheStatus } from "@oh-my-pi/pi-tui/status-line/host";
 import { isUserRequestEntry, transcriptEntryMessage, userTurnDraft } from "@oh-my-pi/pi-tui/chat/transcript-entry";
 import { anonymizeSessionTranscripts } from "./session-anonymizer";
@@ -1266,6 +1267,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * command.
 	 */
 	readonly #queuedMessageRawText = new WeakMap<AgentMessage, string>();
+	/** Unquoted agent-mention tokens to keep out of file auto-read when a queued message runs. */
+	readonly #queuedMessageExcludeFileMentions = new WeakMap<AgentMessage, readonly string[]>();
 
 	// Event subscription state
 	#unsubscribeAgent?: () => void;
@@ -1298,6 +1301,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				| "commitWorkspaceMove"
 				| "resolveRun"
 				| "configAgentDir"
+				| "agentContexts"
 		  >
 		| undefined;
 	#activeToolExecutionUpdates = new Map<string, Extract<AgentSessionEvent, { type: "tool_execution_update" }>>();
@@ -1530,6 +1534,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	readonly #interactivePrompts: boolean;
 	/** Newest usage reports, cached by fetchUsageReports. */
 	#usageReports: UsageReport[] | undefined;
+	#modelAvailabilityUsageGeneration = -1;
+	#modelAvailabilityUsageReports: readonly UsageReport[] | undefined;
+	#modelAvailabilityUsageAttempt = 0;
+
+	get modelAvailabilityUsageReports(): readonly UsageReport[] | undefined {
+		return this.#modelAvailabilityUsageGeneration === this.#modelRegistry.authStorage.credentials.generation
+			? this.#modelAvailabilityUsageReports
+			: undefined;
+	}
 	#usageFallbackConfirmer: UsageFallbackConfirmer | undefined;
 	#usagePreflightAbortControllers = new Set<AbortController>();
 	/** In-flight vision descriptions that gate prompt admission; abort() cancels them. */
@@ -4897,6 +4910,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#mixtureHost?.runs.runs() ?? [];
 	}
 
+	/** What each agent member of a mixture retains in this conversation, for the editor's transcript view. */
+	mixtureAgentContexts(name: string, path?: string): ReadonlyMap<string, AgentContext> | undefined {
+		return this.#mixtureHost?.agentContexts(name, path);
+	}
+
 	/** Reset all held runs and persist a lifecycle boundary for each. */
 	resetMixtureRuns(): { mixture: string; runId: string }[] {
 		return this.#mixtureHost?.resetRuns() ?? [];
@@ -4919,6 +4937,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			| "observeCatalog"
 			| "resolveRun"
 			| "configAgentDir"
+			| "agentContexts"
 		>,
 	): void {
 		this.#mixtureHost = host;
@@ -6324,6 +6343,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				compactionResult = await compactionTask;
 				checkedCompaction = true;
 				if (compactionResult.continuationScheduled || compactionResult.automaticContinuationBlocked) {
+					if (!compactionResult.continuationScheduled) this.#recovery.recordTerminalProviderFailure(msg);
 					// Early return skips the error tail; persist the terminal 413 so the JSONL records why the goal stopped (#9235).
 					if (
 						compactionResult.automaticContinuationBlocked &&
@@ -10500,7 +10520,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// count.
 		const claimEpoch = this.#inFlightEpoch;
 		this.#clientPromptInFlightCount++;
-		const followUps = this.#createPromptFollowUps(options?.followUps, options?.followUpEntryIds);
+		const followUps = this.#createPromptFollowUps(
+			options?.followUps,
+			options?.followUpEntryIds,
+			options?.followUpDispatch,
+		);
 		try {
 			this.#rejectQueuedExtensionCommands(options?.followUps);
 			// Blocking compaction rewrites history before the next prompt. A prompt
@@ -10551,8 +10575,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			? () => {
 					followUps.release();
 					options?.onPromptAdmitted?.();
+					options?.onPromptDispatched?.();
 				}
-			: options?.onPromptAdmitted;
+			: options?.onPromptDispatched
+				? () => {
+						options?.onPromptAdmitted?.();
+						options?.onPromptDispatched?.();
+					}
+				: options?.onPromptAdmitted;
 		// Handle extension commands first (execute immediately, even during streaming)
 		if (expandPromptTemplates && text.startsWith("/")) {
 			if (options?.runCommands !== false) {
@@ -10636,6 +10666,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				rawText: typedText,
 				onPromptQueued: options?.onPromptQueued,
 				onPromptAdmitted: onPromptQueuedAdmitted,
+				excludeFileMentions: options?.excludeFileMentions,
 				promptGeneration: queueGeneration,
 			});
 			outcome.sessionClaimed = queued;
@@ -10721,6 +10752,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					descriptionNotice: imageDescriptionNotice,
 				},
 				onPromptAdmitted: onPromptQueuedAdmitted,
+				excludeFileMentions: options?.excludeFileMentions,
 				onPromptQueued: options?.onPromptQueued,
 			});
 			outcome.sessionClaimed = queued;
@@ -11293,7 +11325,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		expandedText: string,
 		options?: Pick<
 			PromptOptions,
-			"toolChoice" | "images" | "skipCompactionCheck" | "solutionSpace" | "onPromptAdmitted"
+			| "toolChoice"
+			| "images"
+			| "skipCompactionCheck"
+			| "solutionSpace"
+			| "onPromptAdmitted"
+			| "onPromptDispatched"
+			| "excludeFileMentions"
 		> & {
 			prependMessages?: AgentMessage[];
 			skipPostPromptRecoveryWait?: boolean;
@@ -11423,7 +11461,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#pendingNextTurnMessages = [];
 
 			// Auto-read @filepath mentions
-			const fileMentions = extractFileMentions(expandedText);
+			const fileMentions = extractFileMentions(expandedText, [
+				...(options?.excludeFileMentions ?? []),
+				...(this.#queuedMessageExcludeFileMentions.get(message) ?? []),
+			]);
 			if (fileMentions.length > 0) {
 				const fileMentionMessages = await generateFileMentionMessages(fileMentions, this.sessionManager.getCwd(), {
 					autoResizeImages: cfgImagesAutoResize.get(this.settings),
@@ -11607,6 +11648,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					// the dispatch so they admit into the run they targeted.
 					this.#wakeDispatchLiveWaiters();
 					options?.followUpBatch?.release();
+					options?.onPromptDispatched?.();
 				});
 				await run;
 			} finally {
@@ -11804,11 +11846,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Queue a steering message to interrupt the agent mid-run.
 	 */
 	async steer(text: string, images?: ImageContent[], options?: SteerOptions): Promise<void> {
-		if (text.startsWith("/")) {
+		if (options?.runCommands !== false && text.startsWith("/")) {
 			this.#throwIfExtensionCommand(text);
 		}
 
-		const expandedText = expandPromptTemplate(text, [...this.#promptTemplates]);
+		const expandedText =
+			options?.expandPromptTemplates === false ? text : expandPromptTemplate(text, [...this.#promptTemplates]);
 		// Stamp before image preprocessing so a queued image steer measures from
 		// the operator's submission, not after the vision-model description.
 		const submittedAt = Date.now();
@@ -11819,6 +11862,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			origin: options?.origin,
 			rawText: text,
 			onPromptQueued: options?.onPromptQueued,
+			excludeFileMentions: options?.excludeFileMentions,
+			onPromptDispatched: options?.onPromptDispatched,
 		});
 	}
 
@@ -11831,7 +11876,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	async followUp(text: string, images?: ImageContent[], options?: FollowUpOptions): Promise<void> {
 		if (!isDeferredSubmissionActive()) return;
-		if (text.startsWith("/")) {
+		if (options?.runCommands !== false && text.startsWith("/")) {
 			this.#throwIfExtensionCommand(text);
 		}
 
@@ -11848,6 +11893,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				origin: options?.origin,
 				rawText: text,
 				onPromptQueued: options?.onPromptQueued,
+				excludeFileMentions: options?.excludeFileMentions,
+				onPromptDispatched: options?.onPromptDispatched,
 			});
 			return;
 		}
@@ -12011,6 +12058,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			prependMessages?: readonly CustomMessage[];
 			/** Original submitted text before prompt transformations, for queue removal. */
 			rawText?: string;
+			/** See {@link PromptOptions.excludeFileMentions}; stored on the queued message. */
+			excludeFileMentions?: readonly string[];
+			/** Called once the message is pushed onto its queue; see {@link PromptOptions.onPromptDispatched}. */
+			onPromptDispatched?: () => void;
 			/** Already-normalized images and their companion vision description. */
 			preprocessed?: {
 				images?: ImageContent[];
@@ -12124,6 +12175,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						...(mode === "steer" ? { steering: true } : {}),
 					},
 		);
+		if (options?.excludeFileMentions?.length) {
+			this.#queuedMessageExcludeFileMentions.set(message, options.excludeFileMentions);
+		}
 		if (mode === "aside") {
 			if (await this.#sessionGenerationChanged(sessionGeneration)) return false;
 			this.#queuedMessageRawText.set(message, rawText);
@@ -12132,6 +12186,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			records.push(message);
 			this.#irc.queueAside(records);
 			options?.onPromptAdmitted?.();
+			options?.onPromptDispatched?.();
 			// The awaits above (image normalization / vision description) can span the run's
 			// settle, so the run may already be idle by the time the record lands in the aside
 			// queue with no loop left to drain it. Resuming here is a no-op while streaming and
@@ -12149,6 +12204,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		);
 		options?.onPromptQueued?.(queued);
 		options?.onPromptAdmitted?.();
+		options?.onPromptDispatched?.();
 		// joinActiveTurn admission must never start an autonomous turn: the
 		// live run owns delivery, and an idle queue stays put until the host
 		// decides what to do with its content.
@@ -12187,7 +12243,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/** Queue text follow-ups without yielding, as {@link followUp} queues them without images. */
-	#queueFollowUpTexts(texts: readonly string[], entryIds: readonly string[] = []): void {
+	#queueFollowUpTexts(
+		texts: readonly string[],
+		entryIds: readonly string[] = [],
+		dispatch: readonly (PromptFollowUpDispatch | undefined)[] = [],
+	): void {
 		this.#advisors.autoResumeSuppressed = false;
 		for (let index = 0; index < texts.length; index++) {
 			const text = texts[index] ?? "";
@@ -12200,7 +12260,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			};
 			const entryId = entryIds[index];
 			if (entryId !== undefined) setMessageEntryId(message, entryId);
+			const carried = dispatch[index];
+			if (carried?.excludeFileMentions?.length) {
+				this.#queuedMessageExcludeFileMentions.set(message, carried.excludeFileMentions);
+			}
 			this.#pushQueuedUserMessage("followUp", [], message, text);
+			carried?.onPromptDispatched?.();
 		}
 		this.#scheduleIdleQueueDrain();
 	}
@@ -12209,6 +12274,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#createPromptFollowUps(
 		texts: readonly string[] | undefined,
 		entryIds?: readonly string[],
+		dispatch?: readonly (PromptFollowUpDispatch | undefined)[],
 	): PromptFollowUps | undefined {
 		if (!texts?.length) {
 			for (const id of entryIds ?? []) this.sessionManager.releaseEntryId(id);
@@ -12216,11 +12282,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		return new PromptFollowUps(
 			texts,
-			(released, ids) => this.#queueFollowUpTexts(released, ids),
+			(released, ids, carried) => this.#queueFollowUpTexts(released, ids, carried),
 			entryIds,
 			ids => {
 				for (const id of ids) this.sessionManager.releaseEntryId(id);
 			},
+			dispatch,
 		);
 	}
 
@@ -17861,6 +17928,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	async fetchUsageReports(signal?: AbortSignal): Promise<UsageReport[] | null> {
 		const authStorage = this.#modelRegistry.authStorage;
 		if (!authStorage.usage.reports) return null;
+		const generation = authStorage.credentials.generation;
+		const attempt = ++this.#modelAvailabilityUsageAttempt;
+		this.#modelAvailabilityUsageReports = undefined;
 		const reports = await authStorage.usage.reports({
 			baseUrlResolver: provider => {
 				if (provider === "google-antigravity") {
@@ -17875,6 +17945,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			},
 			signal,
 		});
+		if (attempt === this.#modelAvailabilityUsageAttempt) {
+			this.#modelAvailabilityUsageGeneration = generation;
+			this.#modelAvailabilityUsageReports = reports ?? undefined;
+		}
 		// Every fresh usage snapshot doubles as the salvage-sweep heartbeat: the
 		// status line calls this every 5 minutes while the TUI is open.
 		if (reports) {

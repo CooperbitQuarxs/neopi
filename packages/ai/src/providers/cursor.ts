@@ -1,3 +1,4 @@
+import { providerSendScope } from "../utils/request-receipt";
 import * as fs from "node:fs/promises";
 import http2 from "node:http2";
 import { cursorModelParameters } from "@oh-my-pi/pi-catalog/compat/behavior";
@@ -881,6 +882,7 @@ function createHttp1RunTransport(options: CursorHttp1RunTransportOptions): Curso
 	const signal = options.signal ? AbortSignal.any([options.signal, abortController.signal]) : abortController.signal;
 	const fetchImpl = wrapFetchForProxy(globalThis.fetch, "cursor");
 	const requestId = create(BidiRequestIdSchema, { requestId: options.requestId });
+	const receipt = providerSendScope.getStore();
 	const pendingAppends: CursorPendingAppend[] = [];
 	let appendSeqno = 0n;
 	let activeAppends = 0;
@@ -911,12 +913,14 @@ function createHttp1RunTransport(options: CursorHttp1RunTransportOptions): Curso
 		const timeoutMs =
 			CURSOR_HTTP1_APPEND_BASE_TIMEOUT_MS +
 			Math.ceil(append.data.byteLength / CURSOR_HTTP1_APPEND_BYTES_PER_SECOND) * 1_000;
-		const response = await fetchImpl(new URL(CURSOR_BIDI_APPEND_PATH, options.baseUrl), {
+		const responsePromise = fetchImpl(new URL(CURSOR_BIDI_APPEND_PATH, options.baseUrl), {
 			method: "POST",
 			headers: { ...options.headers, "content-type": "application/proto" },
 			body: toBinary(BidiAppendRequestSchema, body),
 			signal: AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]),
 		});
+		if (receipt && !signal.aborted) receipt.sent = true;
+		const response = await responsePromise;
 		if (response.ok) {
 			await response.body?.cancel();
 			return;
@@ -1804,6 +1808,9 @@ function streamCursorWithWireMode(
 			options?.signal?.addEventListener("abort", abortTransport, { once: true });
 
 			runTransport.write(frameConnectMessage(requestBytes));
+			const receipt = providerSendScope.getStore();
+			if (receipt && transportMode === "http2" && !runTransport.closed && !options?.signal?.aborted)
+				receipt.sent = true;
 			heartbeatTimer = setInterval(sendHeartbeat, 5000);
 			if (relay) {
 				const transportSettled = h2Completion.promise.then(

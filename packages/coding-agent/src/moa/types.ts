@@ -64,6 +64,8 @@ export type ResolvedMember =
 			rolePrompt: string;
 			toolPolicy: ToolPolicy;
 			inherit: boolean;
+			/** An agent member: its hops replay the context it retained in this conversation. */
+			agent?: true;
 			show: MixtureShow;
 	  }
 	| {
@@ -82,6 +84,8 @@ export type ResolvedModelMember = Extract<ResolvedMember, { kind: "model" }>;
 export interface ResolvedMixture {
 	/** Frozen copy. */
 	definition: MixtureDefinition;
+	/** File that supplied the registered definition, if discovered from disk. */
+	sourcePath?: string;
 	/** Members that resolved; one that did not is absent and named in `issues`. */
 	members: Record<string, ResolvedMember>;
 	/** Every preset the mixture references, inlined, keyed by preset name. */
@@ -242,7 +246,7 @@ export interface MixtureRun {
 
 /** A run as persisted in a checkpoint: the resolution is reduced to what identifies it. */
 export type SerializedMixtureRun = Omit<MixtureRun, "resolved"> & {
-	resolved: { revision: string; definition: MixtureDefinition };
+	resolved: Pick<ResolvedMixture, "revision" | "definition" | "sourcePath">;
 };
 
 export interface MixtureCheckpoint {

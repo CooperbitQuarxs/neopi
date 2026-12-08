@@ -28,7 +28,7 @@ import {
 } from "./usage-display";
 import { colorToAnsi } from "../theme/color";
 import { ensureThemeSync, theme } from "../theme/theme";
-import { formatAbsoluteOnlyAmount } from "../prompt/usage-amounts";
+import { formatAbsoluteOnlyAmount, formatQuotaCounts } from "../prompt/usage-amounts";
 import { truncateMiddleToWidth } from "../render/render-utils";
 import { sanitizeDisplayLine } from "./extensions/display-text";
 import { MenuKeyReader } from "../components/menu-navigation";
@@ -95,6 +95,7 @@ export interface ProviderCard {
 	};
 	/** Labels of accounts with verified Daybreak access. */
 	daybreakAccounts?: string[];
+	inactiveSubscriptions?: string[];
 }
 
 /**
@@ -261,21 +262,29 @@ export function buildProviderCards(
 					]
 				: [],
 		);
+		const inactiveSubscriptions = providerReports.flatMap((report, index) =>
+			report.metadata?.subscriptionActive === false ? [reportAccountLabel(report, undefined, index)] : [],
+		);
+		const missingSubscriptionQuotas = providerReports.some(
+			report => typeof report.metadata?.subscriptionActive === "boolean" && report.limits.length === 0,
+		);
 		cards.push({
 			provider,
 			name: formatProviderName(provider),
 			accounts: providerReports.length + unavailable.length,
 			unavailableAccounts: unavailable,
 			windows,
-			unlimited: windows.length === 0 && unavailable.length === 0,
+			unlimited: windows.length === 0 && unavailable.length === 0 && !missingSubscriptionQuotas,
 			notes: [...new Set(providerReports.flatMap(report => report.notes ?? []))],
 			idle:
 				unavailable.length === 0 &&
 				!resetCredits &&
 				daybreakAccounts.length === 0 &&
+				!missingSubscriptionQuotas &&
 				windows.every(window => window.fraction !== undefined && window.fraction < IDLE_FRACTION),
 			resetCredits,
 			...(daybreakAccounts.length > 0 ? { daybreakAccounts } : {}),
+			...(inactiveSubscriptions.length > 0 ? { inactiveSubscriptions } : {}),
 		});
 	}
 
@@ -832,6 +841,10 @@ export class UsageDashboardComponent implements Component {
 		const titlePad = Math.max(0, width - 2 - visibleWidth(title) - visibleWidth(accountsText));
 		lines.push(`${this.#statusIcon(cardStatus)} ${title}${" ".repeat(titlePad)}${accountsText}`);
 
+		for (const account of card.inactiveSubscriptions ?? []) {
+			lines.push(`  ${theme.fg("dim", truncateToWidth(`${account}: Subscription inactive`, width - 2))}`);
+		}
+
 		for (const account of card.daybreakAccounts ?? []) {
 			const label = sanitizeText(account.replace(/[\r\n\t]+/g, " "));
 			lines.push(
@@ -1260,7 +1273,10 @@ export class UsageDashboardComponent implements Component {
 		const unmetered: ProviderCard[] = [];
 		for (const entry of this.#cards) {
 			const shown =
-				entry.windows.length > 0 || entry.resetCredits !== undefined || entry.daybreakAccounts !== undefined;
+				entry.windows.length > 0 ||
+				entry.resetCredits !== undefined ||
+				entry.daybreakAccounts !== undefined ||
+				entry.inactiveSubscriptions !== undefined;
 			if (!shown) (entry.unavailableAccounts.length > 0 ? unreported : unmetered).push(entry);
 			else if (entry.idle) untouched.push(entry);
 			else framed.push(entry);
@@ -1296,7 +1312,8 @@ export class UsageDashboardComponent implements Component {
 		const layout = points ? buildHeatmapLayout(points, NATIVE_HEATMAP_WEEKS) : undefined;
 		const figures = points && layout ? activityFigures(points, layout) : undefined;
 		const quiet = layout !== undefined && layout.totalCost <= 0 && layout.totalRequests <= 0;
-		if (framed.length === 0 && quiet && !this.#activityError) {
+		const knownIdle = this.#cards.length > 0 && this.#cards.every(card => card.idle && card.windows.length > 0);
+		if (framed.length === 0 && knownIdle && quiet && !this.#activityError) {
 			const children: NativeChild[] = [
 				node("icon", { name: "gauge" }, undefined, "icon"),
 				text([span(t("overlays.usage_dashboard.no_usage_yet"))], { role: "omp.usage.empty.title" }),
@@ -1318,7 +1335,7 @@ export class UsageDashboardComponent implements Component {
 					wrap: "word",
 				}),
 			);
-		} else if (framed.length === 0) {
+		} else if (framed.length === 0 && knownIdle) {
 			quotas.push(
 				text([span(t("overlays.usage_dashboard.no_quota_usage"), "muted")], {
 					role: "omp.usage.none",
@@ -1396,7 +1413,7 @@ export class UsageDashboardComponent implements Component {
 					[span("—", "dim")],
 					[
 						span(
-							this.#cards.length > 0
+							this.#cards.length > 0 && this.#cards.every(card => card.idle && card.windows.length > 0)
 								? t("overlays.usage_dashboard.all_quotas_untouched")
 								: t("overlays.usage_dashboard.no_quotas"),
 							"dim",
@@ -1549,6 +1566,14 @@ export class UsageDashboardComponent implements Component {
 					role: "omp.usage.provider.meta",
 					truncate: "middle",
 					title: t("overlays.usage_dashboard.daybreak_access", { name: `${name}` }),
+				}),
+			);
+		}
+		for (const account of entry.inactiveSubscriptions ?? []) {
+			who.push(
+				text([span(`${account}: Subscription inactive`, "muted")], {
+					role: "omp.usage.provider.meta",
+					truncate: "middle",
 				}),
 			);
 		}
@@ -1807,6 +1832,9 @@ export class UsageDashboardComponent implements Component {
 			const children: NativeChild[] = [
 				node("row", { role: "omp.usage.report.head", gap: "sm", align: "baseline" }, head, "head"),
 			];
+			for (const account of entry.inactiveSubscriptions ?? []) {
+				children.push(mutedText(`${account}: Subscription inactive`, true));
+			}
 			for (const account of unavailable) {
 				if (account.provider !== entry.provider) continue;
 				children.push(
@@ -1902,12 +1930,20 @@ export class UsageDashboardComponent implements Component {
 					}
 					const fraction = resolveUsedFraction(limit);
 					const resetsAt = limit.window?.resetsAt;
+					const counts = formatQuotaCounts(limit);
 					bucket.rows.push({
 						account: [span(reportAccountLabel(report, limit, index), "muted")],
-						left:
-							fraction === undefined
-								? [span(formatAbsoluteOnlyAmount([limit]) ?? t("overlays.usage_dashboard.no_data"), "muted")]
-								: leftSpans(fraction, limit.status),
+						left: [
+							...(counts === undefined ? [] : [span(counts, "muted")]),
+							...(fraction === undefined
+								? counts === undefined
+									? [span(formatAbsoluteOnlyAmount([limit]) ?? t("overlays.usage_dashboard.no_data"), "muted")]
+									: []
+								: [
+										...(counts === undefined ? [] : [span(" · ", "dim")]),
+										...leftSpans(fraction, limit.status),
+									]),
+						],
 						reset:
 							resetsAt !== undefined && resetsAt > nowMs
 								? [

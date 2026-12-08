@@ -26,6 +26,37 @@ const original = theme;
 afterEach(() => setThemeInstance(original));
 
 describe("IRC client feed", () => {
+	it("keeps the last displayed selection when a message arrives before the scroll frame", () => {
+		const feed = new IrcClientFeed();
+		const before = feed.describe(entries, true, id => id, false, "");
+		feed.scroll(-1);
+		const after = feed.describe([...entries, entry("m3", "alpha", "new arrival", 3)], true, id => id, false, "");
+		if (before.k !== "list" || after.k !== "list") throw new Error("expected native feed lists");
+		expect(after.p?.selected).toBe(before.p?.selected);
+	});
+
+	it("keeps following when opposite scroll motions cancel before the next frame", () => {
+		const feed = new IrcClientFeed();
+		const before = feed.describe(entries, true, id => id, false, "");
+		feed.scroll(-1);
+		feed.scroll(1);
+		const next = [...entries, entry("m3", "alpha", "new arrival", 3)];
+		const after = feed.describe(next, true, id => id, false, "");
+		expect(after.scroll?.n).toBe(before.scroll?.n);
+		expect(feed.following).toBe(true);
+		expect(feed.selected(next)).toBe(next[2]);
+	});
+
+	it("does not change the TUI Traffic selection when a message arrives during scroll", () => {
+		setThemeInstance(createTheme(getBuiltinThemes().dark!, { mode: "truecolor" }));
+		const feed = new IrcClientFeed();
+		feed.render(entries, 40, 2, true, id => id, true);
+		feed.scroll(-1);
+		const next = [...entries, entry("m3", "alpha", "new arrival", 3)];
+		feed.render(next, 40, 2, true, id => id, true);
+		expect(feed.selected(next)).toBe(entries[1]);
+	});
+
 	for (const mode of ["dark", "light"] as const) {
 		it(`separates messages and marks each with its sender's colour (${mode})`, () => {
 			setThemeInstance(createTheme(getBuiltinThemes()[mode]!, { mode: "truecolor" }));

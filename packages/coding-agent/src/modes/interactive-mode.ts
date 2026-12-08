@@ -167,9 +167,12 @@ import planModeApprovedPrompt from "../prompts/system/plan-mode-approved.md" wit
 import planModeCompactInstructionsPrompt from "../prompts/system/plan-mode-compact-instructions.md" with { type: "text" };
 import {
 	type AgentHubRegistry,
+	type AgentRecordLike,
 	canReviveAgent,
 	isAgentTranscriptReadOnly,
+	isHubRosterRef,
 } from "@oh-my-pi/pi-tui/overlays/agent-hub-types";
+import { agentColorHex } from "@oh-my-pi/pi-tui/overlays/agent-identity";
 import { AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
 import {
 	type IrcClientOpenRequest,
@@ -177,11 +180,13 @@ import {
 	operatorIrcLogSource,
 	registerIrcOperator,
 } from "../irc/operator";
+import { bindIrcUnreadStatus } from "../irc/client-model";
 import { cfgIrcOperatorHandle, DEFAULT_IRC_OPERATOR_HANDLE } from "../irc/settings";
 import { executeSend } from "../irc/messaging";
 import { registerPersistedSubagents } from "../registry/persisted-agents";
 import type { AgentCostSnapshot } from "@oh-my-pi/pi-tui/overlays/agent-hub-projection";
-import { sumSubagentTreeCost } from "./agent-hub-runtime";
+import { isInHubSession, sumSubagentTreeCost } from "./agent-hub-runtime";
+import { type ComposerAgentMentionSource, createAgentMentionSource } from "../irc/agent-mentions";
 import {
 	type AgentSession,
 	type AgentSessionEvent,
@@ -276,6 +281,7 @@ import {
 } from "@oh-my-pi/pi-tui/tools/todo";
 import { vocalizer } from "../tts/vocalizer";
 import { applyFileLinkSetting, applyHyperlinkSetting, fileHyperlink } from "@oh-my-pi/pi-tui/render/hyperlink";
+import { activeShortModelSlugs, setModelIdPrefixSource, shortModelSlugOf } from "@oh-my-pi/pi-tui/render/model-slug";
 import {
 	extensionLinkClicksAvailable,
 	extensionLinksRouted,
@@ -502,6 +508,7 @@ import {
 	cfgDisplayShellVisualization,
 	cfgDisplayShowTokenUsage,
 	cfgDisplayShowTurnTime,
+	cfgDisplayShortModelSlugs,
 	cfgDisplaySubagentLivePreview,
 	cfgGitEnabled,
 	cfgLoopConditionTimeoutMs,
@@ -616,6 +623,7 @@ const cfgLiveUiSettings = combine({
 	"sidebar.agents.filters": cfgSidebarAgentFilters,
 	"sidebar.agents.order": cfgSidebarAgentOrder,
 	"display.subagentLivePreview": cfgDisplaySubagentLivePreview,
+	"display.shortModelSlugs": cfgDisplayShortModelSlugs,
 	"compaction.idleEnabled": cfgCompactionIdleEnabled,
 	"compaction.idleThresholdTokens": cfgCompactionIdleThresholdTokens,
 	"compaction.idleTimeoutSeconds": cfgCompactionIdleTimeoutSeconds,
@@ -1448,6 +1456,9 @@ export function renderSubagentHudLines(
 	const dot = formatStatusIcon("running", theme);
 	const items = running.slice(0, layout.itemRows);
 	const showModelBadge = isFeedModelBadgeEnabled();
+	const modelIdentity = (session: ObservableSession): string | undefined =>
+		session.progress?.resolvedModelIdentity ?? session.progress?.resolvedModel;
+	const shortSlugs = showModelBadge ? activeShortModelSlugs(items.map(modelIdentity)) : undefined;
 	const outerIndent = " ";
 	const itemLineCounts = new Map<ObservableSession, number>();
 	const rows = renderTreeList(
@@ -1468,7 +1479,7 @@ export function renderSubagentHudLines(
 				const titleBudget = Math.max(0, rowWidth - visibleWidth(`${dot} ${displayId}${badge}`));
 				const modelBadge = showModelBadge
 					? formatFeedModelBadge(
-							session.progress?.resolvedModelIdentity ?? session.progress?.resolvedModel,
+							shortModelSlugOf(shortSlugs, modelIdentity(session)),
 							session.progress?.resolvedThinkingLevel,
 							session.progress?.advisor,
 							theme,
@@ -2295,6 +2306,32 @@ export class InteractiveMode implements InteractiveModeContext {
 		return this.#ircClient;
 	}
 	/**
+	 * The Agent Hub's agents for composer `@` mentions, with what the side panel shows
+	 * each doing. Empty while the operator is not an IRC participant: a mention DMs.
+	 */
+	readonly agentMentions: ComposerAgentMentionSource = createAgentMentionSource({
+		roster: () => {
+			if (!this.#ircOperatorId || this.collabGuest) return [];
+			const registry = AgentRegistry.global();
+			const root = registry.rootForSession(this.session);
+			const file = this.sessionManager.getSessionFile();
+			const rootSessionFile = file?.endsWith(".jsonl") ? file : undefined;
+			const copied =
+				this.#hubCopiedRefs.root === rootSessionFile ? this.#hubCopiedRefs.refs : new Set<AgentRecordLike>();
+			return registry
+				.list()
+				.filter(
+					ref =>
+						isHubRosterRef(ref) &&
+						registry.isInRootTree(ref.id, root) &&
+						(!rootSessionFile || isInHubSession(ref, rootSessionFile, copied)),
+				)
+				.map(ref => ({ ref, observed: this.#observerRegistry.getSession(ref.id) }));
+		},
+	});
+	/** Verified fork copies the persisted scan of `root` found; the Agent Hub lists them too. */
+	#hubCopiedRefs: { root: string | undefined; refs: Set<AgentRecordLike> } = { root: undefined, refs: new Set() };
+	/**
 	 * Send an IRC message as the operator: to a peer id or `all`, optionally as a
 	 * reply. Resolves with the delivery summary the hub tool would report.
 	 */
@@ -2731,6 +2768,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.editor.skillFilePath = name => this.skillCommands.get(`skill:${name}`)?.filePath;
 		this.editor.resolveModelMention = selector => this.#resolveModelMentionChip(selector);
 		this.editor.modelMentionSelector = agent => this.session.modelMentions.find(m => m.agent === agent)?.selector;
+		this.editor.agentMentionColor = name =>
+			this.agentMentions.mentionable(name) ? agentColorHex(theme, name) : undefined;
 		this.editor.fileHyperlink = (filePath, text) => fileHyperlink(filePath, text, { line: 1 });
 		this.#ownsStartedUi = wasStarted;
 		this.keybindings = KeybindingsManager.inMemory();
@@ -3325,6 +3364,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		// Let the transient todo tool result light up pending todos executed by a
 		// live subagent, matching the sticky HUD's active set (#5873).
 		setActiveTodoDescriptionsProvider(() => this.#getActiveSubagentDescriptions());
+		setModelIdPrefixSource(provider => this.session.modelRegistry.chatModelIdPrefix(provider));
 
 		// Load initial todos
 		await logger.time("InteractiveMode.init:todos", () => this.#loadTodoList());
@@ -4836,6 +4876,12 @@ export class InteractiveMode implements InteractiveModeContext {
 			followUps?: string[];
 			entryId?: string;
 			followUpEntryIds?: string[];
+			onPromptDispatched?: () => void;
+			excludeFileMentions?: readonly string[];
+			followUpDispatch?: readonly (
+				| { onPromptDispatched?: () => void; excludeFileMentions?: readonly string[] }
+				| undefined
+			)[];
 		},
 		options?: { preserveDraft?: boolean; clearEditor?: boolean },
 	): SubmittedUserInput {
@@ -4849,6 +4895,9 @@ export class InteractiveMode implements InteractiveModeContext {
 			followUps: input.followUps,
 			entryId: input.entryId,
 			followUpEntryIds: input.followUpEntryIds,
+			onPromptDispatched: input.onPromptDispatched,
+			excludeFileMentions: input.excludeFileMentions,
+			followUpDispatch: input.followUpDispatch,
 			cancelled: false,
 			started: false,
 		};
@@ -5123,8 +5172,9 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.#sidePanelController.applySettings();
 		}
 		if (any("sidebar.agents.autoscroll", "sidebar.agents.filters", "sidebar.agents.order")) this.ui.requestRender();
-		if (any("display.subagentLivePreview")) {
+		if (any("display.subagentLivePreview", "display.shortModelSlugs")) {
 			this.#renderSubagentList();
+			if (any("display.shortModelSlugs") && this.#trayShown()) this.#tray.refresh();
 			this.ui.requestRender();
 		}
 		const composerPrediction = this.#eventController.composerPrediction;
@@ -5797,8 +5847,11 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (!rootSessionFile || this.#subagentCostHydratedRoot === rootSessionFile) return;
 		if (!this.sessionManager.isSessionOnDisk()) return;
 		this.#subagentCostHydratedRoot = rootSessionFile;
+		const copied = new Set<AgentRecordLike>();
+		this.#hubCopiedRefs = { root: rootSessionFile, refs: copied };
 		registerPersistedSubagents(AgentRegistry.global(), rootSessionFile, {
 			shouldContinue: () => this.sessionManager.getSessionFile() === rootSessionFile,
+			onCopiedRef: ref => copied.add(ref),
 		}).catch(error => {
 			logger.warn("Persisted subagent cost hydration failed", { rootSessionFile, error: String(error) });
 		});
@@ -9225,8 +9278,10 @@ export class InteractiveMode implements InteractiveModeContext {
 		// The visible transcript can belong to a focused child. IRC actions and
 		// the operator's state remain bound to the owning primary conversation.
 		const session = this.session;
+		let releaseUnreadStatus: (() => void) | undefined;
 		const resetClient = () => {
 			this.#selectorController.disposeIrcViewer();
+			releaseUnreadStatus?.();
 			this.#ircClient?.dispose();
 			this.#ircClient = new OperatorIrcClient(root, session, {
 				operatorName: handle,
@@ -9234,6 +9289,9 @@ export class InteractiveMode implements InteractiveModeContext {
 				requestRender: () => this.ui.requestRender(),
 				reconcileOverlay: () => this.#selectorController.reconcileIrcViewer(),
 			});
+			releaseUnreadStatus = bindIrcUnreadStatus(this.#ircClient.model, this.statusLine, () =>
+				this.ui.requestRender(),
+			);
 		};
 		IrcBus.restoreGroupsForRoot(root);
 		const releaseOperator = this.#releaseIrcOperator;
@@ -9258,6 +9316,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			unsubscribe();
 			unsubscribeRelay();
 			this.#selectorController.disposeIrcViewer();
+			releaseUnreadStatus?.();
 			this.#ircClient?.dispose();
 			this.#ircClient = undefined;
 			releaseOperator?.();
@@ -9688,6 +9747,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		nextEditor.skillFilePath = name => this.skillCommands.get(`skill:${name}`)?.filePath;
 		nextEditor.resolveModelMention = selector => this.#resolveModelMentionChip(selector);
 		nextEditor.modelMentionSelector = agent => this.session.modelMentions.find(m => m.agent === agent)?.selector;
+		nextEditor.agentMentionColor = previousEditor.agentMentionColor;
 		nextEditor.fileHyperlink = (filePath, text) => fileHyperlink(filePath, text, { line: 1 });
 		nextEditor.onAutocompleteCancel = () => {
 			this.ui.requestRender(true);
@@ -11141,8 +11201,9 @@ export class InteractiveMode implements InteractiveModeContext {
 	handleQueueCommand(
 		message: string,
 		detached?: Pick<SubmittedUserInput, "text" | "images" | "imageLinks">,
+		typedText?: string,
 	): Promise<void> {
-		return this.#inputController.handleQueueCommand(message, detached);
+		return this.#inputController.handleQueueCommand(message, detached, typedText);
 	}
 
 	handleBtwCommand(question: string, images?: ImageContent[], title?: string): Promise<boolean> {

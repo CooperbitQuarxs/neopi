@@ -2898,6 +2898,7 @@ type MixtureModelMemberKind string
 
 const (
 	MixtureModelMemberKindModel MixtureModelMemberKind = "model"
+	MixtureModelMemberKindAgent MixtureModelMemberKind = "agent"
 )
 
 func (v *MixtureModelMemberKind) UnmarshalJSON(data []byte) error {
@@ -2906,7 +2907,7 @@ func (v *MixtureModelMemberKind) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	switch value := MixtureModelMemberKind(s); value {
-	case MixtureModelMemberKindModel:
+	case MixtureModelMemberKindModel, MixtureModelMemberKindAgent:
 		*v = value
 		return nil
 	}

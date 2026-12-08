@@ -208,6 +208,27 @@ describe("ModelRegistry runtime provider registration", () => {
 		expect(registry.getAll("image").some(isGatewayImage)).toBe(true);
 	});
 
+	test("chatModelIdPrefix follows a provider's chat models and ignores its image models", () => {
+		const provider = (models: NonNullable<ProviderConfigInput["models"]>): ProviderConfigInput => ({
+			baseUrl: "https://gateway.example.com/v1",
+			apiKey: "RUNTIME_KEY",
+			api: "openai-completions",
+			models,
+		});
+		const shared = [
+			{ ...baseModel, id: "gpt-6.2-astra" },
+			{ ...baseModel, id: "gpt-other" },
+			{ ...baseModel, id: "picture-9", api: "openai-images", kind: "image" as const },
+		];
+		registry.registerProvider("my-gateway", provider(shared), "ext://runtime");
+		expect(registry.chatModelIdPrefix("my-gateway")).toBe("gpt-");
+		expect(registry.chatModelIdPrefix("no-such-provider")).toBe("");
+
+		// A chat model outside the shared prefix: the provider's slugs show in full again.
+		registry.registerProvider("my-gateway", provider([...shared, { ...baseModel, id: "o9" }]), "ext://runtime");
+		expect(registry.chatModelIdPrefix("my-gateway")).toBe("");
+	});
+
 	test("fetchDynamicModels drops a row whose api cannot serve its kind", async () => {
 		registry.registerProvider(
 			"my-gateway",

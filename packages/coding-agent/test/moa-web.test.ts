@@ -9,6 +9,7 @@ import { type MixtureWebEditor, startMixtureWebEditor } from "@oh-my-pi/pi-codin
 import { executeBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
 import * as tern from "@oh-my-pi/pi-coding-agent/tools/browser/tern/user-page";
 import * as openUtils from "@oh-my-pi/pi-coding-agent/utils/open";
+import type { Message } from "@oh-my-pi/pi-ai";
 import type { MixturesConfigDoc } from "@oh-my-pi/pi-tui/overlays/mixture-types";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { getLocale, setLocale } from "@oh-my-pi/pi-utils/i18n";
@@ -481,4 +482,52 @@ describe("Mixture web editor", () => {
 			}
 		},
 	);
+
+	it("saves an agent member as its own kind and serves each agent's transcript by member id", async () => {
+		const held = new Map([
+			[
+				"writer",
+				{
+					dropped: 1,
+					messages: [
+						{ role: "user", content: [{ type: "text", text: "asked" }], timestamp: 0 },
+						{ role: "assistant", content: [{ type: "text", text: "answered" }], timestamp: 0 },
+					] as Message[],
+				},
+			],
+		]);
+		const editor = startMixtureWebEditor({
+			...context(),
+			agentContexts: name => (name === "draft-then-edit" ? held : undefined),
+		});
+		editors.push(editor);
+		const { user, project } = await userAndProject(editor.url);
+		const doc = structuredClone((await source(editor.url, user.id)).doc);
+		const writer = doc.mixtures[0]!.members[0]!;
+		if (writer.kind === "verdict") throw new Error("writer is a model member");
+		writer.kind = "agent";
+
+		const drafted = await json<{ toml: string; parseDiagnostics: string[]; validation: Validation }>(
+			await draft(editor.url, user.id, doc),
+		);
+		expect(drafted.toml).toContain('id = "writer"\nkind = "agent"\nmodel = "fake/writer"');
+		expect(drafted.parseDiagnostics).toEqual([]);
+		expect(drafted.validation.errors).toEqual([]);
+		await json<Saved>(await save(editor.url, [{ sourceId: user.id, baseHash: user.hash, doc }]));
+		const reloaded = (await source(editor.url, user.id)).doc.mixtures[0]!.members;
+		expect(reloaded.map(member => member.kind)).toEqual(["agent", undefined]);
+
+		const transcript = async (sourceId: string, member: string) => {
+			const params = new URLSearchParams({ source: sourceId, name: "draft-then-edit", member });
+			return (await json<{ agent: unknown }>(await request(editor.url, `mixtures/agents?${params}`))).agent;
+		};
+		expect(await transcript(user.id, "writer")).toEqual({
+			id: "writer",
+			dropped: 1,
+			turns: [{ request: "asked", answer: "answered" }],
+		});
+		expect(await transcript(user.id, "editor")).toBeNull();
+		await json<Saved>(await save(editor.url, [{ sourceId: project.id, baseHash: project.hash, doc }]));
+		expect(await transcript(user.id, "writer")).toBeNull();
+	});
 });

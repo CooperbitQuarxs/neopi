@@ -153,6 +153,8 @@
 "settings.setting.sidebar.splitAt.description" = "Las terminales más estrechas ocultan el panel acoplado; el control lo abre en pantalla completa"
 "settings.setting.display.subagentLivePreview.label" = "Vista previa en vivo de subagentes"
 "settings.setting.display.subagentLivePreview.description" = "Muestra la llamada a herramienta actual o más reciente de cada subagente fijado debajo de su fila"
+"settings.setting.display.shortModelSlugs.label" = "Slugs de modelo cortos"
+"settings.setting.display.shortModelSlugs.description" = "Muestra los modelos en las listas de agentes sin su proveedor ni el prefijo que comparten todos los modelos de chat de ese proveedor. Los selectores que se escriben o copian se muestran completos"
 "settings.setting.display.smoothStreaming.label" = "Transmisión fluida"
 "settings.setting.display.smoothStreaming.description" = "Mostrar de forma fluida el texto del asistente y la entrada de herramientas transmitida en streaming a medida que llegan los fragmentos (Tern escribe por sí mismo el texto del asistente)"
 "settings.setting.display.hideToolActivity.label" = "Ocultar actividad de herramientas"

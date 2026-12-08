@@ -1,4 +1,7 @@
 import { visibleWidth, wrapTextWithAnsi } from "@oh-my-pi/pi-tui";
+import { compact, md, node, span, stableKey, text } from "@oh-my-pi/pi-tui/native/describe";
+import { Memo } from "@oh-my-pi/pi-tui/native/memo";
+import type { NativeChild, NativeNode, NativeScroll } from "@oh-my-pi/pi-tui/native/node";
 import { agentColored, agentTinted } from "@oh-my-pi/pi-tui/overlays/agent-identity";
 import { clockTime } from "@oh-my-pi/pi-tui/overlays/irc-viewer";
 import { sanitizeDisplaySingleLine, sanitizeDisplayText } from "@oh-my-pi/pi-tui/overlays/extensions/display-text";
@@ -7,12 +10,36 @@ import type { IrcLogEntry } from "@oh-my-pi/pi-tui/tools/irc";
 import { t } from "@oh-my-pi/pi-utils/i18n";
 import { ircEntryId } from "../../irc/client-model";
 
+/** Native message lists cap themselves at this share of the window height and scroll inside it. */
+const NATIVE_FEED_MAX = 0.66;
+
 /** The sender's colour bar down the left of each message. */
 const RAIL = "▎";
 /** The selected message's gutter, in the accent so it never reads as Main's rail. */
 const CURSOR = "▍";
 /** Consecutive messages from one sender closer together than this share one header. */
 const GROUP_WINDOW_MS = 5 * 60_000;
+
+/** Whether `message` opens a new day after `previous`, and whether it continues `previous`'s group. */
+function grouping(
+	previous: IrcLogEntry["message"] | undefined,
+	message: IrcLogEntry["message"],
+	traffic: boolean,
+): { day: boolean; joined: boolean } {
+	const day = previous !== undefined && new Date(previous.ts).toDateString() !== new Date(message.ts).toDateString();
+	const joined =
+		previous !== undefined &&
+		!day &&
+		previous.from === message.from &&
+		message.ts - previous.ts < GROUP_WINDOW_MS &&
+		(!traffic || (previous.group === message.group && previous.to === message.to));
+	return { day, joined };
+}
+
+/** The key a message's native card carries; entry ids hold `:` and `/`, which keypaths cannot. */
+export function ircFeedNodeKey(entry: IrcLogEntry): string {
+	return `m${stableKey(ircEntryId(entry))}`;
+}
 
 /** Where the selection and the viewport sit in the conversation, from the last render. */
 export interface IrcFeedPosition {
@@ -47,6 +74,12 @@ export class IrcClientFeed {
 	#position: IrcFeedPosition = { index: 0, total: 0, below: 0 };
 	/** Whether the last render grouped by route as well as sender (Traffic), so motions lay out the same rows. */
 	#traffic = false;
+	/** Scroll requests forwarded to Tern for motions that move the view and not the selection. */
+	#nativeScroll: NativeScroll = { by: "end", n: 0 };
+	#pendingPages = 0;
+	#pendingLines = 0;
+	#displayedSelection: string | undefined;
+	readonly #native = new Memo();
 
 	get following(): boolean {
 		return this.#follow && this.#page >= 0;
@@ -59,11 +92,14 @@ export class IrcClientFeed {
 
 	reset(entryId?: string): void {
 		this.#follow = !entryId;
+		if (!entryId) this.#nativeScroll = { by: "end", n: this.#nativeScroll.n + 1 };
 		this.#selection = entryId;
+		this.#displayedSelection = entryId;
 		this.#reveal = !!entryId;
 		this.#anchor = undefined;
 		this.#offset = 0;
 		this.#page = 0;
+		this.#pendingPages = this.#pendingLines = 0;
 	}
 
 	selected(entries: readonly IrcLogEntry[]): IrcLogEntry | undefined {
@@ -74,12 +110,150 @@ export class IrcClientFeed {
 		);
 	}
 
-	page(delta: -1 | 1): void {
+	/** Scroll the view a page without moving the selection (a preview has no cursor to move). */
+	scrollPage(delta: -1 | 1): void {
 		this.#page += delta * Math.max(1, this.#height - 1);
+		this.#pendingPages += delta;
 	}
 
-	scroll(delta: -1 | 1): void {
-		this.#page += delta;
+	scrollHalfPage(delta: -1 | 1): void {
+		this.scroll(delta, Math.max(1, Math.floor(this.#height / 2)));
+	}
+
+	/** Scroll the view without moving the selection. */
+	scroll(delta: -1 | 1, lines = 1): void {
+		this.#page += delta * lines;
+		this.#pendingLines += delta * lines;
+	}
+
+	/**
+	 * The pane size motions measure against when no rows are rendered (the native view, where the
+	 * terminal lays out): `width` cells, `height` rows. A rendered frame overwrites both.
+	 */
+	measure(width: number, height: number): void {
+		if (width !== this.#width) {
+			this.#width = width;
+			this.#cache = new WeakMap();
+		}
+		this.#height = Math.max(1, height);
+	}
+
+	/** Select the message a native card reports by its {@link ircFeedNodeKey}; false when it is gone. */
+	selectNodeKey(entries: readonly IrcLogEntry[], key: string): boolean {
+		const index = entries.findIndex(entry => ircFeedNodeKey(entry) === key);
+		if (index < 0) return false;
+		this.select(entries, index);
+		return true;
+	}
+
+	/**
+	 * The conversation as native nodes: a list that caps its height and scrolls itself, one card per message
+	 * (a group's later messages headless), day rules between days. `selected` keeps the cursor in view; scroll
+	 * motions travel as `scroll` requests, since the terminal owns the viewport. A click on a message sends
+	 * `select`, a double-click `open`, keyed by {@link ircFeedNodeKey}.
+	 */
+	describe(
+		entries: readonly IrcLogEntry[],
+		showCursor: boolean,
+		name: (id: string) => string,
+		traffic: boolean,
+		empty: string,
+	): NativeNode {
+		// The terminal owns the viewport here; a pending rows-only scroll must not leak into a later frame.
+		if (this.#page < 0 && entries.length > 0) {
+			this.#follow = false;
+			// Pin the last frame, not a message that arrived before this frame.
+			this.#selection ??= this.#displayedSelection ?? ircEntryId(entries.at(-1)!);
+		}
+		const steps = this.#pendingLines === 0 ? this.#pendingPages : this.#page;
+		if (steps !== 0) {
+			const by =
+				this.#pendingLines === 0 ? (steps < 0 ? "page-up" : "page-down") : steps < 0 ? "line-up" : "line-down";
+			this.#nativeScroll = { by, n: this.#nativeScroll.n + Math.abs(steps) };
+		}
+		this.#pendingPages = this.#pendingLines = 0;
+		this.#page = 0;
+		this.#traffic = traffic;
+		const selected = this.selected(entries);
+		this.#displayedSelection = selected && ircEntryId(selected);
+		this.#position = { index: selected ? entries.indexOf(selected) + 1 : 0, total: entries.length, below: 0 };
+		const selectedKey = selected ? ircFeedNodeKey(selected) : null;
+		return this.#native.get(
+			[entries, entries.length, selectedKey, showCursor, traffic, this.#nativeScroll, empty],
+			() => {
+				const children: NativeChild[] = [];
+				for (let index = 0; index < entries.length; index++) {
+					const entry = entries[index]!;
+					const { day, joined } = grouping(entries[index - 1]?.message, entry.message, traffic);
+					if (day) {
+						children.push(
+							node(
+								"rule",
+								{ label: [span(new Date(entry.message.ts).toDateString(), "muted")] },
+								undefined,
+								`d${index}`,
+							),
+						);
+					}
+					children.push(this.#describeEntry(entry, !joined, showCursor && entry === selected, name, traffic));
+				}
+				return {
+					...node(
+						"list",
+						{
+							role: "omp.irc.feed",
+							selected: selectedKey,
+							max: NATIVE_FEED_MAX,
+							empty: [span(empty, "muted")],
+							grow: 1,
+						},
+						children,
+						"feed",
+					),
+					scroll: this.#nativeScroll,
+				};
+			},
+		);
+	}
+
+	#describeEntry(
+		entry: IrcLogEntry,
+		head: boolean,
+		chosen: boolean,
+		name: (id: string) => string,
+		traffic: boolean,
+	): NativeNode {
+		const { message, outcome, error } = entry;
+		const spans = [span(sanitizeDisplaySingleLine(name(message.from)), "strong")];
+		if (traffic) {
+			const to = message.group ? `#${message.group}` : entry.broadcast ? "all" : name(message.to);
+			spans.push(span(" → ", "dim"), span(sanitizeDisplaySingleLine(to)));
+		}
+		spans.push(span(`  ${clockTime(message.ts).slice(0, 5)}`, "dim mono"));
+		const state =
+			outcome === "failed"
+				? text([
+						span(
+							t("overlays.irc_client.delivery.failed", { error: sanitizeDisplaySingleLine(error ?? "") }),
+							"error",
+						),
+					])
+				: outcome === "queued"
+					? text([span(t("overlays.irc_viewer.irc_viewer_queued"), "muted")])
+					: undefined;
+		return node(
+			"card",
+			{
+				variant: "bare",
+				head: head ? spans : undefined,
+				selected: chosen,
+				role: "omp.irc.message",
+				actions: { click: "pick", dblclick: "open" },
+				title: head ? undefined : clockTime(message.ts),
+			},
+			compact([md(sanitizeDisplayText(message.groupText ?? message.body)), state]),
+			ircFeedNodeKey(entry),
+		);
 	}
 
 	move(entries: readonly IrcLogEntry[], delta: number): void {
@@ -90,11 +264,21 @@ export class IrcClientFeed {
 
 	/** Move the selection by half the visible rows, always at least one message. */
 	halfPage(entries: readonly IrcLogEntry[], delta: -1 | 1): void {
+		this.#moveRows(entries, delta, Math.max(1, Math.floor(this.#height / 2)));
+	}
+
+	/** Move the selection by a page of visible rows (one row of overlap), always at least one message. */
+	page(entries: readonly IrcLogEntry[], delta: -1 | 1): void {
+		this.#moveRows(entries, delta, Math.max(1, this.#height - 1));
+	}
+
+	/** Select the message whose block starts nearest `rows` rendered rows away, as Traffic or a room lays it out. */
+	#moveRows(entries: readonly IrcLogEntry[], delta: -1 | 1, rows: number): void {
 		const selected = this.selected(entries);
 		if (!selected) return;
 		const index = entries.indexOf(selected);
 		const { starts } = this.#layout(entries, this.#traffic);
-		const target = starts[index]! + delta * Math.max(1, Math.floor(this.#height / 2));
+		const target = starts[index]! + delta * rows;
 		let next = index + delta;
 		if (delta > 0) while (next < entries.length - 1 && starts[next]! < target) next++;
 		else while (next > 0 && starts[next]! > target) next--;
@@ -124,16 +308,7 @@ export class IrcClientFeed {
 				body = text.split("\n").flatMap(line => (line ? wrapTextWithAnsi(line, Math.max(1, width - 2)) : [""]));
 				this.#cache.set(entry, body);
 			}
-			const previous = entries[index - 1]?.message;
-			const { message } = entry;
-			const day =
-				previous !== undefined && new Date(previous.ts).toDateString() !== new Date(message.ts).toDateString();
-			const joined =
-				previous !== undefined &&
-				!day &&
-				previous.from === message.from &&
-				message.ts - previous.ts < GROUP_WINDOW_MS &&
-				(!traffic || (previous.group === message.group && previous.to === message.to));
+			const { day, joined } = grouping(entries[index - 1]?.message, entry.message, traffic);
 			grouped.push(joined);
 			newDay.push(day);
 			// A blank line separates each group from the next; a day change adds its rule.
@@ -162,7 +337,12 @@ export class IrcClientFeed {
 		const maxTop = Math.max(0, starts.at(-1)! - height);
 		const anchor = this.#anchor ? entries.findIndex(entry => ircEntryId(entry) === this.#anchor?.id) : -1;
 		let top = this.#follow ? maxTop : anchor >= 0 ? starts[anchor]! + this.#anchor!.line : this.#offset;
-		let selected = this.selected(entries);
+		const page = this.#page;
+		this.#page = 0;
+		this.#pendingPages = this.#pendingLines = 0;
+		if (maxTop > 0 && page < 0 && top + page < maxTop) this.#selection ??= this.#displayedSelection;
+		const selected = this.selected(entries);
+		this.#displayedSelection = selected && ircEntryId(selected);
 		if (this.#reveal && selected) {
 			const index = entries.indexOf(selected);
 			const start = starts[index]!;
@@ -171,15 +351,8 @@ export class IrcClientFeed {
 			this.#selection = ircEntryId(selected);
 		}
 		this.#reveal = false;
-		const page = this.#page;
-		this.#page = 0;
 		top = Math.max(0, Math.min(maxTop, top + page));
 		if (page !== 0) this.#follow = top === maxTop;
-		if (page && traffic) {
-			const index = starts.findIndex((start, index) => start < top + height && starts[index + 1]! > top);
-			selected = this.#follow ? entries.at(-1) : entries[index];
-			this.#selection = !this.#follow && selected ? ircEntryId(selected) : undefined;
-		}
 		this.#offset = top;
 		const firstHidden = starts.findIndex((start, index) => index < entries.length && start >= top + height);
 		this.#position = {

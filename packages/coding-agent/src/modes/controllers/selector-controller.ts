@@ -173,6 +173,7 @@ import { HistorySearchComponent } from "@oh-my-pi/pi-tui/overlays/history-search
 import { HookEditorComponent } from "@oh-my-pi/pi-tui/overlays/hook-editor";
 import { ModelHubComponent, type ModelRoleSelectionScope } from "@oh-my-pi/pi-tui/overlays/model-hub";
 import { createModelBrowserSource } from "../model-browser-source";
+import { sessionModelAvailability } from "../../config/model-availability";
 import { formatSessionContinuationNotice } from "../persistence-failure";
 import { ModelPickerComponent } from "@oh-my-pi/pi-tui/overlays/model-picker";
 import { PluginSelectorComponent } from "@oh-my-pi/pi-tui/overlays/plugin-selector";
@@ -1295,6 +1296,7 @@ export class SelectorController {
 				rightSegments: restore.rightSegments,
 				usageTemplates: {
 					...restore.segmentOptions.usageBars?.templates,
+					...restore.segmentOptions.ircUnread?.templates,
 					...(restore.segmentOptions.liveMeter?.template
 						? { live_meter: restore.segmentOptions.liveMeter.template }
 						: {}),
@@ -1328,6 +1330,7 @@ export class SelectorController {
 								segmentOptions: withUsageTemplates(restore.segmentOptions, layout.usageTemplates),
 							}
 						: restore,
+					layout !== undefined,
 				);
 				this.ctx.syncComposerShape(layout?.composerShape ?? cfgComposerShape.get(settings));
 				this.ctx.ui.requestRender();
@@ -1960,7 +1963,13 @@ export class SelectorController {
 			this.ctx.viewSession === viewed;
 		const picker = new ModelPickerComponent(
 			this.ctx.ui,
-			createModelBrowserSource(this.ctx.settings, model => viewed.effectiveServiceTier(model)),
+			createModelBrowserSource(
+				this.ctx.settings,
+				model => viewed.effectiveServiceTier(model),
+				undefined,
+				undefined,
+				sessionModelAvailability(viewed),
+			),
 			this.ctx.session.modelRegistry,
 			this.ctx.session.scopedModels,
 			{
@@ -2076,6 +2085,7 @@ export class SelectorController {
 			model => this.ctx.session.effectiveServiceTier(model),
 			hubOptions.sessionOnly ? undefined : initialScope,
 			hubOptions.sessionOnly ? undefined : this.ctx.session.modelRegistry,
+			sessionModelAvailability(this.ctx.session),
 		);
 		const hub = new ModelHubComponent(
 			this.ctx.ui,
@@ -4556,6 +4566,17 @@ export class SelectorController {
 					requestRender: () => this.ctx.ui.requestRender(),
 					onClose: () => this.closeIrcViewer(),
 					maxRows: () => this.ctx.ui.terminal?.rows || process.stdout.rows || 40,
+					editDraft: async editor => {
+						const env = this.ctx.session.environment.snapshot();
+						await withExternalEditor(
+							this.ctx,
+							async command => {
+								const draft = await openInEditor(command, editor.getExpandedText(), { extension: ".md", env });
+								if (draft !== null) editor.setText(draft);
+							},
+							env,
+						);
+					},
 				}),
 			};
 		}

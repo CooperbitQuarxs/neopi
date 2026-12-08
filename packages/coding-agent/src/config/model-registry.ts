@@ -1,3 +1,4 @@
+import { ObservedModelFailures } from "../session/observed-model-failures";
 import * as path from "node:path";
 import type { ApiKeyResolver, FetchImpl, ResolvedApiKey, UsageProvider } from "@oh-my-pi/pi-ai";
 import {
@@ -95,6 +96,7 @@ import {
 	invalidateCommandConfig,
 	isCommandConfigValue,
 	resolveConfigHeaders,
+	peekConfigValue,
 	resolveConfigValue,
 } from "./resolve-config-value";
 import {
@@ -175,6 +177,7 @@ import { Settings, settings } from "./settings";
 
 import { startCatalogRefresh } from "./catalog-refresh";
 import { createModelFolderMatcher } from "@oh-my-pi/pi-tui/overlays/model-folder-rules";
+import { chatModelIdPrefix } from "@oh-my-pi/pi-tui/render/model-slug";
 import { cfgCatalogRefreshCycleMinutes, cfgDisabledProviders, cfgModelFolders } from "./model-settings";
 import {
 	applyModelFacts,
@@ -525,6 +528,17 @@ export type ResolvedRequestAuth =
  * Model registry - loads and manages models, resolves API keys via AuthStorage.
  */
 export class ModelRegistry {
+	#observationCredentials: AuthStorage["credentials"] | undefined;
+	#observedModelFailures: ObservedModelFailures | undefined;
+
+	get observedModelFailures(): ObservedModelFailures {
+		const credentials = this.authStorage.credentials;
+		if (credentials !== this.#observationCredentials || !this.#observedModelFailures) {
+			this.#observationCredentials = credentials;
+			this.#observedModelFailures = new ObservedModelFailures();
+		}
+		return this.#observedModelFailures;
+	}
 	#models: Model<Api>[] = [];
 	#unprojectedModels: Model<Api>[] = [];
 	/**
@@ -552,6 +566,7 @@ export class ModelRegistry {
 	#internedStaticModels: Map<string, Model<Api>> = new Map();
 	#providerLookupSnapshots: Map<string, Model<Api>[]> = new Map();
 	#fullKindSnapshots = new WeakMap<Model<Api>[], Partial<Record<ModelKind, Model<Api>[]>>>();
+	#chatIdPrefixes = new WeakMap<Model<Api>[], Map<string, string>>();
 	#customProviderApiKeys: Map<string, string> = new Map();
 	// Every command-backed (`!cmd`) config value a provider carries — apiKey plus
 	// provider/model-override header values — keyed by provider. The 401 auth
@@ -909,7 +924,7 @@ export class ModelRegistry {
 		this.#cacheDbPath =
 			options?.cacheDbPath ?? (modelsPath ? path.join(path.dirname(modelsPath), "models.db") : undefined);
 		this.#trackModelSightings = !this.#owner && (!isBunTestRuntime() || this.#cacheDbPath !== undefined);
-		if (!this.#owner) this.authStorage.keys.setResolver(resolveConfigValue);
+		if (!this.#owner) this.authStorage.keys.setResolver(resolveConfigValue, peekConfigValue);
 		// Load config and cache-backed layers synchronously in the constructor.
 		this.#loadModels();
 		if (this.#trackModelSightings) {
@@ -2376,6 +2391,10 @@ export class ModelRegistry {
 							provider: customModel.provider,
 							api: customModel.api,
 							baseUrl: customModel.baseUrl,
+							catalogAvailability:
+								customModel.baseUrl === existingModel.baseUrl && customModel.api === existingModel.api
+									? existingModel.catalogAvailability
+									: undefined,
 						},
 						customModel,
 						"replace",
@@ -4762,6 +4781,28 @@ export class ModelRegistry {
 		return this.#withModelVariants(this.#modelsForProviderLookup(provider)).filter(
 			model => model.provider.toLowerCase() === normalizedProvider,
 		);
+	}
+
+	/**
+	 * Prefix every chat model id of `provider` shares, for `display.shortModelSlugs`. Read from
+	 * the same snapshot as {@link getProviderModels} and kept until that snapshot is replaced.
+	 * Model Variants do not count: their generated `variant--…` ids share nothing with the
+	 * provider's own, so one variant would otherwise show the whole provider in full.
+	 */
+	chatModelIdPrefix(provider: string): string {
+		const normalizedProvider = provider.trim().toLowerCase();
+		const catalog = this.#modelsForProviderLookup(provider);
+		let prefixes = this.#chatIdPrefixes.get(catalog);
+		if (!prefixes) {
+			prefixes = new Map();
+			this.#chatIdPrefixes.set(catalog, prefixes);
+		}
+		let prefix = prefixes.get(normalizedProvider);
+		if (prefix === undefined) {
+			prefix = chatModelIdPrefix(catalog.filter(model => model.provider.toLowerCase() === normalizedProvider));
+			prefixes.set(normalizedProvider, prefix);
+		}
+		return prefix;
 	}
 
 	/**

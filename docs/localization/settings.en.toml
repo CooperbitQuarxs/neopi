@@ -147,6 +147,8 @@
 "setting.sidebar.splitAt.description" = "Terminals narrower than this hide the dock; the toggle opens the panel fullscreen instead"
 "setting.display.subagentLivePreview.label" = "Subagent Live Preview"
 "setting.display.subagentLivePreview.description" = "Show each pinned subagent's current (or most recent) tool call beneath its row"
+"setting.display.shortModelSlugs.label" = "Short Model Slugs"
+"setting.display.shortModelSlugs.description" = "Show models in agent lists without their provider and the prefix every chat model of that provider shares. Typed or copied selectors stay in full"
 "setting.display.smoothStreaming.label" = "Smooth Streaming"
 "setting.display.smoothStreaming.description" = "Reveal assistant text and streamed tool input smoothly while chunks arrive"
 "setting.display.hideToolActivity.label" = "Hide Tool Activity"

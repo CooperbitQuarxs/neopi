@@ -50,7 +50,7 @@
 		},
 		"nightly": {
 			"keybindings": ["app.agent.menu", "app.chain.skipStep", "app.irc.quickReply", "app.irc.traffic", "app.navigation.dismiss", "app.transcript.copyMode", "tui.editor.redo"],
-			"statusSegments": [],
+			"statusSegments": ["irc_unread", "irc_unread_hex", "irc_unread_k"],
 			"roles": [],
 			"composerShapes": [],
 			"features": [

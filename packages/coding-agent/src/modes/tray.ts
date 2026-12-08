@@ -16,7 +16,12 @@ import type { Component } from "@oh-my-pi/pi-tui";
 import { compact, keyed, keyNames, node, span, stableKey } from "@oh-my-pi/pi-tui/native/describe";
 import { sameItems, sameProps } from "@oh-my-pi/pi-tui/native/memo";
 import type { NativeChild, NativeNode, NativeUiEvent } from "@oh-my-pi/pi-tui/native/node";
-import { formatCost, modelChip } from "@oh-my-pi/pi-tui/overlays/agent-hub-renderer";
+import {
+	formatCost,
+	modelChip,
+	type ShortModelSlugs,
+	shortModelSlugsFor,
+} from "@oh-my-pi/pi-tui/overlays/agent-hub-renderer";
 import { type AgentRecordLike, MAIN_AGENT_ID } from "@oh-my-pi/pi-tui/overlays/agent-hub-types";
 import { stripInlineMarkdown } from "@oh-my-pi/pi-tui/overlays/plan-toc";
 import type { ObservableSession } from "@oh-my-pi/pi-tui/overlays/session-observer-registry";
@@ -401,10 +406,12 @@ function agentDoing(
 	}
 }
 
-/** `sonnet-5.5 · low`: the model that produced the agent's work and its thinking level. */
-function agentModel(session: ObservableSession | undefined, ref: AgentRecordLike | undefined): string {
-	// An agent only the observer knows gets a stand-in ref, so its badge resolves the same way.
-	const record: AgentRecordLike | undefined =
+/** The registry record a model badge resolves from; an agent only the observer knows gets a stand-in. */
+function modelRecord(
+	session: ObservableSession | undefined,
+	ref: AgentRecordLike | undefined,
+): AgentRecordLike | undefined {
+	return (
 		ref ??
 		(session && {
 			id: session.id,
@@ -415,8 +422,18 @@ function agentModel(session: ObservableSession | undefined, ref: AgentRecordLike
 			sessionFile: session.sessionFile ?? null,
 			createdAt: session.lastUpdate,
 			lastActivity: session.lastUpdate,
-		});
-	const chip = record && modelChip(record, session);
+		})
+	);
+}
+
+/** `sonnet-5.5 · low`: the model that produced the agent's work and its thinking level. */
+function agentModel(
+	session: ObservableSession | undefined,
+	ref: AgentRecordLike | undefined,
+	short: ShortModelSlugs,
+): string {
+	const record = modelRecord(session, ref);
+	const chip = record && modelChip(record, session, short);
 	if (!chip) return "";
 	const configured = session?.progress?.resolvedThinkingLevel;
 	const level =
@@ -515,6 +532,7 @@ function agentItem(
 	id: string,
 	session: ObservableSession | undefined,
 	ref: AgentRecordLike | undefined,
+	short: ShortModelSlugs,
 ): TrayAgentItem | undefined {
 	const status = agentStatus(session, registryRunning(input, ref));
 	if (!status) return undefined;
@@ -550,7 +568,7 @@ function agentItem(
 		tool: doing.tool,
 		text: doing.text,
 		type,
-		model: agentModel(session, ref),
+		model: agentModel(session, ref, short),
 		tools,
 		stats: agentStats(session?.progress),
 		start: remembered.start,
@@ -601,6 +619,7 @@ function finishedAgentItem(
 	id: string,
 	session: ObservableSession | undefined,
 	ref: AgentRecordLike | undefined,
+	short: ShortModelSlugs,
 ): TrayAgentItem {
 	const job = input.agentJob(id);
 	const status = finishedStatus(memory, id, session, ref, job);
@@ -639,7 +658,7 @@ function finishedAgentItem(
 		tool: "",
 		text,
 		type,
-		model: agentModel(session, ref),
+		model: agentModel(session, ref, short),
 		tools,
 		stats,
 		start: acted - (duration ?? 0),
@@ -817,15 +836,23 @@ export function buildTrayItems(input: TrayInput, memory: TrayMemory): TrayBuild 
 	const sessions = new Map<string, ObservableSession>();
 	const place = (id: string): { at: number; seq: number } =>
 		memory.place(id, refs.get(id)?.createdAt ?? sessions.get(id)?.lastUpdate ?? input.now);
+	let short: ShortModelSlugs;
 	if (input.showAgents) {
 		for (const ref of input.refs) refs.set(ref.id, ref);
 		for (const session of input.sessions) if (session.kind === "subagent") sessions.set(session.id, session);
+		// One list for every card this build can show, so equal labels of two providers keep their provider.
+		const rows: { ref: AgentRecordLike; observed: ObservableSession | undefined }[] = [];
+		for (const ref of input.refs) rows.push({ ref, observed: sessions.get(ref.id) });
+		for (const session of sessions.values()) {
+			if (!refs.has(session.id)) rows.push({ ref: modelRecord(session, undefined)!, observed: session });
+		}
+		short = shortModelSlugsFor(rows);
 		// Pin newcomers in a fixed sequence (the observer's order, then the registry's), so ties keep it.
 		for (const id of sessions.keys()) place(id);
 		for (const ref of input.refs) place(ref.id);
 		const add = (id: string, session: ObservableSession | undefined): void => {
 			seen.add(id);
-			const item = agentItem(input, memory, id, session, refs.get(id));
+			const item = agentItem(input, memory, id, session, refs.get(id), short);
 			if (!item) return;
 			agents.push(item);
 			carded.add(id);
@@ -860,8 +887,9 @@ export function buildTrayItems(input: TrayInput, memory: TrayMemory): TrayBuild 
 	const cards: TrayItem[] = [];
 	const rest: AgentRecordLike[] = [];
 	for (const agent of finished) {
-		if (own.has(agent.id)) cards.push(finishedAgentItem(input, memory, agent.id, sessions.get(agent.id), agent.ref));
-		else if (agent.ref) rest.push(agent.ref);
+		if (own.has(agent.id)) {
+			cards.push(finishedAgentItem(input, memory, agent.id, sessions.get(agent.id), agent.ref, short));
+		} else if (agent.ref) rest.push(agent.ref);
 	}
 	const done = doneItem(input, memory, rest, sessions, true);
 	return { items: [...cards, ...jobs, ...(done ? [done] : [])], quiet };

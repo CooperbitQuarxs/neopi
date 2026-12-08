@@ -150,6 +150,8 @@
 "setting.sidebar.splitAt.description" = "Las terminales más estrechas ocultan el panel acoplado; el control lo abre en pantalla completa"
 "setting.display.subagentLivePreview.label" = "Vista previa en vivo de subagentes"
 "setting.display.subagentLivePreview.description" = "Muestra la llamada a herramienta actual o más reciente de cada subagente fijado debajo de su fila"
+"setting.display.shortModelSlugs.label" = "Slugs de modelo cortos"
+"setting.display.shortModelSlugs.description" = "Muestra los modelos en las listas de agentes sin su proveedor ni el prefijo que comparten todos los modelos de chat de ese proveedor. Los selectores que se escriben o copian se muestran completos"
 "setting.display.smoothStreaming.label" = "Transmisión fluida"
 "setting.display.smoothStreaming.description" = "Muestra gradualmente el texto del asistente y la entrada transmitida a herramientas a medida que llegan los fragmentos"
 "setting.display.hideToolActivity.label" = "Ocultar actividad de herramientas"
