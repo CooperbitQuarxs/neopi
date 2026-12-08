@@ -4,15 +4,19 @@ This repository carries its operating policy for any agent or fresh clone.
 [AGENTS.md](../../AGENTS.md) routes code conventions; [CONTEXT.md](../../CONTEXT.md)
 defines repository terms. This iteration remains open to owner-directed revision.
 
-## Branches and worktrees
+## Branches and topic checkouts
 
 | Role | Branch | Channel |
 | --- | --- | --- |
 | Default, promoted | `neopi` | `npi` at `~/.local/bin/npi` |
 | Integration | `nightly` | `npi-nightly` at `~/.local/lib/npi-nightly/npi` |
 
-Create each topic from fetched remote integration in its own worktree:
-`git fetch origin && git worktree add ../neopi-wt-<slug> -b <type>/<slug> origin/nightly`.
+Create each topic from fetched remote integration in its own ovnfs checkout:
+`git fetch origin && ovnfs new --name <slug> --rev origin/nightly`. In the printed
+path, run `git switch -c <type>/<slug>`. An ovnfs checkout stores only changed
+files and shares the source folder's build output, so it takes a fraction of the
+disk space of a worktree. Do not use Git worktrees or clones for topic work.
+
 Use `fix/`, `feat/`, `docs/`, `ci/`, `chore/`, `refactor/`, `test/`,
 `experimental/`, or `sync/<date>`. Integration and default branches change through
 merge-commit PRs, not direct commits, resets, rebases or force-pushes. Preserve
@@ -24,8 +28,12 @@ Upstream `can1357/oh-my-pi` releases merge through `sync/<date>` PRs into `night
 read [upstream-sync.md](upstream-sync.md) before integrating them. Preserve fork
 behavior; upstream parity alone does not authorize removing it.
 `experiment` work stays on `experimental/` branches until an owner decision
-permits integration. Remove the worktree and local topic branch after merge or
-closure, preserving any unrelated work first.
+permits integration.
+
+Once the topic branch is pushed and confirmed on GitHub, preserve unrelated work
+first, then immediately remove the checkout (`ovnfs rm <slug>`) and delete the
+local topic branch if it still exists. Do not wait for merge. Keep them only
+while more work is planned on that branch or its PR still needs filing or review.
 
 ## Commits and identity
 
