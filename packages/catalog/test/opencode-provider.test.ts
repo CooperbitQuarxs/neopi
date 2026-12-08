@@ -612,6 +612,26 @@ describe("OpenCode provider discovery", () => {
 		expect(jevRows[0]).toMatchObject({ api: "typesafe", kind: "judge" });
 	});
 
+	test("routes a Jev release newer than the authored seeds to System One as a judge", async () => {
+		const fetchMock: FetchImpl = async () =>
+			Response.json({
+				data: [
+					{ id: "gpt-5.6-sol", name: "GPT-5.6 Sol", context_length: 400_000 },
+					{ id: "jev-1.15", name: "Jev 1.15", context_length: 32_000 },
+				],
+			});
+		const options = opencodeZenModelManagerOptions({ apiKey: "user_test", fetch: fetchMock });
+		const models = ((await options.fetchDynamicModels?.()) ?? []).map(spec => buildModel(spec));
+
+		// Previously it fell to openai-completions chat, which `/alpha/decisions` refuses.
+		expect(models.find(model => model.id === "jev-1.15")).toMatchObject({
+			api: "typesafe",
+			baseUrl: "https://opencode.ai/zen",
+			kind: "judge",
+		});
+		expect(models.find(model => model.id === "gpt-5.6-sol")?.kind).toBeUndefined();
+	});
+
 	test("returns null from a failed Zen discovery instead of the jev seed alone", async () => {
 		const fetchMock: FetchImpl = async () => new Response("unavailable", { status: 503 });
 		const options = opencodeZenModelManagerOptions({ apiKey: "user_test", fetch: fetchMock });

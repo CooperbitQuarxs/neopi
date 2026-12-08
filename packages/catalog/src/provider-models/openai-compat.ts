@@ -12,7 +12,7 @@ import {
 } from "../compat/behavior";
 import { resolveAnthropicApiVersion } from "../compat/anthropic";
 import { xaiResponsesReasoningEffortMap } from "../compat/openai";
-import { hasModelScopedEffortLadder, resolveModelPolicy } from "../compat/resolve";
+import { hasModelScopedEffortLadder, resolveCatalogAxes, resolveModelPolicy } from "../compat/resolve";
 import { compareRevision, parseRevision, revisionAtLeast } from "../compat/revision";
 import { providerEntries, seedModels } from "../compat/providers";
 import { billingVariantPlain, classifyModel, discoveryVocabulary } from "../compat/taxonomy";
@@ -1156,7 +1156,8 @@ export function openaiModelManagerOptions(config?: OpenAIModelManagerConfig): Mo
 		defaultBaseUrl: OPENAI_API_BASE_URL,
 		config,
 		requireApiKey: true,
-		filterModel: (_entry, model, references) => isLikelyOpenAIResponsesModelId(model.id, references),
+		filterModel: (_entry, model, references) =>
+			isLikelyOpenAIResponsesModelId(model.id, references) || isProviderKindApiModel(model),
 		mapModel: mapWithBundledReference,
 	});
 	const fetchDiscovered = options.fetchDynamicModels;
@@ -1165,6 +1166,16 @@ export function openaiModelManagerOptions(config?: OpenAIModelManagerConfig): Mo
 		...options,
 		fetchDynamicModels: async () => appendUnbundledSeedModels("openai", await fetchDiscovered()),
 	};
+}
+
+/**
+ * Whether the rules give `model` a non-chat kind its provider serves on the
+ * row's api (`kind-apis`): a GPT Image release newer than the bundled roster
+ * stays listed as an image model instead of falling to the chat-id heuristic.
+ */
+function isProviderKindApiModel(model: ModelSpec<Api>): boolean {
+	const kind = KIND_API_KINDS.find(value => value === resolveCatalogAxes(model).kind);
+	return kind !== undefined && providerEntries()[model.provider]?.kindApis?.[kind] === model.api;
 }
 
 /**
@@ -3378,7 +3389,8 @@ function openCodeBaseUrlForApi(api: Api, basePath: string): string {
 	if (api === "google-generative-ai" && basePath === OPENCODE_ZEN_BASE_PATH) {
 		return OPENCODE_ZEN_GOOGLE_BASE_URL;
 	}
-	return api === "anthropic-messages" ? basePath : `${basePath}/v1`;
+	// System One appends its own `/v1/systemone`; Anthropic its `/v1/messages`.
+	return api === "anthropic-messages" || api === "typesafe" ? basePath : `${basePath}/v1`;
 }
 
 // Per-id API pins correcting upstream metadata mismatches on the OpenCode
@@ -3434,7 +3446,8 @@ function openCodeModelManagerOptions(
 		return route === "openai-completions" ||
 			route === "openai-responses" ||
 			route === "anthropic-messages" ||
-			route === "google-generative-ai"
+			route === "google-generative-ai" ||
+			route === "typesafe"
 			? route
 			: undefined;
 	};

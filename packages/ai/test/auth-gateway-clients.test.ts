@@ -5,9 +5,11 @@ import * as path from "node:path";
 import { clearCustomApis } from "@oh-my-pi/pi-ai/api-registry";
 import {
 	type AuthGatewayClient,
+	AuthGatewayClientTable,
 	type AuthGatewayServerHandle,
 	hashAuthGatewayToken,
 	parseAuthGatewayClients,
+	serializeAuthGatewayClients,
 	startAuthGateway,
 } from "@oh-my-pi/pi-ai/auth-gateway";
 import { AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai/auth-storage";
@@ -562,5 +564,147 @@ describe("parseAuthGatewayClients", () => {
 		],
 	])("rejects a whole file with %s", (_label, file, message) => {
 		expect(() => parseAuthGatewayClients(typeof file === "string" ? file : JSON.stringify(file))).toThrow(message);
+	});
+});
+
+describe("auth-gateway client spend caps", () => {
+	const digest = hashAuthGatewayToken(CI_TOKEN);
+	const file = (spend: unknown): string => JSON.stringify({ ci: { tokenSha256: digest, spend } });
+	/** A restriction store that grants every lease; these tests only watch which scope a token gets. */
+	const sessions = { restrict: () => Symbol("lease"), unrestrict: () => {} };
+
+	it.each([
+		{ limitUsd: 12.5, period: "day" },
+		{ limitUsd: 1, period: "week" },
+		{ limitUsd: 0.01, period: "month" },
+		{ limitUsd: 300, period: "total" },
+	] as const)("reads a cap of $limitUsd per $period", spend => {
+		expect(parseAuthGatewayClients(file(spend))).toEqual([{ name: "ci", tokenSha256: digest, spend }]);
+	});
+
+	it.each([
+		{ period: "day", inputLimitUsd: 2 },
+		{ period: "week", outputLimitUsd: 0.5 },
+		{ period: "month", limitUsd: 10, inputLimitUsd: 4, outputLimitUsd: 8 },
+	] as const)("reads a cap with input and output limits: %o", spend => {
+		expect(parseAuthGatewayClients(file(spend))).toEqual([{ name: "ci", tokenSha256: digest, spend }]);
+	});
+
+	it.each([
+		["a cap that is not an object", 5, "ci.spend", "5"],
+		[
+			"a misspelled limit, which would leave the client uncapped",
+			{ limitUSD: 7, period: "day" },
+			'unknown field "limitUSD"',
+			"7",
+		],
+		["an extra sub-field", { limitUsd: 5, period: "day", soft: 913 }, 'unknown field "soft"', "913"],
+		["a cap with no limit", { period: "day" }, "at least one of limitUsd, inputLimitUsd or outputLimitUsd", "day"],
+		["a zero input limit", { inputLimitUsd: 0, period: "day" }, "ci.spend.inputLimitUsd", "0"],
+		["an output limit given as text", { outputLimitUsd: "37", period: "day" }, "ci.spend.outputLimitUsd", "37"],
+		[
+			"a bad output limit beside a good total",
+			{ limitUsd: 5, outputLimitUsd: -2.75, period: "day" },
+			"ci.spend.outputLimitUsd",
+			"2.75",
+		],
+		["a zero limit", { limitUsd: 0, period: "day" }, "ci.spend.limitUsd", "0"],
+		["a negative limit", { limitUsd: -4.25, period: "day" }, "ci.spend.limitUsd", "4.25"],
+		["a limit given as text", { limitUsd: "37", period: "day" }, "ci.spend.limitUsd", "37"],
+		["an unknown period", { limitUsd: 5, period: "fortnight" }, "ci.spend.period", "fortnight"],
+		["a missing period", { limitUsd: 5 }, "ci.spend.period", "undefined"],
+	])("rejects a whole file with %s, naming the field but not its value", (_label, spend, message, value) => {
+		let error: unknown;
+		try {
+			parseAuthGatewayClients(file(spend));
+		} catch (caught) {
+			error = caught;
+		}
+		expect(error).toBeInstanceOf(Error);
+		const text = (error as Error).message;
+		expect(text).toContain(message);
+		expect(text).not.toContain(value);
+	});
+
+	it("rejects a non-finite programmatic cap in AuthGatewayClientTable.set and keeps the admitted clients", () => {
+		const table = new AuthGatewayClientTable(sessions, []);
+		table.set([{ name: "ci", tokenSha256: digest }]);
+		const admitted = table.authenticate(CI_TOKEN);
+		for (const limitUsd of [Number.POSITIVE_INFINITY, Number.NaN]) {
+			expect(() => table.set([{ name: "ci", tokenSha256: digest, spend: { limitUsd, period: "day" } }])).toThrow(
+				"ci.spend.limitUsd",
+			);
+		}
+		expect(table.authenticate(CI_TOKEN)).toBe(admitted);
+	});
+
+	it("admits a new scope when only the cap changes and keeps an unchanged client's scope", () => {
+		const table = new AuthGatewayClientTable(sessions, []);
+		const ops: AuthGatewayClient = { name: "ops", tokenSha256: hashAuthGatewayToken("ops-token") };
+		table.set([{ name: "ci", tokenSha256: digest, spend: { limitUsd: 5, period: "day" } }, ops]);
+		const ci = table.authenticate(CI_TOKEN);
+		const opsScope = table.authenticate("ops-token");
+		expect(ci?.spend).toEqual({ limitUsd: 5, period: "day" });
+
+		// The same entries read again from a file keep their scopes.
+		table.set(
+			parseAuthGatewayClients(
+				serializeAuthGatewayClients([
+					{ name: "ci", tokenSha256: digest, spend: { limitUsd: 5, period: "day" } },
+					ops,
+				]),
+			),
+		);
+		expect(table.authenticate(CI_TOKEN)).toBe(ci);
+
+		table.set([{ name: "ci", tokenSha256: digest, spend: { limitUsd: 10, period: "day" } }, ops]);
+		const raised = table.authenticate(CI_TOKEN);
+		expect(raised).not.toBe(ci);
+		expect(raised?.spend).toEqual({ limitUsd: 10, period: "day" });
+		expect(table.authenticate("ops-token")).toBe(opsScope);
+
+		table.set([{ name: "ci", tokenSha256: digest, spend: { limitUsd: 10, period: "week" } }, ops]);
+		expect(table.authenticate(CI_TOKEN)).not.toBe(raised);
+
+		table.set([{ name: "ci", tokenSha256: digest }, ops]);
+		expect(table.authenticate(CI_TOKEN)?.spend).toBeUndefined();
+	});
+});
+
+describe("serializeAuthGatewayClients", () => {
+	it("writes a file that parses back to the same clients, a cap and a __proto__ account included", () => {
+		const accounts: Record<string, readonly string[]> = Object.create(null);
+		accounts.mock = ["account:acc-b", "email:ci@example.com|org:org-1"];
+		accounts.__proto__ = [];
+		const clients: AuthGatewayClient[] = [
+			{
+				name: "ci",
+				tokenSha256: hashAuthGatewayToken(CI_TOKEN),
+				models: ["mock/granted"],
+				accounts,
+				spend: { limitUsd: 2.5, period: "week" },
+			},
+			{ name: "none", tokenSha256: hashAuthGatewayToken("none-token"), models: [] },
+			{ name: "open", tokenSha256: hashAuthGatewayToken("open-token") },
+			{
+				name: "sided",
+				tokenSha256: hashAuthGatewayToken("sided-token"),
+				spend: { period: "day", limitUsd: 3, inputLimitUsd: 1, outputLimitUsd: 2 },
+			},
+		];
+		const text = serializeAuthGatewayClients(clients);
+		const read = parseAuthGatewayClients(text);
+		expect(read).toEqual(clients);
+		expect(Object.keys(read[0].accounts ?? {})).toEqual(["mock", "__proto__"]);
+		expect(serializeAuthGatewayClients(read)).toBe(text);
+	});
+
+	it("refuses a table the parser would reject instead of rendering it", () => {
+		expect(() =>
+			serializeAuthGatewayClients([
+				{ name: "ci", tokenSha256: hashAuthGatewayToken(CI_TOKEN) },
+				{ name: "ci", tokenSha256: hashAuthGatewayToken("other") },
+			]),
+		).toThrow("duplicate client name");
 	});
 });
