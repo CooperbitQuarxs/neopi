@@ -473,6 +473,35 @@ function selectProviderModels<T extends { provider: string }>(models: T[], provi
 	return providerFilter ? models.filter(model => providerFilter.has(model.provider)) : models;
 }
 
+/** The transport an unlisted model borrows from a listed model of its provider. */
+export type UnlistedModelTemplate = Pick<Model<Api>, "provider" | "api" | "baseUrl"> &
+	Partial<Pick<Model<Api>, "headers" | "resolveHeaders" | "transport">>;
+
+/**
+ * A model the catalog does not list, on `template`'s transport. Every
+ * capability, kind, limit and price comes from the catalog rules for `id`
+ * alone: the seed is neutral (text input, no limits, no reported price), so an
+ * unpriced id stays unpriced rather than inheriting a sibling's card.
+ */
+export function buildUnlistedModel(id: string, template: UnlistedModelTemplate): Model<Api> {
+	return buildModel({
+		id,
+		name: id,
+		provider: template.provider,
+		api: template.api,
+		baseUrl: template.baseUrl,
+		reasoning: false,
+		input: ["text"],
+		discoveryMissingInput: true,
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: null,
+		maxTokens: null,
+		headers: template.headers,
+		resolveHeaders: template.resolveHeaders,
+		transport: template.transport,
+	});
+}
+
 /**
  * Extra knobs for {@link ModelRegistry.refresh} / {@link ModelRegistry.refreshProvider}.
  * Online discovery (`strategy: "online"`) is independent of credential minting.
@@ -2215,22 +2244,7 @@ export class ModelRegistry {
 				const api = template?.api ?? discovery?.api;
 				const baseUrl = template?.baseUrl ?? discovery?.baseUrl;
 				if (!api || !baseUrl) return undefined;
-				const seed = buildModel({
-					id,
-					name: id,
-					provider,
-					api,
-					baseUrl,
-					reasoning: false,
-					input: ["text"],
-					discoveryMissingInput: true,
-					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-					contextWindow: null,
-					maxTokens: null,
-					headers: template?.headers,
-					resolveHeaders: template?.resolveHeaders,
-					transport: template?.transport,
-				});
+				const seed = buildUnlistedModel(id, template ?? { provider, api, baseUrl });
 				if (template) return seed;
 				const projected = mergeDiscoveredModel(seed, undefined, this.#providerOverrides.get(provider));
 				const runtime = this.#runtimeProviderOverrides.get(provider);
