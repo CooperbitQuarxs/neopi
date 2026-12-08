@@ -3794,6 +3794,7 @@ describe("ModelRegistry runtime discovery", () => {
 		expect(claude?.requestModelId).toBe("neoproxy/claude/claude-opus-5-5");
 		expect(claude?.thinking?.mode).toBe("anthropic-adaptive");
 		expect(claude?.compat.signingEndpoint).toBe(true);
+		expect(claude?.compat.replayUnsignedThinking).toBe(false);
 		const codex = registry.find("neoproxy", "codex/gpt-6.2-sol");
 		expect(codex?.api).toBe("openai-completions");
 		expect(codex?.requestModelId).toBe("neoproxy/codex/gpt-6.2-sol");

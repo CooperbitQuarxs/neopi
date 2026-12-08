@@ -1507,6 +1507,7 @@ export async function discoverLiteLLMModels(
  * `GET /v1/models` (new-api / one-api-style proxies).
  *
  * Routing per model:
+ *   NeoProxy catalog route (KDL `api-routes`, e.g. `claude/`) -> that api, overriding advertisement
  *   supported_endpoint_types: ["anthropic", ...] -> api: "anthropic-messages"
  *   supported_endpoint_types: ["openai"]         -> api: "openai-completions"
  *   missing / neither                            -> provider-level api fallback
