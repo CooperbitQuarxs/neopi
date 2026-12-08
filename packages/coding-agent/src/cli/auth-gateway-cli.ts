@@ -9,11 +9,15 @@
  *
  * Sub-verbs:
  *   - `serve [--bind=…] [--trust-proxy-headers] [--clients=<file>]` — boots the gateway against the configured broker.
+ *     Without `--clients` (and without `--no-auth`) it serves the keys in `<config-dir>/auth-gateway.clients.json`
+ *     when that file exists.
  *   - `stdio` — serves the same routes as JSON lines on stdin/stdout with this omp's own credentials
  *     and model roles (`auth-gateway-stdio.ts`).
  *   - `token` / `token --regenerate` — manages the gateway bearer token file.
  *   - `status` — prints the locally-stored gateway token and bind hint.
  *   - `link [--host=…] [--name=…] [--bind=…]` — prints one connection link for the running gateway.
+ *   - `key <create|list|set|revoke> [name] [--clients=<file>]` — manages scoped client keys in the clients file
+ *     (`auth-gateway-keys.ts`).
  */
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
@@ -36,6 +40,10 @@ import {
 } from "@oh-my-pi/pi-ai/auth-broker";
 import {
 	type AuthGatewayClient,
+	AuthGatewayDrainMeter,
+	AuthGatewaySpendFileStore,
+	AuthGatewaySpendLedger,
+	type AuthGatewayModelRefresh,
 	authGatewayLinkBaseUrl,
 	DEFAULT_AUTH_GATEWAY_BIND,
 	defaultAuthGatewayLinkHost,
@@ -50,11 +58,11 @@ import { parseBind } from "@oh-my-pi/pi-ai/utils/parse-bind";
 import { authPolicyFor } from "@oh-my-pi/pi-catalog/compat/auth";
 import { buildModelProviderPriorityRank } from "@oh-my-pi/pi-catalog/identity";
 import { type GeneratedProvider, getBundledModels, getEffectiveTokenCost } from "@oh-my-pi/pi-catalog/models";
-import { modelKind } from "@oh-my-pi/pi-catalog/types";
+import { apiServesKind, type ModelKind, modelKind } from "@oh-my-pi/pi-catalog/types";
 import { APP_NAME, getConfigRootDir, logger, VERSION } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
 import { getLocale, t } from "@oh-my-pi/pi-utils/i18n";
-import { ModelRegistry } from "../config/model-registry";
+import { buildUnlistedModel, ModelRegistry } from "../config/model-registry";
 import { cfgDisabledProviders, cfgModelProviderOrder } from "../config/model-settings";
 import { resolveProviderModelReference } from "../config/model-resolver";
 import type { Settings } from "../config/settings";
@@ -65,14 +73,23 @@ import {
 	resolveAuthBrokerConfig,
 	resolveEffectiveSettings,
 } from "../session/auth-broker-config";
+import { createAuthGatewayAdminHook } from "./auth-gateway-admin";
 import { GATEWAY_MODEL_KINDS, runAuthGatewayStdio } from "./auth-gateway-stdio";
+import {
+	type AuthGatewayKeyFlags,
+	getAuthGatewayClientsPath,
+	loadAuthGatewayServeClients,
+	runAuthGatewayKeyCommand,
+} from "./auth-gateway-keys";
 import { generateToken, readTokenFile, writeTokenFile } from "./token-file";
 
-export type AuthGatewayAction = "serve" | "stdio" | "token" | "status" | "check" | "link";
+export type AuthGatewayAction = "serve" | "stdio" | "token" | "status" | "check" | "link" | "key";
 
 export interface AuthGatewayCommandArgs {
 	action: AuthGatewayAction;
-	flags: {
+	/** `key`: the verb (`create`, `list`, `set`, `revoke`) and the key's name. */
+	keyArgs?: { verb: string | undefined; name: string | undefined };
+	flags: AuthGatewayKeyFlags & {
 		json?: boolean;
 		bind?: string;
 		regenerate?: boolean;
@@ -93,7 +110,8 @@ export interface AuthGatewayCommandArgs {
 		strict?: boolean;
 		/**
 		 * `serve`: JSON file of scoped client tokens, each limited to its own
-		 * models and broker OAuth accounts. Re-read while serving.
+		 * models and broker OAuth accounts. Re-read while serving. `key`: the
+		 * file to edit. Default `<config-dir>/auth-gateway.clients.json`.
 		 */
 		clients?: string;
 		/** `link`: host other machines use to reach the gateway (default: bind host, or the LAN address for 0.0.0.0). */
@@ -103,7 +121,7 @@ export interface AuthGatewayCommandArgs {
 	};
 }
 
-const ACTIONS: readonly AuthGatewayAction[] = ["serve", "stdio", "token", "status", "check", "link"];
+const ACTIONS: readonly AuthGatewayAction[] = ["serve", "stdio", "token", "status", "check", "link", "key"];
 
 function getTokenFilePath(): string {
 	return path.join(getConfigRootDir(), "auth-gateway.token");
@@ -234,11 +252,12 @@ const CLIENTS_RELOAD_INTERVAL_MS = 10 * 1000;
  * token until it is fixed: keeping the previous table would keep serving a
  * client the operator just removed. Polls never overlap, so a slow read cannot
  * apply an older file over a newer one. `appliedText` is the file text the
- * gateway started with.
+ * gateway started with, or `undefined` when it started without the file: a
+ * missing file is then left alone until it appears.
  */
 export function createAuthGatewayClientsReloader(
 	filePath: string,
-	appliedText: string,
+	appliedText: string | undefined,
 	setClients: (clients: readonly AuthGatewayClient[]) => void,
 ): () => Promise<void> {
 	let applied: string | undefined = appliedText;
@@ -306,6 +325,11 @@ export interface GatewayModelIndex {
 	 * order leaves unranked shares the last), sorted by provider id.
 	 */
 	readonly bare: ReadonlyMap<string, readonly (readonly Model<Api>[])[]>;
+	/**
+	 * Served provider → kind → the first listed model of that kind on an api
+	 * that serves it. An unlisted `provider/id` borrows its transport from here.
+	 */
+	readonly templates: ReadonlyMap<string, ReadonlyMap<ModelKind, Model<Api>>>;
 }
 
 /**
@@ -326,11 +350,20 @@ export function indexModelsByRequestId(
 	const rankOf = (model: Model<Api>): number => priority.get(model.provider.toLowerCase()) ?? Number.POSITIVE_INFINITY;
 	const qualified = new Map<string, Model<Api>>();
 	const byId = new Map<string, Model<Api>[]>();
+	const templates = new Map<string, Map<ModelKind, Model<Api>>>();
 	for (const model of served) {
 		qualified.set(`${model.provider}/${model.id}`, model);
 		const sameId = byId.get(model.id);
 		if (sameId) sameId.push(model);
 		else byId.set(model.id, [model]);
+		const kind = modelKind(model);
+		if (model.variant || !apiServesKind(model.api, kind)) continue;
+		let byKind = templates.get(model.provider);
+		if (!byKind) {
+			byKind = new Map();
+			templates.set(model.provider, byKind);
+		}
+		if (!byKind.has(kind)) byKind.set(kind, model);
 	}
 	const bare = new Map<string, Model<Api>[][]>();
 	for (const [id, candidates] of byId) {
@@ -345,17 +378,33 @@ export function indexModelsByRequestId(
 		}
 		bare.set(id, tiers);
 	}
-	return { models: served, qualified, bare };
+	return { models: served, qualified, bare, templates };
+}
+
+/**
+ * An unlisted `id` of a served provider, built by the catalog's unknown-model
+ * inference on that provider's chat transport, then rebuilt on the transport
+ * of the kind the rules infer for it (a judge id on OpenRouter rides Decisions,
+ * not chat) when the provider lists a model of that kind.
+ */
+function passThroughModel(id: string, templates: ReadonlyMap<ModelKind, Model<Api>>): Model<Api> | undefined {
+	const first = templates.get("chat") ?? templates.values().next().value;
+	if (!first) return undefined;
+	const model = buildUnlistedModel(id, first);
+	const kindTemplate = templates.get(modelKind(model));
+	return kindTemplate && kindTemplate.api !== model.api ? buildUnlistedModel(id, kindTemplate) : model;
 }
 
 /**
  * Resolve a client-requested model id: the exact `provider/id`, else the bare
  * `id`'s best candidate — the first priority tier `options.accepts` admits any
- * model from, preferring one on the route's `options.api` within it — else an
- * OpenRouter routing-variant selector the catalog does not list
- * (`openrouter/<id>:floor`, `:nitro`, …), cloned from its base model under the
- * requested id so the suffix reaches OpenRouter — the same selectors `--model`
- * accepts. A refused `provider/id` resolves to nothing.
+ * model from, preferring one on the route's `options.api` within it. A
+ * `provider/id` of a served provider then resolves the way `--model` does
+ * (case, revision spelling, aliases, OpenRouter routing variants such as
+ * `openrouter/<id>:floor` cloned from their base), and failing that passes
+ * through as an unlisted model (see {@link passThroughModel}) priced and sized
+ * only by the catalog's inference for that id. Bare ids never pass through, and
+ * a refused `provider/id` resolves to nothing.
  */
 export function resolveGatewayModel(
 	id: string,
@@ -369,10 +418,15 @@ export function resolveGatewayModel(
 		const admitted = tier.filter(accepts);
 		if (admitted.length > 0) return admitted.find(model => model.api === options?.api) ?? admitted[0];
 	}
-	const prefix = "openrouter/";
-	if (!id.startsWith(prefix)) return undefined;
-	const variant = resolveProviderModelReference("openrouter", id.slice(prefix.length), index.models);
-	return variant && accepts(variant) ? variant : undefined;
+	const slash = id.indexOf("/");
+	if (slash <= 0 || slash === id.length - 1) return undefined;
+	const provider = id.slice(0, slash);
+	const templates = index.templates.get(provider);
+	if (!templates) return undefined;
+	const modelId = id.slice(slash + 1);
+	const model =
+		resolveProviderModelReference(provider, modelId, index.models) ?? passThroughModel(modelId, templates);
+	return model && accepts(model) ? model : undefined;
 }
 
 /**
@@ -381,32 +435,79 @@ export function resolveGatewayModel(
  * afterward. Without the follow-up pass a credential change arriving during a
  * weaker cached rebuild would piggyback on it and miss an account-scoped
  * catalog change. Non-forced requests during an in-flight rebuild simply
- * coalesce onto it. Returns `rebuild(force?)`; its promise resolves once the
- * catalog reflects that call's requirement.
+ * coalesce onto it. `rebuild(force, provider)` asks for a forced pass over that
+ * provider alone (`run(true, providers)`); providers requested mid-flight run
+ * together in one follow-up pass, which a forced full pass replaces. Returns
+ * `rebuild(force?, provider?)`; its promise resolves once the catalog reflects
+ * that call's requirement.
  */
-export function createSerializedRebuilder(run: (force: boolean) => Promise<void>): (force?: boolean) => Promise<void> {
+export function createSerializedRebuilder(
+	run: (force: boolean, providers?: ReadonlySet<string>) => Promise<void>,
+): (force?: boolean, provider?: string) => Promise<void> {
 	let inFlight: Promise<void> | null = null;
 	let forcedQueued = false;
-	const rebuild = (force = false): Promise<void> => {
+	const queuedProviders = new Set<string>();
+	const rebuild = (force = false, provider?: string): Promise<void> => {
 		if (inFlight) {
-			if (force) forcedQueued = true;
+			if (provider !== undefined) queuedProviders.add(provider);
+			else if (force) forcedQueued = true;
 			return inFlight;
 		}
 		inFlight = (async () => {
 			try {
-				await run(force);
-				while (forcedQueued) {
-					forcedQueued = false;
-					await run(true);
+				await (provider === undefined ? run(force) : run(true, new Set([provider])));
+				while (forcedQueued || queuedProviders.size > 0) {
+					if (forcedQueued) {
+						forcedQueued = false;
+						queuedProviders.clear();
+						await run(true);
+					} else {
+						const providers = new Set(queuedProviders);
+						queuedProviders.clear();
+						await run(true, providers);
+					}
 				}
 			} finally {
 				inFlight = null;
 				forcedQueued = false;
+				queuedProviders.clear();
 			}
 		})();
 		return inFlight;
 	};
 	return rebuild;
+}
+
+/**
+ * The `refreshModels` hook `serve` gives the gateway: a forced live discovery
+ * of one served provider (or all of them) through `rebuild`, answering how many
+ * models that scope serves afterward. An unserved provider answers `undefined`
+ * without touching discovery. Concurrent calls for the same scope share one
+ * pass instead of queueing another behind it.
+ */
+export function createGatewayModelRefresher(
+	rebuild: (force?: boolean, provider?: string) => Promise<void>,
+	catalog: () => { readonly models: readonly Model<Api>[]; readonly providers: { has(provider: string): boolean } },
+): (provider?: string) => Promise<AuthGatewayModelRefresh | undefined> {
+	const pending = new Map<string, Promise<AuthGatewayModelRefresh>>();
+	return provider => {
+		if (provider !== undefined && !catalog().providers.has(provider)) return Promise.resolve(undefined);
+		const key = provider ?? "";
+		const existing = pending.get(key);
+		if (existing) return existing;
+		const refresh = (async (): Promise<AuthGatewayModelRefresh> => {
+			try {
+				await rebuild(true, provider);
+				const models = catalog().models;
+				if (provider === undefined) return { scope: "all", models: models.length };
+				return { scope: "provider", provider, models: models.filter(model => model.provider === provider).length };
+			} finally {
+				pending.delete(key);
+			}
+		})();
+		pending.set(key, refresh);
+		return refresh;
+	};
 }
 
 async function runServe(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
@@ -419,23 +520,12 @@ async function runServe(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
 	}
 	const bind = flags.bind ?? DEFAULT_AUTH_GATEWAY_BIND;
 	const gatewayToken = flags.noAuth ? null : await ensureToken();
-	// Read before touching the broker, so a bad file fails the command at once.
-	const clientsPath = flags.clients === undefined ? undefined : path.resolve(flags.clients);
-	let clientsText: string | undefined;
-	let clients: AuthGatewayClient[] | undefined;
-	if (clientsPath !== undefined) {
-		try {
-			clientsText = await Bun.file(clientsPath).text();
-			clients = parseAuthGatewayClients(clientsText);
-		} catch (error) {
-			throw new Error(
-				t("cli.commands.auth-gateway.clientLoadFailed", {
-					path: clientsPath,
-					error: error instanceof Error ? error.message : String(error),
-				}),
-			);
-		}
-	}
+	// Read before touching the broker, so a bad file fails the command at once. Without
+	// `--clients`, keys made by `auth-gateway key` are served from the default file when it exists.
+	const served = await loadAuthGatewayServeClients(flags.clients, flags.noAuth === true);
+	const clientsPath = served?.path;
+	const clientsText = served?.text;
+	const clients = served?.clients;
 
 	// Build a broker-backed AuthStorage — same pattern as discoverAuthStorage()
 	// in sdk.ts. The gateway never touches local SQLite.
@@ -481,9 +571,15 @@ async function runServe(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
 	// already-authenticated provider (e.g. Codex, whose discovery unions
 	// per-account catalogs) leaves that provider's model cache fresh, so the
 	// default `online-if-uncached` pass would skip the fetch and miss the change
-	// for up to a cache TTL. Periodic rebuilds stay cached.
-	const rebuildCatalog = createSerializedRebuilder(async force => {
-		await registry.refresh(force ? "online" : "online-if-uncached");
+	// for up to a cache TTL. Periodic rebuilds stay cached. `POST
+	// /v1/models/refresh` forces `online` discovery of one provider
+	// (`refreshProvider`; the others restore from cache) or of all of them.
+	const rebuildCatalog = createSerializedRebuilder(async (force, providers) => {
+		if (providers) {
+			for (const provider of providers) await registry.refreshProvider(provider, "online");
+		} else {
+			await registry.refresh(force ? "online" : "online-if-uncached");
+		}
 		index = indexModelsByRequestId(
 			gatewayRoutableModels(registry),
 			gatewayRoutableProviders(storage, settings),
@@ -491,7 +587,21 @@ async function runServe(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
 		);
 	});
 	await rebuildCatalog();
+	const refreshModels = createGatewayModelRefresher(rebuildCatalog, () => ({
+		models: index.models,
+		providers: index.templates,
+	}));
 
+	// Scoped clients' money caps: settled spend survives restarts in a file
+	// beside the gateway token; an unreadable file refuses capped clients.
+	const spendLedger = new AuthGatewaySpendLedger({
+		store: await AuthGatewaySpendFileStore.open(path.join(getConfigRootDir(), "auth-gateway.spend.json")),
+	});
+	// Measure-only account drain attribution; a bad state file restarts measurement, never blocks requests.
+	const drain = await AuthGatewayDrainMeter.open({
+		path: path.join(getConfigRootDir(), "auth-gateway.drain.json"),
+		sample: () => storage.usage.reports(),
+	});
 	const handle = startAuthGateway({
 		storage,
 		bind,
@@ -500,10 +610,16 @@ async function runServe(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
 		version: VERSION,
 		resolveModel: (id, options) => resolveGatewayModel(id, index, options),
 		listModels: () => index.qualified.values(),
+		refreshModels,
 		excludeProviders: new Set(cfgDisabledProviders.get(settings)),
 		clients,
+		spendLedger,
+		// The owner's `/admin` page edits the served clients file (or the default one it would create).
+		admin: gatewayToken ? createAuthGatewayAdminHook(clientsPath ?? getAuthGatewayClientsPath(), { drainReport: () => drain.report() }) : undefined,
+		drain,
 	});
 	process.stdout.write(`${t("cli.commands.auth-gateway.listening", { url: handle.url })}\n`);
+	drain.start();
 	try {
 		await writeRuntimeFile({
 			pid: process.pid,
@@ -565,10 +681,13 @@ async function runServe(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
 	credentialSync.unref();
 
 	// Re-read the clients file so adding, changing or revoking a client needs
-	// no restart. `unref()` for the same reason as above.
+	// no restart. Without a served file, the owner's default file is watched
+	// once it appears, so keys made later by `auth-gateway key` or `/admin` are
+	// served too. `unref()` for the same reason as above.
 	let clientsReload: NodeJS.Timeout | undefined;
-	if (clientsPath !== undefined && clientsText !== undefined) {
-		const reloadClients = createAuthGatewayClientsReloader(clientsPath, clientsText, handle.setClients);
+	const watchedClientsPath = clientsPath ?? (gatewayToken ? getAuthGatewayClientsPath() : undefined);
+	if (watchedClientsPath !== undefined) {
+		const reloadClients = createAuthGatewayClientsReloader(watchedClientsPath, clientsText, handle.setClients);
 		clientsReload = setInterval(() => void reloadClients(), CLIENTS_RELOAD_INTERVAL_MS);
 		clientsReload.unref();
 	}
@@ -588,7 +707,9 @@ async function runServe(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
 		} catch (error) {
 			closeError = error;
 		} finally {
+			await drain.close();
 			storage.close();
+			await spendLedger.close();
 			await removeRuntimeFile(process.pid).catch(() => {});
 		}
 		if (closeError) {
@@ -840,6 +961,13 @@ export async function runAuthGatewayCommand(cmd: AuthGatewayCommandArgs): Promis
 			return;
 		case "link":
 			await runLink(cmd.flags);
+			return;
+		case "key":
+			await runAuthGatewayKeyCommand({
+				verb: cmd.keyArgs?.verb,
+				name: cmd.keyArgs?.name,
+				flags: cmd.flags,
+			});
 			return;
 		default: {
 			const _exhaustive: never = cmd.action;
