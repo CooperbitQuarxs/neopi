@@ -9,6 +9,7 @@ import { type ApiKey, withAuth } from "@oh-my-pi/pi-ai/auth-retry";
 import { getAppleFoundationModelsAvailability } from "@oh-my-pi/pi-ai/providers/apple-foundation-models";
 import type { Api, FetchImpl, Model, RemoteCompactionConfig } from "@oh-my-pi/pi-ai/types";
 import { buildDiscoveredModel, buildModel } from "@oh-my-pi/pi-catalog/build";
+import { apiRouteFor } from "@oh-my-pi/pi-catalog/compat/behavior";
 import { resolveModelPolicy } from "@oh-my-pi/pi-catalog/compat/resolve";
 import { AmbiguousIdentityError } from "@oh-my-pi/pi-catalog/compat/taxonomy";
 import {
@@ -1607,11 +1608,19 @@ function proxyModelsFromPayload(
 		const id = neoproxySelectorId(providerConfig.provider, advertisedId);
 		const requestModelId = id === advertisedId ? undefined : advertisedId;
 		const endpoints = item.supported_endpoint_types ?? [];
-		const api: Api | undefined = endpoints.includes("anthropic")
-			? "anthropic-messages"
-			: endpoints.includes("openai")
-				? "openai-completions"
-				: providerConfig.api;
+		// NeoProxy serves some namespaces on a wire it does not advertise per row
+		// (`api-routes provider="neoproxy"`); other proxies keep the advertisement.
+		const routedApi =
+			providerConfig.provider === NEOPROXY_PROVIDER_ID
+				? (apiRouteFor(NEOPROXY_PROVIDER_ID, id)?.api as Api | undefined)
+				: undefined;
+		const api: Api | undefined =
+			routedApi ??
+			(endpoints.includes("anthropic")
+				? "anthropic-messages"
+				: endpoints.includes("openai")
+					? "openai-completions"
+					: providerConfig.api);
 		if (!api) continue;
 		const isAnthropic = api === "anthropic-messages";
 		const reference = resolveModelReference(advertisedId, getBundledModelReferenceIndex());

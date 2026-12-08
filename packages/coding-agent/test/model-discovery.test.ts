@@ -4,11 +4,12 @@ import * as compatAuth from "@oh-my-pi/pi-catalog/compat/auth";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { FetchImpl, Model } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, FetchImpl, Model } from "@oh-my-pi/pi-ai";
 import { createNativeJudge } from "@oh-my-pi/pi-ai/judgment";
 import type { OAuthCredentials } from "@oh-my-pi/pi-ai/oauth/types";
 import { resolveOpenAIRequestSetup } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-completions";
+import { transformMessages } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { streamSimple } from "@oh-my-pi/pi-ai/stream";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort, THINKING_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
@@ -3763,6 +3764,75 @@ describe("ModelRegistry runtime discovery", () => {
 		// never pinning the model at a broken `0` window.
 		const zeroCtx = registry.getAll().find(m => m.provider === "proxy-test" && m.id === "zero-context-model");
 		expect(zeroCtx?.contextWindow).toBe(128000);
+	});
+
+	test("NeoProxy claude/ rows ride Anthropic Messages and drop thinking signed by another credential", async () => {
+		writeRawModelsJson({
+			neoproxy: {
+				baseUrl: "https://neoproxy.example/v1",
+				apiKey: "nk_test",
+				discovery: { type: "proxy" },
+			},
+		});
+		const fetchMock: FetchImpl = async input => {
+			const url = String(input);
+			if (url === "https://neoproxy.example/v1/models") {
+				return Response.json({
+					data: [
+						{ id: "neoproxy/claude/claude-opus-5-5", supported_endpoint_types: ["openai"] },
+						{ id: "neoproxy/codex/gpt-6.2-sol", supported_endpoint_types: ["openai"] },
+					],
+				});
+			}
+			throw new Error(`Unexpected URL: ${url}`);
+		};
+		const registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: fetchMock });
+		await registry.refresh();
+
+		const claude = registry.find("neoproxy", "claude/claude-opus-5-5") as Model<"anthropic-messages"> | undefined;
+		expect(claude?.api).toBe("anthropic-messages");
+		expect(claude?.requestModelId).toBe("neoproxy/claude/claude-opus-5-5");
+		expect(claude?.thinking?.mode).toBe("anthropic-adaptive");
+		expect(claude?.compat.signingEndpoint).toBe(true);
+		const codex = registry.find("neoproxy", "codex/gpt-6.2-sol");
+		expect(codex?.api).toBe("openai-completions");
+		expect(codex?.requestModelId).toBe("neoproxy/codex/gpt-6.2-sol");
+
+		// Opus thinking signed under another Anthropic account must not reach the
+		// proxied Messages route, neither signed (Anthropic rejects the signature)
+		// nor demoted to text (the reasoning-extraction classifier refuses it).
+		const foreign: AssistantMessage = {
+			role: "assistant",
+			api: "anthropic-messages",
+			provider: "anthropic",
+			model: "claude-opus-5-5",
+			credentialId: 41,
+			content: [
+				{ type: "thinking", thinking: "private chain of thought", thinkingSignature: "sig-foreign" },
+				{ type: "text", text: "visible answer" },
+			],
+			usage: {
+				input: 0,
+				output: 0,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 0,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			stopReason: "stop",
+			timestamp: 0,
+		};
+		const replayed = transformMessages(
+			[{ role: "user", content: "hi", timestamp: 0 }, foreign, { role: "user", content: "again", timestamp: 0 }],
+			claude!,
+			undefined,
+			undefined,
+			undefined,
+			claude!.compat,
+			48,
+		);
+		const assistant = replayed.find(message => message.role === "assistant") as AssistantMessage;
+		expect(assistant.content).toEqual([{ type: "text", text: "visible answer" }]);
 	});
 
 	test("proxy discovery uses proxy-reported name over bundled placeholder", async () => {

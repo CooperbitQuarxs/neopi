@@ -296,6 +296,15 @@ behavior {
 	api-routes provider="zenmux" default="openai-completions" {
 		route "anthropic-messages" prefix="anthropic/"
 	}
+	// NeoProxy advertises only `openai` endpoints for its `claude/` namespace,
+	// but serves those ids natively at /v1/messages. Chat completions loses the
+	// Anthropic adapter: replayed signed thinking is demoted to text and the
+	// translator folds refusals into `content_filter`. Matched on the selector
+	// slug (served `neoproxy/` prefix already removed); other namespaces keep
+	// the endpoint the server advertises.
+	api-routes provider="neoproxy" {
+		route "anthropic-messages" prefix="claude/"
+	}
 	// GLM-5.3-Flash is available on Z.AI's native chat-completions API but
 	// not its Anthropic-compatible coding endpoint (#10539).
 	api-routes provider="zai" default="anthropic-messages" {
