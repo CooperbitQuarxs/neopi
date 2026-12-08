@@ -160,6 +160,13 @@ provider "openai" {
 			apply-patch-tool-type "freeform"
 		}
 	}
+	// Every GPT Image release is an image model, including ones newer than the
+	// bundled roster, so live discovery keeps them on the image routes.
+	class "openai" {
+		family "gpt-image" {
+			kind "image"
+		}
+	}
 	// First-party GPT-5.6 whole-request long-context tiers (>272K input): 2x
 	// input and cache rates, 1.5x output over the standard card.
 	models "gpt-5.6" "gpt-5.6-sol*" {
