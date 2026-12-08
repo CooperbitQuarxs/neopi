@@ -1,6 +1,6 @@
 # Synchronizing an upstream release
 
-Use this procedure for every upstream release integration. Upstream syncs land on the integration branch `nightly` ([repository policy](policy.md) › Branches and worktrees), never directly on the default branch; `nightly` is promoted to `neopi` on its own schedule. Everywhere below, `$DEFAULT` therefore means `nightly`. GitHub's remote branch is the source of truth. A local checkout is a work surface, not a release baseline.
+Use this procedure for every upstream release integration. Upstream syncs land on the integration branch `nightly` ([repository policy](policy.md#branches-and-topic-checkouts)), never directly on the default branch; `nightly` is promoted to `neopi` on its own schedule. Everywhere below, `$DEFAULT` therefore means `nightly`. GitHub's remote branch is the source of truth. A local checkout is a work surface, not a release baseline.
 
 RFC 2119 applies to MUST, REQUIRED, SHOULD, RECOMMENDED, MAY, OPTIONAL. `NEVER` and `AVOID` mean `MUST NOT` and `SHOULD NOT`.
 
@@ -25,7 +25,7 @@ git fetch origin --prune
 git fetch upstream --tags --prune
 ```
 
-Before creating the integration worktree:
+Before creating the integration checkout:
 
 1. Inspect the main checkout's tracked, untracked, and ignored-in-scope work.
 2. Put unfinished dirty work on a named local `wip/<topic>` branch and create a signed WIP commit that names exactly what is preserved. Keep that branch local when the work is not ready for review; do not use a stash as durable storage.
@@ -33,9 +33,9 @@ Before creating the integration worktree:
 4. Fetch `origin` again. Confirm each prerequisite PR merge is present in `origin/$DEFAULT`.
 5. Leave WIP branches and recovery refs intact until the integration is merged, installed, and smoke-tested.
 
-A local-ahead default branch is never silently reset or used as the integration base. Its commits must first be preserved on a topic branch. If they are ready, the corresponding PR must be merged before the integration worktree is created; otherwise they remain parked on the WIP branch and are not part of this sync.
+A local-ahead default branch is never silently reset or used as the integration base. Its commits must first be preserved on a topic branch. If they are ready, the corresponding PR must be merged before the integration checkout is created; otherwise they remain parked on the WIP branch and are not part of this sync.
 
-## 2. Select the release and create a fresh worktree
+## 2. Select the release and create a topic checkout
 
 Find the highest release tag from the upstream remote:
 
@@ -48,19 +48,13 @@ TAG=$(git ls-remote --tags upstream 'v*' \
 printf '%s\n' "$TAG"
 ```
 
-Confirm the tag is the intended release and that `origin/$DEFAULT` contains every prerequisite merge. Then create a new branch and worktree directly from the remote-tracking ref:
-
-```sh
-git worktree add -b "sync/upstream-$TAG" \
-  "$HOME/source/github/PsychedelicShayna/neopi-sync-$TAG" \
-  "origin/$DEFAULT"
-```
-
-Never branch this worktree from the main checkout's local default branch, another integration branch, or a directory containing WIP.
+Confirm the tag is the intended release and that `origin/$DEFAULT` contains
+every prerequisite merge. Follow the [topic checkout policy](policy.md#branches-and-topic-checkouts)
+with checkout name `upstream-$TAG` and branch `sync/upstream-$TAG`.
 
 ## 3. Create recovery refs
 
-In the fresh worktree, record immutable recovery points before merging:
+In the topic checkout, record immutable recovery points before merging:
 
 ```sh
 git branch "backup/neopi-pre-upstream-$TAG" "origin/$DEFAULT"

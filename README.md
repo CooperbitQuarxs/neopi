@@ -266,8 +266,8 @@ installers.
   the channel could not be persisted.
 
 The preserved fork-aware source workflow is now **`npi update source`**.
-Maintainers integrating upstream source must use the origin-based worktree and
-PR procedure in [docs/agents/upstream-sync.md](docs/agents/upstream-sync.md);
+Maintainers integrating upstream source must use the origin-based topic checkout
+and PR procedure in [docs/agents/upstream-sync.md](docs/agents/upstream-sync.md);
 the remote default branch is the source of truth. `npi update --plugins`
 continues to update plugins independently. Manual platform downloads remain at
 [our GitHub releases](https://github.com/PsychedelicShayna/neopi/releases).
