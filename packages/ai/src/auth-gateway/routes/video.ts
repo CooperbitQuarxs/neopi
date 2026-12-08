@@ -11,6 +11,7 @@ import {
 	buildGatewayApiKeyResolver,
 	gatewayRequestLogFields,
 	mirrorRequestAbort,
+	recordGatewayUsage,
 	resolveGatewayApiKey,
 } from "../dispatch";
 import { gatewayResponseHeaders, json, resolveClientIdentity, codedErrorResponse } from "../http";
@@ -96,19 +97,22 @@ function logVideoRequest(
 	});
 }
 
+/**
+ * A video's cost arrives on the poll that sees it complete, after the submit
+ * was answered, so a capped client is charged here, once per job however often
+ * the finished job is polled again.
+ */
 function recordCompletedUsage(
 	bootOpts: AuthGatewayRouteOptions,
 	resolved: ResolvedVideoRequest,
 	req: Request,
 	job: VideoJob,
+	gatewayId: string,
 ): void {
 	if (job.status !== "completed" || job.usage === undefined) return;
-	bootOpts.storage.usage.observe({
-		provider: resolved.model.provider,
-		model: resolved.model.id,
-		usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-		costUsd: job.usage.cost.total,
-		client: resolveClientIdentity(req.headers),
+	recordGatewayUsage(bootOpts, resolved.model, resolveClientIdentity(req.headers), job.usage, {
+		onceKey: `video\u0000${bootOpts.client?.name}\u0000${gatewayId}`,
+		credentialId: resolved.apiKey.credentialId,
 	});
 }
 
@@ -191,7 +195,7 @@ export async function handleVideoPoll(
 	logVideoRequest(bootOpts, requestId, "poll", resolved, peer);
 	try {
 		const job = await pollVideo(resolved.model, resolved.upstreamId, videoOptions(bootOpts, resolved, peer));
-		recordCompletedUsage(bootOpts, resolved, req, job);
+		recordCompletedUsage(bootOpts, resolved, req, job, gatewayId);
 		return json(
 			200,
 			videoServer.encodePollResponse(job, req, gatewayId),
