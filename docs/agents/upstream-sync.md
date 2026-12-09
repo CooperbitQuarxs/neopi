@@ -133,7 +133,7 @@ Record observed commands, results and unavailable checks in the ledger's `## Ver
 
 The built artifact must be `packages/coding-agent/dist/npi`, produced by `./build.sh`. Every upstream version bump invalidates the gitignored native addon in each checkout; `build.sh` detects that and rebuilds it, so never assemble the build from individual `bun run` commands. Source-fork verification and installation never use a remote installer, `bun setup`, a global package install, or a differently named binary.
 
-After the nightly merge or batch, follow [build and install](build-install.md) to install `npi-nightly` and confirm it launches. A temporary-prefix installation may supply additional evidence without replacing the delivery step. Release the [destination-scoped proof hold](policy.md#install-after-merge-batches) promptly and protect the separate default-channel installation and profile.
+After the nightly merge, follow [nightly delivery](policy.md#after-integration). A temporary-prefix installation can supply additional evidence but does not replace delivery. Protect the separate default-channel installation and profile.
 
 ## 6. Publish through a PR
 
@@ -147,7 +147,7 @@ Push the `sync/<date>` topic branch, create a PR targeting `nightly`, and summar
 - checks, focused tests, package suites, build, version, and smoke result;
 - pre-existing failures with base evidence.
 
-Merge into `nightly` at about 80% integrator confidence (lower acceptable), recording confidence and suspected PR-caused check failures in the merge note; CI/tests and optional review do not block integration. Build/install nightly after the merge or batch and check launch under [policy.md](policy.md#nightly-delivery). The owner alone decides promotion into the default branch. Preserve merge commits and never push either protected branch directly.
+Merge into `nightly` under [repository policy](policy.md#nightly-delivery), recording confidence and suspected PR-caused check failures in the merge note. The owner alone decides promotion into the default branch. Preserve merge commits and never push either protected branch directly.
 
 ## 7. Realign the main checkout safely
 
@@ -170,4 +170,4 @@ Run that fast-forward path only after preserving dirty work and confirming the m
 
 Never realign a local default branch merely because a similarly named PR exists. Verify the PR incorporated the commit's intended tree changes first. Never delete or overwrite a WIP branch as cleanup for an upstream sync.
 
-After each nightly merge or batch, use [build and install](build-install.md) for `./build.sh` and the nightly-destination `install.sh` commands, then check that `npi-nightly` launches. Respect the destination-scoped proof hold and release in [policy.md](policy.md#install-after-merge-batches); preserve local configuration and recovery refs. Additional smoke/version checks are information, not integration prerequisites. Updating the separate `npi` default channel belongs to owner-decided promotion.
+Preserve local configuration and recovery refs when delivering the new nightly binary. Updating the separate `npi` default channel belongs to owner-decided promotion.
