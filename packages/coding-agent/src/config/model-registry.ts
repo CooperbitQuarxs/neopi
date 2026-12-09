@@ -612,7 +612,7 @@ export class ModelRegistry {
 	get modelConfig(): ModelConfigEditor {
 		return (this.#modelConfigEditor ??= new ModelConfigEditor(this.#modelsConfigFile));
 	}
-	#lastStaticLoadMtime: number | null | undefined;
+	#lastStaticLoadVersion?: string;
 	#registeredProviderSources: Set<string> = new Set();
 	#providerDiscoveryStates: Map<string, ProviderDiscoveryState> = new Map();
 	#cacheDbPath?: string;
@@ -1264,8 +1264,8 @@ export class ModelRegistry {
 
 	/**
 	 * Rebuild the catalog after a policy-affecting setting change (e.g.
-	 * `extendedContext`). Forces the static reload past the models.yml mtime
-	 * gate, then restores runtime-discovered models from the SQLite cache —
+	 * `extendedContext`). Forces the static reload past the models file freshness
+	 * check, then restores runtime-discovered models from the SQLite cache —
 	 * offline, a settings flip must never hit the network. Concurrent calls
 	 * coalesce onto one rebuild.
 	 */
@@ -1277,7 +1277,7 @@ export class ModelRegistry {
 
 	async #runPolicyReapply(): Promise<void> {
 		try {
-			this.#lastStaticLoadMtime = undefined;
+			this.#lastStaticLoadVersion = undefined;
 			await this.refresh("offline");
 		} finally {
 			this.#policyReapply = undefined;
@@ -1452,7 +1452,7 @@ export class ModelRegistry {
 			await this.#backgroundRefresh;
 			changed = true;
 		}
-		if (this.#modelsConfigFile.getMtimeMs() !== this.#lastStaticLoadMtime) {
+		if (this.#modelsConfigVersion() !== this.#lastStaticLoadVersion) {
 			await this.refresh("offline");
 			changed = true;
 		}
@@ -1726,9 +1726,12 @@ export class ModelRegistry {
 		await this.#refreshModelFacts(strategy);
 	}
 
+	#modelsConfigVersion(): string {
+		return `${this.#modelsConfigFile.path()}\0${this.#modelsConfigFile.getMtimeMs()}`;
+	}
+
 	#reloadStaticModels(options?: { force?: boolean; preserveRuntimeDiscovery?: boolean }): void {
-		const currentMtime = this.#modelsConfigFile.getMtimeMs();
-		const staticConfigUnchanged = currentMtime === this.#lastStaticLoadMtime;
+		const staticConfigUnchanged = this.#modelsConfigVersion() === this.#lastStaticLoadVersion;
 		if (!options?.force && staticConfigUnchanged) {
 			// Config is unchanged, but OAuth credentials can change independently.
 			// A modifier can touch any provider, including cached lazy lookups.
@@ -1908,7 +1911,7 @@ export class ModelRegistry {
 		this.#cachedDiscoverableModels = logger.time("modelRegistry:loadDiscoverableModels", () =>
 			this.#applyHardcodedModelPolicies(this.#loadCachedDiscoverableModels()),
 		);
-		this.#lastStaticLoadMtime = this.#modelsConfigFile.getMtimeMs();
+		this.#lastStaticLoadVersion = this.#modelsConfigVersion();
 		this.#syncLiteLLMUsage();
 	}
 

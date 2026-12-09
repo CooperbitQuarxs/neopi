@@ -11,6 +11,7 @@ import type { ImageContent, Model } from "@oh-my-pi/pi-ai";
 import { getModelPricingStatus } from "@oh-my-pi/pi-catalog/models";
 import { ensureSqliteLockShim, isEnoent, isEnotdir } from "@oh-my-pi/pi-utils";
 import { bindAgentMesh } from "./irc/mesh";
+import { bindSessionIrc } from "./irc/session-binding";
 import {
 	APP_NAME,
 	getActiveProfile,
@@ -2931,7 +2932,10 @@ export async function runRootCommand(
 				enabled: parsedArgs.noControlSocket !== true && cfgControlEnabled.get(settingsInstance) === true,
 			});
 			if (controlHost && controlRole !== "tui") controlHost.markReady();
-			if (isInteractive) session.addDisposer(bindAgentMesh(sessionOptions.cwd ?? getProjectDir(), settingsInstance));
+			if (isInteractive) {
+				session.addDisposer(bindAgentMesh(sessionOptions.cwd ?? getProjectDir(), settingsInstance));
+				session.addDisposer(bindSessionIrc(session, settingsInstance));
+			}
 			if (!isInteractive) session.validateRetryFallbackChains();
 
 			const sessionToolNames = session.getAllToolNames();

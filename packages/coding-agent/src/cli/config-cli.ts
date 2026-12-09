@@ -14,7 +14,11 @@ import { Settings, settings } from "../config/settings";
 import { theme } from "@oh-my-pi/pi-tui/theme";
 import { initXdg } from "./commands/init-xdg";
 import { dumpSettingsToml } from "../config/settings-toml";
-import { convertMainSettingsToToml } from "../config/settings-to-toml";
+import {
+	convertAllFamiliesToToml,
+	convertMainSettingsToToml,
+	type SettingsTomlConversionResult,
+} from "../config/settings-to-toml";
 import { releaseRollbackHold } from "./neopi-updater";
 import { defaultUpdateChannel } from "./update-config";
 
@@ -34,6 +38,8 @@ export interface ConfigCommandArgs {
 	flags: {
 		json?: boolean;
 		force?: boolean;
+		/** `to-toml` converts every recognized family in the user and project agent directories. */
+		all?: boolean;
 		help?: boolean;
 		/** `list` shows only the keys this layer sets, with the values as written. */
 		scope?: ConfigScope;
@@ -109,6 +115,8 @@ export function parseConfigArgs(args: string[]): ConfigCommandArgs | undefined {
 			result.flags.json = true;
 		} else if (arg === "--force" && action === "to-toml") {
 			result.flags.force = true;
+		} else if (arg === "--all" && action === "to-toml") {
+			result.flags.all = true;
 		} else if ((arg === "--help" || arg === "-h") && action === "to-toml") {
 			result.flags.help = true;
 		} else if (!arg.startsWith("-")) {
@@ -116,7 +124,7 @@ export function parseConfigArgs(args: string[]): ConfigCommandArgs | undefined {
 		}
 	}
 
-	if (action === "to-toml" && positionalArgs.length > 1) {
+	if (action === "to-toml" && (positionalArgs.length > 1 || (result.flags.all && positionalArgs.length > 0))) {
 		throw new Error(t("cli.commands.config.usageToToml"));
 	}
 	if (positionalArgs.length > 0) {
@@ -189,14 +197,25 @@ export async function runConfigCommand(cmd: ConfigCommandArgs): Promise<void> {
 			printConfigHelp();
 			return;
 		}
-		try {
-			const results = await convertMainSettingsToToml({ file: cmd.key, force: cmd.flags.force });
-			for (const result of results) {
-				console.log(t("cli.commands.config.converted", { source: result.sourcePath, target: result.targetPath }));
-				for (const diagnostic of result.diagnostics) {
-					console.error(`${result.sourcePath} ${diagnostic.path}: ${diagnostic.message}`);
-				}
+		const printResult = (result: SettingsTomlConversionResult): void => {
+			console.log(t("cli.commands.config.converted", { source: result.sourcePath, target: result.targetPath }));
+			for (const diagnostic of result.diagnostics) {
+				console.error(`${result.sourcePath} ${diagnostic.path}: ${diagnostic.message}`);
 			}
+		};
+		try {
+			if (cmd.flags.all) {
+				if (cmd.key) throw new Error(t("cli.commands.config.usageToToml"));
+				const report = await convertAllFamiliesToToml({ force: cmd.flags.force });
+				report.converted.forEach(printResult);
+				for (const failure of report.failures) console.error(`${failure.sourcePath}: ${failure.message}`);
+				if (!report.converted.length && !report.failures.length) {
+					console.error(t("cli.commands.config.nothingToConvert"));
+				}
+				if (report.failures.length || !report.converted.length) process.exitCode = 1;
+				return;
+			}
+			(await convertMainSettingsToToml({ file: cmd.key, force: cmd.flags.force })).forEach(printResult);
 		} catch (error) {
 			console.error(error instanceof Error ? error.message : t("cli.commands.config.conversionFailed"));
 			process.exitCode = 1;
@@ -518,11 +537,12 @@ ${chalk.bold(t("cli.config.help.commands"))}
   path               ${t("cli.config.help.path")}
   init-xdg           ${t("cli.config.help.init_xdg")}
   dump-toml          ${t("cli.config.help.dump_toml")}
-  to-toml [file]      ${t("cli.config.help.to_toml")}
+  to-toml [file]     ${t("cli.commands.config.helpToToml")}
 
 ${chalk.bold(t("cli.config.help.options"))}
   --json             ${t("cli.config.help.json")}
-  --force            ${t("cli.config.help.force")}
+  --force            ${t("cli.commands.config.helpForce")}
+  --all              ${t("cli.commands.config.helpAll")}
   --scope <scope>    ${t("cli.config.help.scope")}
 
 ${chalk.bold(t("cli.config.help.examples"))}

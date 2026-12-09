@@ -32,7 +32,10 @@ export default class Config extends Command {
 
 	static flags = {
 		json: Flags.boolean({ description: "Output JSON" }),
-		force: Flags.boolean({ description: "Allow to-toml to replace existing config.toml files" }),
+		force: Flags.boolean({ description: "Allow to-toml to replace existing TOML files" }),
+		all: Flags.boolean({
+			description: "With to-toml: convert every recognized config file in the user and project config directories",
+		}),
 		scope: Flags.string({
 			description:
 				'With list: only the keys the "global" (config.yml in the agent dir) or "project" (<cwd>/.omp) layer sets, as written',
@@ -58,6 +61,7 @@ export default class Config extends Command {
 			flags: {
 				json: flags.json,
 				force: flags.force,
+				all: flags.all,
 				scope: flags.scope as ConfigScope | undefined,
 			},
 		};

@@ -3,8 +3,16 @@
  * worker's proxies to the main thread's instances (see `./agents`).
  */
 import type { IrcDeliveryReceipt, IrcMessage } from "@oh-my-pi/pi-tui/tools/irc";
-import type { IrcSendOptions, IrcWaitFilter, UnansweredSend } from "../../irc/bus";
+import type {
+	IrcLocalMessage,
+	IrcSend,
+	IrcSendOptions,
+	IrcSessionSendResult,
+	IrcWaitFilter,
+	UnansweredSend,
+} from "../../irc/bus";
 import type { IrcGroupRequest, IrcGroupResult } from "../../irc/groups";
+import type { SessionIrcPeer } from "../../irc/session-transport";
 import type { AwaitHoldOptions, AwaitWaiter } from "../../registry/agent-awaits";
 import type { AdoptOptions, AgentReleaseOptions } from "../../registry/agent-lifecycle";
 import type {
@@ -78,7 +86,12 @@ export type AgentLifecycleProtocol = {
 
 /** `IrcBusApi` over the link. */
 export type IrcBusProtocol = {
-	send: RpcMethod<[msg: Omit<IrcMessage, "id" | "ts">, opts?: IrcSendOptions], IrcDeliveryReceipt>;
+	send: RpcMethod<[msg: IrcSend, opts?: IrcSendOptions], IrcDeliveryReceipt>;
+	listSessions: RpcMethod<[sender: string], SessionIrcPeer[]>;
+	sendToSession: RpcMethod<
+		[sender: string, sessionId: string, body: string, options?: { progress?: boolean }],
+		IrcSessionSendResult
+	>;
 	group: RpcMethod<[sender: string, request: IrcGroupRequest], IrcGroupResult>;
 	filterBroadcastTargets: RpcMethod<[sender: string, targets: string[]], string[]>;
 	sentSince: RpcMethod<[from: string, to: string, sinceTs: number], boolean>;
@@ -95,7 +108,7 @@ export type IrcBusProtocol = {
 		IrcMessage | null
 	>;
 	take: RpcMethod<[agentId: string, from?: string], IrcMessage | undefined>;
-	park: RpcMethod<[msg: Omit<IrcMessage, "id" | "ts">], IrcMessage>;
+	park: RpcMethod<[msg: IrcLocalMessage], IrcMessage>;
 	peek: RpcMethod<[agentId: string, from?: string], IrcMessage[]>;
 	unreadCount: RpcMethod<[agentId: string], number>;
 	recordReply: RpcMethod<[from: string, to: string], void>;

@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { $which, isRecord, logger, pathIsWithin, type WhichOptions } from "@oh-my-pi/pi-utils";
+import { parseSettingsToml } from "@oh-my-pi/pi-utils/settings-toml";
 import { YAML } from "bun";
 import type { ClaudePluginRoot } from "../discovery/helpers";
 import {
@@ -45,9 +46,10 @@ interface NormalizedConfig {
 	idleTimeoutMs?: number;
 }
 
-/** Parse a config file as YAML (`.yaml`/`.yml`) or JSON. */
+/** Parse a config file as TOML, YAML (`.yaml`/`.yml`), or JSON. */
 export function parseConfigContent(content: string, filePath: string): unknown {
 	const extension = path.extname(filePath).toLowerCase();
+	if (extension === ".toml") return parseSettingsToml(content, filePath);
 	if (extension === ".yaml" || extension === ".yml") {
 		return YAML.parse(content) as unknown;
 	}
@@ -419,15 +421,16 @@ function marketplaceConfigSource(root: ClaudePluginRoot): ConfigFileSource<Norma
  * Load LSP configuration.
  *
  * Priority (highest to lowest):
- * 1. Project root: lsp.json/.lsp.json/lsp.yml/.lsp.yml/lsp.yaml/.lsp.yaml
+ * 1. Project root: lsp.json/.lsp.json, then lsp/.lsp TOML or YAML
  * 2. Project config dirs: .omp/lsp.*, .pi/lsp.*, .claude/lsp.* (+ hidden variants)
  * 3. User config dirs: ~/.omp/agent/lsp.*, ~/.pi/agent/lsp.*, ~/.claude/lsp.* (+ hidden variants)
  * 4. User home root: ~/lsp.*, ~/.lsp.*
  * 5. Auto-detect from project markers + available binaries
  *
  * Config files are merged from lowest to highest priority; later files override earlier settings.
+ * Within a directory, a TOML file replaces both YAML extensions for the same basename.
  *
- * Config file format (JSON or YAML):
+ * Config file format (same fields in JSON, YAML, or TOML):
  * ```json
  * {
  *   "servers": {

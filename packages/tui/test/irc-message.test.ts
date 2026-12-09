@@ -144,6 +144,18 @@ describe("IrcMessageBlock", () => {
 	});
 });
 
+it("labels an outgoing peer session even when both primary agents have the same id", () => {
+	const block = new IrcMessageBlock({
+		kind: "outgoing",
+		from: "Main",
+		to: "Main",
+		body: "Thanks for isolating it.",
+		remote: { sessionId: "stable-peer", primaryId: "Main", actingId: "Main", role: "primary", direction: "outbound" },
+	});
+	expect(plain(block.render(90))[0]).toContain(`Main ${theme.nav.selected} Main (primary) @ session stable-peer`);
+	expect(JSON.stringify(block.describe())).toContain("Main (primary) @ session stable-peer");
+});
+
 describe("IRC messages in a rebuilt transcript", () => {
 	const text = "Compare findings.\n\n- one\n- two";
 	const body = `IrcBlockScout sent this to group council, which you are part of.\n\n${text}`;
@@ -175,6 +187,27 @@ describe("IRC messages in a rebuilt transcript", () => {
 			},
 			timestamp: SENT_AT + 1000,
 		},
+		{
+			role: "custom",
+			customType: "irc:incoming",
+			content: "<irc>model-facing envelope</irc>",
+			display: true,
+			attribution: "agent",
+			details: {
+				id: "m3",
+				from: "Scout",
+				message: "Found the cause.\n\nThe test isolates it.",
+				remote: {
+					sessionId: "stable-peer",
+					title: "Other\nwork\u001b[2J",
+					primaryId: "Main",
+					actingId: "Scout",
+					role: "agent",
+					direction: "inbound",
+				},
+			},
+			timestamp: SENT_AT + 2000,
+		},
 	];
 
 	it("renders stored entries exactly as the live transcript rendered them", () => {
@@ -197,7 +230,7 @@ describe("IRC messages in a rebuilt transcript", () => {
 		try {
 			for (let rebuild = 0; rebuild < 2; rebuild++) {
 				builder.rebuild(entries);
-				expect(builder.container.children).toHaveLength(2);
+				expect(builder.container.children).toHaveLength(3);
 				stored.forEach((message, index) => {
 					const live = buildIrcMessageCard(message, () => false).render(90);
 					expect(builder.container.children[index]!.render(90)).toEqual(live);
@@ -210,6 +243,10 @@ describe("IRC messages in a rebuilt transcript", () => {
 			expect(group.join("\n")).toContain("Compare findings.");
 			expect(group.join("\n")).not.toContain("sent this to group");
 			expect(group.join("\n")).not.toContain("model-facing envelope");
+			const remote = plain(builder.container.children[2]!.render(90));
+			expect(remote[0]).toContain("Scout (agent) @ session Other work (stable-peer)");
+			expect(remote.join("\n")).toContain("The test isolates it.");
+			expect(remote.join("\n")).not.toContain("model-facing envelope");
 		} finally {
 			builder.dispose();
 		}

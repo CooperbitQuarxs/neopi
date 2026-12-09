@@ -93,6 +93,7 @@ export class IrcBridge {
 					record.role === "custom" &&
 					record.customType === "irc:incoming" &&
 					isRecord(record.details) &&
+					record.details.remote === undefined &&
 					record.details.from === from,
 			),
 		);
@@ -103,7 +104,13 @@ export class IrcBridge {
 		const senders = new Set<string>();
 		for (const queue of [this.#interrupts, this.#asides, this.#deferredWakes]) {
 			for (const record of queue) {
-				if (record.role !== "custom" || record.customType !== "irc:incoming" || !isRecord(record.details)) continue;
+				if (
+					record.role !== "custom" ||
+					record.customType !== "irc:incoming" ||
+					!isRecord(record.details) ||
+					record.details.remote !== undefined
+				)
+					continue;
 				const from = record.details.from;
 				if (typeof from === "string") senders.add(from);
 			}
@@ -214,7 +221,9 @@ export class IrcBridge {
 		const registry = AgentRegistry.global();
 		const recipient = registry.get(msg.to);
 		const parentId = recipient?.parentId;
-		const fromParent = parentId === msg.from;
+		const remote = msg.remote;
+		const from = remote?.actingId ?? msg.from;
+		const fromParent = !remote && parentId === msg.from;
 		// A subagent's result answers its parent, and its run may be waiting on its
 		// own descendants, whose questions it must see in-run. Anyone else's
 		// message, or a broadcast leg (which asks no one in particular), gets a
@@ -222,7 +231,7 @@ export class IrcBridge {
 		let fromDescendant = false;
 		const seen = new Set<string>();
 		for (
-			let id = registry.get(msg.from)?.parentId;
+			let id = remote ? undefined : registry.get(msg.from)?.parentId;
 			id !== undefined && !seen.has(id);
 			id = registry.get(id)?.parentId
 		) {
@@ -243,6 +252,7 @@ export class IrcBridge {
 			!planModeIdle &&
 			!msg.noWake &&
 			!recipientIsRoot &&
+			!remote &&
 			msg.wakeRelay !== true &&
 			msg.broadcast !== true &&
 			msg.progress !== true;
@@ -262,7 +272,9 @@ export class IrcBridge {
 				"system/irc-incoming.md",
 				ircIncomingTemplate,
 				{
-					from: msg.from,
+					from: escapeHarnessTags(from),
+					remoteSessionId: remote ? escapeHarnessTags(remote.sessionId) : undefined,
+					remotePrimary: remote?.role === "primary",
 					message: envelopeBody,
 					replyTo: msg.replyTo ?? "",
 					progress: msg.progress === true,
@@ -276,8 +288,9 @@ export class IrcBridge {
 			display: !parentSteer,
 			details: {
 				id: msg.id,
-				from: msg.from,
+				from,
 				message: msg.body,
+				...(remote ? { remote } : {}),
 				...(msg.replyTo ? { replyTo: msg.replyTo } : {}),
 				...(msg.wakeRelay ? { wakeRelay: true } : {}),
 				...(msg.broadcast ? { broadcast: true } : {}),

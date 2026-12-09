@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { Database } from "bun:sqlite";
 import {
 	assessDevice,
 	buildRamFilter,
@@ -20,6 +21,7 @@ import {
 	rewriteGrubDefaults,
 	rewriteMkinitcpioHooks,
 	STICK_PACKAGES,
+	stagePayload,
 	verifyPayload,
 } from "../src/cli/flash-cli";
 
@@ -82,8 +84,7 @@ describe("flash device policy", () => {
 });
 
 describe("boot configuration", () => {
-	const hooks =
-		"HOOKS=(base udev autodetect microcode modconf kms keyboard keymap consolefont block encrypt filesystems fsck)";
+	const hooks = "HOOKS=(base udev microcode modconf keyboard keymap consolefont block encrypt filesystems npi_ram)";
 
 	test("replaces systemd initramfs hooks with the pinned udev encrypt set", () => {
 		const output = rewriteMkinitcpioHooks("MODULES=()\nHOOKS=(base systemd autodetect block filesystems)\n");
@@ -106,6 +107,10 @@ describe("boot configuration", () => {
 			"opus",
 			"sqlite",
 			"python",
+			"neovim",
+			"tmux",
+			"arch-install-scripts",
+			"squashfs-tools",
 			"qemu-img",
 		]) {
 			expect(STICK_PACKAGES).toContain(pkg);
@@ -122,7 +127,7 @@ describe("resumable phases", () => {
 
 	test("accepts only a prefix of the declared phase order", () => {
 		const base = {
-			schemaVersion: 1,
+			schemaVersion: 2,
 			devicePath: "/dev/sdc",
 			diskModel: "USB",
 			diskSizeBytes: 16e9,
@@ -140,6 +145,11 @@ describe("resumable phases", () => {
 		expect(() => parseFlashState({ ...base, completedPhases: ["partitioned", "base-installed"] })).toThrow(
 			"Invalid NeoPi flash state schema",
 		);
+		const beforeImages = FLASH_PHASES.slice(0, -2);
+		expect(() => parseFlashState({ ...base, completedPhases: [...beforeImages, "complete"] })).toThrow(
+			"Invalid NeoPi flash state schema",
+		);
+		expect(parseFlashState({ ...base, completedPhases: FLASH_PHASES }).completedPhases).toEqual([...FLASH_PHASES]);
 	});
 
 	test("reads legacy state without mutating it and refuses ambiguous or corrupt state", async () => {
@@ -158,7 +168,7 @@ describe("resumable phases", () => {
 			portableVersion: "18.1.2",
 			binarySha256: "a".repeat(64),
 			nativeSha256: "b".repeat(64),
-			completedPhases: ["partitioned", "formatted"],
+			completedPhases: FLASH_PHASES.filter(phase => phase !== "system-images-installed"),
 			warnings: [],
 			updatedAt: "2026-09-02T00:00:00.000Z",
 		};
@@ -180,6 +190,44 @@ describe("resumable phases", () => {
 });
 
 describe("portable payload", () => {
+	test("seeds synthetic history, credentials and user-level discovery without reading the owner's profile", async () => {
+		const home = await fs.mkdtemp(path.join(os.tmpdir(), "portable-seed-"));
+		temps.push(home);
+		const agent = path.join(home, ".omp", "agent");
+		await fs.mkdir(path.join(agent, "sessions"), { recursive: true });
+		await fs.mkdir(path.join(agent, "blobs"));
+		await fs.mkdir(path.join(home, ".agents"));
+		for (const name of ["agent.db", "history.db"]) {
+			const db = new Database(path.join(agent, name));
+			db.exec("CREATE TABLE state (value TEXT); INSERT INTO state VALUES ('synthetic-only')");
+			db.close();
+		}
+		await Bun.write(path.join(agent, "sessions", "session.jsonl"), '{"synthetic":true}\n');
+		await Bun.write(path.join(agent, "blobs", "attachment"), "synthetic-attachment");
+		await Bun.write(path.join(home, ".omp", "auth-broker.token"), "synthetic-token");
+		await Bun.write(path.join(home, ".agents", "AGENTS.md"), "Synthetic fixture context.");
+		const payload = await stagePayload({ name: "fixture", home });
+		temps.push(payload.root);
+		const seeded = path.join(payload.root, "home");
+		expect(await Bun.file(path.join(seeded, ".omp", "agent", "sessions", "session.jsonl")).text()).toBe(
+			'{"synthetic":true}\n',
+		);
+		expect(await Bun.file(path.join(seeded, ".omp", "agent", "blobs", "attachment")).text()).toBe(
+			"synthetic-attachment",
+		);
+		expect(await Bun.file(path.join(seeded, ".omp", "auth-broker.token")).text()).toBe("synthetic-token");
+		expect(await Bun.file(path.join(seeded, ".agents", "AGENTS.md")).text()).toBe("Synthetic fixture context.");
+		for (const name of ["agent.db", "history.db"]) {
+			const db = new Database(path.join(seeded, ".omp", "agent", name), { readonly: true });
+			try {
+				expect(db.query("SELECT value FROM state").get()).toEqual({ value: "synthetic-only" });
+			} finally {
+				db.close();
+			}
+		}
+		expect(await verifyPayload(seeded, payload.entries)).toEqual([]);
+	});
+
 	test("uses one manifest for seed and RAM scopes", () => {
 		const names = PORTABLE_AGENT_MANIFEST.map(entry => `${entry.root}/${entry.source}`);
 		for (const required of [
