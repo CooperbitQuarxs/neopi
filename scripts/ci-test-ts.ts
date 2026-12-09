@@ -15,9 +15,10 @@ type Mode =
 	| "coding-agent-ui"
 	| "coding-agent-runtime"
 	| "coding-agent-native"
-	| "coding-agent-heavy";
+	| "coding-agent-heavy"
+	| "coding-agent-quarantine";
 
-type CodingAgentBucket = "singleton" | "ui" | "runtime" | "native";
+type CodingAgentBucket = "singleton" | "ui" | "runtime" | "native" | "quarantine";
 
 interface TestCommand {
 	label: string;
@@ -62,6 +63,7 @@ const validModes: Record<Mode, true> = {
 	"coding-agent-runtime": true,
 	"coding-agent-native": true,
 	"coding-agent-heavy": true,
+	"coding-agent-quarantine": true,
 };
 
 // `chunkSize` caps how many files of a bucket share one `bun test` child process.
@@ -89,6 +91,7 @@ const codingAgentBucketPlans: Record<CodingAgentBucket, { label: string; paralle
 	ui: { label: "UI/TUI bucket", parallel: 1, chunkSize: 5 },
 	runtime: { label: "runtime/session bucket", parallel: 1, chunkSize: 10 },
 	native: { label: "native/tooling/browser/unit bucket", parallel: 1, chunkSize: 10 },
+	quarantine: { label: "quarantined integration tests", parallel: 1, chunkSize: 1 },
 };
 
 // Smaller workspace packages stay separate from native/TUI/integration suites so
@@ -290,9 +293,18 @@ function matchesAnyPath(testFile: string, patterns: RegExp[]): boolean {
 function matchesAnyContentPattern(content: string, patterns: RegExp[]): boolean {
 	return patterns.some(pattern => pattern.test(content));
 }
+
+const quarantinedCodingAgentTests: Record<string, true> = {
+	// A cancelled pipe worker can exit before its external is reaped; the termination test timed out on Linux CI.
+	"test/shell-process-worker-termination.test.ts": true,
+	// Real Chromium extension iframes do not reliably attach in the headless fixture.
+	"test/tools/browser-relay-tab-isolation.test.ts": true,
+};
+
 // Native/tooling tests are classified first because they need the lowest
 // concurrency; all coding-agent buckets run with the native addon available in CI.
 function classifyCodingAgentTest(testFile: string, content: string): CodingAgentBucket {
+	if (Object.hasOwn(quarantinedCodingAgentTests, testFile)) return "quarantine";
 	if (
 		matchesAnyPath(testFile, codingAgentNativePathPatterns) ||
 		hasAnyMarker(content, codingAgentNativeContentMarkers)
@@ -327,6 +339,7 @@ async function getCodingAgentTestPartition(): Promise<CodingAgentTestPartition> 
 			ui: [],
 			runtime: [],
 			native: [],
+			quarantine: [],
 		};
 
 		for (const testFile of testFiles) {
@@ -570,6 +583,8 @@ async function commandsForMode(mode: Mode): Promise<TestCommand[]> {
 			return await codingAgentTestCommands("runtime");
 		case "coding-agent-native":
 			return await codingAgentTestCommands("native");
+		case "coding-agent-quarantine":
+			return await codingAgentTestCommands("quarantine");
 		case "coding-agent-heavy":
 			return [
 				...(await codingAgentTestCommands("singleton")),
@@ -591,6 +606,7 @@ async function commandsForMode(mode: Mode): Promise<TestCommand[]> {
 				...nativeAndIntegrationPackages.map(pkg => workspaceTestCommand(pkg, 4, { extraArgs: onlyFailuresArgs })),
 				projectToolTestCommand,
 				...(await commandsForMode("coding-agent-heavy")),
+				...(await commandsForMode("coding-agent-quarantine")),
 			];
 		// `local` is what root `bun run test` drives: the full TS suite plus the
 		// Rust task, so a single invocation reports TS and Rust together. The Rust
