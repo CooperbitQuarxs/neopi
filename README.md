@@ -281,7 +281,7 @@ continues to update plugins independently. Manual platform downloads remain at
 - Read [AGENTS.md](AGENTS.md) before changing code or installing a build.
 - Read [docs/neopi-fork.md](docs/neopi-fork.md) before changing fork-specific behavior.
 - Track work in [GitHub Issues](https://github.com/PsychedelicShayna/neopi/issues).
-- Follow [issue-tracker mechanics](docs/agents/issue-tracker.md) and [triage-label definitions](docs/agents/triage-labels.md) when publishing or triaging issues.
+- Follow [issue-tracker mechanics](docs/agents/issue-tracker.md) and [label meanings](docs/agents/issue-labels.md) when publishing or triaging issues.
 
 ## License
 
