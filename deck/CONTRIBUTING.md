@@ -163,8 +163,8 @@ look at `apps/web/src/lib/reducer.test.ts` for the pattern.
 
 Follow [commit policy](../docs/agents/policy.md#commits-and-identity): Conventional Commits,
 descriptive prose, actual-model attribution, verified signatures, and one logical
-change per commit. Follow [review mechanics](../docs/agents/pr-review-bots.md) before
-requesting a scoped Code Review or merging.
+change per commit. Follow [review mechanics](../docs/agents/review.md) before
+running PR code or deciding how to review a change.
 
 ## Filing issues
 
