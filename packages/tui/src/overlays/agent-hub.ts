@@ -46,6 +46,7 @@ import {
 	MAIN_AGENT_ID,
 	canReviveAgent,
 	isAgentTranscriptReadOnly,
+	isHubRosterRef,
 } from "./agent-hub-types";
 import { agentColored } from "./agent-identity";
 import { USER_INTERRUPT_LABEL } from "../chat/messages";
@@ -2167,15 +2168,7 @@ export class AgentHubOverlayComponent<TRecord extends AgentRecordLike = AgentRec
 
 	/** Session roster refs: roots are separate sessions; the operator is the person viewing the hub. */
 	#sessionRefs(): TRecord[] {
-		return this.#registry
-			.list()
-			.filter(
-				ref =>
-					ref.id !== MAIN_AGENT_ID &&
-					ref.kind !== "main" &&
-					ref.kind !== "operator" &&
-					(this.#inSession?.(ref) ?? true),
-			);
+		return this.#registry.list().filter(ref => isHubRosterRef(ref) && (this.#inSession?.(ref) ?? true));
 	}
 
 	#refreshRows(): void {
@@ -2228,7 +2221,7 @@ export class AgentHubOverlayComponent<TRecord extends AgentRecordLike = AgentRec
 		this.#rosterRowCounts = [];
 		this.#rosterTotalRows = 0;
 		for (const ref of this.#rows) {
-			const observed = this.#observableFor(ref.id);
+			const observed = this.#observedById.get(ref.id);
 			const count = (observed?.description ?? observed?.progress?.task ?? ref.activity) ? 3 : 2;
 			this.#rosterRowCounts.push(count);
 			this.#rosterTotalRows += count;
@@ -2671,7 +2664,9 @@ export class AgentHubOverlayComponent<TRecord extends AgentRecordLike = AgentRec
 		const revision = shortModelSlugsRevision();
 		if (revision !== this.#shortSlugsRevision) {
 			this.#shortSlugsRevision = revision;
-			this.#shortSlugs = shortModelSlugsFor(this.#rows.map(ref => ({ ref, observed: this.#observableFor(ref.id) })));
+			this.#shortSlugs = shortModelSlugsFor(
+				this.#rows.map(ref => ({ ref, observed: this.#observedById.get(ref.id) })),
+			);
 		}
 		return this.#shortSlugs;
 	}

@@ -98,6 +98,7 @@ function makeHarness() {
 		showStatus: vi.fn(),
 		runAppAction,
 		closeLinkBrowser: vi.fn(),
+		closeTranscriptCopyMode: vi.fn(),
 		rerenderInLinkBrowser: vi.fn(),
 		rebuildTranscriptScrollback: vi.fn(),
 	} as unknown as InteractiveModeContext;

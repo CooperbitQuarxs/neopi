@@ -2,6 +2,8 @@ import type { MouseRoutable, SgrMouseEvent } from "@oh-my-pi/pi-tui";
 import type { PanelSelectionTarget, SidePanelPointerAware } from "@oh-my-pi/pi-tui/chrome";
 import { type MenuKeyReader, MenuViewport } from "@oh-my-pi/pi-tui/components/menu-navigation";
 import {
+	agentOperation,
+	liveAgentProgress,
 	modelChip,
 	type ShortModelSlugs,
 	shortModelSlugsFor,
@@ -358,8 +360,7 @@ class AgentsContent implements MouseRoutable, SidePanelPointerAware {
 		const observed = this.#host.observed(ref.id);
 		const progress = observed?.progress;
 		const running = ref.status === "running";
-		const currentProgress =
-			running && observed?.status === "active" && observed.progressAt !== undefined ? progress : undefined;
+		const currentProgress = liveAgentProgress(ref, observed);
 		const current = currentProgress?.currentTool;
 		const waitAt = current === "wait" ? currentProgress?.currentToolStartMs : undefined;
 		const duration = running
@@ -376,11 +377,7 @@ class AgentsContent implements MouseRoutable, SidePanelPointerAware {
 		const header = `${gutter}${statusGlyph(ref.status)} ${focused ? theme.bold(name) : name}${model}${advisor}`;
 		const assignment =
 			progress?.assignment ?? observed?.description ?? progress?.task ?? (!running ? ref.activity : undefined);
-		const operation = current
-			? (currentProgress?.currentToolIntent ?? [current, currentProgress?.currentToolArgs].filter(Boolean).join(" "))
-			: running
-				? (currentProgress?.lastIntent ?? ref.activity ?? t(`overlays.agent_hub.${ref.status}`))
-				: t(`overlays.agent_hub.${ref.status}`);
+		const operation = agentOperation(ref, currentProgress);
 		const branch = theme.fg("dim", " ├ ");
 		const leaf = theme.fg("dim", " └ ");
 		const clock = theme.fg("muted", elapsedClock(duration));

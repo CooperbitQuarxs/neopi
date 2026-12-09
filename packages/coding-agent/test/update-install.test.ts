@@ -76,10 +76,6 @@ describe.skipIf(process.platform === "win32")("release executable installation",
 	afterEach(async () => {
 		vi.restoreAllMocks();
 		await fs.rm(directory, { recursive: true, force: true });
-		if (process.platform === "linux") {
-			const hash = new Bun.CryptoHasher("sha256").update(target).digest("hex");
-			await fs.rm(path.join(process.env.XDG_RUNTIME_DIR || "/tmp", `npi-install-${hash}.lock`), { force: true });
-		}
 	});
 
 	async function unchanged(): Promise<void> {
@@ -794,20 +790,5 @@ describe.skipIf(process.platform === "win32")("release executable installation",
 		await expect(withUpdateLock(target, async () => {})).rejects.toThrow("only after confirming");
 		await fs.rmdir(lock);
 		expect(await withUpdateLock(target, async () => "released")).toBe("released");
-	});
-
-	it.skipIf(process.platform !== "linux")("respects the source installer's destination proof hold", async () => {
-		const hash = new Bun.CryptoHasher("sha256").update(target).digest("hex");
-		const proof = path.join(process.env.XDG_RUNTIME_DIR || "/tmp", `npi-install-${hash}.lock`);
-		await Bun.write(proof, `${Math.floor(Date.now() / 1000) + 60}\nfixture\ncanary proof\n`);
-		let ran = false;
-		await expect(
-			withUpdateLock(target, async () => {
-				ran = true;
-			}),
-		).rejects.toThrow("active proof hold");
-		expect(ran).toBe(false);
-		await Bun.write(proof, "0\n");
-		expect(await withUpdateLock(target, async () => true)).toBe(true);
 	});
 });

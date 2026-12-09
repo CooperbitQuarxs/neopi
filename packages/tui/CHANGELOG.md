@@ -4,6 +4,7 @@
 
 ### Added
 
+- Composer `@` completion lists agents from a host-provided source ahead of file rows, frozen at the keypress, and draws a completed `@Name` as an atomic chip in that agent's colour ([#933](https://github.com/PsychedelicShayna/neopi/issues/933)).
 - Usage details show the reported quota counts and ceilings alongside percentages, including NanoGPT image quotas ([#968](https://github.com/PsychedelicShayna/neopi/issues/968)).
 
 - Keybindings accept an ordered two-key sequence as one alternative, written space-separated (`"ctrl+\\ ctrl+n"`); hints and `/hotkeys` show both keys.
@@ -80,6 +81,7 @@
 
 ### Fixed
 
+- Model catalog settings appear under their own heading in the Models tab.
 - On Tern, the models hub sheet keeps its editing scope visible as the first action button (`Scope: project`), moves its preview below the list or hides it on narrower panes so the table keeps its columns, and drops whole low-priority action buttons instead of clipping the bar.
 - Agent editor values on Tern's settings sheet (instructions, tool lists) no longer run past the sheet's edge; the focused row's hint shows the whole value. The /agents roster widens to show long agent names.
 - A focused menu search field keeps its typed text and cursor when its key hint does not fit beside it (the /models search showed neither at narrower widths).

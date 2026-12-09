@@ -314,6 +314,11 @@ export class SelectList implements Component, MouseRoutable {
 		if (this.#selection.setSelectedKey(value)) this.#viewport.reveal();
 	}
 
+	/** Every item, before filtering. */
+	get items(): readonly SelectItem[] {
+		return this.#selection.items;
+	}
+
 	getFilter(): string {
 		return this.#selection.query;
 	}

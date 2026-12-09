@@ -555,69 +555,6 @@ async function claimUpdateLock(target: string): Promise<() => Promise<void>> {
 	};
 }
 
-async function destinationProofLock(target: string): Promise<() => Promise<void>> {
-	if (process.platform !== "linux") return async () => {};
-	// This is the exact destination hash and file used by scripts/install-lock.sh.
-	// A native-free flock subprocess holds the advisory lock through action(),
-	// excluding root/source installers and respecting their expiring proof holds.
-	const hash = new Bun.CryptoHasher("sha256").update(target).digest("hex");
-	const lock = path.join(process.env.XDG_RUNTIME_DIR || "/tmp", `npi-install-${hash}.lock`);
-	const file = await fs.open(lock, fs.constants.O_CREAT | fs.constants.O_RDWR | fs.constants.O_NOFOLLOW, 0o600);
-	try {
-		const stat = await file.stat();
-		if (!stat.isFile() || stat.uid !== process.getuid?.()) throw new Error(`Unsafe install proof lock: ${lock}`);
-	} finally {
-		await file.close();
-	}
-	const child = Bun.spawn(
-		[
-			"flock",
-			"--nonblock",
-			"--no-fork",
-			lock,
-			process.execPath,
-			"-e",
-			"process.stdout.write('locked\\n'); process.stdin.resume();",
-		],
-		{
-			env: { PATH: process.env.PATH, BUN_BE_BUN: "1" },
-			stdin: "pipe",
-			stdout: "pipe",
-			stderr: "ignore",
-		},
-	);
-	const timer = setTimeout(() => child.kill("SIGKILL"), 5000);
-	try {
-		const reader = child.stdout.getReader();
-		try {
-			let ready = "";
-			while (!ready.endsWith("\n") && ready.length < 64) {
-				const chunk = await reader.read();
-				if (chunk.done) break;
-				ready += new TextDecoder().decode(chunk.value);
-			}
-			if (ready !== "locked\n") throw new Error(`Install destination is busy or flock is unavailable: ${target}`);
-		} finally {
-			reader.releaseLock();
-		}
-		const record = await boundedText(Bun.file(lock).stream(), 4096);
-		const expiry = record.text.split("\n", 1)[0] ?? "";
-		if (expiry && !/^\d{1,12}$/.test(expiry))
-			throw new Error(`Invalid install proof hold; release it explicitly: ${lock}`);
-		if (Number(expiry) > Date.now() / 1000) throw new Error(`Install destination has an active proof hold: ${lock}`);
-	} catch (error) {
-		child.kill("SIGKILL");
-		await child.exited;
-		throw error;
-	} finally {
-		clearTimeout(timer);
-	}
-	return async () => {
-		await child.stdin.end();
-		await child.exited;
-	};
-}
-
 /** Lightweight recovery entry: target may be missing between Windows renames. */
 export async function recoverPendingUpdate(executablePath = process.execPath): Promise<string[]> {
 	const target = await canonicalTarget(executablePath);
@@ -643,14 +580,9 @@ export async function withUpdateLock<T>(
 	const target = await canonicalTarget(executablePath);
 	const releaseDirectoryLock = await claimUpdateLock(target);
 	try {
-		const releaseProofLock = await destinationProofLock(target);
-		try {
-			const recovered = await recoverTransactions(target);
-			onRecovered?.(recovered);
-			return await action();
-		} finally {
-			await releaseProofLock();
-		}
+		const recovered = await recoverTransactions(target);
+		onRecovered?.(recovered);
+		return await action();
 	} finally {
 		await releaseDirectoryLock();
 	}

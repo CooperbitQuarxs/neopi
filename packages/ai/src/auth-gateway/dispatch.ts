@@ -7,6 +7,7 @@
  * Everything credential-shaped lives here so each route drives the same
  * broker-backed rotation policy and the same usage ledger.
  */
+import { calculateCost } from "@oh-my-pi/pi-catalog/models";
 import { logger } from "@oh-my-pi/pi-utils";
 import {
 	type ApiKeyResolver,
@@ -26,6 +27,9 @@ import type { ClientUsageIdentity } from "../usage";
 import { deterministicUuid } from "../utils/deterministic-id";
 import { extractProviderRetryHint } from "../utils/retry-after";
 import type { AuthGatewayClientScope } from "./clients";
+import type { AuthGatewayRefusalLog } from "./refusals";
+import type { AuthGatewayDrainRecorder } from "./drain";
+import type { AuthGatewaySpendCharge, AuthGatewaySpendLedger, AuthGatewaySpendReservation } from "./spend";
 import type { AuthGatewayServerOptions } from "./types";
 
 /** What a route knows about a request beyond the model id it names. */
@@ -47,6 +51,13 @@ export interface ModelResolveOptions {
 /** Resolves a client-requested model id, `provider/id` or bare `id`, to the model a route dispatches to. */
 export type ModelResolver = (modelId: string, options?: ModelResolveOptions) => Model<Api> | undefined;
 
+/** What a forced `/v1/models` refresh rediscovered. */
+export type AuthGatewayModelRefresh =
+	/** One provider's live discovery ran; `models` counts its served models. */
+	| { scope: "provider"; provider: string; models: number }
+	/** A full pass over every served provider ran; `models` counts all served models. */
+	| { scope: "all"; models: number };
+
 /** What the gateway's routes need, whatever transport carries the requests. */
 export interface AuthGatewayRouteOptions {
 	/** Source of credentials: broker-backed for `serve`, the CLI's own for `stdio`. */
@@ -59,6 +70,13 @@ export interface AuthGatewayRouteOptions {
 	resolveModel: ModelResolver;
 	/** Optional supplier for `/v1/models` listing. Returns the full model array. */
 	listModels?: () => Iterable<Model<Api>>;
+	/**
+	 * Force live model discovery for `provider` (every served provider when
+	 * omitted) and answer the served model count afterward, or `undefined` when
+	 * the host does not serve `provider`. Backs `POST /v1/models/refresh`; a
+	 * host without it answers that route 404.
+	 */
+	refreshModels?: (provider?: string) => Promise<AuthGatewayModelRefresh | undefined>;
 	/** Providers the host does not serve; `/v1/usage` and `/v1/credentials/check` leave their accounts out. */
 	excludeProviders?: ReadonlySet<string>;
 	/** Upstream transport for every provider call; defaults to global `fetch`. Test seam. */
@@ -71,10 +89,36 @@ export interface AuthGatewayRouteOptions {
 	 * lookup below resolves under its {@link AuthGatewayClientScope.credentialSessionId}.
 	 */
 	client?: AuthGatewayClientScope;
+	/**
+	 * Spend ledger enforcing scoped clients' money caps. Without one the router
+	 * keeps its own in-memory ledger, so a configured cap is always enforced;
+	 * `serve` passes a durable one so spend survives restarts.
+	 */
+	spendLedger?: AuthGatewaySpendLedger;
+	/**
+	 * The reservation the router admitted this request under, set per request
+	 * for a capped client and released by the router once the route returns.
+	 * {@link recordGatewayUsage} settles against it; work that outlives the
+	 * route (a streamed turn) retains it until that work settles.
+	 */
+	spendReservation?: AuthGatewaySpendReservation;
+	/** Where the router records the refusals it answers scoped clients, for the admin page. */
+	refusals?: AuthGatewayRefusalLog;
+	/** Measure-only account drain meter; every settled request is reported to it, nothing reads it back. */
+	drain?: AuthGatewayDrainRecorder;
 }
 
+/** The route options settling a request's usage reads. */
+export type AuthGatewayUsageOptions = Pick<
+	AuthGatewayRouteOptions,
+	"storage" | "client" | "spendLedger" | "spendReservation" | "drain"
+>;
+
 /** The route options a request's credential lookups read. */
-export type AuthGatewayCredentialOptions = Pick<AuthGatewayRouteOptions, "storage" | "client" | "credentialId">;
+export type AuthGatewayCredentialOptions = Pick<
+	AuthGatewayRouteOptions,
+	"storage" | "client" | "credentialId" | "spendReservation" | "refusals"
+>;
 
 /** The HTTP server's options: the routes' plus its listener and inbound auth. */
 export interface AuthGatewayBootOptions extends AuthGatewayServerOptions, AuthGatewayRouteOptions {}
@@ -186,7 +230,9 @@ export function gatewayRequestLogFields(
  * Keep this selection snapshot intact even if another request replaces the
  * stored token before dispatch. Storage failures map through
  * {@link classifyGatewayError}; a provider without any credential is a 401
- * unless its catalog policy allows keyless requests.
+ * unless its catalog policy allows keyless requests. A request admitted under
+ * a spend cap is refused a model without catalog prices first, before any
+ * lookup (see {@link AuthGatewayClientScope.unpricedRefusal}).
  */
 export async function resolveGatewayApiKey(
 	opts: AuthGatewayCredentialOptions,
@@ -196,6 +242,17 @@ export async function resolveGatewayApiKey(
 	peer: string,
 	credentialId?: string,
 ): Promise<GatewayResolvedApiKey | GatewayErrorClassification> {
+	// Only spending routes hold a reservation; a poll for a job already paid for is never refused here.
+	const unpriced = opts.spendReservation && opts.client?.unpricedRefusal(model);
+	if (unpriced) {
+		opts.refusals?.record({
+			client: opts.client?.name ?? "",
+			model: `${model.provider}/${model.id}`,
+			route: "spending route",
+			...unpriced,
+		});
+		return unpriced;
+	}
 	let apiKey: GatewayResolvedApiKey | undefined;
 	try {
 		const { storage } = opts;
@@ -400,28 +457,116 @@ function gatewayCredentialSessionId(opts: AuthGatewayCredentialOptions, model: M
 	return opts.client?.credentialSessionId(model.provider, sessionId) ?? sessionId;
 }
 
+/** How {@link recordGatewayUsage} settles one usage report. */
+export interface GatewayUsageSettlement {
+	/** When the usage happened, epoch ms; defaults to now. Prices time-based models. */
+	at?: number;
+	/** Charges the spend ledger at most once per key (a video job polled again). */
+	onceKey?: string;
+	/**
+	 * What the upstream reported billing, for a route whose decoder stores it
+	 * in priced components (judgments put it on `cost.input`). Without it, a
+	 * cost whose `total` has no priced components is taken as billed.
+	 */
+	billedUsd?: number;
+	/** The stored credential the request ran on, for the measure-only drain meter. */
+	credentialId?: number;
+}
+
 /**
- * Attribute one settled upstream request to the originating client via the
- * broker's observed-usage channel (`AuthStorage.usage.observe`, batched
- * by the remote store). Error/aborted turns still record — the provider
- * billed whatever tokens the partial turn consumed; zero-usage results
- * (pre-flight failures) are skipped. `at` defaults to now.
+ * The spend ledger's view of one usage report: the catalog estimate per side
+ * and the billed total when the upstream reported one.
+ *
+ * Without a billed total the usage's own priced components are the estimate
+ * (they include provider adjustments such as service-tier rates). A billed
+ * total comes from `settle.billedUsd`, or is the usage's `cost.total` when no
+ * component is priced: decoders store an upstream-reported cost (OpenRouter's
+ * `usage.cost`) that way, while catalog pricing always fills the components.
+ * The usage's cost then carries the billed amount, so the estimate is priced
+ * afresh from the catalog.
+ */
+function gatewaySpendCharge(model: Model<Api>, usage: Usage, settle: GatewayUsageSettlement): AuthGatewaySpendCharge {
+	const { cost } = usage;
+	const billedUsd =
+		settle.billedUsd ??
+		(cost.input + cost.output + cost.cacheRead + cost.cacheWrite === 0 && cost.total > 0 ? cost.total : undefined);
+	const priced = cost.input + cost.output + cost.cacheRead + cost.cacheWrite > 0;
+	if (billedUsd === undefined && priced) {
+		return { estimatedInputUsd: cost.input + cost.cacheRead + cost.cacheWrite, estimatedOutputUsd: cost.output };
+	}
+	// Billed, or tokens reported with no price on them: estimate from the catalog, so a
+	// capped key is never charged nothing for tokens it used.
+	const estimate = calculateCost(
+		model,
+		{ ...usage, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+		settle.at,
+	);
+	if (billedUsd === undefined) {
+		return {
+			estimatedInputUsd: estimate.input + estimate.cacheRead + estimate.cacheWrite,
+			estimatedOutputUsd: estimate.output,
+		};
+	}
+	return {
+		estimatedInputUsd: estimate.input + estimate.cacheRead + estimate.cacheWrite,
+		estimatedOutputUsd: estimate.output,
+		billedUsd,
+	};
+}
+
+/**
+ * Settle one upstream request: the one place every route's usage goes.
+ *
+ * Attributes the usage to the originating client via the broker's
+ * observed-usage channel (`AuthStorage.usage.observe`, batched by the remote
+ * store), and charges a capped scoped client's spend ledger — against the
+ * request's reservation when the router admitted one, otherwise directly
+ * (a video job's cost, reported on a later poll; `onceKey` keeps repeated
+ * polls from charging twice) — with the estimate per side and any billed
+ * total recorded apart (see {@link gatewaySpendCharge}). Uncapped clients and
+ * the gateway bearer are never charged. Error/aborted turns still record — the
+ * provider billed whatever the partial turn consumed; results with neither
+ * tokens nor cost (pre-flight failures) are skipped. A split judgment
+ * reporting partial usage calls this once per report. Every settled request
+ * also reaches the measure-only drain meter, on `credentialId`, the stored
+ * credential the request ran on.
  */
 export function recordGatewayUsage(
-	storage: AuthStorage,
+	opts: AuthGatewayUsageOptions,
 	model: Model<Api>,
 	client: ClientUsageIdentity,
 	usage: Usage,
-	at?: number,
+	settle: GatewayUsageSettlement = {},
 ): void {
-	if (usage.input + usage.output + usage.cacheRead + usage.cacheWrite === 0) return;
-	storage.usage.observe({
+	const costUsd = usage.cost.total;
+	if (usage.input + usage.output + usage.cacheRead + usage.cacheWrite === 0 && !(costUsd > 0)) return;
+	if (opts.spendReservation) {
+		opts.spendReservation.charge(gatewaySpendCharge(model, usage, settle));
+	} else if (opts.client?.spend && opts.spendLedger) {
+		opts.spendLedger.charge(opts.client.name, gatewaySpendCharge(model, usage, settle), settle.onceKey);
+	}
+	const tokens = {
+		input: usage.input,
+		output: usage.output,
+		cacheRead: usage.cacheRead,
+		cacheWrite: usage.cacheWrite,
+	};
+	opts.storage.usage.observe({
 		provider: model.provider,
 		model: model.id,
-		at,
-		usage: { input: usage.input, output: usage.output, cacheRead: usage.cacheRead, cacheWrite: usage.cacheWrite },
-		costUsd: usage.cost.total,
+		at: settle.at,
+		usage: tokens,
+		costUsd,
 		client,
+	});
+	opts.drain?.record({
+		client: opts.client?.name,
+		provider: model.provider,
+		model: model.id,
+		credentialId: settle.credentialId,
+		at: settle.at,
+		tokens,
+		costUsd,
 	});
 }
 

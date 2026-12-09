@@ -591,7 +591,7 @@ export interface MixtureModelMember {
 	model: string;
 	description?: string;
 	show?: "always" | "never" | "final";
-	kind?: "model";
+	kind?: "model" | "agent";
 	role?: string;
 	systemPrompt?: string;
 	inherit?: boolean;

@@ -214,6 +214,7 @@ describe("control host", () => {
 				requestRender: () => {},
 			},
 			closeLinkBrowser: () => {},
+			closeTranscriptCopyMode: () => {},
 			statusLine: { setAwaitingAnswer: () => {} },
 		} as unknown as InteractiveModeContext);
 		host.presenter = {
@@ -682,7 +683,7 @@ describe("control host", () => {
 				settings: session!.settings,
 				editor: new CustomEditor(getEditorTheme()),
 				liveTranscriptContainer: new Container(),
-				statusLine: { setLiveStatus: () => {} },
+				statusLine: { setLiveStatus: () => {}, setLiveLevels: () => false },
 				ui: { requestRender: () => {} },
 				keybindings: { getKeys: () => [] },
 				showError: () => {},

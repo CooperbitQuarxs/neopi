@@ -79,6 +79,7 @@ function createControllerContext() {
 		ui,
 		hookEditor: undefined,
 		closeLinkBrowser: () => {},
+		closeTranscriptCopyMode: () => {},
 		rerenderInLinkBrowser: () => {},
 		rebuildTranscriptScrollback: () => {},
 	} as unknown as TestContext;

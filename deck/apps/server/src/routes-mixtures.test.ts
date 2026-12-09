@@ -142,7 +142,7 @@ test("Deck and /moa web load, draft, guard and rewrite the same lossy source", a
 			});
 		const loaded = await load();
 		const deck = rootSource(loaded);
-		const webLoad = await webRequest("mixtures?scope=project");
+		const webLoad = await webRequest(`mixtures/source?id=${encodeURIComponent(deck.id)}`);
 		expect(webLoad.status).toBe(200);
 		expect(await webLoad.json()).toMatchObject({
 			doc: deck.doc,
@@ -161,22 +161,25 @@ test("Deck and /moa web load, draft, guard and rewrite the same lossy source", a
 			headers: { "Content-Type": "application/json" },
 			body: JSON.stringify({ cwd: project, input: { kind: "document", doc: deck.doc } }),
 		});
-		const webDraft = await webRequest("mixtures/draft", "POST", { scope: "project", doc: deck.doc });
+		const webDraft = await webRequest("mixtures/draft", "POST", { sourceId: deck.id, doc: deck.doc });
 		expect(deckDraft.status).toBe(200);
 		expect(webDraft.status).toBe(deckDraft.status);
-		const { doc, toml, parseDiagnostics } = (await deckDraft.json()) as MixtureDraftResponse;
-		expect(await webDraft.json()).toMatchObject({ doc, toml, parseDiagnostics });
+		const { toml, parseDiagnostics, validation } = (await deckDraft.json()) as MixtureDraftResponse;
+		expect(await webDraft.json()).toMatchObject({ toml, parseDiagnostics, reports: validation });
 		expect(toml).toBe(canonical);
 
 		const deckBody = { cwd: project, source: loaded.defaultSource, baseHash: deck.hash, doc: deck.doc };
-		const webBody = { scope: "project", baseHash: deck.hash, doc: deck.doc };
+		const webBody = { sourceId: deck.id, baseHash: deck.hash, doc: deck.doc };
 		const deckRefused = await save(deckBody);
-		const webRefused = await webRequest("mixtures", "PUT", webBody);
+		const webRefused = await webRequest("mixtures/save", "PUT", { files: [webBody] });
 		expect(deckRefused.status).toBe(409);
 		expect(webRefused.status).toBe(deckRefused.status);
 		const refusal = await deckRefused.json();
 		expect(refusal).toMatchObject({ code: "rewrite-loses-source", parseDiagnostics: deck.parseDiagnostics });
-		expect(await webRefused.json()).toEqual(refusal);
+		expect(await webRefused.json()).toMatchObject({
+			code: "rewrite-loses-source",
+			files: [{ sourceId: deck.id, parseDiagnostics: deck.parseDiagnostics }],
+		});
 		expect(await readFile(file, "utf8")).toBe(original);
 
 		const deckSaved = await save({ ...deckBody, confirmCanonicalRewrite: true });
@@ -185,17 +188,38 @@ test("Deck and /moa web load, draft, guard and rewrite the same lossy source", a
 		expect(await readFile(file, "utf8")).toBe(canonical);
 		await writeFile(file, original);
 
-		const webSaved = await webRequest("mixtures", "PUT", { ...webBody, confirmCanonicalRewrite: true });
+		const webSaved = await webRequest("mixtures/save", "PUT", { files: [{ ...webBody, confirmCanonicalRewrite: true }] });
 		expect(webSaved.status).toBe(deckSaved.status);
 		expect(await webSaved.json()).toMatchObject({
-			hash: source.hash,
-			toml: source.toml,
-			parseDiagnostics: source.parseDiagnostics,
+			files: [{ hash: source.hash, toml: source.toml, parseDiagnostics: source.parseDiagnostics }],
 		});
 		expect(await readFile(file, "utf8")).toBe(canonical);
 	} finally {
 		editor.stop();
 	}
+});
+
+test("a TOML draft keeps both the canonical preview and diagnostics for dropped fields", async () => {
+	const preview = async (text: string) => {
+		const response = await request("/mixtures/draft", {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({ cwd: project, input: { kind: "toml", text } }),
+		});
+		expect(response.status).toBe(200);
+		return (await response.json()) as MixtureDraftResponse;
+	};
+	const toml = feature("mixture-config").serializeMixturesConfig({ mixtures: [chain("preview")] });
+	expect(await preview(`unknown_option = true\n${toml}`)).toMatchObject({
+		toml,
+		parseDiagnostics: [expect.stringContaining("canonical form")],
+		validation: [{ name: "preview", runnable: true }],
+	});
+	expect(await preview("[unclosed")).toMatchObject({
+		toml: "",
+		parseDiagnostics: [expect.stringContaining("Invalid TOML")],
+		validation: [],
+	});
 });
 
 test("save is compare-and-swap on the loaded hash and verifies the file it wrote", async () => {

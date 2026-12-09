@@ -150,9 +150,13 @@ describe("InteractiveMode todo HUD and side panel", () => {
 		term.resize(120, 30);
 	});
 
-	it("hides the HUD while docked and shows the current phases the moment it undocks", () => {
-		mode.sidePanel.applySettings();
+	it("hides the HUD only while the Todo view is docked and restores current phases on undock", () => {
+		dock(true);
+		mode.sidePanel.showView("agents");
 		mode.setTodos([{ name: "First", tasks: [{ content: "alpha task", status: "pending" }] }]);
+		expect(frame()).toContain("alpha task");
+		expect(plain(mode.todoContainer.render(80))).toContain("alpha task");
+		mode.sidePanel.showView("todo");
 		expect(frame()).toContain("alpha task");
 		expect(composer.sidePanelDocked).toBe(true);
 		expect(mode.todoContainer.render(80)).toEqual([]);
@@ -170,6 +174,7 @@ describe("InteractiveMode todo HUD and side panel", () => {
 
 	it("reveals both the HUD and the section after the auto-dismiss hides them", async () => {
 		dock(true);
+		mode.sidePanel.showView("todo");
 		vi.useFakeTimers();
 		cfgTasksTodoClearDelay.override(session.settings, 0);
 		const closed: TodoPhase[] = [{ name: "Done", tasks: [{ content: "closed task", status: "completed" }] }];
@@ -198,6 +203,7 @@ describe("InteractiveMode todo HUD and side panel", () => {
 
 	it("keeps the compact one-line summary on a short docked terminal", () => {
 		dock(true);
+		mode.sidePanel.showView("todo");
 		mode.setTodos([{ name: "Short", tasks: [{ content: "compact task", status: "in_progress" }] }]);
 		term.resize(120, 16);
 		const docked = frame(16);

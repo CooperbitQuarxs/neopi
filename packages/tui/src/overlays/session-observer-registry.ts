@@ -150,6 +150,11 @@ export class SessionObserverRegistry {
 		this.#notifyListeners("main");
 	}
 
+	/** Live, unordered index for projections that join observer data by agent id. */
+	get sessionsById(): ReadonlyMap<string, ObservableSession> {
+		return this.#sessions;
+	}
+
 	/** Return one tracked session without copying or sorting the registry. */
 	getSession(id: string): ObservableSession | undefined {
 		return this.#sessions.get(id);

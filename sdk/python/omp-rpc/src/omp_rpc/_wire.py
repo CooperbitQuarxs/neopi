@@ -865,7 +865,7 @@ class MixtureModelMember:
     model: str
     description: str | None = None
     show: Literal["always", "never", "final"] | None = None
-    kind: Literal["model"] | None = None
+    kind: Literal["model", "agent"] | None = None
     role: str | None = None
     system_prompt: str | None = None
     inherit: bool | None = None
@@ -3400,7 +3400,7 @@ def parse_mixture_model_member(value: object, path: str = "MixtureModelMember") 
         model=required(payload, "model", decode_str, path),
         description=optional(payload, "description", decode_str, path),
         show=optional(payload, "show", cast('Decoder[Literal["always", "never", "final"]]', literal(frozenset({"always", "never", "final"}))), path),
-        kind=optional(payload, "kind", cast('Decoder[Literal["model"]]', literal(frozenset({"model"}))), path),
+        kind=optional(payload, "kind", cast('Decoder[Literal["model", "agent"]]', literal(frozenset({"model", "agent"}))), path),
         role=optional(payload, "role", decode_str, path),
         system_prompt=optional(payload, "systemPrompt", decode_str, path),
         inherit=optional(payload, "inherit", decode_bool, path),

@@ -565,6 +565,15 @@ export interface PromptOptions {
 	 */
 	onPromptAdmitted?: () => void;
 	/**
+	 * Called once this prompt has actually been dispatched: its run went live
+	 * (after usage/model/API-key preflight) or it was pushed onto a real
+	 * steer/follow-up/aside queue. Never called for a prompt dropped, refused,
+	 * or handed back before dispatch, nor for one consumed locally by a command.
+	 */
+	onPromptDispatched?: () => void;
+	/** Unquoted `@path` tokens already resolved as agent mentions by the caller: not auto-read as files. Quoted references still are. */
+	excludeFileMentions?: readonly string[];
+	/**
 	 * Called synchronously when this prompt is pushed onto the steer or
 	 * follow-up queue, just before {@link onPromptAdmitted}, with the messages it
 	 * pushed (its hidden companions, then the prompt), so a caller can tell them
@@ -584,6 +593,11 @@ export interface PromptOptions {
 	followUps?: readonly string[];
 	/** Reserved entry ids for {@link followUps}, by index; released if the follow-ups are handed back. */
 	followUpEntryIds?: readonly string[];
+	/** Per-follow-up dispatch/exclusion carry, by index like {@link followUpEntryIds}; fired/applied only when that follow-up is actually released onto the queue. */
+	followUpDispatch?: readonly (
+		| { onPromptDispatched?: () => void; excludeFileMentions?: readonly string[] }
+		| undefined
+	)[];
 }
 
 /** Payload for {@link AgentSession.setPromptDropped}: a user prompt cancelled
@@ -604,6 +618,8 @@ export interface DroppedPrompt {
 
 /** Options for AgentSession.followUp(). */
 export interface FollowUpOptions {
+	/** Whether a leading slash may be rejected as an extension command instead of queued literal text (default true). */
+	runCommands?: boolean;
 	/** Enqueue as a hidden developer message instead of a user follow-up. */
 	synthetic?: boolean;
 	/** Whether to expand file-based prompt templates (default: true). */
@@ -616,10 +632,18 @@ export interface FollowUpOptions {
 	origin?: MessageOrigin;
 	/** Called synchronously with the messages pushed onto the follow-up queue. See {@link PromptOptions.onPromptQueued}. */
 	onPromptQueued?: PromptOptions["onPromptQueued"];
+	/** See {@link PromptOptions.excludeFileMentions}; carried with the queued message until it runs. */
+	excludeFileMentions?: PromptOptions["excludeFileMentions"];
+	/** Fires once this message is pushed onto its queue. See {@link PromptOptions.onPromptDispatched}. */
+	onPromptDispatched?: () => void;
 }
 
 /** Options for AgentSession.steer(). */
 export interface SteerOptions {
+	/** Whether a leading slash may be rejected as an extension command instead of queued literal text (default true). */
+	runCommands?: boolean;
+	/** Whether to expand file-based prompt templates (default: true). */
+	expandPromptTemplates?: boolean;
 	/** Explicit billing/initiator attribution. */
 	attribution?: MessageAttribution;
 	/** Reserved session entry id for the queued user message; see {@link PromptOptions.entryId}. */
@@ -628,6 +652,10 @@ export interface SteerOptions {
 	origin?: MessageOrigin;
 	/** Called synchronously with the messages pushed onto the steering queue. See {@link PromptOptions.onPromptQueued}. */
 	onPromptQueued?: PromptOptions["onPromptQueued"];
+	/** See {@link PromptOptions.excludeFileMentions}; carried with the queued message until it runs. */
+	excludeFileMentions?: PromptOptions["excludeFileMentions"];
+	/** Fires once this message is pushed onto its queue. See {@link PromptOptions.onPromptDispatched}. */
+	onPromptDispatched?: () => void;
 }
 
 /** Options for AgentSession.sendUserMessage(). */

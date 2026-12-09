@@ -10,6 +10,7 @@ import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensi
 import type { ExtensionFactory, InputEvent } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { buildSkillPromptMessage, type Skill } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
 import { CustomEditor } from "@oh-my-pi/pi-tui/prompt/custom-editor";
+import { runAsControlActor } from "@oh-my-pi/pi-coding-agent/control/actor";
 import { CommandController } from "@oh-my-pi/pi-coding-agent/modes/controllers/command-controller";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
 import { getEditorTheme } from "@oh-my-pi/pi-tui/theme/tui-adapters";
@@ -55,15 +56,24 @@ async function createHarness(factory: ExtensionFactory) {
 	);
 	const runner = new ExtensionRunner([extension], runtime, process.cwd(), sessionManager, {} as ModelRegistry);
 	const editor = new CustomEditor(getEditorTheme());
-	const prompt = vi.fn(async (_text: string, _options?: PromptOptions) => true);
+	const prompt = vi.fn(async (_text: string, options?: PromptOptions) => {
+		options?.onPromptDispatched?.();
+		return true;
+	});
 	let submissionGeneration = 0;
 	const session = {
 		extensionRunner: runner,
 		isStreaming: true,
 		isCompacting: false,
 		queuedMessageCount: 0,
+		customCommands: [],
+		promptTemplates: [],
 		prompt,
-		followUp: vi.fn(async (_text: string, _images?: ImageContent[]) => {}),
+		followUp: vi.fn(
+			async (_text: string, _images?: ImageContent[], options?: { onPromptDispatched?: () => void }) => {
+				options?.onPromptDispatched?.();
+			},
+		),
 		buildUserSkillPrompt: buildSkillPromptMessage,
 		promptCustomMessage: vi.fn(async () => true),
 		abort: vi.fn(async () => {
@@ -129,7 +139,8 @@ async function createHarness(factory: ExtensionFactory) {
 	ctx.queueCompactionMessage = (text, mode, images, options) =>
 		helpers.queueCompactionMessage(text, mode, images, options);
 	const controller = new InputController(ctx);
-	ctx.handleQueueCommand = (message, detached) => controller.handleQueueCommand(message, detached);
+	ctx.handleQueueCommand = (message, detached, typedText) =>
+		controller.handleQueueCommand(message, detached, typedText);
 	controller.setupKeyHandlers();
 	controller.setupEditorSubmitHandler();
 	const onSubmit = editor.onSubmit;
@@ -923,4 +934,178 @@ describe("interactive native input ingress", () => {
 		expect(downstream).not.toHaveBeenCalled();
 		expect(h.prompt).not.toHaveBeenCalled();
 	});
+});
+
+describe("composer @ agent mentions", () => {
+	function withMentions(h: Awaited<ReturnType<typeof createHarness>>) {
+		const send = vi.fn(async (to: string, _message: string) => ({ text: `sent to ${to}`, isError: false }));
+		Object.defineProperties(h.ctx, {
+			agentMentions: {
+				value: { mentionable: (name: string) => ["Scout", "Worker", "focused-task"].includes(name) },
+			},
+			sendAsIrcOperator: { value: send },
+			showWarning: { value: vi.fn() },
+			handleBashCommand: { value: vi.fn(async () => {}) },
+			slashCommandNames: { value: [] },
+			handleEvalCommand: { value: vi.fn(async () => {}) },
+		});
+		Object.assign(h.session, { isBashRunning: false, isEvalLanguageRunning: () => false });
+		return send;
+	}
+
+	for (const [label, key] of [
+		["Enter", ENTER],
+		["Ctrl+Enter", FOLLOW_UP],
+	] as const) {
+		it(`${label} DMs each distinct mentioned agent the whole message and still prompts`, async () => {
+			const h = await createHarness(() => {});
+			const send = withMentions(h);
+			h.editor.setText("@Scout and @Worker, then @Scout again @nobody");
+			await h.pressSubmit(key);
+			expect(send.mock.calls).toEqual([
+				["Scout", "@Scout and @Worker, then @Scout again @nobody"],
+				["Worker", "@Scout and @Worker, then @Scout again @nobody"],
+			]);
+			expect(h.prompt).toHaveBeenCalledTimes(1);
+			expect(h.prompt.mock.calls[0]?.[0]).toBe("@Scout and @Worker, then @Scout again @nobody");
+		});
+
+		it(`${label} sends no DM for commands, local code, or a mention a hook added`, async () => {
+			const h = await createHarness(pi => {
+				pi.on("input", event => (event.text === "plain" ? { text: "@Scout plain" } : undefined));
+			});
+			const send = withMentions(h);
+			for (const text of ["!echo @Scout", "$~ print('@Scout')", "/nosuchcommand @Scout", "plain"]) {
+				h.editor.setText(text);
+				await h.pressSubmit(key);
+			}
+			expect(send).not.toHaveBeenCalled();
+		});
+
+		it(`${label} in a focused chat DMs the others it mentions but not the focused agent`, async () => {
+			const h = await createHarness(() => {});
+			const send = withMentions(h);
+			Object.defineProperties(h.ctx, {
+				focusedAgentId: { value: "focused-task" },
+				viewSession: {
+					value: {
+						isStreaming: true,
+						prompt: vi.fn(async (_text: string, options?: PromptOptions) => {
+							options?.onPromptDispatched?.();
+							return true;
+						}),
+					},
+				},
+			});
+			h.editor.setText("@focused-task ask @Scout");
+			await h.pressSubmit(key);
+			expect(send.mock.calls.map(call => call[0])).toEqual(["Scout"]);
+		});
+
+		it(`${label} sends no DM when dispatch rejects before the prompt reaches the session`, async () => {
+			const h = await createHarness(() => {});
+			const send = withMentions(h);
+			h.prompt.mockImplementationOnce(async () => {
+				throw new Error("No model selected");
+			});
+			h.editor.setText("@Scout hi");
+			await h.pressSubmit(key);
+			expect(send).not.toHaveBeenCalled();
+		});
+
+		it(`${label} ignores a mention inside a quoted file reference`, async () => {
+			const h = await createHarness(() => {});
+			const send = withMentions(h);
+			h.editor.setText('@"Planning @Scout notes.md" @Worker hi');
+			await h.pressSubmit(key);
+			expect(send.mock.calls.map(call => call[0])).toEqual(["Worker"]);
+			// The recognized unquoted mention is excluded from file auto-read; the quoted path is not in the exclusion list.
+			expect(h.prompt.mock.calls[0]?.[1]?.excludeFileMentions).toEqual(["Worker"]);
+		});
+
+		it(`${label} queue shorthand does not DM a recipient an input hook added`, async () => {
+			const h = await createHarness(pi => {
+				pi.on("input", event => (event.text === "-> summarize" ? { text: "-> summarize @Scout" } : undefined));
+			});
+			const send = withMentions(h);
+			h.editor.setText("-> summarize");
+			await h.pressSubmit(key);
+			expect(send).not.toHaveBeenCalled();
+		});
+
+		it(`${label} a hook-returned /queue still queues but never DMs a recipient it introduced`, async () => {
+			const h = await createHarness(pi => {
+				pi.on("input", event => (event.text === "summarize" ? { text: "/queue summarize @Scout" } : undefined));
+			});
+			const send = withMentions(h);
+			h.editor.setText("summarize");
+			await h.pressSubmit(key);
+			expect(send).not.toHaveBeenCalled();
+			expect(h.session.followUp.mock.calls.map(call => call[0])).toContain("summarize @Scout");
+		});
+
+		it(`${label} operator-typed /queue still DMs its mentioned agent`, async () => {
+			const h = await createHarness(() => {});
+			const send = withMentions(h);
+			h.editor.setText("/queue ask @Scout");
+			await h.pressSubmit(key);
+			expect(send.mock.calls.map(call => call[0])).toEqual(["Scout"]);
+			expect(h.session.followUp.mock.calls.map(call => call[0])).toContain("ask @Scout");
+		});
+
+		it(`${label} queue shorthand DMs a mentioned agent once queued`, async () => {
+			const h = await createHarness(() => {});
+			const send = withMentions(h);
+			h.editor.setText("-> ask @Scout");
+			await h.pressSubmit(key);
+			expect(send.mock.calls.map(call => call[0])).toEqual(["Scout"]);
+		});
+
+		it("Ctrl+Enter typed /queue during compaction holds its per-item mention intent", async () => {
+			const h = await createHarness(() => {});
+			const send = withMentions(h);
+			Object.assign(h.session, { isCompacting: true });
+			h.editor.setText("/queue ask @Scout");
+			await h.pressSubmit(FOLLOW_UP);
+			expect(send).not.toHaveBeenCalled();
+			const held = h.ctx.compactionQueuedMessages[0];
+			expect(held?.text).toBe("ask @Scout");
+			expect(held?.excludeFileMentions).toEqual(["Scout"]);
+			held?.onDispatched?.();
+			expect(send.mock.calls.map(call => call[0])).toEqual(["Scout"]);
+		});
+
+		it("Ctrl+Enter multi-item /queue during compaction holds per-item intent; plain numbered prose stays one dispatch", async () => {
+			const h = await createHarness(() => {});
+			const send = withMentions(h);
+			Object.assign(h.session, { isCompacting: true });
+			h.editor.setText("/queue\n1. ask @Scout\n2. ask @Worker");
+			await h.pressSubmit(FOLLOW_UP);
+			expect(h.ctx.compactionQueuedMessages.map(m => m.text)).toEqual(["ask @Scout", "ask @Worker"]);
+			// Partial admission: only the first item's dispatch fires its own DM.
+			h.ctx.compactionQueuedMessages[0]?.onDispatched?.();
+			expect(send.mock.calls.map(call => call[0])).toEqual(["Scout"]);
+			h.ctx.compactionQueuedMessages[1]?.onDispatched?.();
+			expect(send.mock.calls.map(call => call[0])).toEqual(["Scout", "Worker"]);
+
+			const prose = await createHarness(() => {});
+			const proseSend = withMentions(prose);
+			Object.assign(prose.session, { isCompacting: true });
+			prose.editor.setText("1. @Scout inspect A\n2. @Scout inspect B");
+			await prose.pressSubmit(FOLLOW_UP);
+			expect(prose.ctx.compactionQueuedMessages).toHaveLength(1);
+			prose.ctx.compactionQueuedMessages[0]?.onDispatched?.();
+			expect(proseSend.mock.calls).toEqual([["Scout", "1. @Scout inspect A\n2. @Scout inspect B"]]);
+		});
+
+		it(`${label} from a remote control client is not sent as the operator`, async () => {
+			const h = await createHarness(() => {});
+			const send = withMentions(h);
+			h.editor.setText("@Scout hi");
+			await runAsControlActor({ connectionId: "c", label: "control", humanAtAdmission: 0, humanNow: () => 0 }, () =>
+				h.pressSubmit(key),
+			);
+			expect(send).not.toHaveBeenCalled();
+		});
+	}
 });

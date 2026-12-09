@@ -36,8 +36,7 @@ The tiny-model CLI and source registry retain **title** and **memory** groupings
   `dlopen` `libstdc++.so.6` and `libgcc_s.so.1`, and they carry their own `DT_RUNPATH`, so nothing in
   the omp executable's own RPATH can resolve them. Set `OMP_NATIVE_LIBRARY_PATH` to the
   colon-separated directories holding those libraries; omp appends it to `LD_LIBRARY_PATH` for the
-  inference worker subprocesses only (never for shell/eval/daemon children). The Nix package
-  (`nix/package.nix`) sets this by default.
+  inference worker subprocesses only (never for shell/eval/daemon children).
 - **One text worker per model/backend, keep-alive not persistent**: each tiny text model/backend
   pair is served by one machine-wide worker owning
   `~/.omp/run/tiny/<model>-<backend>.sock` (Windows: a named pipe).

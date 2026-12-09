@@ -540,6 +540,9 @@ export async function submitInteractiveInput(
 					forwarded = await session.prompt(input.text, {
 						images: input.images,
 						streamingBehavior,
+						onPromptDispatched: input.onPromptDispatched,
+						excludeFileMentions: input.excludeFileMentions,
+						followUpDispatch: input.followUpDispatch,
 						...(input.commandActor && { commandActor: input.commandActor }),
 						followUps: input.followUps,
 						...(live && {

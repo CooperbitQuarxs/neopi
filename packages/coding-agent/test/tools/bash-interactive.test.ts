@@ -82,7 +82,8 @@ describe("runInteractiveBashPty", () => {
 			expect(output).toContain(`probe=from-session term=${hostTerm}`);
 			expect(output).toContain("tty=yes");
 			// The guards never reach the program: it sees the launch values, whatever they are.
-			expect(output).toBe(launch);
+			// Compare the probe line; whether the PTY flushes the final newline before exit varies by host.
+			expect(output.trimEnd()).toBe(launch.trimEnd());
 		},
 	);
 

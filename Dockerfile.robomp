@@ -23,17 +23,11 @@ ARG BUN_VERSION=1.4.4
 # 1) web-builder — Bun + Vite, builds the SolidJS dashboard bundle.
 ############################
 FROM oven/bun:${BUN_VERSION}-slim AS web-builder
-WORKDIR /work
-# Root manifests + the web workspace manifest are enough for `bun install
-# --filter robomp-web` to hydrate just the dashboard's node_modules.
-COPY package.json bun.lock ./
-COPY python/robomp/web/package.json ./python/robomp/web/package.json
-# Root package.json declares patchedDependencies, so the patch file must be
-# present before any root-level `bun install` (even a filtered one).
-COPY patches/*.patch ./patches/
-RUN bun install --filter robomp-web
-COPY --exclude=node_modules --exclude=dist python/robomp/web/ ./python/robomp/web/
-RUN bun --cwd=python/robomp/web run build
+WORKDIR /work/python/robomp/web
+COPY python/robomp/web/package.json python/robomp/web/bun.lock python/robomp/web/bunfig.toml ./
+RUN bun install --frozen-lockfile
+COPY --exclude=node_modules --exclude=dist python/robomp/web/ ./
+RUN bun run build
 
 ############################
 # 2) runtime — pi-base + robomp src + web bundle + pip install
