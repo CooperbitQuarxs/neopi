@@ -183,6 +183,48 @@ describe("IrcBridge broadcast legs reaching a streaming recipient", () => {
 		]);
 	});
 
+	it("does not treat a remote agent with the local parent's id as a parent or local reply target", async () => {
+		const { bridge, steered, observed } = makeStreamingChild();
+		const remote = {
+			sessionId: "peer-session-1234",
+			title: "Other work",
+			primaryId: "Main",
+			actingId: "Main",
+			role: "primary",
+			direction: "inbound",
+		} as const;
+		await bridge.deliver({ id: "remote-1", from: "Main", to: "Child", body: "Check progress", ts: 4, remote });
+
+		expect(steered).toHaveLength(0);
+		expect(bridge.hasQueuedFrom("Main")).toBe(false);
+		expect(bridge.queuedSenders()).toEqual([]);
+		const [record] = bridge.drainPending();
+		if (record?.role !== "custom") throw new Error("Expected an agent-authored IRC record");
+		expect(record.attribution).toBe("agent");
+		expect(record.details).toEqual({ id: "remote-1", from: "Main", message: "Check progress", remote });
+		expect(record.content).toContain("from primary agent `Main` in peer session");
+		expect(record.content).toContain('session: "peer-session-1234"');
+		expect(record.content).not.toContain('to: "Main"');
+		expect(record.content).not.toContain("agent://Main");
+		expect(observed).toContainEqual({ type: "irc_message", message: record });
+	});
+
+	it("identifies an attested non-primary sender by name without representing it as the session's primary", async () => {
+		const { bridge } = makeStreamingChild();
+		const remote = {
+			sessionId: "peer-session-1234",
+			primaryId: "Main",
+			actingId: "Scout",
+			role: "agent",
+			direction: "inbound",
+		} as const;
+		await bridge.deliver({ id: "remote-scout", from: "Scout", to: "Child", body: "Check progress", ts: 4, remote });
+		const [record] = bridge.drainPending();
+		if (record?.role !== "custom") throw new Error("Expected an agent-authored IRC record");
+		expect(record.content).toContain("from agent `Scout` in peer session");
+		expect(record.content).not.toContain("from primary agent");
+	});
+
 	it("shows one live IRC card when the parent observation is later consumed as a steer", async () => {
 		const { bridge, steered, observed } = makeStreamingChild();
 		await bridge.deliver({ id: "d-live", from: "Main", to: "Child", body: "Review the parser", ts: Date.now() });

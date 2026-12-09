@@ -40,7 +40,7 @@ function fixture(manager: SessionManager, agentDir: string, delivery?: Promise<"
 	});
 	const bus = new IrcBus(registry, undefined, agentDir);
 	const history = () => bus.historyForRoot(root);
-	return { bus, delivered, relayed, history, bodies: () => history().map(row => row.message.body) };
+	return { bus, root, delivered, relayed, history, bodies: () => history().map(row => row.message.body) };
 }
 
 describe("operator IRC delivery journal", () => {
@@ -87,6 +87,42 @@ describe("operator IRC delivery journal", () => {
 			await next.bus.send({ from: "Human", to: "Peer", body: "after resume" });
 			expect(notifications).toBe(1);
 			expect(next.bodies()).toEqual([content, "room text", "room text", "after resume"]);
+		} finally {
+			await resumed.close();
+		}
+	});
+
+	it("round-trips the other session's identity and direction with a DM", async () => {
+		using temp = TempDir.createSync("irc-session-history-");
+		const manager = SessionManager.create(temp.path(), temp.path());
+		const agentDir = path.join(temp.path(), "operator-state");
+		const first = fixture(manager, agentDir);
+		const file = manager.getSessionFile()!;
+		const peer = { sessionId: "other-session", primaryId: "Main", title: "Other workspace" };
+		try {
+			await manager.ensureOnDisk();
+			first.bus.setSessionTransport(first.root, {
+				list: async () => [peer],
+				send: async (_id, payload) => ({ to: payload.to, outcome: "injected" }),
+			});
+			await first.bus.sendToSession(first.root.id, peer.sessionId, "Compare findings");
+		} finally {
+			await manager.close();
+		}
+
+		const resumed = await SessionManager.open(file, undefined, undefined, { throwIfMissing: true });
+		try {
+			const next = fixture(resumed, agentDir);
+			expect(next.history()).toEqual([
+				expect.objectContaining({
+					outcome: "injected",
+					message: expect.objectContaining({
+						body: "Compare findings",
+						remote: { ...peer, actingId: peer.primaryId, role: "primary", direction: "outbound" },
+					}),
+				}),
+			]);
+			expect(next.delivered).toEqual([]);
 		} finally {
 			await resumed.close();
 		}

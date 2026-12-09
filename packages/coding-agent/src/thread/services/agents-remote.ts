@@ -11,6 +11,17 @@
  */
 import type { IrcDeliveryReceipt, IrcMessage } from "@oh-my-pi/pi-tui/tools/irc";
 import { logger } from "@oh-my-pi/pi-utils";
+import type {
+	IrcBusApi,
+	IrcLocalMessage,
+	IrcSend,
+	IrcSendOptions,
+	IrcSessionSendResult,
+	IrcWaitFilter,
+	UnansweredSend,
+} from "../../irc/bus";
+import type { IrcGroupRequest, IrcGroupResult } from "../../irc/groups";
+import type { SessionIrcPeer } from "../../irc/session-transport";
 import type { AgentAwaitsApi, AwaitHoldOptions, AwaitWaiter } from "../../registry/agent-awaits";
 import type {
 	AdoptOptions,
@@ -28,8 +39,6 @@ import type {
 	RegistryEvent,
 	RegistryListener,
 } from "../../registry/agent-registry";
-import type { IrcBusApi, IrcSendOptions, IrcWaitFilter, UnansweredSend } from "../../irc/bus";
-import type { IrcGroupRequest, IrcGroupResult } from "../../irc/groups";
 import type { AgentSessionHandle } from "../../session/agent-session-handle";
 import type { AgentSessionDisposeOptions } from "../../session/agent-session-types";
 import type { RemoteObject } from "../rpc";
@@ -285,8 +294,21 @@ export class RemoteIrcBus implements IrcBusApi {
 		this.#remote = remote;
 	}
 
-	send(msg: Omit<IrcMessage, "id" | "ts">, opts?: IrcSendOptions): Promise<IrcDeliveryReceipt> {
+	send(msg: IrcSend, opts?: IrcSendOptions): Promise<IrcDeliveryReceipt> {
 		return this.#remote.call("send", msg, opts);
+	}
+
+	listSessions(sender: string): Promise<SessionIrcPeer[]> {
+		return this.#remote.call("listSessions", sender);
+	}
+
+	sendToSession(
+		sender: string,
+		sessionId: string,
+		body: string,
+		options?: { progress?: boolean },
+	): Promise<IrcSessionSendResult> {
+		return this.#remote.call("sendToSession", sender, sessionId, body, options);
 	}
 
 	group(sender: string, request: IrcGroupRequest): Promise<IrcGroupResult> {
@@ -323,7 +345,7 @@ export class RemoteIrcBus implements IrcBusApi {
 		return this.#remote.callSync("take", agentId, from);
 	}
 
-	park(msg: Omit<IrcMessage, "id" | "ts">): IrcMessage {
+	park(msg: IrcLocalMessage): IrcMessage {
 		return this.#remote.callSync("park", msg);
 	}
 

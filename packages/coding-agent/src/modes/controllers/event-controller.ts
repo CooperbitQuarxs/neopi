@@ -108,6 +108,23 @@ const MAX_OPERATOR_IRC_NOTICES = 4;
 
 const RAW_PARTIAL_JSON_RENDERERS: Record<string, true> = { bash: true, edit: true, apply_patch: true };
 
+function customMessageSignature(message: {
+	role: string;
+	customType: string;
+	timestamp: number;
+	details?: unknown;
+}): string {
+	const { role, customType, timestamp, details } = message;
+	const id = isRecord(details)
+		? customType === "irc:incoming"
+			? details.id
+			: customType === "irc:relay"
+				? details.messageId
+				: undefined
+		: undefined;
+	return `${role}:${customType}:${typeof id === "string" ? `id:${id}` : timestamp}`;
+}
+
 function hasCommittedTodo(events: unknown): boolean {
 	return (
 		Array.isArray(events) && events.some(event => isRecord(event) && event.op === "todo" && event.committed === true)
@@ -1341,7 +1358,7 @@ export class EventController {
 				// Streaming is excluded so live-turn rendering is unchanged.
 				return;
 			}
-			const signature = `${event.message.role}:${event.message.customType}:${event.message.timestamp}`;
+			const signature = customMessageSignature(event.message);
 			if (this.#renderedCustomMessages.has(signature)) {
 				return;
 			}
@@ -1499,8 +1516,7 @@ export class EventController {
 		const operatorCopy = operatorId !== undefined && isOperatorIrcNotice(event.message, operatorId);
 		if (operatorCopy && !this.ctx.ircClient?.relayNotifies(event.message.details)) return;
 		const details: unknown = event.message.details;
-		const messageId = isRecord(details) && typeof details.messageId === "string" ? details.messageId : undefined;
-		const signature = `${event.message.role}:${event.message.customType}:${messageId ?? event.message.timestamp}`;
+		const signature = customMessageSignature(event.message);
 		if (this.#renderedCustomMessages.has(signature)) {
 			return;
 		}

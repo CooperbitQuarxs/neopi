@@ -1,6 +1,7 @@
 import { beforeAll, describe, expect, it, vi } from "bun:test";
 import { setMenuSearchVimMode } from "@oh-my-pi/pi-tui";
 import { initTheme, theme } from "@oh-my-pi/pi-tui/theme";
+import type { IrcLogEntry } from "@oh-my-pi/pi-tui/tools/irc";
 import { IrcBus } from "../../src/irc/bus";
 import {
 	IRC_TRAFFIC_ID,
@@ -9,6 +10,7 @@ import {
 	ircEntryConversationId,
 	ircEntryId,
 	ircRoomId,
+	ircSessionDmId,
 	otherIrcDmPeer,
 } from "../../src/irc/client-model";
 import type { DescribeContext, NativeChild, NativeNode } from "@oh-my-pi/pi-tui/native/node";
@@ -551,6 +553,128 @@ describe("IRC client", () => {
 });
 
 describe("IRC conversation client model", () => {
+	it("opens the stable remote session on arrival without merging identically named local or remote agents", async () => {
+		await initTheme(false);
+		const listeners = new Set<() => void>();
+		const entries: IrcLogEntry[] = [];
+		const source = {
+			entries: () => entries,
+			subscribe: (listener: () => void) => {
+				listeners.add(listener);
+				return () => {
+					listeners.delete(listener);
+				};
+			},
+		};
+		const push = (id: string, from: string, to: string, remote?: IrcLogEntry["message"]["remote"]) => {
+			entries.push({ message: { id, from, to, body: id, ts: 1, remote }, outcome: "injected", broadcast: false });
+			for (const listener of listeners) listener();
+		};
+		const first = ircSessionDmId("workspace-one");
+		const second = ircSessionDmId("workspace-two");
+		const local = ircDmId("Main", "Operator");
+		const client = new IrcClientModel(source, { operatorId: "Operator", rootId: "Main" });
+		let actions = 0;
+		const overlay = new IrcClientComponent({
+			model: client,
+			host: {
+				operatorId: "Operator",
+				operatorName: "Operator",
+				agents: () => [],
+				rooms: () => [],
+				act: () => {
+					actions++;
+					return undefined;
+				},
+			},
+			onClose: () => {},
+			requestRender: () => {},
+			maxRows: () => 24,
+		});
+		try {
+			push("local", "Operator", "Main");
+			push("other session", "Main", "Main", {
+				sessionId: "workspace-two",
+				title: "Work",
+				primaryId: "Main",
+				actingId: "Main",
+				role: "primary",
+				direction: "inbound",
+			});
+			push("remote ping", "Scout", "Main", {
+				sessionId: "workspace-one",
+				title: "Work",
+				primaryId: "Main",
+				actingId: "Scout",
+				role: "agent",
+				direction: "inbound",
+			});
+			push("explicit reply", "Main", "Main", {
+				sessionId: "workspace-one",
+				title: "Renamed Work",
+				primaryId: "Main",
+				actingId: "Main",
+				role: "primary",
+				direction: "outbound",
+			});
+			expect(bodies(client, local)).toEqual(["local"]);
+			expect(bodies(client, second)).toEqual(["other session"]);
+			expect(bodies(client, first)).toEqual(["remote ping", "explicit reply"]);
+			expect(otherIrcDmPeer(first, "Operator")).toBeUndefined();
+			expect(client.unread(second)).toBe(1);
+			overlay.open();
+			expect(client.selected).toBe(first);
+			const screen = Bun.stripANSI(overlay.render(180).join("\n"));
+			expect(screen).toContain("session Renamed Work (workspace-one)");
+			expect(screen).toContain("Scout (agent)");
+			expect(screen).toContain("→ Main (primary)");
+			expect(screen).not.toContain("@ session");
+			expect(screen).toContain("Ask your agent to reply to this session");
+			const nativeContext: DescribeContext = {
+				cols: 180,
+				reduceMotion: false,
+				dark: true,
+				supports: () => true,
+				feature: () => true,
+			};
+			const native = JSON.stringify(overlay.describe(nativeContext));
+			expect(native).toContain("session Renamed Work (workspace-one)");
+			expect(native).toContain("Scout (agent)");
+			expect(native).toContain("Main (primary)");
+			expect(native).toContain("Ask your agent to reply to this session");
+			overlay.handleInput("\r");
+			overlay.handleInput("should not send");
+			overlay.handleInput("\r");
+			expect(actions).toBe(0);
+			expect(client.unread(first)).toBe(0);
+			expect(client.unread(second)).toBe(1);
+			client.setPinned(first, true);
+			client.setNotificationLevel(second, "none");
+			const restored = new IrcClientModel(source, {
+				operatorId: "Operator",
+				rootId: "Main",
+				snapshot: client.snapshot(),
+			});
+			try {
+				expect(restored.conversations()[0]).toMatchObject({ id: first, pinned: true, unread: 0 });
+				push("quiet", "Main", "Main", {
+					sessionId: "workspace-two",
+					primaryId: "Main",
+					actingId: "Main",
+					role: "primary",
+					direction: "inbound",
+				});
+				expect(restored.unread(second)).toBe(2);
+				expect(restored.open()).toBe(first);
+			} finally {
+				restored.dispose();
+			}
+		} finally {
+			overlay.dispose();
+			client.dispose();
+		}
+	});
+
 	it("projects both directions of a DM in send order and previews without clearing unread", async () => {
 		const { bus, source } = fixture();
 		await send(bus, "A", "Shayna", "question");
