@@ -1311,6 +1311,7 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 			projectPromptTemplate,
 			{
 				...data,
+				contextOnly,
 				activeRepoContext: activeRepoContextPrompt,
 			},
 			sourceItems,

@@ -5235,8 +5235,11 @@ export const promptAssets: readonly PromptAsset[] = [
 		bundled: asset205,
 		scope: "feature:system/agent-telemetry",
 		group: "core",
-		keys: [{ path: "json", type: "string", required: true, resolution: "session-dependent" }],
-		fixture: { json: "{}" },
+		keys: [
+			{ path: "json", type: "string", required: true, resolution: "session-dependent" },
+			{ path: "rewindRequired", type: "boolean", required: false, resolution: "session-dependent" },
+		],
+		fixture: { json: "{}", rewindRequired: true },
 		consumerHints: [
 			"packages/coding-agent/src/prompts/system/agent-telemetry.md",
 			"packages/coding-agent/src/session/usage-notices.ts",
@@ -5718,9 +5721,12 @@ export const promptAssets: readonly PromptAsset[] = [
 		bundled: ircGroupAdded,
 		scope: "feature:system/irc-groups",
 		group: "core",
-		keys: [{ path: "group", type: "string", required: true, resolution: "runtime-only" }],
-		fixture: { group: "council" },
-		consumerHints: ["packages/coding-agent/src/irc/groups.ts"],
+		keys: [
+			{ path: "group", type: "string", required: true, resolution: "runtime-only" },
+			{ path: "verbose", type: "boolean", required: true, resolution: "runtime-only" },
+		],
+		fixture: { group: "council", verbose: true },
+		consumerHints: ["packages/coding-agent/src/irc/bus.ts"],
 	},
 	{
 		id: "system/irc-group-message.md",
@@ -6305,9 +6311,14 @@ export const promptAssets: readonly PromptAsset[] = [
 		group: "core",
 		keys: describePromptContext({
 			...systemPromptContextFixture,
+			contextOnly: false,
 			activeRepoContext: "Active repository: /workspace",
 		}),
-		fixture: { ...systemPromptContextFixture, activeRepoContext: "Active repository: /workspace" },
+		fixture: {
+			...systemPromptContextFixture,
+			contextOnly: false,
+			activeRepoContext: "Active repository: /workspace",
+		},
 		consumerHints: [
 			"packages/coding-agent/src/prompts/system/project-prompt.md",
 			"packages/coding-agent/src/system-prompt.ts",

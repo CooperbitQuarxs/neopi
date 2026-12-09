@@ -64,6 +64,7 @@ import type { Settings } from "./settings";
 import { cfgDisabledProviders, cfgEnabledModels, cfgModelProviderOrder } from "./model-settings";
 import { isModelVariantId } from "./model-variant-settings";
 import { cfgRetryFallbackChains } from "../session/settings";
+import { boundedEditDistance } from "../utils/string-distance";
 
 function isKnownProvider(provider: string): provider is KnownProvider {
 	return provider in DEFAULT_MODEL_PER_PROVIDER;
@@ -939,8 +940,8 @@ function matchModel(
 
 /**
  * The not-found hint for a `provider/id` selector: ` Did you mean a, b, c?` naming up
- * to three ids of that provider that fuzzy-match the id (thinking suffix ignored),
- * or `""` when the selector names no known provider or nothing is close.
+ * to three ids of that provider (thinking suffix ignored), or `""` when the
+ * provider is unknown or nothing is close.
  * Provider-qualified selectors never resolve to these; they only feed the message.
  */
 export function providerModelHint(selector: string, models: readonly Model<Api>[]): string {
@@ -948,14 +949,25 @@ export function providerModelHint(selector: string, models: readonly Model<Api>[
 	if (slashIndex === -1) return "";
 	const lowerProvider = selector.slice(0, slashIndex).toLowerCase();
 	const modelId = splitThinkingSuffix(selector.slice(slashIndex + 1), -1, MAX_THINKING_SUFFIX_OPTIONS).base;
-	const nearMatches = models
-		.filter(model => model.provider.toLowerCase() === lowerProvider)
+	const candidates = models.filter(model => model.provider.toLowerCase() === lowerProvider);
+	const nearMatches = candidates
 		.map(model => ({ model, match: fuzzyMatch(modelId, model.id) }))
 		.filter(entry => entry.match.matches)
 		.sort((a, b) => a.match.score - b.match.score)
 		.slice(0, 3)
 		.map(entry => formatModelString(entry.model));
-	return nearMatches.length > 0 ? ` Did you mean ${nearMatches.join(", ")}?` : "";
+	if (nearMatches.length > 0) return ` Did you mean ${nearMatches.join(", ")}?`;
+
+	// Search matching treats separators as component boundaries. A typo
+	// inside a component should still get a hint, never a resolved model.
+	const typoMatches: string[] = [];
+	const lowerId = modelId.toLowerCase();
+	for (const model of candidates) {
+		if (boundedEditDistance(lowerId, model.id.toLowerCase(), 1) > 1) continue;
+		typoMatches.push(formatModelString(model));
+		if (typoMatches.length === 3) break;
+	}
+	return typoMatches.length > 0 ? ` Did you mean ${typoMatches.join(", ")}?` : "";
 }
 
 /**
