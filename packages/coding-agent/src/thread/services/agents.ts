@@ -102,6 +102,20 @@ export class MainSessionBridge {
 		return this.#open.get(key)?.session;
 	}
 
+	/** Prove the selected sender is a live agent session hosted by this link. */
+	ircSender(id: string): string {
+		const session = AgentRegistry.global().get(id)?.session;
+		if (
+			this.exited.signal.aborted ||
+			!(session instanceof RemoteAgentSession) ||
+			this.session(session.instanceKey) !== session ||
+			session.agentId !== id
+		) {
+			throw new Error("This worker does not host the intersession IRC sender.");
+		}
+		return session.agentId;
+	}
+
 	/** A publisher opened a session: create and hold its canonical mirror. */
 	opened(opened: SessionOpened): void {
 		if (!(opened.host instanceof SessionHostClient)) throw new Error("Session opened without a host");
@@ -301,6 +315,9 @@ function serveLifecycle(bridge: MainSessionBridge): RpcServe<AgentLifecycleManag
 function serveBus(bridge: MainSessionBridge): RpcServe<IrcBus, IrcBusProtocol> {
 	return {
 		send: (bus, msg, opts) => bus.send(msg, opts),
+		listSessions: (bus, sender) => bus.listSessions(bridge.ircSender(sender)),
+		sendToSession: (bus, sender, sessionId, body, options) =>
+			bus.sendToSession(bridge.ircSender(sender), sessionId, body, options),
 		group: (bus, sender, request) => bus.group(sender, request),
 		filterBroadcastTargets: (bus, sender, targets) => bus.filterBroadcastTargets(sender, targets),
 		sentSince: (bus, from, to, sinceTs) => bus.sentSince(from, to, sinceTs),

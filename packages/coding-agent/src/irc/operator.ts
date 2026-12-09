@@ -91,7 +91,8 @@ export type IrcClientOpenRequest = "traffic" | "quickReply" | { messageId: strin
 
 function isConversationId(value: unknown): value is IrcConversationId {
 	return (
-		typeof value === "string" && (value === IRC_TRAFFIC_ID || value.startsWith("room:") || value.startsWith("dm:"))
+		typeof value === "string" &&
+		(value === IRC_TRAFFIC_ID || value.startsWith("room:") || value.startsWith("dm:") || value.startsWith("session:"))
 	);
 }
 
@@ -426,7 +427,7 @@ export class OperatorIrcClient {
 							return t("overlays.irc_client.session_changed");
 						const room = rooms.find(candidate => candidate.name === conversationId.slice(5));
 						if (!room?.joined) return t("overlays.irc_client.read_only");
-					} else if (!otherIrcDmPeer(conversationId, actor)) {
+					} else if (!otherIrcDmPeer(conversationId, actor) && !conversationId.startsWith("session:")) {
 						return t("overlays.irc_client.read_only");
 					}
 					this.model.setNotificationLevel(conversationId, action.level);

@@ -255,6 +255,35 @@ describe("EventController IRC messages", () => {
 		expect(chatContainer.children).toHaveLength(2);
 	});
 
+	it("keeps both remote cards arriving in one millisecond and does not redraw a message when the model consumes it", async () => {
+		const { ctx, chatContainer } = createIrcContext({ liveBlockAbove: true });
+		ctx.initialChatRendered = true;
+		const controller = new EventController(ctx);
+		try {
+			for (const sessionId of ["workspace-one", "workspace-two"]) {
+				const message: CustomMessage = {
+					...createIrcMessage(2),
+					attribution: "agent",
+					details: {
+						id: `message-${sessionId}`,
+						from: "Main",
+						message: `Ready from ${sessionId}`,
+						remote: { sessionId, primaryId: "Main", actingId: "Main", role: "primary", direction: "inbound" },
+					},
+				};
+				await controller.handleEvent({ type: "irc_message", message });
+				await controller.handleEvent({ type: "message_start", message });
+			}
+			expect(chatContainer.children).toHaveLength(3);
+			const rendered = chatContainer.children.map(child => Bun.stripANSI(child.render(80).join("\n")));
+			expect(rendered[0]).toContain("Main (primary) @ session workspace-one");
+			expect(rendered[1]).toContain("Main (primary) @ session workspace-two");
+		} finally {
+			controller.dispose();
+			chatContainer.dispose();
+		}
+	});
+
 	it("shows one group send once, keeping the leg delivered to this session over a leg observed on its way to another member", async () => {
 		const text = "Compare findings.";
 		const body = `Scout sent this to group council, which you are part of.\n\n${text}`;

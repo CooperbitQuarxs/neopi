@@ -24,6 +24,7 @@ function outgoingMessage(args: unknown, result: ToolRenderResult<IrcResultDetail
 		body: args.message,
 		replyTo: typeof args.replyTo === "string" ? args.replyTo.trim() : undefined,
 		progress: args.progress === true,
+		remote: route.remote,
 	});
 }
 

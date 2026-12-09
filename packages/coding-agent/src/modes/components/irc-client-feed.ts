@@ -6,7 +6,7 @@ import { agentColored, agentTinted } from "@oh-my-pi/pi-tui/overlays/agent-ident
 import { clockTime } from "@oh-my-pi/pi-tui/overlays/irc-viewer";
 import { sanitizeDisplaySingleLine, sanitizeDisplayText } from "@oh-my-pi/pi-tui/overlays/extensions/display-text";
 import { theme } from "@oh-my-pi/pi-tui/theme";
-import type { IrcLogEntry } from "@oh-my-pi/pi-tui/tools/irc";
+import { type IrcLogEntry, ircRemoteAgentLabel, ircRemotePartyLabel } from "@oh-my-pi/pi-tui/tools/irc";
 import { t } from "@oh-my-pi/pi-utils/i18n";
 import { ircEntryId } from "../../irc/client-model";
 
@@ -31,9 +31,31 @@ function grouping(
 		previous !== undefined &&
 		!day &&
 		previous.from === message.from &&
+		previous.remote?.direction === message.remote?.direction &&
+		previous.remote?.sessionId === message.remote?.sessionId &&
+		previous.remote?.primaryId === message.remote?.primaryId &&
 		message.ts - previous.ts < GROUP_WINDOW_MS &&
 		(!traffic || (previous.group === message.group && previous.to === message.to));
 	return { day, joined };
+}
+
+/** Traffic identifies the remote session on each header; its own conversation already names it. */
+function entryParties(entry: IrcLogEntry, name: (id: string) => string, traffic: boolean) {
+	const { message, broadcast } = entry;
+	const remote = message.remote;
+	const label = remote && (traffic ? ircRemotePartyLabel(remote) : ircRemoteAgentLabel(remote));
+	const from = remote?.direction === "inbound" && label !== undefined ? label : name(message.from);
+	const to =
+		remote?.direction === "outbound"
+			? label
+			: traffic
+				? message.group
+					? `#${message.group}`
+					: broadcast
+						? "all"
+						: name(message.to)
+				: undefined;
+	return { from: sanitizeDisplaySingleLine(from), to: to === undefined ? undefined : sanitizeDisplaySingleLine(to) };
 }
 
 /** The key a message's native card carries; entry ids hold `:` and `/`, which keypaths cannot. */
@@ -224,11 +246,9 @@ export class IrcClientFeed {
 		traffic: boolean,
 	): NativeNode {
 		const { message, outcome, error } = entry;
-		const spans = [span(sanitizeDisplaySingleLine(name(message.from)), "strong")];
-		if (traffic) {
-			const to = message.group ? `#${message.group}` : entry.broadcast ? "all" : name(message.to);
-			spans.push(span(" → ", "dim"), span(sanitizeDisplaySingleLine(to)));
-		}
+		const { from, to } = entryParties(entry, name, traffic);
+		const spans = [span(from, "strong")];
+		if (to !== undefined) spans.push(span(" → ", "dim"), span(to));
 		spans.push(span(`  ${clockTime(message.ts).slice(0, 5)}`, "dim mono"));
 		const state =
 			outcome === "failed"
@@ -386,10 +406,8 @@ export class IrcClientFeed {
 				rows.push("");
 			}
 			if (!grouped[index]) {
-				const to = traffic
-					? ` ${theme.fg("dim", "→")} ${sanitizeDisplaySingleLine(message.group ? `#${message.group}` : entry.broadcast ? "all" : name(message.to))}`
-					: "";
-				const sender = sanitizeDisplaySingleLine(name(message.from));
+				const { from: sender, to: recipient } = entryParties(entry, name, traffic);
+				const to = recipient === undefined ? "" : ` ${theme.fg("dim", "→")} ${recipient}`;
 				rows.push(
 					paint(
 						`${rail}${agentColored(theme, message.from, theme.bold(sender))}${to}  ${theme.fg("dim", clockTime(message.ts).slice(0, 5))}`,

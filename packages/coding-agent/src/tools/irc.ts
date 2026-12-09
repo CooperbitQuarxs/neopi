@@ -19,10 +19,14 @@ const ircSchema = type({
 		"groups",
 		"members",
 		"my_groups",
+		"sessions",
 		"keep",
 	),
 	"to?": type("string | string[]").describe(
-		"send only: peer ID(s) for a direct message. Use either to or group, never both; omit the other (empty is ignored)",
+		"send only: peer ID(s) for a direct message. Specify exactly one of to, group, or session",
+	),
+	"session?": type("string").describe(
+		"send only: exact session ID from sessions discovery; sends to that session's primary agent",
 	),
 	"group?": type("string").describe(
 		"Group name without a leading #. send (instead of to), create, add, remove, leave, members, keep; omit otherwise",
@@ -30,7 +34,7 @@ const ircSchema = type({
 	"message?": type("string").describe("Text for send or broadcast"),
 	"members?": type("string[]").describe("Peer IDs for create, add, or remove only; omit otherwise"),
 	"reason?": type("string").describe("keep only: why to keep a singleton group longer; omit otherwise"),
-	"replyTo?": type("string").describe("Direct send only: message ID being answered; omit when not replying"),
+	"replyTo?": type("string").describe("Peer direct send only (not session): message ID being answered"),
 	"progress?": type("boolean").describe(
 		"Direct send only: true marks an interim progress note, not an answer; omit (or false) otherwise",
 	),
@@ -47,7 +51,7 @@ interface IrcDetails {
 export class IrcTool implements AgentTool<typeof ircSchema, IrcDetails> {
 	readonly name = "irc";
 	readonly label = "IRC";
-	readonly summary = "Message agents or manage named IRC groups";
+	readonly summary = "Message agents or authorized local sessions, or manage IRC groups";
 	readonly parameters = ircSchema;
 	readonly approval = "read";
 	readonly loadMode = "essential";
@@ -65,6 +69,7 @@ export class IrcTool implements AgentTool<typeof ircSchema, IrcDetails> {
 		const { op, message } = params;
 		const to = (typeof params.to === "string" ? params.to.trim() : params.to?.length) ? params.to : undefined;
 		const group = params.group?.trim() || undefined;
+		const sessionTarget = params.session;
 		const members = params.members?.length ? params.members : undefined;
 		const reason = params.reason?.trim() || undefined;
 		const replyTo = params.replyTo?.trim() ? params.replyTo : undefined;
@@ -77,11 +82,54 @@ export class IrcTool implements AgentTool<typeof ircSchema, IrcDetails> {
 		const registry = this.session.agentRegistry;
 		const senderId = this.session.getAgentId?.();
 		if (!registry || !senderId) return result("IRC is unavailable in this session.", true);
+		if (sessionTarget !== undefined && op !== "send") return result("session is only valid for send.", true);
 
 		let request: IrcGroupRequest;
 		switch (op) {
+			case "sessions": {
+				try {
+					const peers = await IrcBus.global().listSessions(senderId);
+					if (!peers.length) return result("No authorized live IRC sessions found.");
+					return result(`Authorized live IRC sessions (exact IDs):\n${JSON.stringify(peers, null, 2)}`);
+				} catch (error) {
+					return result(error instanceof Error ? error.message : String(error), true);
+				}
+			}
 			case "send": {
 				if (!message?.trim()) return result("A non-empty message is required.", true);
+				if (sessionTarget !== undefined) {
+					if (to !== undefined || group !== undefined)
+						return result("Specify exactly one of to, group, or session.", true);
+					if (!sessionTarget.trim())
+						return result("Specify an exact IRC session ID from sessions discovery.", true);
+					if (replyTo !== undefined) return result("replyTo is not supported for session messages.", true);
+					try {
+						const { message: sent, receipt } = await IrcBus.global().sendToSession(
+							senderId,
+							sessionTarget,
+							message,
+							{
+								progress,
+							},
+						);
+						return {
+							content: [
+								{
+									type: "text",
+									text: `Delivered to session ${JSON.stringify(sessionTarget)} (${receipt.outcome}).`,
+								},
+							],
+							details: {
+								op,
+								receipts: [receipt],
+								outgoing: { from: senderId, to: [sent.to], remote: sent.remote },
+							},
+						};
+					} catch (error) {
+						const text = error instanceof Error ? error.message : String(error);
+						return result(text, true, [{ to: sessionTarget, outcome: "failed", error: text }]);
+					}
+				}
 				if ((group === undefined) === (to === undefined))
 					return result("Specify either to or group, not both.", true);
 				if (group !== undefined || to === "all") {

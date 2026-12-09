@@ -33,6 +33,7 @@ import { agentMesh } from "./mesh";
 import { parsePeerAddress } from "./mesh-protocol";
 import { ircOperatorStatePath } from "./operator-storage";
 import { ircHistoryMaxEntries, ircRelayToMainTranscript } from "./policy";
+import type { SessionIrcOrigin, SessionIrcPayload, SessionIrcPeer, SessionIrcTransport } from "./session-transport";
 import { ircOperatorDirectMessagesEnabled } from "./settings";
 
 interface IrcWaiter {
@@ -60,6 +61,8 @@ export interface IrcWaitFilter {
 
 /** Whether a bus wait under `filter` consumes `msg`. */
 function ircWaitAccepts(filter: IrcWaitFilter, msg: IrcMessage): boolean {
+	// Explicit intersession DMs go to the session, not to a wait for local agents.
+	if (msg.remote) return false;
 	if (filter.from !== undefined && msg.from !== filter.from) return false;
 	if (!filter.directOnly || (!msg.broadcast && !msg.progress)) return true;
 	return !msg.progress && (filter.repliesFrom?.includes(msg.from) ?? false);
@@ -99,7 +102,8 @@ export interface UnansweredSend {
 }
 
 /** A message awaiting delivery; local-only sends never fall through to a peer tunnel. */
-export type IrcSend = Omit<IrcMessage, "id" | "ts"> & { localOnly?: boolean };
+export type IrcLocalMessage = Omit<IrcMessage, "id" | "ts" | "remote"> & { remote?: never };
+export type IrcSend = IrcLocalMessage & { localOnly?: boolean };
 
 /** Options of one {@link IrcBus.send} leg. */
 export interface IrcSendOptions {
@@ -143,10 +147,30 @@ interface IrcGroupScope {
 	ready?: Promise<boolean>;
 }
 
+interface IrcSessionRoute {
+	readonly session: AgentSessionHandle;
+	readonly sessionId: string;
+	readonly transport: Pick<SessionIrcTransport, "list" | "send">;
+}
+
+export interface IrcSessionSendResult {
+	message: IrcMessage;
+	receipt: IrcDeliveryReceipt;
+}
+
 /** Public surface of the process-global IRC bus, implemented locally on main and by a proxy in workers. */
 export interface IrcBusApi {
 	/** Fire-and-forget delivery; the receipt reports how the message reached the recipient. */
 	send(msg: IrcSend, opts?: IrcSendOptions): Promise<IrcDeliveryReceipt>;
+	/** Discover the authorized local sessions for this sender's root. */
+	listSessions(from: string): Promise<SessionIrcPeer[]>;
+	/** Deliver only to the primary of one exact authorized session, or throw on failure. */
+	sendToSession(
+		from: string,
+		sessionId: string,
+		body: string,
+		options?: { progress?: boolean },
+	): Promise<IrcSessionSendResult>;
 	/** Execute a namespace operation on the IRC host. */
 	group(sender: string, request: IrcGroupRequest): Promise<IrcGroupResult>;
 	/** Apply explicit everyone removals to the legacy live-peer broadcast roster. */
@@ -170,7 +194,7 @@ export interface IrcBusApi {
 	/** Copy pending mail without consuming it. */
 	peek(agentId: string, from?: string): IrcMessage[];
 	/** Hold a direct message for a spawned agent that has not started yet; its run takes it on start. */
-	park(msg: Omit<IrcMessage, "id" | "ts">): IrcMessage;
+	park(msg: IrcLocalMessage): IrcMessage;
 	/** Unread count for the local Agent Hub overlay. */
 	unreadCount(agentId: string): number;
 	/** Count a settled job of agent `from` owned by `to` as `from`'s reply to `to`. */
@@ -249,6 +273,7 @@ export class IrcBus implements IrcBusApi {
 	readonly #lifecycle: () => AgentLifecycleApi;
 	readonly #groupScopes = new Map<AgentRef, IrcGroupScope>();
 	readonly #closingGroupRoots = new WeakSet<AgentRef>();
+	readonly #sessionRoutes = new WeakMap<AgentRef, IrcSessionRoute>();
 	readonly #fallbackGroups = new Map<AgentRef | undefined, IrcGroups>();
 	readonly #mailboxes = new Map<string, IrcMessage[]>();
 	/** Kept against the exact parked ref, never handed to a waiter or a replacement agent. */
@@ -298,6 +323,145 @@ export class IrcBus implements IrcBusApi {
 				void this.#deliverDeferred(ref, ref.session);
 			}
 		});
+	}
+
+	/** Bind discovery and delivery to this exact root conversation, not its display name. */
+	setSessionTransport(root: AgentRef, transport: IrcSessionRoute["transport"] | null): void {
+		const sessionId = ircHistorySessionId(root);
+		if (!transport || !root.session || !sessionId || root.kind !== "main" || this.#registry.get(root.id) !== root) {
+			this.#sessionRoutes.delete(root);
+			return;
+		}
+		this.#sessionRoutes.set(root, { transport, session: root.session, sessionId });
+	}
+
+	#isCurrentSessionRoute(root: AgentRef, route: IrcSessionRoute): boolean {
+		return (
+			this.#sessionRoutes.get(root) === route &&
+			this.#registry.get(root.id) === root &&
+			root.status !== "aborted" &&
+			root.session === route.session &&
+			ircHistorySessionId(root) === route.sessionId
+		);
+	}
+
+	/** Only the exact primary or a live subagent in its tree may act for this session. */
+	canSendFromSession(root: AgentRef, from: string): boolean {
+		const ref = this.#registry.get(from);
+		return (
+			!!ref?.session &&
+			ref.status !== "aborted" &&
+			!ref.history?.readOnly &&
+			(ref === root || (ref.kind === "sub" && this.#registry.rootOf(from) === root))
+		);
+	}
+
+	#sessionRouteForSender(from: string): { root: AgentRef; route: IrcSessionRoute; isCurrent: () => boolean } {
+		const root = this.#registry.rootOf(from);
+		const route = root && this.#sessionRoutes.get(root);
+		if (!root || !route) throw new Error("Intersession IRC is not enabled for this session.");
+		const ref = this.#registry.get(from);
+		const sender = ref?.session;
+		const isCurrent = () =>
+			this.#isCurrentSessionRoute(root, route) &&
+			this.#registry.get(from) === ref &&
+			ref?.session === sender &&
+			this.canSendFromSession(root, from);
+		if (!isCurrent()) throw new Error("This sender is not authorized for intersession IRC.");
+		return { root, route, isCurrent };
+	}
+
+	async listSessions(from: string): Promise<SessionIrcPeer[]> {
+		const { route, isCurrent } = this.#sessionRouteForSender(from);
+		const peers = await route.transport.list();
+		if (!isCurrent()) throw new Error("The sending session changed during discovery.");
+		return peers;
+	}
+
+	async sendToSession(
+		from: string,
+		sessionId: string,
+		body: string,
+		options?: { progress?: boolean },
+	): Promise<IrcSessionSendResult> {
+		if (!body.trim()) throw new Error("A non-empty message is required.");
+		const { root, route, isCurrent } = this.#sessionRouteForSender(from);
+		const peer = (await route.transport.list()).find(peer => peer.sessionId === sessionId);
+		if (!isCurrent()) throw new Error("The sending session changed before delivery.");
+		if (!peer) throw new Error(`No authorized live IRC session with exact ID ${JSON.stringify(sessionId)}.`);
+		const progress = options?.progress;
+		const message: IrcMessage = {
+			id: Snowflake.next(),
+			ts: Date.now(),
+			from,
+			to: peer.primaryId,
+			body,
+			progress,
+			remote: { ...peer, actingId: peer.primaryId, role: "primary", direction: "outbound" },
+		};
+		const receipt = await this.#send(
+			message,
+			{ suppressRelay: true },
+			{
+				root,
+				deliver: async () => {
+					try {
+						const receipt = await route.transport.send(
+							sessionId,
+							{ actingId: from, to: peer.primaryId, body, progress },
+							isCurrent,
+						);
+						return { ...receipt, to: sessionId };
+					} catch (error) {
+						return {
+							to: sessionId,
+							outcome: "failed",
+							error: error instanceof Error ? error.message : String(error),
+						};
+					}
+				},
+			},
+		);
+		if (receipt.outcome === "failed") {
+			throw new Error(receipt.error ?? "The receiving session rejected the message.");
+		}
+		return { message, receipt };
+	}
+
+	/** Transport-only ingress: the caller has authenticated the origin and scope. */
+	async receiveSessionMessage(
+		root: AgentRef,
+		origin: SessionIrcOrigin,
+		payload: SessionIrcPayload,
+	): Promise<IrcDeliveryReceipt> {
+		const route = this.#sessionRoutes.get(root);
+		const failed = {
+			to: root.id,
+			outcome: "failed",
+			error: "The receiving IRC session is no longer available.",
+		} as const;
+		if (!route || !this.#isCurrentSessionRoute(root, route) || payload.to !== root.id) return failed;
+		const { sessionId, title, primaryId, actingId } = origin;
+		return this.#send(
+			{
+				id: Snowflake.next(),
+				ts: Date.now(),
+				from: actingId,
+				to: root.id,
+				body: payload.body,
+				progress: payload.progress,
+				...(payload.progress ? { noWake: true } : {}),
+				remote: { sessionId, title, primaryId, actingId, role: origin.role, direction: "inbound" },
+			},
+			{ suppressRelay: true, localOnly: true },
+			{
+				root,
+				deliver: message =>
+					this.#deliver(message, { suppressRelay: true, localOnly: true }, undefined, () =>
+						this.#isCurrentSessionRoute(root, route),
+					),
+			},
+		);
 	}
 
 	async group(sender: string, request: IrcGroupRequest): Promise<IrcGroupResult> {
@@ -480,42 +644,54 @@ export class IrcBus implements IrcBusApi {
 	 * Every attempt, failed ones included, is appended to the operator history
 	 * ({@link history}); that never changes delivery or unread counts.
 	 */
-	async send({ localOnly, ...msg }: IrcSend, opts?: IrcSendOptions): Promise<IrcDeliveryReceipt> {
+	send({ localOnly, remote: _remote, ...msg }: IrcSend, opts?: IrcSendOptions): Promise<IrcDeliveryReceipt> {
 		const message: IrcMessage = {
 			...msg,
 			...(opts?.noWake ? { noWake: true } : {}),
 			id: Snowflake.next(),
 			ts: Date.now(),
 		};
-		// Membership as it is now travels with the message: the transcript shows it
-		// as sent, whatever the groups look like when the session is next opened.
-		const sharedGroups = this.#sharedGroups(message.from, message.to, message.group);
-		if (sharedGroups.length > 0) message.sharedGroups = sharedGroups;
+		return this.#send(message, { ...opts, localOnly });
+	}
+
+	async #send(
+		message: IrcMessage,
+		opts: IrcSendOptions & { localOnly?: boolean },
+		sessionRoute?: { root: AgentRef; deliver: (message: IrcMessage) => Promise<IrcDeliveryReceipt> },
+	): Promise<IrcDeliveryReceipt> {
+		// Remote identities do not participate in the local group namespace.
+		const sharedGroups = sessionRoute ? undefined : this.#sharedGroups(message.from, message.to, message.group);
+		if (sharedGroups?.length) message.sharedGroups = sharedGroups;
 		const seq = this.#nextHistorySeq++;
-		const senderRoot = this.#registry.rootOf(message.from);
+		const senderRoot = sessionRoute?.root ?? this.#registry.rootOf(message.from);
 		const legacyRoot = senderRoot ?? this.#registry.get(MAIN_AGENT_ID);
 		const scope = legacyRoot && { rootId: legacyRoot.id, sessionId: ircHistorySessionId(legacyRoot) };
 		// Unlike the legacy display relay, a journal must have an actual owner.
 		// Incoming mesh sends have no local sender ref; use their local recipient's root.
 		const root =
-			senderRoot ?? (localOnly && parsePeerAddress(message.from) ? this.#registry.rootOf(message.to) : undefined);
+			senderRoot ??
+			(opts.localOnly && parsePeerAddress(message.from) ? this.#registry.rootOf(message.to) : undefined);
 		const sessionId = root === legacyRoot ? scope?.sessionId : root && ircHistorySessionId(root);
 		const journalScope = root && sessionId ? this.#historyJournal(root, sessionId) : undefined;
 		const order = journalScope?.journal.reserveOrder();
 		// Taken before delivery: a reply sent while this message is still being
 		// delivered must still order after it.
-		const mark: SendMark = { ts: message.ts, seq: ++this.#sendSeq, excerpt: excerptOf(message.body) };
+		const mark: SendMark | undefined = sessionRoute
+			? undefined
+			: { ts: message.ts, seq: ++this.#sendSeq, excerpt: excerptOf(message.body) };
 		const relaySession = legacyRoot?.session;
-		const receipt = await this.#deliver(message, { ...opts, localOnly }, () => {
-			if (
-				legacyRoot &&
-				this.#registry.get(legacyRoot.id) === legacyRoot &&
-				legacyRoot.session === relaySession &&
-				ircHistorySessionId(legacyRoot) === scope?.sessionId
-			) {
-				this.#relayToMainUi(legacyRoot, message);
-			}
-		});
+		const receipt = sessionRoute
+			? await sessionRoute.deliver(message)
+			: await this.#deliver(message, opts, () => {
+					if (
+						legacyRoot &&
+						this.#registry.get(legacyRoot.id) === legacyRoot &&
+						legacyRoot.session === relaySession &&
+						ircHistorySessionId(legacyRoot) === scope?.sessionId
+					) {
+						this.#relayToMainUi(legacyRoot, message);
+					}
+				});
 		const entry: IrcLogEntry = {
 			message,
 			outcome: receipt.outcome,
@@ -544,7 +720,7 @@ export class IrcBus implements IrcBusApi {
 			}
 		}
 		this.#recordHistory({ entry, scope, seq }, cap);
-		if (receipt.outcome !== "failed") {
+		if (mark && receipt.outcome !== "failed") {
 			if (message.progress) {
 				this.#record(this.#lastProgress, message.from, message.to, mark);
 			} else {
@@ -558,7 +734,7 @@ export class IrcBus implements IrcBusApi {
 		return receipt;
 	}
 
-	park(msg: Omit<IrcMessage, "id" | "ts">): IrcMessage {
+	park({ remote: _remote, ...msg }: IrcLocalMessage): IrcMessage {
 		const message: IrcMessage = { ...msg, id: Snowflake.next(), ts: Date.now() };
 		const mark: SendMark = { ts: message.ts, seq: ++this.#sendSeq, excerpt: excerptOf(message.body) };
 		this.#enqueue(message);
@@ -701,7 +877,8 @@ export class IrcBus implements IrcBusApi {
 	async #deliver(
 		message: IrcMessage,
 		opts: IrcSendOptions & { localOnly?: boolean },
-		relay: () => void,
+		relay?: () => void,
+		isCurrent?: () => boolean,
 	): Promise<IrcDeliveryReceipt> {
 		const ref = this.#registry.get(message.to);
 		const mesh = ref || opts.localOnly || message.noWake ? undefined : agentMesh();
@@ -813,13 +990,15 @@ export class IrcBus implements IrcBusApi {
 			}
 		}
 
+		if (isCurrent && !isCurrent()) {
+			return { to: message.to, outcome: "failed", error: "The receiving IRC session changed during delivery." };
+		}
 		// A pending bus wait from the recipient consumes the message directly
-		// and never hits the inbox; the `wait` tool hands it to its own session,
-		// which injects it as a user turn.
+		// and never hits the inbox. It only accepts messages in the local namespace.
 		const waiter = message.noWake ? undefined : this.#takeMatchingWaiter(message);
 		if (waiter) {
 			waiter.resolve(message);
-			if (!opts.suppressRelay) relay();
+			if (!opts.suppressRelay) relay?.();
 			return { to: message.to, outcome: revived ? "revived" : "injected" };
 		}
 
@@ -829,7 +1008,7 @@ export class IrcBus implements IrcBusApi {
 
 		try {
 			const delivery = await session.deliverIrcMessage(message);
-			if (!opts.suppressRelay) relay();
+			if (!opts.suppressRelay) relay?.();
 			return { to: message.to, outcome: revived ? "revived" : delivery };
 		} catch (error) {
 			if (message.noWake) {
@@ -844,11 +1023,9 @@ export class IrcBus implements IrcBusApi {
 					error: error instanceof Error ? error.message : String(error),
 				};
 			}
-			// Live hand-off failed (e.g. recipient disposed mid-shutdown): buffer
-			// the message so a later `wait`/`inbox` from the recipient can still
-			// pick it up. The receipt stays "failed" — the recipient has not
-			// seen it.
-			this.#enqueue(message);
+			// A failed local hand-off may be drained later. A session DM must not
+			// outlive its conversation in a mailbox keyed only by agent ID.
+			if (!message.remote) this.#enqueue(message);
 			return {
 				to: message.to,
 				outcome: "failed",

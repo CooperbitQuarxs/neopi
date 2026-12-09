@@ -34,7 +34,7 @@ import {
 import { escCloseButton } from "@oh-my-pi/pi-tui/native/overlay";
 import { sanitizeDisplaySingleLine } from "@oh-my-pi/pi-tui/overlays/extensions/display-text";
 import { clockTime } from "@oh-my-pi/pi-tui/overlays/irc-viewer";
-import type { IrcLogEntry } from "@oh-my-pi/pi-tui/tools/irc";
+import { type IrcLogEntry, ircRemotePartyLabel, ircRemoteSessionLabel } from "@oh-my-pi/pi-tui/tools/irc";
 import { CustomEditor } from "@oh-my-pi/pi-tui/prompt/custom-editor";
 import { getEditorTheme, theme } from "@oh-my-pi/pi-tui/theme";
 import { t, type TranslationValues } from "@oh-my-pi/pi-utils/i18n";
@@ -49,6 +49,7 @@ import {
 	ircEntryId,
 	type IrcNotificationLevel,
 	ircRoomId,
+	ircSessionDmPeer,
 	otherIrcDmPeer,
 } from "../../irc/client-model";
 import { IrcClientFeed } from "./irc-client-feed";
@@ -320,7 +321,9 @@ export class IrcClientComponent implements Component {
 		if (cached?.entries === entries && cached.query === query) return cached.result;
 		const match = matcher(query);
 		const result = entries.filter(({ message }) =>
-			match(`${sanitizeDisplaySingleLine(this.#name(message.from))}: ${message.groupText ?? message.body}`),
+			match(
+				`${sanitizeDisplaySingleLine(message.remote?.direction === "inbound" ? ircRemotePartyLabel(message.remote) : this.#name(message.from))}: ${message.groupText ?? message.body}`,
+			),
 		);
 		this.#messageMatches = { entries, query, result };
 		return result;
@@ -339,9 +342,22 @@ export class IrcClientComponent implements Component {
 		}
 	}
 
-	#title(id: IrcConversationId): string {
+	#title(id: IrcConversationId, compact = false): string {
 		if (id === IRC_TRAFFIC_ID) return label("traffic");
 		if (id.startsWith("room:")) return `#${sanitizeDisplaySingleLine(id.slice(5))}`;
+		const sessionId = ircSessionDmPeer(id);
+		if (sessionId) {
+			const remote = this.#model.entries(id).at(-1)?.message.remote;
+			// The sidebar is narrow: lead with the title and keep a short ID suffix so equal titles stay distinct.
+			const short = sessionId.slice(-8);
+			return sanitizeDisplaySingleLine(
+				compact
+					? remote?.title
+						? `${remote.title} · ${short}`
+						: `session ${short}`
+					: ircRemoteSessionLabel(remote ?? { sessionId }),
+			);
+		}
 		const other = otherIrcDmPeer(id, this.#host.operatorId);
 		if (other) return sanitizeDisplaySingleLine(this.#name(other));
 		const { message } = this.#model.entries(id)[0] ?? {};
@@ -372,6 +388,7 @@ export class IrcClientComponent implements Component {
 		const operator = this.#host.operatorId;
 		if (!operator) return undefined;
 		const { message } = entry;
+		if (message.remote) return ircEntryConversationId(entry);
 		if (message.group !== undefined) return ircRoomId(message.group);
 		if (message.from !== operator) return ircDmId(operator, message.from);
 		// An outgoing DM is already in the right conversation; a broadcast has no single recipient.
@@ -385,7 +402,7 @@ export class IrcClientComponent implements Component {
 		this.#names = new Map(agents.map(agent => [agent.id, agent.name]));
 		for (const room of rooms) for (const member of room.members) this.#names.set(member.id, member.name);
 		const conversations = this.#model.conversations(rooms.map(room => room.name));
-		const dms = conversations.filter(item => item.kind === "dm");
+		const dms = conversations.filter(item => item.kind !== "room");
 		const roomItems = conversations.filter(item => item.kind === "room");
 		const query = this.#search.query;
 		const match = matcher(query);
@@ -396,7 +413,7 @@ export class IrcClientComponent implements Component {
 			key: item.id,
 			type: "conversation",
 			conversation: item,
-			text: this.#title(item.id),
+			text: this.#title(item.id, true),
 		});
 		const create: SidebarRow[] = this.#host.canCreate
 			? [{ key: "new_room", type: "shortcut", text: label("new_room") }]
@@ -440,7 +457,7 @@ export class IrcClientComponent implements Component {
 		const active = this.#model.selected;
 		if (this.#page === "quick" && !query && active !== IRC_TRAFFIC_ID && !quick.some(item => item.key === active)) {
 			const item = conversations.find(item => item.id === active);
-			if (!item) quick.splice(2, 0, { key: active, type: "conversation", text: this.#title(active) });
+			if (!item) quick.splice(2, 0, { key: active, type: "conversation", text: this.#title(active, true) });
 		}
 		if (this.#sidebar.setItems(quick, preferred ?? this.#sidebar.selectedKey)) this.#sidebarView.reveal();
 		if (this.#page === "roster") {
@@ -608,6 +625,10 @@ export class IrcClientComponent implements Component {
 		this.#invite.open(room.name, room.name);
 	}
 
+	#isAddressedDm(id: IrcConversationId): boolean {
+		return !!(otherIrcDmPeer(id, this.#host.operatorId) || (this.#host.operatorId && ircSessionDmPeer(id)));
+	}
+
 	#optionsFor(id: IrcConversationId): void {
 		if (id === IRC_TRAFFIC_ID || this.#busy) return;
 		const room = this.#room(id);
@@ -615,7 +636,7 @@ export class IrcClientComponent implements Component {
 		const choices: Choice[] = [
 			{ label: label(pinned ? "unpin" : "pin"), run: () => this.#model.setPinned(id, !pinned) },
 		];
-		if ((room && supports(room, "notifications")) || otherIrcDmPeer(id, this.#host.operatorId))
+		if ((room && supports(room, "notifications")) || this.#isAddressedDm(id))
 			choices.push({
 				label: label("notifications"),
 				run: () => {
@@ -1254,7 +1275,7 @@ export class IrcClientComponent implements Component {
 				row.type === "conversation" &&
 				row.key !== IRC_TRAFFIC_ID &&
 				this.#model.notificationLevel(row.key) === "none";
-			const lead = `${conversation?.pinned ? "★ " : ""}${unread && conversation?.kind === "dm" ? "✉ " : ""}`;
+			const lead = `${conversation?.pinned ? "★ " : ""}${unread && conversation && conversation.kind !== "room" ? "✉ " : ""}`;
 			const tone = unread && !quiet ? "accent" : row.key === active ? undefined : "muted";
 			return item(key, {
 				label: [span(`${lead}${row.text}`, row.key === active ? `strong${tone ? ` ${tone}` : ""}` : tone)],
@@ -1359,8 +1380,7 @@ export class IrcClientComponent implements Component {
 			attributes.push(`${label("member_count", { count: room.members.length })}: ${names}`);
 		}
 		if (room?.notifications) attributes.push(label(`level.${room.notifications}`));
-		if (otherIrcDmPeer(id, this.#host.operatorId))
-			attributes.push(label(`level.${this.#model.notificationLevel(id)}`));
+		if (this.#isAddressedDm(id)) attributes.push(label(`level.${this.#model.notificationLevel(id)}`));
 		if (attributes.length) head.push(text([span(attributes.join(" · "), "dim")], { truncate: "end" }));
 		const feed = preview ? this.#previewFeed : this.#feed;
 		// Motions measure pages against the share of the window the list may take.
@@ -1387,13 +1407,16 @@ export class IrcClientComponent implements Component {
 			editor.setVimMode(getMenuSearchVimMode());
 			children.push(editor);
 		} else if (!traffic) {
-			const notice =
-				!preview && this.#quickReply && id.startsWith("room:")
-					? label("room_send_unavailable", { room: this.#title(id) })
-					: label(preview ? "preview_only" : "read_only");
+			const notice = this.#readOnlyNotice(id, preview);
 			children.push(keyed(text([span(notice, "dim")]), "composer"));
 		}
 		return col(children, { gap: "sm", grow: 1 });
+	}
+
+	#readOnlyNotice(id: IrcConversationId, preview: boolean): string {
+		if (preview) return label("preview_only");
+		if (this.#quickReply && id.startsWith("room:")) return label("room_send_unavailable", { room: this.#title(id) });
+		return label(ircSessionDmPeer(id) ? "session_read_only" : "read_only");
 	}
 
 	#describeMembers(room: IrcClientRoom | undefined): NativeNode {
@@ -1626,7 +1649,10 @@ export class IrcClientComponent implements Component {
 					? (item.conversation?.unread ?? (item.key === IRC_TRAFFIC_ID ? this.#model.unread() : 0))
 					: 0;
 			const pin = item.type === "conversation" && item.conversation?.pinned ? "★ " : "";
-			const envelope = unread && item.type === "conversation" && item.conversation?.kind === "dm" ? "✉ " : "";
+			const envelope =
+				unread && item.type === "conversation" && item.conversation && item.conversation.kind !== "room"
+					? "✉ "
+					: "";
 			const quiet =
 				item.type === "conversation" &&
 				item.key !== IRC_TRAFFIC_ID &&
@@ -1715,8 +1741,7 @@ export class IrcClientComponent implements Component {
 			attributes.push(`${label("member_count", { count: room.members.length })}: ${names}`);
 		}
 		if (room?.notifications) attributes.push(label(`level.${room.notifications}`));
-		if (otherIrcDmPeer(id, this.#host.operatorId))
-			attributes.push(label(`level.${this.#model.notificationLevel(id)}`));
+		if (this.#isAddressedDm(id)) attributes.push(label(`level.${this.#model.notificationLevel(id)}`));
 		const heading = truncateToWidth(
 			`${this.#heading(this.#title(id), "center")}  ${badges.join(" ")}${attributes.length ? theme.fg("dim", `  ${attributes.join(" · ")}`) : ""}`,
 			width,
@@ -1731,11 +1756,7 @@ export class IrcClientComponent implements Component {
 			editor.viewportRowsProvider = () => height - 1;
 			composer = editor.render(width).slice(0, height - 2);
 		} else if (height >= 3 && !traffic) {
-			const notice =
-				!preview && !canSend && this.#quickReply && id.startsWith("room:")
-					? label("room_send_unavailable", { room: this.#title(id) })
-					: label(preview ? "preview_only" : "read_only");
-			composer = [theme.fg("dim", ` ${notice}`)];
+			composer = [theme.fg("dim", ` ${this.#readOnlyNotice(id, preview)}`)];
 		}
 		const feed = preview ? this.#previewFeed : this.#feed;
 		// One row reports where the selection sits and what lies below it.

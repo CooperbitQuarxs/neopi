@@ -14,7 +14,7 @@ import { getKeybindings } from "../keybindings";
 import { extractPrintableText, matchesKey } from "../keys";
 import { routeSgrMouseInput } from "../mouse";
 import { theme } from "../theme/theme";
-import type { IrcLogEntry, IrcLogSource } from "../tools/irc";
+import { type IrcLogEntry, type IrcLogSource, ircRemotePartyLabel } from "../tools/irc";
 import type { Component } from "../tui";
 import { Ellipsis, replaceTabs, truncateToWidth, wrapTextWithAnsi } from "../utils";
 import { sanitizeDisplaySingleLine, sanitizeDisplayText } from "./extensions/display-text";
@@ -194,8 +194,11 @@ export class IrcViewerComponent implements Component {
 
 	#header(entry: IrcLogEntry, selected: boolean): string {
 		const { message } = entry;
-		const from = sanitizeDisplaySingleLine(message.from);
-		const to = sanitizeDisplaySingleLine(message.to);
+		const remote = message.remote;
+		const from = sanitizeDisplaySingleLine(
+			remote?.direction === "inbound" ? ircRemotePartyLabel(remote) : message.from,
+		);
+		const to = sanitizeDisplaySingleLine(remote?.direction === "outbound" ? ircRemotePartyLabel(remote) : message.to);
 		const names = `${from} ${theme.fg("accent", theme.nav.selected)} ${to}`;
 		const meta: string[] = [];
 		if (entry.broadcast) meta.push("broadcast");
@@ -404,6 +407,8 @@ export class IrcViewerComponent implements Component {
 		const entry = this.#visible()[this.#selected];
 		if (!entry || !this.#options.reply) return;
 		const { message } = entry;
+		// This viewer's reply callback only addresses local agents.
+		if (message.remote) return;
 		const to = message.from === this.#options.operatorId ? message.to : message.from;
 		this.#compose = { to, replyTo: message.id };
 		this.#filter.focused = false;
