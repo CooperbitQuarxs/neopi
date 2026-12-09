@@ -3,7 +3,7 @@ import type { AgentHubDeps, AgentHubRemote } from "@oh-my-pi/pi-tui/overlays/age
 import type { AgentHubRegistry, AgentLifecycleLike, AgentRecordLike } from "@oh-my-pi/pi-tui/overlays/agent-hub-types";
 import { type AgentCostSnapshot, aggregateCost } from "@oh-my-pi/pi-tui/overlays/agent-hub-projection";
 import type { AgentTranscriptSource } from "@oh-my-pi/pi-tui/overlays/agent-transcript-viewer";
-import type { ObservableSession, SessionObserverRegistry } from "@oh-my-pi/pi-tui/overlays/session-observer-registry";
+import type { SessionObserverRegistry } from "@oh-my-pi/pi-tui/overlays/session-observer-registry";
 import { getBlobsDir } from "@oh-my-pi/pi-utils";
 import { AgentActivityIndex } from "../activity";
 import { getRoleInfo } from "../config/model-roles";
@@ -133,7 +133,7 @@ export function sumSubagentTreeCost(args: {
 }): number {
 	const { observers, rootSessionFile, sessionCosts } = args;
 	const rows: AgentRef[] = [];
-	const observedById = new Map<string, ObservableSession>();
+	const observedById = observers.sessionsById;
 	// Multi-session hosts (ACP, SDK) register each root as `kind: "main"` under
 	// its own id, not `MAIN_AGENT_ID`. A root and its advisors are billed apart
 	// from the tree, and a root's transcript always belongs to itself.
@@ -142,13 +142,11 @@ export function sumSubagentTreeCost(args: {
 	for (const ref of args.refs) {
 		if (mainIds.has(ref.id)) continue;
 		if (ref.kind === "advisor" && mainIds.has(ref.parentId ?? MAIN_AGENT_ID)) continue;
-		const observed = observers.getSession(ref.id);
 		const inTree = ref.sessionFile
 			? rootSessionFile !== undefined && sessionFileBelongsToRoot(ref.sessionFile, rootSessionFile)
-			: observed !== undefined;
+			: observedById.has(ref.id);
 		if (!inTree) continue;
 		rows.push(ref);
-		if (observed) observedById.set(ref.id, observed);
 	}
 	return aggregateCost({ rows, observedById, sessionCosts });
 }

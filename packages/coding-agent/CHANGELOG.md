@@ -221,6 +221,7 @@
 - Eval `completion()` accepts `provider/model[:effort]` and `@role[:effort]` selectors in addition to the `smol`, `default` and `slow` tiers; bad selectors fail before any request ([#230](https://github.com/PsychedelicShayna/neopi/issues/230)).
 ### Fixed
 
+- The Agent Hub keeps observer lookups limited to visible rows when rendering large rosters, and status-line cost totals reuse the session observer index.
 - NeoProxy `claude/` models now use the Anthropic Messages API, so Claude refusals and replayed thinking behave as they do on Anthropic directly. Thinking that NeoPi can identify as signed under another Anthropic account is dropped instead of being sent as plain text, and unsigned thinking is never sent with an empty signature.
 - Advisors assigned to a model role through role settings (`advisor.activationSet`) now run in spawned subagents using that role, and switch to the execution role's advisors at a prewalk handoff, including after a parked subagent revives. A subagent that names a catalog advisor in its definition gets it even when that advisor is disabled for ordinary sessions; `advisor: false` or `task.agentAdvisor: off` keeps a subagent unadvised.
 - Sessions without an agent id no longer see other agents' evicted background-job records ([#21268](https://github.com/can1357/oh-my-pi/pull/21268) by [@eggpeat](https://github.com/eggpeat)).
