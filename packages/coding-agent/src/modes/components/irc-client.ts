@@ -135,6 +135,7 @@ const FILTERS = ["all", "joined", "not_joined", "pinned", "unread"] as const;
 const SORTS = ["activity", "name", "members"] as const;
 const SEARCH_THEME = { muted: (text: string) => theme.fg("muted", text) };
 const MIN_PANE_WIDTH = 16;
+const NATIVE_SIDEBAR_MAX = "30ch";
 const RECENT_DMS = 6;
 
 function label(key: string, values?: TranslationValues): string {
@@ -1292,12 +1293,14 @@ export class IrcClientComponent implements Component {
 					empty: [span(label("no_dms"), "dim")],
 					actions: { click: "select", dblclick: "activate" },
 					grow: 1,
+					// Bound the list itself so Tern can ellipsize labels before laying out unread counts.
+					max: { w: NATIVE_SIDEBAR_MAX },
 				},
 				"sidebar",
 			),
 		];
 		return keyed(
-			col(children, { gap: "xs", min: { w: "22ch" }, max: { w: "30ch" }, role: "omp.irc.sidebar" }),
+			col(children, { gap: "xs", min: { w: "22ch" }, max: { w: NATIVE_SIDEBAR_MAX }, role: "omp.irc.sidebar" }),
 			"side",
 		);
 	}

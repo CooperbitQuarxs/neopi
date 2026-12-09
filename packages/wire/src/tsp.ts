@@ -550,7 +550,7 @@ export interface TspListProps {
 	selected?: string | null;
 	filter?: string;
 	empty?: TspText;
-	max?: { lines: number } | number;
+	max?: (TspCommonProps["max"] & { lines?: number }) | number;
 	virtual?: boolean;
 }
 export interface TspItemProps {
