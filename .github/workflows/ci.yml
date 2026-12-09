@@ -5,41 +5,20 @@ on:
       branches: [neopi, nightly]
    pull_request:
       branches: [neopi, nightly, "nightly/**"]
-      paths:
-         - "packages/**"
-         - "crates/**"
-         - "scripts/**"
-         - "bazel/**"
-         - "MODULE.bazel"
-         - "MODULE.bazel.lock"
-         - "BUILD.bazel"
-         - ".bazelrc"
-         - ".bazelignore"
-         - ".bazelversion"
-         - "Cargo.toml"
-         - "Cargo.lock"
-         - "deny.toml"
-         - "about.toml"
-         - "LICENSE"
-         - "packages/coding-agent/THIRD-PARTY-NOTICES.txt"
-         - "packages/natives/THIRD-PARTY-NOTICES.txt"
-         - "rust-toolchain.toml"
-         - "rustfmt.toml"
-         - "bun.lock"
-         - "bunfig.toml"
-         - "package.json"
-         - "patches/**"
-         - ".github/**"
-         - "!.github/workflows/deck.yml"
-         - "!.github/scripts/deck-*"
+      paths-ignore:
+         - "**/*.md"
+         - "docs/**"
+         - "deck/**"
+         - ".github/workflows/deck.yml"
+         - ".github/scripts/deck-*"
    # Manual releases use the channel of the selected branch: nightly or stable.
    workflow_dispatch:
 
-# Supersede stale PR heads and nightly checks. Unique groups preserve every
-# running and queued neopi push and manual run.
+# A docs-only nightly push must not cancel validation of the preceding code
+# push. Only PRs supersede earlier runs, since they diff the entire PR.
 concurrency:
-   group: "${{ github.workflow }}-${{ (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/nightly')) && github.ref || github.run_id }}"
-   cancel-in-progress: "${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/nightly') }}"
+   group: "${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}"
+   cancel-in-progress: "${{ github.event_name == 'pull_request' }}"
 
 env:
    FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
@@ -59,6 +38,50 @@ permissions:
    contents: read
 
 jobs:
+   changes:
+      name: Classify changed paths
+      runs-on: ubuntu-22.04
+      env:
+         FULL_CI: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/neopi') }}
+      outputs:
+         core: ${{ steps.paths.outputs.core }}
+         native: ${{ steps.paths.outputs.native }}
+      steps:
+         - uses: actions/checkout@v4
+           if: env.FULL_CI != 'true'
+           with:
+              fetch-depth: 2
+         - id: paths
+           shell: bash
+           env:
+              BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+           run: |
+              set -euo pipefail
+              core=false
+              native=false
+              changed="$RUNNER_TEMP/neopi-changed-paths"
+              # Compare the push's full range (not just its last commit), or
+              # the PR base against GitHub's checked-out merge commit. If the
+              # range is unavailable, run checks instead of silently skipping.
+              if [[ "$FULL_CI" == true || -z "$BASE" || "$BASE" =~ ^0+$ ]] ||
+                 ! { git cat-file -e "$BASE^{commit}" 2>/dev/null || git fetch --no-tags --depth=1 origin "$BASE"; } ||
+                 ! git diff --no-renames --name-only -z "$BASE" HEAD > "$changed"; then
+                core=true
+                native=true
+              else
+                while IFS= read -r -d '' path; do
+                  case "$path" in
+                    *.md|docs/*|deck/*|.github/workflows/deck.yml|.github/scripts/deck-*) continue ;;
+                    crates/*|Cargo.*|deny.toml|rust-toolchain.toml|rustfmt.toml|BUILD.bazel|MODULE.bazel*|.bazel*|bazel/*|.github/workflows/ci.yml) native=true ;;
+                  esac
+                  core=true
+                done < "$changed"
+              fi
+              {
+                echo "core=$core"
+                echo "native=$native"
+              } >> "$GITHUB_OUTPUT"
+
    release_metadata:
       name: Resolve release metadata
       # This short version probe gates binary builds.
@@ -90,11 +113,14 @@ jobs:
 
    check:
       name: Lint, type check & web build
+      needs: [changes]
+      if: needs.changes.outputs.core == 'true'
       runs-on: ubuntu-22.04
       steps:
          - uses: actions/checkout@v4
          - uses: ./.github/actions/bun-install
          - name: Verify Rust license compliance (cargo-deny 0.20.2)
+           if: needs.changes.outputs.native == 'true'
            run: |
               # Prebuilt release binary checked against digests pinned here:
               # `cargo install` compiled cargo-deny from source on every run
@@ -147,6 +173,8 @@ jobs:
    # without bazelisk can commit it as-is.
    bazel_lock:
       name: Check MODULE.bazel.lock freshness
+      needs: [changes]
+      if: needs.changes.outputs.native == 'true'
       runs-on: ubuntu-22.04
       steps:
          - uses: actions/checkout@v4
@@ -163,14 +191,10 @@ jobs:
               name: MODULE.bazel.lock
               path: MODULE.bazel.lock
 
-   # Rust validation (tests, clippy, rustfmt) runs on non-PR events only.
-   # Native-changing PRs are rare enough that they do not warrant PR-side
-   # Rust validation or a PR-side addon build (see native_addons): Rust is
-   # validated post-merge on main (kata remote cache, warm) and again at
-   # release. A skipped required check still satisfies branch protection.
    rust_validate:
       name: Validate Rust workspace (bazel)
-      if: github.event_name != 'pull_request'
+      needs: [changes]
+      if: needs.changes.outputs.native == 'true'
       runs-on: ubuntu-22.04
       steps:
          - uses: actions/checkout@v4
@@ -209,7 +233,8 @@ jobs:
    # together they equal //:natives-all.
    native_targets:
       name: Resolve native addon targets
-      if: github.event_name != 'pull_request'
+      needs: [changes]
+      if: github.event_name != 'pull_request' && needs.changes.outputs.core == 'true'
       runs-on: ubuntu-22.04
       outputs:
          x64: ${{ steps.lists.outputs.x64 }}
@@ -227,12 +252,8 @@ jobs:
                 echo "cross=$(printf '%s\n' "${cross[@]}" | jq -R . | jq -sc .)"
               } >> "$GITHUB_OUTPUT"
 
-   # One leg per addon on non-PR runs (.github/actions/native-addon): restore
-   # the addon this ref already built from identical native sources (exact
-   # key, no fallback) or build it with Bazel and save it. A TypeScript-only
-   # push compiles no Rust; a native change rebuilds every target in parallel
-   # instead of serially. Legs that finish before a superseding nightly push
-   # cancels the run still save, so the next run resumes from them.
+   # Restore each Linux x64 addon by exact native source key or build it with
+   # Bazel and save it. Pushes and dispatches use these for the TS test fan-out.
    native_legs_x64:
       name: "Native addon: ${{ matrix.target }}"
       if: github.event_name != 'pull_request'
@@ -295,8 +316,9 @@ jobs:
    # finish. Job name says "bazel" for continuity with required checks.
    native_addons:
       name: Build native addons (bazel)
-      needs: [native_legs_x64]
-      if: ${{ !cancelled() && (github.event_name == 'pull_request' || needs.native_legs_x64.result == 'success') }}
+      needs: [changes, native_legs_x64]
+      if: ${{ !cancelled() && needs.changes.outputs.core == 'true' &&
+         (github.event_name == 'pull_request' || needs.native_legs_x64.result == 'success') }}
       runs-on: ubuntu-22.04
       outputs:
          # "<artifact-relative path>=<sha256>" pairs; kata consumers restore

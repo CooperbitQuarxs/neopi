@@ -200,10 +200,15 @@ your installed binary automatically.
 
 ### CI checks and platform coverage
 
-GitHub's checks summary counts the jobs created by `.github/workflows/ci.yml`,
-including separate matrix jobs. PRs run Linux validation and reuse cached Linux
-native addons. Every release run builds the remaining native targets and
-cross-compiles eight release binaries on Linux:
+PRs run Linux checks and reuse cached Linux native addons. Docs-only changes
+(`*.md` or `docs/**`) skip NeoPi checks on PRs and `nightly` pushes. Rust
+validation, license checks, and the Bazel lockfile check run when Rust, Bazel,
+or the CI workflow changes, and always on `neopi` pushes and manual runs.
+Deck has a separate Linux workflow for changes under `deck/` or to its
+workflow, and can also run manually.
+
+Every release run builds the remaining native targets and cross-compiles eight
+release binaries on Linux:
 Linux glibc and musl on x64 and ARM64, macOS on Intel and Apple Silicon, and
 Windows on x64 and ARM64.
 
