@@ -57,7 +57,7 @@ describe("configuration view file mapping", () => {
 		);
 	});
 
-	test("maps session settings to the attached sidecar, created or not", async () => {
+	test("maps session settings to the attached sidecar, preferring existing TOML", async () => {
 		const { dir, files } = await fixture();
 		const settings = Settings.isolated();
 		const target = { kind: "settings", scope: "session" } as const;
@@ -69,8 +69,11 @@ describe("configuration view file mapping", () => {
 		expect(await resolve()).toBe(sidecar);
 
 		await Bun.write(sidecar, "colorBlindMode: true\n");
-		await Bun.write(path.join(dir, "session/settings.toml"), "colorBlindMode = false\n");
 		expect(await resolve()).toBe(sidecar);
+
+		const tomlSidecar = path.join(dir, "session/settings.toml");
+		await Bun.write(tomlSidecar, "colorBlindMode = false\n");
+		expect(await resolve()).toBe(tomlSidecar);
 	});
 
 	test("selects canonical or legacy main settings TOML and ignores unsupported TOML families", async () => {

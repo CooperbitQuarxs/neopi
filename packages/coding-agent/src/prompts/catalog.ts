@@ -5762,6 +5762,8 @@ export const promptAssets: readonly PromptAsset[] = [
 		group: "core",
 		keys: [
 			{ path: "from", type: "string", required: true, resolution: "session-dependent" },
+			{ path: "remoteSessionId", type: "string", resolution: "session-dependent" },
+			{ path: "remotePrimary", type: "boolean", required: true, resolution: "session-dependent" },
 			{ path: "message", type: "string", required: true, resolution: "session-dependent" },
 			{ path: "replyTo", type: "string", required: true, resolution: "session-dependent" },
 			{ path: "interrupting", type: "boolean", required: true, resolution: "session-dependent" },
@@ -5770,6 +5772,8 @@ export const promptAssets: readonly PromptAsset[] = [
 		],
 		fixture: {
 			from: "Example from",
+			remoteSessionId: "Example remote session",
+			remotePrimary: true,
 			message: "Example message",
 			replyTo: "Example replyTo",
 			interrupting: true,

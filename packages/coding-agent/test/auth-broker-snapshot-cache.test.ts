@@ -279,16 +279,23 @@ describe("discoverAuthStorage auth-broker snapshot cache", () => {
 	});
 
 	test("fails startup once the broker stays unreachable for the whole retry budget", async () => {
-		// The broker accepts connections and never answers.
-		const reached = Promise.withResolvers<void>();
+		// Only the client's timeouts should interrupt these requests.
+		const reached = [
+			Promise.withResolvers<void>(),
+			Promise.withResolvers<void>(),
+			Promise.withResolvers<void>(),
+		] as const;
+		let requests = 0;
 		const hang = Promise.withResolvers<Response>();
 		const server = Bun.serve({
 			port: 0,
+			idleTimeout: 0,
 			fetch: () => {
-				reached.resolve();
+				reached[requests++]?.resolve();
 				return hang.promise;
 			},
 		});
+		const url = server.url.toString();
 		const turn = () => {
 			const { promise, resolve } = Promise.withResolvers<void>();
 			setImmediate(resolve);
@@ -296,27 +303,41 @@ describe("discoverAuthStorage auth-broker snapshot cache", () => {
 		};
 		vi.useFakeTimers();
 		try {
-			process.env.OMP_AUTH_BROKER_URL = server.url.toString();
+			process.env.OMP_AUTH_BROKER_URL = url;
 			process.env.OMP_AUTH_BROKER_TOKEN = TOKEN;
 			process.env.OMP_AUTH_BROKER_SNAPSHOT_TTL_MS = "0";
 			let settled = false;
 			const retries: AuthBrokerStartupRetry[] = [];
-			const discovered = discoverAuthStorage(tempDir, { onBrokerRetry: retry => retries.push(retry) });
+			const retryReported = Promise.withResolvers<void>();
+			const discovered = discoverAuthStorage(tempDir, {
+				onBrokerRetry: retry => {
+					retries.push(retry);
+					retryReported.resolve();
+				},
+			});
 			const outcome = rejectionOf(discovered).finally(() => {
 				settled = true;
 			});
-			await reached.promise;
-			// Short of 30 s of fake time, startup is still waiting on the broker.
-			for (let second = 1; second < 30; second++) {
-				vi.advanceTimersByTime(1_000);
-				await turn();
-			}
+			await reached[0].promise;
+			// Synchronize with the real HTTP requests before moving the fake clock
+			// again. Two 10 s client timeouts cause a legitimate startup retry.
+			vi.advanceTimersByTime(10_000);
+			await reached[1].promise;
+			vi.advanceTimersByTime(10_000);
+			await retryReported.promise;
+			vi.advanceTimersByTime(500);
+			await reached[2].promise;
+
+			vi.advanceTimersByTime(9_499);
+			await turn();
 			expect(settled).toBe(false);
 			// At 30 s the deadline cancels the request in flight.
-			vi.advanceTimersByTime(1_000);
-			expect(await outcome).toBeInstanceOf(AuthBrokerError);
+			vi.advanceTimersByTime(1);
+			const error = await outcome;
+			expect(error).toBeInstanceOf(AuthBrokerError);
+			expect(error).toMatchObject({ message: expect.stringContaining("after retrying for 30s") });
 			// Giving up is not reported as one more retry.
-			expect(retries).toEqual([]);
+			expect(retries).toMatchObject([{ url, delayMs: 500, budgetMs: 30_000 }]);
 		} finally {
 			vi.useRealTimers();
 			hang.resolve(new Response(null, { status: 503 }));
