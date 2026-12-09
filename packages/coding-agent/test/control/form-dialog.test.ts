@@ -158,6 +158,7 @@ test.each([
 		syncExtensionLinks: () => {},
 		showExtensionError: () => {},
 		closeLinkBrowser: () => {},
+		closeTranscriptCopyMode: () => {},
 		statusLine: { setAwaitingAnswer: () => {} },
 	} as unknown as InteractiveModeContext);
 	const clients: ControlClient[] = [];

@@ -115,7 +115,10 @@ export function createSessionStub(
 		extensionRunner: undefined,
 		effectiveExtensionRoots: { explicit: [], mode: "merge", configured: [], configuredLevel: "user" },
 		// EventController wires this registry into the vocalizer, which resolves the speech role from it.
-		modelRegistry: { getAvailable: () => [] },
+		modelRegistry: {
+			getAvailable: () => [],
+			authStorage: { credentials: { generation: 0 } },
+		},
 		getToolByName: () => undefined,
 		hasBuiltInTool: () => true,
 		getLastAssistantMessage: () => undefined,
@@ -123,6 +126,8 @@ export function createSessionStub(
 			state: { streamMessage: null },
 			getPendingToolResults: () => [],
 			metadataForProvider: () => undefined,
+			peekSteeringQueue: () => [],
+			peekFollowUpQueue: () => [],
 		},
 		getEvalPreludes: () => [],
 		getActiveToolNames: () => [],
@@ -304,6 +309,7 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 		clearPinnedError: vi.fn(),
 		showHookInput: vi.fn(async () => undefined),
 		showHookSelector: vi.fn(async () => undefined),
+		closeTranscriptCopyMode: vi.fn(),
 		addMessageToChat: vi.fn(() => []),
 		rebuildChatFromMessages: vi.fn(),
 		renderInitialMessages: vi.fn(async () => {}),

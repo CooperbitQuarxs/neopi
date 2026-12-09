@@ -271,7 +271,7 @@ describe("SelectorController model selector writes", () => {
 				callbacks: args[4] as modelPickerModule.ModelPickerCallbacks,
 				options: args[5] as modelPickerModule.ModelPickerOptions,
 			};
-			return {};
+			return { dispose: () => {} };
 		} as never);
 		controller.showModelSelector({ temporaryOnly: true });
 		if (!opened) throw new Error("model picker was not opened");
