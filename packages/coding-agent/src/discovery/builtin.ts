@@ -8,7 +8,7 @@ import {
 	getAgentDir,
 	logger,
 	normalizePathForComparison,
-	parseFrontmatter,
+	parseFrontmatterFile,
 	PRODUCT_NAME,
 	tryParseJson,
 } from "@oh-my-pi/pi-utils";
@@ -450,7 +450,14 @@ async function loadStickyRulesFile(filePath: string, level: "user" | "project"):
 	if (!content) return null;
 	const source = createSourceMeta(PROVIDER_ID, filePath, level);
 	const ruleName = level === "project" ? "RULES@project" : "RULES";
-	const rule = discoverRuleFromMarkdown("RULES.md", content, filePath, source, { ruleName });
+	let rule: Rule | null;
+	try {
+		rule = discoverRuleFromMarkdown("RULES.md", content, filePath, source, { ruleName });
+	} catch (error) {
+		// An unusable RULES.toml skips this rule (never the YAML fence) without dropping the provider.
+		logger.warn("Skipping RULES.md with unusable TOML sidecar", { filePath, error: String(error) });
+		return null;
+	}
 	if (!rule) return null;
 	// Force alwaysApply regardless of frontmatter — the whole point of RULES.md
 	// is that its body is carried on every request instead of degrading to an
@@ -685,7 +692,7 @@ async function loadInstructions(ctx: LoadContext): Promise<LoadResult<Instructio
 		const result = await loadFilesFromDir<Instruction>(ctx, instructionsDir, PROVIDER_ID, level, {
 			extensions: ["md"],
 			transform: (name, content, path, source) => {
-				const { frontmatter, body } = parseFrontmatter(content, { source: path });
+				const { frontmatter, body } = parseFrontmatterFile(path, content, { source: path });
 				return {
 					name: name.replace(/\.instructions\.md$/, "").replace(/\.md$/, ""),
 					path,
@@ -814,7 +821,7 @@ async function loadTools(ctx: LoadContext): Promise<LoadResult<CustomTool>> {
 						};
 					}
 					if (name.endsWith(".md")) {
-						const { frontmatter } = parseFrontmatter(content, { source: path });
+						const { frontmatter } = parseFrontmatterFile(path, content, { source: path });
 						const toolName = (frontmatter.name as string) || name.replace(/\.md$/, "");
 						const description =
 							typeof frontmatter.description === "string" && frontmatter.description.trim()

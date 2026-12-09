@@ -1,6 +1,6 @@
 import * as path from "node:path";
 import type { SettingsFileScope } from "@oh-my-pi/pi-tui/overlays/settings-defs";
-import { resolveSettingsTomlPath } from "./settings-toml";
+import { resolveSettingsTomlPath, tomlSiblingPath } from "./settings-toml";
 
 export type ConfigViewTarget =
 	| { kind: "settings"; scope?: SettingsFileScope }
@@ -25,7 +25,12 @@ export async function resolveConfigViewFile(
 	switch (target.kind) {
 		case "settings":
 			// The bound sidecar opens even before its first save; only a session without a file has none.
-			if (target.scope === "session") return files.settings.mirrorState().sessionSettingsPath;
+			if (target.scope === "session") {
+				const sidecar = files.settings.mirrorState().sessionSettingsPath;
+				if (!sidecar) return undefined;
+				const toml = tomlSiblingPath(sidecar);
+				return (await Bun.file(toml).exists()) ? toml : sidecar;
+			}
 			filePath = files.settings.getConfigFile(target.scope);
 			settingsFile = true;
 			break;

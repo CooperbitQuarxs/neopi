@@ -5,7 +5,7 @@ import type { AgentsHubDeps } from "@oh-my-pi/pi-tui/overlays/agents-hub";
 import type { AgentDefinitionDraft, NamedAgentAdvisor } from "@oh-my-pi/pi-tui/overlays/agent-definition-fields";
 import { agentDefinitionFieldSchema } from "@oh-my-pi/pi-tui/overlays/agent-definition-fields";
 import { shortenPath } from "@oh-my-pi/pi-tui/render/render-utils";
-import { getAgentDir, isEnoent } from "@oh-my-pi/pi-utils";
+import { getAgentDir, isEnoent, saveFrontmatterFile } from "@oh-my-pi/pi-utils";
 import { listNamedAdvisors } from "../advisor/config";
 import type { EffectiveExtensionRoots } from "../capability/types";
 import { getConfigDirs } from "../config";
@@ -22,7 +22,11 @@ import type { Settings } from "../config/settings";
 import { refreshAgentDiscovery } from "../task";
 import { createAgentFieldGenerator } from "../task/agent-generation";
 import { listAgentGenerationSources } from "../task/agent-generation-sources";
-import { parseAgentDefinitionDocument, serializeAgentDefinitionDocument } from "../task/agent-definition-document";
+import {
+	agentDefinitionMetadata,
+	parseAgentDefinitionDocument,
+	serializeAgentDefinitionDocument,
+} from "../task/agent-definition-document";
 import { inspectAgentDefinition } from "../task/agent-definition-inspection";
 import { discoverAgents } from "../task/discovery";
 import { resolveAgentPrewalkDefault } from "../task/prewalk";
@@ -126,7 +130,7 @@ export function createAgentsHubDeps(
 					const override = overrides[agent.name];
 					const definition =
 						agent.source !== "bundled" && agent.filePath
-							? parseAgentDefinitionDocument(await Bun.file(agent.filePath).text())
+							? parseAgentDefinitionDocument(await Bun.file(agent.filePath).text(), agent.filePath)
 							: agent;
 					return {
 						...agent,
@@ -256,7 +260,12 @@ export function createAgentsHubDeps(
 					if (!isEnoent(error)) throw error;
 				}
 			}
-			await Bun.write(filePath, raw);
+			// A TOML sidecar beside an existing file receives the metadata; the Markdown keeps its fence.
+			await saveFrontmatterFile(filePath, {
+				frontmatter: agentDefinitionMetadata(definition),
+				body: definition.systemPrompt,
+				document: raw,
+			});
 			await refreshAgentDiscovery(cwd, extensionRoots());
 			return filePath;
 		},

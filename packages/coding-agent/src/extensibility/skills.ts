@@ -857,7 +857,8 @@ export type SkillPromptInput = Pick<ParsedSkillInvocation, "args"> & Partial<Pic
 export async function loadSkillPromptBody(skill: Pick<Skill, "filePath">): Promise<string> {
 	const content = await Bun.file(skill.filePath).text();
 	// Only the body is used: keep HTML comments (`repair: false`) and leave YAML
-	// diagnostics to the loader, which already parsed this frontmatter.
+	// diagnostics to the loader, which already parsed this frontmatter. Stripping
+	// the fence needs no TOML sidecar, so none is read (plugin containment holds).
 	return parseFrontmatter(content, { source: skill.filePath, repair: false, level: "off" }).body.trim();
 }
 

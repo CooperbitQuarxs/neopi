@@ -2,18 +2,24 @@
  * `CHAINS.yml` discovery, editing, and serialization for post-processing
  * chains. Chains live beside advisors' `WATCHDOG.yml`: the project root and the
  * user agent dir, found on the same search path. A project chain shadows a user
- * chain with the same name.
+ * chain with the same name. A `CHAINS.toml` in a directory replaces that
+ * directory's `CHAINS.yml`.
  */
+import * as nodeFs from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { isEnoent, logger } from "@oh-my-pi/pi-utils";
+import { withFileLock } from "@oh-my-pi/pi-utils/file-lock";
+import { parseSettingsToml } from "@oh-my-pi/pi-utils/settings-toml";
 import { YAML } from "bun";
 import type { ChainConfig, ChainConfigScope, ChainStep, ChainsConfigDoc } from "@oh-my-pi/pi-tui/overlays/chain-types";
-import { appendYamlString } from "../advisor/config";
-import { collectConfigCandidates } from "../advisor/watchdog";
+import { appendYamlString, patchRosterToml } from "../advisor/config";
+import { collectRosterCandidates, isTomlConfigPath } from "../advisor/watchdog";
 import { BUILTIN_TOOL_NAMES, normalizeToolNames } from "../tools/builtin-names";
+import { writeFileAtomically } from "../utils/atomic-file";
 
 export const CHAINS_FILE_NAME = "CHAINS.yml";
+const CHAINS_TOML_FILE_NAME = "CHAINS.toml";
 
 const KNOWN_TOOL_NAMES = new Set<string>(BUILTIN_TOOL_NAMES);
 
@@ -98,11 +104,12 @@ function parseChainsDoc(doc: Record<string, unknown>, filePath: string): ChainsC
 }
 
 function parseChainsText(text: string, filePath: string): ChainsConfigDoc {
+	const toml = isTomlConfigPath(filePath);
 	let parsed: unknown;
 	try {
-		parsed = YAML.parse(text);
+		parsed = toml ? parseSettingsToml(text) : YAML.parse(text);
 	} catch (err) {
-		return { chains: [], warnings: [`${filePath}: failed to parse YAML (${String(err)})`] };
+		return { chains: [], warnings: [`${filePath}: failed to parse ${toml ? "TOML" : "YAML"} (${String(err)})`] };
 	}
 	if (parsed === null || parsed === undefined) return { chains: [] };
 	if (typeof parsed !== "object" || Array.isArray(parsed)) {
@@ -117,9 +124,9 @@ export interface DiscoveredChains {
 	warnings: string[];
 }
 
-/** Discover chains from every `CHAINS.yml` on the user + project search path. */
+/** Discover chains from every `CHAINS.toml` or `CHAINS.yml` on the user + project search path. */
 export async function discoverChains(cwd: string, agentDir?: string): Promise<DiscoveredChains> {
-	const items = await collectConfigCandidates(cwd, agentDir, [CHAINS_FILE_NAME]);
+	const items = await collectRosterCandidates(cwd, agentDir, [CHAINS_FILE_NAME]);
 	const chains = new Map<string, ChainConfig>();
 	const warnings: string[] = [];
 	// Candidates arrive user first, then project, so later files shadow earlier ones.
@@ -134,12 +141,17 @@ export async function discoverChains(cwd: string, agentDir?: string): Promise<Di
 	return { chains: [...chains.values()], warnings };
 }
 
-/** `project` → `<projectDir>/CHAINS.yml`, `user` → `<agentDir>/CHAINS.yml`. */
+/**
+ * `project` → `<projectDir>/CHAINS.yml`, `user` → `<agentDir>/CHAINS.yml`; the
+ * `CHAINS.toml` beside it when that scope has one.
+ */
 export function chainsConfigFilePath(scope: ChainConfigScope, dirs: { projectDir: string; agentDir: string }): string {
-	return path.join(scope === "user" ? dirs.agentDir : dirs.projectDir, CHAINS_FILE_NAME);
+	const dir = scope === "user" ? dirs.agentDir : dirs.projectDir;
+	const toml = path.join(dir, CHAINS_TOML_FILE_NAME);
+	return nodeFs.existsSync(toml) ? toml : path.join(dir, CHAINS_FILE_NAME);
 }
 
-/** Load one `CHAINS.yml` for editing, raw and un-merged. A missing file is an empty doc. */
+/** Load one chains file for editing, raw and un-merged. A missing file is an empty doc. */
 export async function loadChainsConfigFile(filePath: string): Promise<ChainsConfigDoc> {
 	let text: string;
 	try {
@@ -175,8 +187,59 @@ export function serializeChainsConfig(doc: ChainsConfigDoc): string {
 	return `${lines.join("\n")}\n`;
 }
 
-/** Write a doc to `CHAINS.yml`; an empty doc removes the file. */
+/** The `chains` list as plain data, field for field what {@link serializeChainsConfig} writes. */
+function chainsTomlValue(doc: ChainsConfigDoc): Record<string, unknown>[] {
+	return doc.chains.map(chain => ({
+		name: chain.name,
+		...(chain.description?.trim() ? { description: chain.description } : {}),
+		steps: chain.steps.map(step => ({
+			name: step.name,
+			...(step.enabled === false ? { enabled: false } : {}),
+			...(step.model?.trim() ? { model: step.model } : {}),
+			...(step.context ? { context: true } : {}),
+			...(step.tools && step.tools.length > 0 ? { tools: [...step.tools] } : {}),
+			...(step.systemPrompt !== undefined ? { systemPrompt: step.systemPrompt } : {}),
+			prompt: step.prompt,
+		})),
+	}));
+}
+
+/** Replace the `chains` list of a `CHAINS.toml` under its file lock, keeping its other top-level keys. */
+async function saveChainsTomlFile(filePath: string, doc: ChainsConfigDoc): Promise<void> {
+	await withFileLock(filePath, async () => {
+		let source: string;
+		try {
+			source = await fs.readFile(filePath, "utf8");
+		} catch (err) {
+			// TOML chains are created only by the explicit converter, never by an editor save.
+			if (isEnoent(err)) throw new Error(`${filePath} no longer exists; reopen the editor to choose where to save`);
+			throw err;
+		}
+		let current: Record<string, unknown>;
+		try {
+			current = parseSettingsToml(source);
+		} catch (err) {
+			// A broken file is rewritten whole, as the YAML save does.
+			logger.warn("Chain config: replacing unparseable file", { path: filePath, error: String(err) });
+			source = "";
+			current = {};
+		}
+		const next = Object.fromEntries(Object.entries(current).filter(([key]) => key !== "chains"));
+		if (doc.chains.length > 0) next.chains = chainsTomlValue(doc);
+		if (Object.keys(next).length === 0) {
+			await fs.rm(filePath, { force: true });
+			return;
+		}
+		await writeFileAtomically(filePath, patchRosterToml(source, next, "chains"));
+	});
+}
+
+/** Write a doc to `CHAINS.yml` or `CHAINS.toml`; an empty doc removes the file. */
 export async function saveChainsConfigFile(filePath: string, doc: ChainsConfigDoc): Promise<void> {
+	if (isTomlConfigPath(filePath)) {
+		await saveChainsTomlFile(filePath, doc);
+		return;
+	}
 	const content = serializeChainsConfig(doc);
 	if (!content) {
 		await fs.rm(filePath, { force: true });

@@ -4,7 +4,7 @@
  * Agents are embedded at build time via Bun's import with { type: "text" }.
  */
 import { Effort } from "@oh-my-pi/pi-ai";
-import { parseFrontmatter, prompt } from "@oh-my-pi/pi-utils";
+import { parseFrontmatterFile, prompt } from "@oh-my-pi/pi-utils";
 import { parseAgentFields } from "../discovery/helpers";
 // Embed agent markdown files at build time
 import agentFrontmatterTemplate from "../prompts/agents/frontmatter.md" with { type: "text" };
@@ -99,7 +99,9 @@ export class AgentParsingError extends Error {
 }
 
 /**
- * Parse an agent from embedded content.
+ * Parse an agent definition. An absolute `.md` path with a same-name TOML
+ * sidecar takes its frontmatter from the sidecar; embedded and draft paths
+ * never touch the filesystem.
  */
 export function parseAgent(
 	filePath: string,
@@ -107,7 +109,7 @@ export function parseAgent(
 	source: AgentSource,
 	level: "fatal" | "warn" | "off" = "fatal",
 ): AgentDefinition {
-	const { frontmatter, body } = parseFrontmatter(content, {
+	const { frontmatter, body } = parseFrontmatterFile(filePath, content, {
 		location: filePath,
 		level,
 	});
