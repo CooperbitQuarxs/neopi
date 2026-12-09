@@ -155,6 +155,10 @@ class ToolBindings:
         issue = _require_issue(self)
         return self.inbound_thread_number if self.inbound_thread_number is not None else issue.number
 
+    @property
+    def neo_pi_tracker(self) -> bool:
+        return self.repo.full_name.casefold() == "psychedelicshayna/neopi"
+
 
 def _run_coro(loop: asyncio.AbstractEventLoop, coro: Any) -> Any:
     """Block the agent thread until an async call completes on the worker loop."""
@@ -1915,14 +1919,16 @@ def _build_classify_pr(bindings: ToolBindings) -> HostTool[Any, Any]:
         if isinstance(provider, str) and provider.strip() and provider.startswith("provider:"):
             labels.append("providers")
             labels.append(provider)
-        try:
-            applied = _run_coro(
-                bindings.loop,
-                bindings.github.add_issue_labels(bindings.repo.full_name, bindings.default_comment_number, labels),
-            )
-        except GitHubError as exc:
-            _audit(bindings, "classify_pr", args, error=str(exc))
-            _raise_command(f"GitHub rejected labels: {exc.status} {exc.message}")
+        applied: tuple[str, ...] = ()
+        if not bindings.neo_pi_tracker:
+            try:
+                applied = _run_coro(
+                    bindings.loop,
+                    bindings.github.add_issue_labels(bindings.repo.full_name, bindings.default_comment_number, labels),
+                )
+            except GitHubError as exc:
+                _audit(bindings, "classify_pr", args, error=str(exc))
+                _raise_command(f"GitHub rejected labels: {exc.status} {exc.message}")
         bindings.db.set_issue_classification(bindings.issue_key, str(rank))
         _audit(
             bindings,
@@ -1930,7 +1936,10 @@ def _build_classify_pr(bindings: ToolBindings) -> HostTool[Any, Any]:
             args,
             result={"rank": rank, "type": pr_type, "labels": list(applied), "rationale": rationale},
         )
-        return f"classified PR as {rank}; labels applied: {', '.join(applied)}."
+        label_note = (
+            "; GitHub labels unchanged" if bindings.neo_pi_tracker else f"; labels applied: {', '.join(applied)}"
+        )
+        return f"classified PR as {rank}{label_note}."
 
     return host_tool(
         name="classify_pr",
@@ -2316,6 +2325,9 @@ def _build_set_issue_labels(bindings: ToolBindings) -> HostTool[Any, Any]:
     """Append labels to the originating issue (or PR)."""
 
     def execute(args: dict[str, Any], _ctx: HostToolContext[Any]) -> str:
+        if bindings.neo_pi_tracker:
+            _audit(bindings, "set_issue_labels", args, result={"skipped": "neo_pi_tracker"})
+            return "no-op: NeoPi labels are maintained through its repository triage policy."
         if bindings.inbound_is_pr:
             _audit(bindings, "set_issue_labels", args, result={"skipped": "pr_thread"})
             return (
@@ -2456,18 +2468,20 @@ def _build_classify_issue(bindings: ToolBindings) -> HostTool[Any, Any]:
                 _raise_command("classify_issue internal: branch rename inconsistent.")
             bindings.db.set_issue_branch(bindings.issue_key, renamed_to)
 
-        try:
-            applied = _run_coro(
-                bindings.loop,
-                bindings.github.add_issue_labels(
-                    bindings.repo.full_name,
-                    _require_issue(bindings).number,
-                    labels,
-                ),
-            )
-        except GitHubError as exc:
-            _audit(bindings, "classify_issue", args, error=str(exc))
-            _raise_command(f"GitHub rejected labels: {exc.status} {exc.message}")
+        applied: tuple[str, ...] = ()
+        if not bindings.neo_pi_tracker:
+            try:
+                applied = _run_coro(
+                    bindings.loop,
+                    bindings.github.add_issue_labels(
+                        bindings.repo.full_name,
+                        _require_issue(bindings).number,
+                        labels,
+                    ),
+                )
+            except GitHubError as exc:
+                _audit(bindings, "classify_issue", args, error=str(exc))
+                _raise_command(f"GitHub rejected labels: {exc.status} {exc.message}")
 
         bindings.db.set_issue_classification(bindings.issue_key, primary)
         _audit(
@@ -2485,7 +2499,10 @@ def _build_classify_issue(bindings: ToolBindings) -> HostTool[Any, Any]:
         # already describes each branch; the tool result reminds it.
         next_step = persona.classify_next_step(str(primary))
         suffix = f" Branch renamed to `{renamed_to}`." if renamed_to else ""
-        return f"classified as {primary}; labels applied: {', '.join(applied)}.{suffix} Next: {next_step}."
+        label_note = (
+            "; GitHub labels unchanged" if bindings.neo_pi_tracker else f"; labels applied: {', '.join(applied)}"
+        )
+        return f"classified as {primary}{label_note}.{suffix} Next: {next_step}."
 
     return host_tool(
         name="classify_issue",

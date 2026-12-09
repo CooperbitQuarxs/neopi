@@ -6,6 +6,7 @@ import asyncio
 import json
 import subprocess
 import threading
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -743,6 +744,39 @@ def test_classify_issue_applies_labels_and_persists_primary(db: Database, tmp_pa
     ]
     row = db.get_issue(bindings.issue_key)
     assert row is not None and row.classification == "bug"
+
+
+@pytest.mark.parametrize(
+    ("tool_name", "args", "classification"),
+    [
+        ("classify_issue", {"primary": "question", "rationale": "how-to about config"}, "question"),
+        ("classify_pr", {"rank": "review:p1", "type": "fix", "rationale": "small bug fix"}, "review:p1"),
+    ],
+)
+def test_neopi_classification_does_not_publish_labels(
+    db: Database, tmp_path: Path, tool_name: str, args: dict[str, Any], classification: str
+) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        pytest.fail(f"Unexpected GitHub request: {request.method} {request.url}")
+
+    bindings, loop, t = _bindings(db, tmp_path, httpx.MockTransport(handler))
+    repo = "PsychedelicShayna/neopi"
+    assert bindings.issue is not None
+    bindings = replace(
+        bindings,
+        repo=replace(bindings.repo, full_name=repo),
+        issue=replace(bindings.issue, repo=repo),
+        review_mode=tool_name == "classify_pr",
+    )
+    db.upsert_issue(key=bindings.issue_key, repo=repo, number=42, state="reproducing")
+    try:
+        tools = {tool.name: tool for tool in build(bindings)}
+        assert "GitHub labels unchanged" in tools[tool_name].execute(args, _ctx())
+        assert "repository triage policy" in tools["set_issue_labels"].execute({"labels": ["bug"]}, _ctx())
+    finally:
+        _stop_loop(loop, t)
+    issue = db.get_issue(bindings.issue_key)
+    assert issue is not None and issue.classification == classification
 
 
 def test_classify_issue_question_skips_repro_path(db: Database, tmp_path: Path) -> None:

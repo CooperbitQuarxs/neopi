@@ -17,6 +17,10 @@ and branches:
 - `enhancement` / `proposal` → one comment, no PR.
 - `invalid` / `duplicate` → one brief comment.
 
+For `PsychedelicShayna/neopi`, classification stays in the bot's local state.
+The bot does not write GitHub labels there; see the repository's
+[issue and PR label policy](../../docs/agents/issue-labels.md).
+
 Follow-up issue comments and PR review comments resume the same omp session
 (`--continue` against the persisted JSONL transcript). On orchestrator
 restart, in-flight events are re-queued and resume the same way.
