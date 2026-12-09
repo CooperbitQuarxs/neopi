@@ -13,14 +13,9 @@ import { MCPManager } from "../../src/mcp/manager";
 import type { MCPStdioServerConfig } from "../../src/mcp/types";
 import type { ExecutorOptions } from "../../src/task/executor";
 import { isMainThread } from "../../src/thread/identity";
-import { authService } from "../../src/thread/services/auth";
-import {
-	bridgeIntegrationOptions,
-	integrationsThreadService,
-	toWorkerCustomTool,
-} from "../../src/thread/services/integrations";
-import { settingsThreadService } from "../../src/thread/services/settings";
+import { bridgeIntegrationOptions, toWorkerCustomTool } from "../../src/thread/services/integrations";
 import type { IntegrationsProbe } from "../fixtures/integrations-worker";
+import { INTEGRATIONS_WORKER_SERVICES } from "../fixtures/integrations-worker-services";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { type ServiceWorker, startServiceWorker } from "../helpers/service-worker";
 
@@ -76,7 +71,7 @@ describe("integrations thread service", () => {
 		MCPManager.setInstance(manager);
 		fixture = await startServiceWorker<IntegrationsProbe>(
 			new URL("../fixtures/integrations-worker.ts", import.meta.url),
-			[settingsThreadService, authService, integrationsThreadService],
+			INTEGRATIONS_WORKER_SERVICES,
 		);
 		probe = fixture.probe;
 	});
