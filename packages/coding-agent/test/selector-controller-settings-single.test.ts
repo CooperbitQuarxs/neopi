@@ -261,6 +261,54 @@ describe("single-instance menus", () => {
 		},
 	);
 
+	it("keeps the IRC unread count when applying a widget removal fails", async () => {
+		const settings = Settings.isolated();
+		cfgStatusLinePreset.set(settings, "custom");
+		cfgStatusLineLeftSegments.set(settings, ["irc_unread"]);
+		cfgStatusLineRightSegments.set(settings, ["time"]);
+		const statusLine = startupStatusLine(["irc_unread"], ["time"]);
+		let count = 300;
+		statusLine.setIrcUnreadSource({
+			track: enabled => {
+				if (!enabled) count = 0;
+			},
+			read: () => ({ count, fresh: count > 0 }),
+		});
+		const unsubscribe = settings.onEffectiveChange([cfgStatusLineLeftSegments], () => {
+			statusLine.updateSettings({
+				preset: cfgStatusLinePreset.get(settings),
+				leftSegments: cfgStatusLineLeftSegments.get(settings),
+				rightSegments: cfgStatusLineRightSegments.get(settings),
+			});
+		});
+		const { ui, shown } = overlayUi();
+		const failed = Promise.withResolvers<void>();
+		const controller = new SelectorController(
+			createInteractiveModeContext({
+				settings,
+				statusLine,
+				ui,
+				syncComposerShape: () => {},
+				showStatus: message => {
+					if (message.startsWith("Could not apply the status-line layout")) failed.resolve();
+				},
+			}),
+		);
+		const flush = spyOn(settings, "flush").mockRejectedValueOnce(new Error("save failed"));
+		try {
+			controller.showStatusLineConfigure();
+			press(shown[0]!, DOWN, "\r", "s");
+			await failed.promise;
+			expect(flush).toHaveBeenCalledTimes(2);
+			press(shown[0]!, ESC, "n");
+			await waitForDraft(statusLineDraftPath(getAgentDir()), draft => draft.left[0]?.enabled === false);
+			expect(Bun.stripANSI(statusLine.getTopBorder(120).content)).toContain("300");
+		} finally {
+			unsubscribe();
+			statusLine.dispose();
+		}
+	});
+
 	it("declining to apply restores the real status line and composer and keeps the draft", async () => {
 		const isolated = Settings.isolated({ "composer.shape": "band" });
 		const statusLine = startupStatusLine(["model"], ["time"]);
