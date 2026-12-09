@@ -69,7 +69,6 @@ COPY --parents \
     Cargo.toml Cargo.lock rust-toolchain.toml \
     packages/*/package.json \
     packages/tsconfig.workspace.json \
-    python/robomp/web/package.json \
     crates/*/Cargo.toml \
     /pi/
 
@@ -217,7 +216,6 @@ COPY --parents \
     tsconfig.base.json tsconfig.json \
     packages/*/package.json \
     packages/tsconfig.workspace.json \
-    python/robomp/web/package.json \
     /pi/
 
 RUN bun install --frozen-lockfile --ignore-scripts

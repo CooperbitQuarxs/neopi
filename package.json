@@ -6,11 +6,7 @@
 	"author": { "name": "Stencil Labs, Inc.", "url": "https://stencil.so" },
 	"workspaces": {
 		"packages": [
-			"packages/*",
-			"python/robomp/web",
-			"deck/apps/*",
-			"deck/apps/bridges/*",
-			"deck/packages/*"
+			"packages/*"
 		],
 		"catalog": {
 			"@babel/generator": "^7.29.7",

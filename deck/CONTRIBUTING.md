@@ -17,12 +17,17 @@ packages/
 docs/              # Markdown documentation site
 ```
 
-Workspaces are wired through Bun's `workspaces` field in the root `package.json`.
+Deck apps and packages belong to the workspace in `deck/package.json` and use
+`deck/bun.lock`. NeoPi's root install supplies the SDK types and the source
+backend, not Deck's dependencies.
 
 ## Dev loop
 
+Run these commands from `deck/`:
+
 ```sh
-bun install
+bun --cwd=.. install --frozen-lockfile
+bun install --frozen-lockfile
 bun run dev          # spawns server (1701) + vite (5173) in parallel
 ```
 
@@ -48,7 +53,8 @@ Create a separate development checkout under NeoPi's
 In its `deck/` directory, set up a separate environment:
 
 ```sh
-bun install
+bun --cwd=.. install --frozen-lockfile
+bun install --frozen-lockfile
 cat > .env <<'EOF'
 NPI_DECK_PORT=8889
 NPI_DECK_WEB_PORT=5273
