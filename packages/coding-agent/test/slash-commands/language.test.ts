@@ -1,4 +1,4 @@
-import { describe, expect, it } from "bun:test";
+import { beforeAll, describe, expect, it } from "bun:test";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { bindEffects } from "@oh-my-pi/pi-coding-agent/config/registry";
 import { cfgLanguage } from "@oh-my-pi/pi-coding-agent/modes/settings";
@@ -8,8 +8,11 @@ import {
 	type TuiSlashCommandRuntime,
 } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
 import { CombinedAutocompleteProvider } from "@oh-my-pi/pi-tui/autocomplete";
+import { ensureTheme } from "@oh-my-pi/pi-tui/theme";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { getLocale, setLocale, t } from "@oh-my-pi/pi-utils/i18n";
+
+beforeAll(ensureTheme);
 
 function setup(settings: Settings) {
 	const previousLocale = getLocale();

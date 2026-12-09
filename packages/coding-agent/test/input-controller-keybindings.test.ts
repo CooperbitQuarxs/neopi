@@ -124,6 +124,7 @@ async function createContext() {
 		submissionGeneration++;
 	});
 	const session = {
+		agent: { peekSteeringQueue: () => [], peekFollowUpQueue: () => [] },
 		isStreaming: false,
 		isCompacting: false,
 		isGeneratingHandoff: false,
@@ -217,10 +218,11 @@ async function createContext() {
 			getKeys(action: string) {
 				return keyMap[action] ? [...keyMap[action]] : [];
 			},
+			getSequences: () => [],
 			matches(data: string, action: string) {
 				return keyMap[action]?.some(key => matchesKey(data, key)) ?? false;
 			},
-		} as InteractiveModeContext["keybindings"],
+		} satisfies Pick<InteractiveModeContext["keybindings"], "getKeys" | "getSequences" | "matches">,
 		locallySubmittedUserSignatures: new Set<string>(),
 		isKnownSlashCommand: () => false,
 		recordLocalSubmission(this: InteractiveModeContext, text: string, imageCount = 0) {

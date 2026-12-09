@@ -259,6 +259,7 @@ async function makeHarness(opts?: { readOnly?: boolean; rejectWith?: unknown }):
 			Object.assign(ctx, { collabGuest: guest });
 		},
 		closeLinkBrowser: () => {},
+		closeTranscriptCopyMode: () => {},
 		rerenderInLinkBrowser: () => {},
 		rebuildTranscriptScrollback: () => {},
 		showHookSelector: (
@@ -825,6 +826,7 @@ function makeAskHostContext(): InteractiveModeContext {
 		askContainer: { addChild: () => {}, removeChild: () => {} },
 		editor: { getText: () => "", setText: () => {} },
 		closeLinkBrowser: () => {},
+		closeTranscriptCopyMode: () => {},
 		ui: {
 			requestRender: () => {},
 			setFocus: () => {},
