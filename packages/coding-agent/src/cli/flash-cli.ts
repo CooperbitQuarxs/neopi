@@ -7,6 +7,10 @@ import { Database } from "bun:sqlite";
 import chalk from "@oh-my-pi/pi-utils/chalk";
 import { t, type TranslationValues } from "@oh-my-pi/pi-utils/i18n";
 import { parseSettingsToml, patchSettingsToml, settingsTomlSource } from "@oh-my-pi/pi-utils/settings-toml";
+import systemBuilder from "../../../../scripts/npi-system-build.py" with { type: "text" };
+import systemController from "../../../../scripts/npi-system.py" with { type: "text" };
+import systemInitHook from "../../../../scripts/npi-system-initcpio-hook.sh" with { type: "text" };
+import systemInstallHook from "../../../../scripts/npi-system-initcpio-install.sh" with { type: "text" };
 import { type PortableBundle, validatePortableBundle } from "./portable-bundle";
 
 export interface FlashCommandArgs {
@@ -32,12 +36,14 @@ export const FLASH_PHASES = [
 	"user-created",
 	"payload-installed",
 	"ram-mode-installed",
+	"system-images-installed",
 	"complete",
 ] as const;
 export type FlashPhase = (typeof FLASH_PHASES)[number];
+const LEGACY_FLASH_PHASES = FLASH_PHASES.filter(phase => phase !== "system-images-installed");
 
 export interface FlashState {
-	readonly schemaVersion: 1;
+	readonly schemaVersion: 1 | 2;
 	readonly devicePath: string;
 	readonly diskModel: string;
 	readonly diskSizeBytes: number;
@@ -58,7 +64,7 @@ interface PayloadUser {
 }
 
 export interface PortableAgentEntry {
-	readonly root: "omp" | "agent";
+	readonly root: "omp" | "agent" | "home";
 	readonly source: string;
 	readonly scopes: readonly ("seed" | "ram")[];
 	readonly required?: boolean;
@@ -92,16 +98,19 @@ export const PORTABLE_AGENT_MANIFEST: readonly PortableAgentEntry[] = [
 	{ root: "agent", source: "memories", scopes: ["seed", "ram"] },
 	{ root: "agent", source: "rules", scopes: ["seed", "ram"] },
 	{ root: "agent", source: "skills", scopes: ["seed", "ram"] },
-	{ root: "agent", source: "sessions", scopes: ["ram"] },
-	{ root: "agent", source: "blobs", scopes: ["ram"] },
+	{ root: "agent", source: "sessions", scopes: ["seed", "ram"] },
+	{ root: "agent", source: "blobs", scopes: ["seed", "ram"] },
 	{ root: "agent", source: "agent.db", scopes: ["seed", "ram"], required: true, database: true },
-	{ root: "agent", source: "history.db", scopes: ["ram"], database: true },
+	{ root: "agent", source: "history.db", scopes: ["seed", "ram"], database: true },
 	{ root: "omp", source: "install-id", scopes: ["seed"] },
 	{ root: "omp", source: "security", scopes: ["seed"] },
 	{ root: "omp", source: "ssh.json", scopes: ["seed"] },
+	{ root: "omp", source: "auth-broker.token", scopes: ["seed"] },
+	{ root: "home", source: ".agents", scopes: ["seed"] },
+	{ root: "home", source: ".agent", scopes: ["seed"] },
 ];
 
-export const STICK_PACKAGES: readonly string[] = [
+const CORE_PACKAGES: readonly string[] = [
 	"base",
 	"linux",
 	"linux-firmware",
@@ -115,22 +124,10 @@ export const STICK_PACKAGES: readonly string[] = [
 	"python",
 	"opus",
 	"sqlite",
-	"ddrescue",
-	"ntfs-3g",
-	"qemu-img",
-	"partclone",
-	"smartmontools",
-	"nvme-cli",
-	"hdparm",
-	"pv",
 	"rsync",
-	"parted",
-	"gptfdisk",
 	"dosfstools",
 	"e2fsprogs",
-	"openssh",
 	"tmux",
-	"git",
 	"curl",
 	"jq",
 	"lsof",
@@ -138,7 +135,32 @@ export const STICK_PACKAGES: readonly string[] = [
 	"pciutils",
 	"ethtool",
 	"terminus-font",
+	"neovim",
+	"squashfs-tools",
+	"zstd",
+	"pacman-contrib",
+	"btrfs-progs",
 ];
+
+const MODULE_PACKAGES = {
+	recovery: [
+		"ddrescue",
+		"qemu-img",
+		"partclone",
+		"smartmontools",
+		"nvme-cli",
+		"hdparm",
+		"pv",
+		"parted",
+		"gptfdisk",
+		"arch-install-scripts",
+	],
+	network: ["openssh", "nmap", "socat", "tcpdump"],
+	filesystems: ["ntfs-3g", "xfsprogs", "exfatprogs"],
+	development: ["base-devel", "git", "strace", "gdb"],
+} as const;
+
+export const STICK_PACKAGES: readonly string[] = [...CORE_PACKAGES, ...Object.values(MODULE_PACKAGES).flat()];
 
 export const REQUIRED_HOST_TOOLS: readonly [tool: string, pkg: string][] = [
 	["lsblk", "util-linux"],
@@ -150,7 +172,6 @@ export const REQUIRED_HOST_TOOLS: readonly [tool: string, pkg: string][] = [
 	["mkfs.ext4", "e2fsprogs"],
 	["blkid", "util-linux"],
 	["pacstrap", "arch-install-scripts"],
-	["genfstab", "arch-install-scripts"],
 	["arch-chroot", "arch-install-scripts"],
 	["rsync", "rsync"],
 	["getent", "glibc"],
@@ -160,8 +181,7 @@ export const REQUIRED_HOST_TOOLS: readonly [tool: string, pkg: string][] = [
 	["gpgconf", "gnupg"],
 ];
 
-const STICK_HOOKS =
-	"HOOKS=(base udev autodetect microcode modconf kms keyboard keymap consolefont block encrypt filesystems fsck)";
+const STICK_HOOKS = "HOOKS=(base udev microcode modconf keyboard keymap consolefont block encrypt filesystems npi_ram)";
 const MAPPER_NAME_PREFIX = "ompflash";
 const STICK_HOSTNAME = "ompstick";
 const STATE_FILENAME = "npi-flash-state.json";
@@ -526,21 +546,25 @@ async function walkManifest(root: string, current: string = root): Promise<Paylo
 	return entries.sort((a, b) => a.path.localeCompare(b.path));
 }
 
-async function stagePayload(user: PayloadUser): Promise<StagedPayload> {
+export async function stagePayload(user: PayloadUser): Promise<StagedPayload> {
 	const root = await fs.mkdtemp(path.join(os.tmpdir(), "npi-payload-"));
 	const stagedHome = path.join(root, "home");
 	const sourceOmp = path.join(user.home, ".omp");
 	const sourceAgent = path.join(sourceOmp, "agent");
 	const skipped: string[] = [];
 	const warnings: string[] = [];
-	if (!(await exists(sourceAgent))) throw new FlashError(t("cli.commands.flash.agentMissing", { path: sourceAgent }));
 
 	try {
+		if (!(await exists(sourceAgent)))
+			throw new FlashError(t("cli.commands.flash.agentMissing", { path: sourceAgent }));
+		const roots = {
+			agent: [sourceAgent, path.join(stagedHome, ".omp", "agent")],
+			omp: [sourceOmp, path.join(stagedHome, ".omp")],
+			home: [user.home, stagedHome],
+		} as const;
 		for (const entry of PORTABLE_AGENT_MANIFEST) {
 			if (!entry.scopes.includes("seed")) continue;
-			const sourceRoot = entry.root === "agent" ? sourceAgent : sourceOmp;
-			const destinationRoot =
-				entry.root === "agent" ? path.join(stagedHome, ".omp", "agent") : path.join(stagedHome, ".omp");
+			const [sourceRoot, destinationRoot] = roots[entry.root];
 			const source = path.join(sourceRoot, entry.source);
 			const destination = path.join(destinationRoot, entry.source);
 			if (!(await exists(source))) {
@@ -613,8 +637,9 @@ export async function verifyPayload(root: string, entries: readonly PayloadManif
 export function parseFlashState(value: unknown): FlashState {
 	if (!value || typeof value !== "object") throw new FlashError(t("cli.commands.flash.invalidState"));
 	const state = value as FlashState;
+	const phases: readonly FlashPhase[] = state.schemaVersion === 1 ? LEGACY_FLASH_PHASES : FLASH_PHASES;
 	if (
-		state.schemaVersion !== 1 ||
+		(state.schemaVersion !== 1 && state.schemaVersion !== 2) ||
 		typeof state.devicePath !== "string" ||
 		typeof state.diskModel !== "string" ||
 		typeof state.diskSizeBytes !== "number" ||
@@ -626,11 +651,9 @@ export function parseFlashState(value: unknown): FlashState {
 		typeof state.nativeSha256 !== "string" ||
 		typeof state.updatedAt !== "string" ||
 		!Array.isArray(state.completedPhases) ||
-		state.completedPhases.some((phase, index) => phase !== FLASH_PHASES[index]) ||
+		state.completedPhases.some((phase, index) => phase !== phases[index]) ||
 		!Array.isArray(state.warnings) ||
-		state.warnings.some(
-			warning => !warning || typeof warning.message !== "string" || !FLASH_PHASES.includes(warning.phase),
-		)
+		state.warnings.some(warning => !warning || typeof warning.message !== "string" || !phases.includes(warning.phase))
 	) {
 		throw new FlashError(t("cli.commands.flash.invalidStateSchema"));
 	}
@@ -797,7 +820,7 @@ async function createAndMount(
 		);
 	}
 	const state: FlashState = {
-		schemaVersion: 1,
+		schemaVersion: 2,
 		devicePath: device.path,
 		diskModel: device.model,
 		diskSizeBytes: device.sizeBytes,
@@ -875,7 +898,10 @@ function recordWarning(target: MountedTarget, phase: FlashPhase, key: string, va
 async function phaseBaseInstalled(target: MountedTarget): Promise<void> {
 	logStep(t("cli.commands.flash.steps.base"));
 	await mustRun(["pacstrap", "-c", "-K", target.root, ...STICK_PACKAGES]);
-	await fs.writeFile(path.join(target.root, "etc/fstab"), `${await capture(["genfstab", "-U", target.root])}\n`);
+	await Bun.write(
+		path.join(target.root, "etc/fstab"),
+		"# The root is RAM-resident; encrypted backing is opened only for explicit operations.\n",
+	);
 }
 
 async function phaseSystemConfigured(target: MountedTarget): Promise<void> {
@@ -893,6 +919,8 @@ async function phaseSystemConfigured(target: MountedTarget): Promise<void> {
 	await fs.symlink("/usr/share/zoneinfo/UTC", path.join(target.root, "etc/localtime"));
 	const mkinitcpioPath = path.join(target.root, "etc/mkinitcpio.conf");
 	await fs.writeFile(mkinitcpioPath, rewriteMkinitcpioHooks(await fs.readFile(mkinitcpioPath, "utf8")));
+	await Bun.write(path.join(target.root, "etc/initcpio/hooks/npi_ram"), systemInitHook);
+	await Bun.write(path.join(target.root, "etc/initcpio/install/npi_ram"), systemInstallHook);
 	await mustRun(["arch-chroot", target.root, "mkinitcpio", "-P"]);
 	await mustRun(["arch-chroot", target.root, "systemctl", "enable", "NetworkManager", "systemd-timesyncd"]);
 }
@@ -999,6 +1027,33 @@ async function phaseRamModeInstalled(target: MountedTarget, bundle: PortableBund
 	await fs.symlink("../lib/npi-portable/npi", path.join(libexec, "npi-portable"));
 	await fs.copyFile(bundle.wrapperPath, path.join(bin, "npi"));
 	await fs.chmod(path.join(bin, "npi"), 0o755);
+	await Bun.write(path.join(libexec, "npi-system"), systemController);
+	await fs.chmod(path.join(libexec, "npi-system"), 0o755);
+	await fs.rm(path.join(bin, "npi-system"), { force: true });
+	await fs.symlink("../libexec/npi-system", path.join(bin, "npi-system"));
+}
+
+async function phaseSystemImagesInstalled(target: MountedTarget): Promise<void> {
+	logStep(t("cli.commands.flash.steps.images"));
+	// Publishing the store is atomic. If power was lost before recording the
+	// phase on the ESP, verify the already-built images rather than replacing them.
+	const builder = path.join(target.root, "usr/local/libexec/npi-system-build");
+	if (!(await exists(path.join(target.root, ".npi-system")))) {
+		await Bun.write(
+			path.join(target.root, "etc/npi-system.json"),
+			JSON.stringify({
+				luksUuid: target.state.luksUuid,
+				binarySha256: target.state.binarySha256,
+				stateLimitBytes: 512 * 1024 * 1024,
+				corePackages: CORE_PACKAGES,
+				modulePackages: MODULE_PACKAGES,
+			}),
+		);
+		await Bun.write(builder, systemBuilder);
+		await mustRun(["arch-chroot", target.root, "systemctl", "enable", "systemd-sysext.service"]);
+		await mustRun(["arch-chroot", target.root, "python", "/usr/local/libexec/npi-system-build"]);
+	}
+	await fs.rm(builder, { force: true });
 }
 
 async function verifyPhase(
@@ -1076,6 +1131,19 @@ async function verifyPhase(
 		}
 		if ((await fs.readlink(path.join(target.root, "usr/local/libexec/npi-portable"))) !== "../lib/npi-portable/npi")
 			fail(t("cli.commands.flash.libexecLinkMismatch"));
+	} else if (phase === "system-images-installed") {
+		const store = path.join(target.root, ".npi-system");
+		const images = [
+			[path.join(store, "core.squashfs"), path.join(store, "core.sha256")],
+			...Object.keys(MODULE_PACKAGES).map(
+				name =>
+					[path.join(store, "modules", `${name}.raw`), path.join(store, "modules", `${name}.sha256`)] as const,
+			),
+		] as const;
+		for (const [image, checksum] of images) {
+			if (`${await sha256(image)}  ${path.basename(image)}\n` !== (await Bun.file(checksum).text()))
+				fail(t("cli.commands.flash.imageMismatch", { image: path.basename(image) }));
+		}
 	} else if (phase === "partitioned") {
 		for (const [offset] of PARTITION_TYPE_GUIDS.entries()) {
 			if (!partitionTypeMatches(await capture(["sgdisk", "-i", String(offset + 1), device.path]), offset + 1)) {
@@ -1109,6 +1177,7 @@ async function runRemainingPhases(
 		"user-created": () => phaseUserCreated(target, user),
 		"payload-installed": () => phasePayloadInstalled(target, user, payload),
 		"ram-mode-installed": () => phaseRamModeInstalled(target, bundle),
+		"system-images-installed": () => phaseSystemImagesInstalled(target),
 		complete: async () => {},
 	};
 	while (true) {
@@ -1172,17 +1241,11 @@ async function flash(cmd: FlashCommandArgs): Promise<void> {
 	if (cmd.flags.resume && !previousState) throw new FlashError(t("cli.commands.flash.noResumeState"));
 	if (!(await exists(bundle.wrapperPath)))
 		throw new FlashError(t("cli.commands.flash.ramWrapperMissing", { path: bundle.wrapperPath }));
-	const payload = await stagePayload(user).catch(error => {
-		throw error instanceof FlashError
-			? error
-			: new FlashError(t("cli.commands.flash.stagingFailed", { error: String(error) }));
-	});
-	const teardown: Teardown = { mounts: [], payloadRoot: payload.root };
+	if (cmd.flags.resume && previousState?.schemaVersion === 1)
+		throw new FlashError(t("cli.commands.flash.legacyResume"));
+	const teardown: Teardown = { mounts: [] };
+	let skipped: readonly string[] = [];
 	try {
-		if (payload.skipped.length > 0) {
-			process.stderr.write(`${t("cli.commands.flash.skippedAbsentPaths", { paths: payload.skipped.join(", ") })}\n`);
-		}
-
 		const sizeGib = (device.sizeBytes / 1024 ** 3).toFixed(1);
 		process.stderr.write(
 			t("cli.commands.flash.confirmationWarning", {
@@ -1197,12 +1260,24 @@ async function flash(cmd: FlashCommandArgs): Promise<void> {
 		if (!confirmationMatches(typed, device.path)) {
 			throw new FlashError(t("cli.commands.flash.confirmationMismatch", { typed: typed.trim(), path: device.path }));
 		}
+		process.stderr.write(t("cli.commands.flash.transferWarning"));
+		if ((await promptLine(t("cli.commands.flash.confirmTransfer"), false)).trim() !== "TRANSFER")
+			throw new FlashError(t("cli.commands.flash.transferDenied"));
 		const passphrase = await promptLine(t("cli.commands.flash.luksPassphrase"), true);
 		if (!passphrase) throw new FlashError(t("cli.commands.flash.passphraseEmpty"));
 		if (!cmd.flags.resume) {
 			const confirmed = await promptLine(t("cli.commands.flash.confirmPassphrase"), true);
 			if (passphrase !== confirmed) throw new FlashError(t("cli.commands.flash.passphraseMismatch"));
 		}
+		const payload = await stagePayload(user).catch(error => {
+			throw error instanceof FlashError
+				? error
+				: new FlashError(t("cli.commands.flash.stagingFailed", { error: String(error) }));
+		});
+		teardown.payloadRoot = payload.root;
+		skipped = payload.skipped;
+		if (skipped.length > 0)
+			process.stderr.write(`${t("cli.commands.flash.skippedAbsentPaths", { paths: skipped.join(", ") })}\n`);
 
 		const target = cmd.flags.resume
 			? await resumeAndMount(device, user, bundle, passphrase, previousState as FlashState, teardown)
@@ -1219,10 +1294,8 @@ async function flash(cmd: FlashCommandArgs): Promise<void> {
 	process.stderr.write(
 		t("cli.commands.flash.completed", { done: chalk.green(t("cli.commands.flash.done")), path: device.path }),
 	);
-	if (payload.skipped.length > 0) {
-		process.stderr.write(
-			`${t("cli.commands.flash.skippedOptionalEntries", { paths: payload.skipped.join(", ") })}\n`,
-		);
+	if (skipped.length > 0) {
+		process.stderr.write(`${t("cli.commands.flash.skippedOptionalEntries", { paths: skipped.join(", ") })}\n`);
 	}
 }
 
