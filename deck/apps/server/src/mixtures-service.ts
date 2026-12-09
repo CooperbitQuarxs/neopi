@@ -16,6 +16,7 @@ import type {
 	MixturesResponse,
 } from "@npi-deck/protocol";
 import * as path from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import type { ModelRegistry } from "@oh-my-pi/pi-coding-agent";
 import type { FeatureExports } from "./backend/manifest.ts";
 import { activeBackend, feature, formatDiagnostic, hasFeature, sdk } from "./backend/runtime.ts";
@@ -89,8 +90,19 @@ export class MixturesService {
 		try {
 			return await run();
 		} catch (error) {
-			if (error instanceof api.MixtureAuthoringError)
-				throw new MixtureServiceError(error.status, error.message, error.details);
+			if (error instanceof api.MixtureAuthoringError) {
+				// Deck edits one source. Keep its existing HTTP fields even though
+				// NeoPi's batch API groups refusals and conflicts by source.
+				const { files, conflicts, ...details } = error.details;
+				const refusal = files?.[0];
+				throw new MixtureServiceError(error.status, error.message, {
+					...details,
+					...(refusal?.parseDiagnostics ? { parseDiagnostics: refusal.parseDiagnostics } : {}),
+					...(refusal?.validation ? { validation: refusal.validation } : {}),
+					...(refusal?.blocked ? { blocked: refusal.blocked } : {}),
+					...(conflicts?.[0] ? { current: conflicts[0].current } : {}),
+				});
+			}
 			throw error;
 		}
 	}
@@ -146,7 +158,24 @@ export class MixturesService {
 		const cwd = await this.known(request.cwd);
 		const api = this.api();
 		const ctx = await this.context(cwd);
-		return this.#author(api, () => api.draftMixtureSource(request.input, ctx));
+		const { input } = request;
+		if (input.kind === "document") return this.#author(api, () => api.draftMixtureSource(input.doc, ctx));
+
+		let raw: unknown;
+		try {
+			raw = Bun.TOML.parse(input.text);
+		} catch (error) {
+			return { doc: { mixtures: [] }, toml: "", parseDiagnostics: [`Invalid TOML: ${String(error)}`], validation: [] };
+		}
+		return this.#author(api, () => {
+			const doc = api.parseMixturesDoc(raw, "draft MIXTURES.toml");
+			const draft = api.draftMixtureSource(doc, ctx);
+			const parseDiagnostics = [...(doc.warnings ?? []), ...draft.parseDiagnostics];
+			if (!isDeepStrictEqual(raw, Bun.TOML.parse(draft.toml))) {
+				parseDiagnostics.push("Saving writes the canonical form and drops unrecognized TOML fields.");
+			}
+			return { ...draft, doc, parseDiagnostics };
+		});
 	}
 
 	/** What NeoPi registers for `cwd`: the definitions a `mixture/<name>` chat there runs. */
@@ -177,7 +206,10 @@ export class MixturesService {
 		if (!source) throw new MixtureServiceError(400, "unknown mixture source for this workspace; reload");
 		return serialize(async () => {
 			const ctx = await this.context(cwd);
-			const saved = await this.#author(api, () => api.saveMixtureSource(source, request, ctx));
+			const { baseHash, doc, confirmCanonicalRewrite } = request;
+			const [saved] = await this.#author(api, () =>
+				api.saveMixtureSources([{ source, baseHash, doc, confirmCanonicalRewrite }], ctx),
+			);
 			if (hasFeature("mixtures")) await this.host.refreshRoster(cwd);
 			return { source: saved, picker: await this.host.pickerMixtures(cwd) };
 		});

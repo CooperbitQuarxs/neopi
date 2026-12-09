@@ -122,6 +122,7 @@ NeoDeck issue and PR numbers from `PsychedelicShayna/neodeck`.
 
 ### Fixed
 
+- Deck can preview and save mixtures again with the current NeoPi backend. GPT-6.2-Sol Fast.
 - Session-scoped NeoPi overrides are now represented in settings and role provenance, and the headless extension UI bridge implements the current SDK contract.
 - The launcher no longer crash-loops when a NeoPi checkout hoists dependencies to its root. It resolves the server's dependencies the way the server does instead of requiring `deck/node_modules`, and configuration failures (an unresolved dependency, a failed web build, a native addon with no fingerprint record) exit with status 78, which the unit's `RestartPreventExitStatus=78` turns into one stop with one message naming the fix instead of five restarts. `./build.sh` writes the addon record after it builds or verifies the addon, so `bun install` or a clean no longer leaves the deck without one ([#584](https://github.com/PsychedelicShayna/neopi/issues/584)).
 - Windows fixture cleanup unlinks directory symlinks instead of passing them to bare `rmSync`, and restores the shared skills directory before removing the replacement link. A failed cleanup no longer leaves the following skill test with a dangling root. Backend and routine fixture helpers share the same removal routine, after their existing resource shutdown; errors remain visible and no removal retries are added. GPT-6.1 Sol, [#171](https://github.com/PsychedelicShayna/neodeck/issues/171).
