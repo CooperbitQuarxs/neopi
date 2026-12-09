@@ -11,6 +11,8 @@ Live advisors can be granted `irc` without `write`. They can join and speak in n
 | `op` | Fields | Effect |
 | --- | --- | --- |
 | `send` | `to: string \| string[]`, `message: string`, optional `replyTo: string`, `progress: boolean` | DM one or more exact peer IDs; direct delivery never waits for a reply. |
+| `send` | `session: string`, `message: string`, optional `progress: boolean` | DM the primary agent of the exact peer session; the session ID is never interpreted as a local agent name. |
+| `sessions` | — | List live peer sessions available for intersession DMs: exact session ID, primary agent ID, and title when set. |
 | `send` | `group: string`, `message: string` | Send to the group's members that accept incoming IRC, including the sender if eligible. |
 | `broadcast` | `message: string` | Send to `everyone`; `send` with `group: "everyone"` or `to: "all"` is equivalent. |
 | `create` | `group: string`, `members: string[]` | Create a group with at least one registered peer; include your own ID to join. |
@@ -27,6 +29,12 @@ Group names are case-sensitive and use letters, digits, hyphens, or underscores;
 The primary, operator, and spawned agents join fixed `everyone` by default. Explicitly removing a member opts that peer out of broadcasts (including `write agent://all`) without affecting DMs or other groups. `everyone` remains even when empty. Other groups disappear when the last member leaves or is removed; idle and parked members stay, while killed or unregistered peers are removed. When a group has just one member, that member is reminded that the group expires in ten minutes unless kept or joined by another peer. If another member joins, expiry is canceled.
 
 When session persistence is enabled, the owning session saves named groups, `everyone` opt-outs, and expiry deadlines, including extensions from `keep`. Restarting or resuming the session restores them. Parked agents can still be members; peers that are gone or killed are removed. Time offline counts toward an expiry deadline. A fork takes the group state at its fork point, and later membership edits are independent.
+
+## Direct messages between sessions
+
+On Linux, two running interactive NeoPi sessions in the same canonical project directory can opt in with `task.crossInstance`. Both sessions must have the setting enabled; the sending agent also needs the `irc` tool. Use `irc` with `op: "sessions"` to see available peers, then send with `op: "send"`, the peer's exact `session` ID, and `message`. To reply, use the originating session ID in the received message, not `to: "Main"` or `write agent://Main`. A reply goes to that session's primary agent even if a subagent sent the original. An unavailable peer produces an error, never a local send.
+
+An intersession DM arrives as agent-authored IRC, not a user prompt, operator notice, or control command. It does not grant `ctl` access or a tracked wait, and stopping the turn does not send an automatic reply. Rooms, broadcasts, `write agent://…`, and operator `/irc` keep their existing routes.
 
 ## Operator `/irc`
 

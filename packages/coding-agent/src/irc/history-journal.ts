@@ -27,6 +27,7 @@ function isJournalRow(data: unknown): data is JournalRow {
 			return false;
 	}
 	const message = entry.message;
+	const remote = message?.remote;
 	return (
 		!!message &&
 		typeof message === "object" &&
@@ -40,7 +41,16 @@ function isJournalRow(data: unknown): data is JournalRow {
 		(message.groupText === undefined || typeof message.groupText === "string") &&
 		(message.fanoutId === undefined || typeof message.fanoutId === "string") &&
 		(message.sharedGroups === undefined ||
-			(Array.isArray(message.sharedGroups) && message.sharedGroups.every(group => typeof group === "string")))
+			(Array.isArray(message.sharedGroups) && message.sharedGroups.every(group => typeof group === "string"))) &&
+		(remote === undefined ||
+			(remote !== null &&
+				typeof remote === "object" &&
+				typeof remote.sessionId === "string" &&
+				typeof remote.primaryId === "string" &&
+				typeof remote.actingId === "string" &&
+				(remote.title === undefined || typeof remote.title === "string") &&
+				(remote.role === "primary" || remote.role === "agent") &&
+				(remote.direction === "inbound" || remote.direction === "outbound")))
 	);
 }
 

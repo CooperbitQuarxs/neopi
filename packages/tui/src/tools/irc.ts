@@ -3,6 +3,36 @@
 /** Maximum live peer rows embedded in child prompts. */
 export const DEFAULT_PEER_ROSTER_LIMIT = 32;
 
+/** The other session's identity, captured when an intersession DM was sent. */
+export interface IrcRemoteSession {
+	readonly sessionId: string;
+	readonly title?: string;
+	readonly primaryId: string;
+}
+
+export interface IrcRemoteMessage extends IrcRemoteSession {
+	readonly actingId: string;
+	/** Attested sender role inbound; the addressed primary role outbound. */
+	readonly role: "primary" | "agent";
+	readonly direction: "inbound" | "outbound";
+}
+
+/** Include the stable ID even when two peers have the same title. Sanitize at the display boundary. */
+export function ircRemoteSessionLabel({ sessionId, title }: Pick<IrcRemoteSession, "sessionId" | "title">): string {
+	return title ? `session ${title} (${sessionId})` : `session ${sessionId}`;
+}
+
+/** The remote endpoint's agent and role, for views whose heading already names the session. */
+export function ircRemoteAgentLabel(remote: IrcRemoteMessage): string {
+	const agent = remote.direction === "inbound" ? remote.actingId : remote.primaryId;
+	return `${agent} (${remote.role === "primary" ? "primary" : "agent"})`;
+}
+
+/** Name only the remote endpoint; do not resolve it against the local roster. */
+export function ircRemotePartyLabel(remote: IrcRemoteMessage): string {
+	return `${ircRemoteAgentLabel(remote)} @ ${ircRemoteSessionLabel(remote)}`;
+}
+
 /** Serializable peer message retained in coordination result snapshots. */
 export interface IrcMessage {
 	id: string;
@@ -46,6 +76,8 @@ export interface IrcMessage {
 	sharedGroups?: string[];
 	/** Shared by every leg of one group send or `all` broadcast, so one UI shows that send once. */
 	fanoutId?: string;
+	/** Present only on session-addressed DMs; never inferred from an agent name. */
+	remote?: IrcRemoteMessage;
 }
 
 /** Delivery outcome for one peer recipient. */
@@ -59,6 +91,7 @@ export interface IrcDeliveryReceipt {
 export interface IrcOutgoingTranscript {
 	from: string;
 	to: string[];
+	remote?: IrcRemoteMessage;
 }
 
 /**

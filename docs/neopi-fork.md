@@ -163,7 +163,19 @@ Early binary and deployment work is recorded by `da8bb86645`, `e795702ff4`, `643
 
 ## Portable flash and RAM operation
 
-[PR #48](https://github.com/PsychedelicShayna/neopi/pull/48) landed the portable build and encrypted flash baseline, including the bounded RAM wrapper and resume-state machinery. The PR records host, QEMU Sandy Bridge, and loop-device verification as well as the limits of physical-hardware verification at merge time. RAM-only operation beyond that baseline remains tracked in [#49](https://github.com/PsychedelicShayna/neopi/issues/49).
+[PR #48](https://github.com/PsychedelicShayna/neopi/pull/48) introduced the encrypted portable system and RAM-backed agent profile. New installs extend that design to the whole operating system ([#49](https://github.com/PsychedelicShayna/neopi/issues/49)). Build the distinct x86-64-v2 bundle with `bun run build:portable`, then run its `npi flash <whole-disk>` as root. The original bundle remains necessary to resume an older interrupted flash. Existing sticks are not changed by a new build.
+
+Flashing asks you to confirm the exact device and type `TRANSFER` before copying any profile state. The copy includes provider credentials, SSH, session history, attachments, and agent discovery files; absent optional paths are reported. Stop source sessions before copying. OAuth refresh tokens are shared credentials: use only one copy until you sign in separately on the other.
+
+At boot, the encrypted medium supplies a checked SquashFS core and any previously saved optional modules. Every selected image is copied into non-swappable RAM; the backing filesystem is then unmounted and its encrypted device closed. The writable OverlayFS layer uses a separate RAM-backed Btrfs filesystem, so loading modules cannot exhaust the backing capacity of the writable layer. The capacity limits do not reserve physical memory.
+
+`sudo npi-system modules recovery network filesystems development` loads the subset you name into RAM from the matching encrypted medium. Choose the complete set in one command before starting optional tools. Once any modules are active, further activation is refused until reboot to avoid replacing `/usr` under running tools. Module selection is volatile until you save.
+
+On harness exit, its service stops the remaining descendants before prompting: `s` saves, Enter leaves changes volatile, and `d` discards unsaved changes by rebooting. `sudo npi-system save` also saves explicitly. A save is a whole-root crash-consistent snapshot, not a guarantee that unrelated applications flushed their buffers. There is no automatic shutdown save.
+
+The save streams a read-only snapshot into the encrypted store. It fails rather than pruning state if the compressed state exceeds 512 MiB. The current and previous generations are retained, and the durable pointer changes only after the new generation is written and synced. If saving fails, live state remains in RAM; reconnect the medium and retry.
+
+Boot refuses a corrupt selected generation rather than falling back to a disk-backed root. To boot the previous generation, add `npi_recover=previous` to the GRUB kernel command line. `sudo npi-system recover-previous` validates and selects that generation for future boots; reboot without saving to load it. `sudo npi-system status` shows RAM and module state. The launcher refuses CPUs below x86-64-v2 before entering the harness.
 
 ## Native Chronicler capture
 

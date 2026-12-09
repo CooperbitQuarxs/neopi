@@ -1,4 +1,4 @@
-import { parseFrontmatter, prompt } from "@oh-my-pi/pi-utils";
+import { FrontmatterSidecarError, parseFrontmatter, parseFrontmatterFile, prompt } from "@oh-my-pi/pi-utils";
 import { slashCommandCapability } from "../capability/slash-command";
 import { slashCommandFrontmatterDisplay } from "@oh-my-pi/pi-tui/overlays/extensions/inspector-model";
 import type { EffectiveExtensionRoots } from "../capability/types";
@@ -43,17 +43,22 @@ export interface FileSlashCommand {
 	_source?: { providerName: string; level: "user" | "project" | "native" };
 }
 
-function parseCommandTemplate(
-	content: string,
-	options: { source: string; level?: "off" | "warn" | "fatal" },
-): {
+interface ParsedCommandTemplate {
 	description: string;
 	body: string;
 	argumentHint?: string;
 	argumentCompletions?: FileSlashCommand["argumentCompletions"];
 	side: boolean;
-} {
-	const { frontmatter, body } = parseFrontmatter(content, options);
+}
+
+function parseCommandTemplate(
+	content: string,
+	options: { source: string; level?: "off" | "warn" | "fatal"; filePath?: string },
+): ParsedCommandTemplate {
+	const { filePath, ...parseOptions } = options;
+	const { frontmatter, body } = filePath
+		? parseFrontmatterFile(filePath, content, parseOptions)
+		: parseFrontmatter(content, parseOptions);
 	const { description: frontmatterDesc, argumentHint } = slashCommandFrontmatterDisplay(frontmatter);
 
 	// Get description from frontmatter or first non-empty line
@@ -88,17 +93,28 @@ export async function loadSlashCommands(options: LoadSlashCommandsOptions = {}):
 		extensionRoots: options.extensionRoots,
 	});
 
-	const fileCommands: FileSlashCommand[] = result.items.map(cmd => {
-		const { description, body, argumentHint, argumentCompletions, side } = parseCommandTemplate(cmd.content, {
-			source: cmd.path ?? `slash-command:${cmd.name}`,
-			level: cmd.level === "native" ? "fatal" : "warn",
-		});
+	const fileCommands: FileSlashCommand[] = [];
+	for (const cmd of result.items) {
+		const level = cmd.level === "native" ? "fatal" : "warn";
+		let parsed: ParsedCommandTemplate;
+		try {
+			parsed = parseCommandTemplate(cmd.content, {
+				source: cmd.path ?? `slash-command:${cmd.name}`,
+				level,
+				filePath: cmd.path,
+			});
+		} catch (error) {
+			// An unusable TOML sidecar skips its command (already logged); it never falls back to YAML.
+			if (error instanceof FrontmatterSidecarError && level !== "fatal") continue;
+			throw error;
+		}
+		const { description, body, argumentHint, argumentCompletions, side } = parsed;
 
 		// Format source label: "via ProviderName Level"
 		const capitalizedLevel = cmd.level.charAt(0).toUpperCase() + cmd.level.slice(1);
 		const sourceStr = `via ${cmd._source.providerName} ${capitalizedLevel}`;
 
-		return {
+		fileCommands.push({
 			name: cmd.name,
 			description,
 			argumentHint: cmd.argumentHint ?? argumentHint,
@@ -107,8 +123,8 @@ export async function loadSlashCommands(options: LoadSlashCommandsOptions = {}):
 			source: sourceStr,
 			...(side || cmd.side === true ? { side: true } : {}),
 			_source: { providerName: cmd._source.providerName, level: cmd.level },
-		};
-	});
+		});
+	}
 
 	const seenNames = new Set(fileCommands.map(cmd => cmd.name));
 	for (const cmd of getEmbeddedCommandTemplates(options.cwd)) {

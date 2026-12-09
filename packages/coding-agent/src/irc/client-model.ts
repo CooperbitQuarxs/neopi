@@ -4,7 +4,8 @@ import type { IrcUnreadSource } from "@oh-my-pi/pi-tui/status-line/types";
 export const IRC_TRAFFIC_ID = "traffic";
 type IrcRoomId = `room:${string}`;
 type IrcDmId = `dm:${string}`;
-export type IrcConversationId = typeof IRC_TRAFFIC_ID | IrcRoomId | IrcDmId;
+type IrcSessionDmId = `session:${string}`;
+export type IrcConversationId = typeof IRC_TRAFFIC_ID | IrcRoomId | IrcDmId | IrcSessionDmId;
 
 export const IRC_NOTIFICATION_LEVELS = ["all", "mentions", "none"] as const;
 export type IrcNotificationLevel = (typeof IRC_NOTIFICATION_LEVELS)[number];
@@ -16,6 +17,14 @@ export function ircRoomId(name: string): IrcRoomId {
 /** Participants are real IRC ids, not display names or the direction of a particular send. */
 export function ircDmId(a: string, b: string): IrcDmId {
 	return `dm:${JSON.stringify(a <= b ? [a, b] : [b, a])}`;
+}
+
+export function ircSessionDmId(sessionId: string): IrcSessionDmId {
+	return `session:${sessionId}`;
+}
+
+export function ircSessionDmPeer(id: IrcConversationId): string | undefined {
+	return id.startsWith("session:") ? id.slice(8) || undefined : undefined;
 }
 
 function dmPeers(id: IrcConversationId): readonly [string, string] | undefined {
@@ -46,6 +55,7 @@ export function ircEntryId({ message }: IrcLogEntry): string {
 }
 
 export function ircEntryConversationId({ message, broadcast }: IrcLogEntry): IrcConversationId {
+	if (message.remote) return ircSessionDmId(message.remote.sessionId);
 	if (message.group !== undefined) return ircRoomId(message.group);
 	// A legacy `all` send isn't a DM with any particular recipient.
 	if (broadcast || message.broadcast) return IRC_TRAFFIC_ID;
@@ -62,6 +72,7 @@ export type IrcClientConversation = IrcConversationSummary &
 	(
 		| { readonly kind: "room"; readonly id: IrcRoomId; readonly room: string }
 		| { readonly kind: "dm"; readonly id: IrcDmId; readonly peers: readonly [string, string] }
+		| { readonly kind: "session"; readonly id: IrcSessionDmId }
 	);
 
 /** Persist with the same session as the ledger; these are view positions, not another log. */
@@ -98,7 +109,9 @@ function hasMention(text: string, handle: string): boolean {
 }
 
 type NotificationEntry = Pick<IrcLogEntry, "outcome" | "broadcast"> & {
-	message: Partial<Pick<IrcLogEntry["message"], "from" | "to" | "body" | "group" | "groupText" | "broadcast">>;
+	message: Partial<
+		Pick<IrcLogEntry["message"], "from" | "to" | "body" | "group" | "groupText" | "broadcast" | "remote">
+	>;
 };
 
 interface ProjectedRow {
@@ -138,7 +151,7 @@ export class IrcClientModel {
 		private readonly source: IrcLogSource,
 		private readonly options: IrcClientModelOptions = {},
 	) {
-		const { snapshot, operatorId } = options;
+		const { snapshot } = options;
 		this.#read = new Set(snapshot?.read);
 		this.#skimmed = new Set(snapshot?.skimmed);
 		this.#pinned = new Set(snapshot?.pinned);
@@ -271,6 +284,8 @@ export class IrcClientModel {
 			const target = isPinned ? pinned : recent;
 			if (id.startsWith("room:")) {
 				target.push({ ...summary, kind: "room", id: id as IrcRoomId, room: id.slice(5) });
+			} else if (ircSessionDmPeer(id)) {
+				target.push({ ...summary, kind: "session", id: id as IrcSessionDmId });
 			} else {
 				const peers = dmPeers(id);
 				if (peers) target.push({ ...summary, kind: "dm", id: id as IrcDmId, peers });
@@ -291,7 +306,7 @@ export class IrcClientModel {
 		if (id === IRC_TRAFFIC_ID) return "none";
 		return (
 			this.#notificationLevels.get(id) ??
-			(id.startsWith("dm:") ? "all" : (this.options.roomNotificationDefault?.() ?? "mentions"))
+			(id.startsWith("room:") ? (this.options.roomNotificationDefault?.() ?? "mentions") : "all")
 		);
 	}
 
@@ -305,10 +320,16 @@ export class IrcClientModel {
 	/** The same addressed-message predicate drives live cards and the Alt+I target. */
 	notifies({ message, outcome, broadcast }: NotificationEntry): boolean {
 		const operatorId = this.options.operatorId;
-		const { from, to, group } = message;
-		if (!operatorId || !from || from === operatorId || to !== operatorId || outcome === "failed") return false;
-		if (group === undefined && (broadcast || message.broadcast || from === this.options.rootId)) return false;
-		const id = group === undefined ? ircDmId(from, operatorId) : ircRoomId(group);
+		const { from, to, group, remote } = message;
+		if (!operatorId || !from || outcome === "failed") return false;
+		if (remote ? remote.direction !== "inbound" : from === operatorId || to !== operatorId) return false;
+		if (!remote && group === undefined && (broadcast || message.broadcast || from === this.options.rootId))
+			return false;
+		const id = remote
+			? ircSessionDmId(remote.sessionId)
+			: group === undefined
+				? ircDmId(from, operatorId)
+				: ircRoomId(group);
 		const level = this.notificationLevel(id);
 		if (level !== "mentions") return level === "all";
 		const body = (group === undefined ? message.body : (message.groupText ?? message.body))?.toLowerCase();
@@ -402,7 +423,10 @@ export class IrcClientModel {
 	}
 
 	#isUnread(entry: IrcLogEntry): boolean {
-		return entry.message.from !== this.options.operatorId && !this.#read.has(ircEntryId(entry));
+		const { remote, from } = entry.message;
+		return (
+			(remote?.direction === "inbound" || from !== this.options.operatorId) && !this.#read.has(ircEntryId(entry))
+		);
 	}
 
 	#countUnviewed(entry: IrcLogEntry): void {

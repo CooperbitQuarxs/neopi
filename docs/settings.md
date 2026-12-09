@@ -100,7 +100,32 @@ null_paths = ["/roleSettings/custom/temperature"]
 
 This clears the custom role's temperature rather than inheriting its YAML value. Removing that entire top-level TOML override and its null paths restores YAML fallback. `__npi` in source YAML is a conversion conflict, not a key the converter silently removes. Undefined/unset values are not null and are rejected by the general writer.
 
-This converter currently covers main settings only. Other YAML families, independent configuration readers and format-aware menu saves are later phases of [#34](https://github.com/PsychedelicShayna/neopi/issues/34). Until menu saves become format-aware, edit TOML directly to change an overlaid key.
+### TOML siblings for other configuration files
+
+Every YAML configuration file NeoPi reads may have a TOML file of the same name beside it, with `.yml`/`.yaml` replaced by `.toml`. If the TOML file exists, it takes precedence. Without it, behavior is unchanged. A TOML file is never created implicitly; only `npi config to-toml` writes one.
+
+| File                                                                                                     | TOML sibling                                                       | Precedence at one location                             |
+| -------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------ | ------------------------------------------------------ |
+| `config.yml` / `config.yaml` (global and project)                                                        | `config.toml` (legacy `settings.toml`)                             | Per top-level key                                      |
+| Session `settings.yml`                                                                                   | `settings.toml`                                                    | Per top-level key                                      |
+| `--config` / `PI_CONFIG_FILES` overlay `X.yml`                                                           | `X.toml`; a `.toml` overlay path is also accepted directly         | Per top-level key                                      |
+| `models.yml` / `models.yaml`, including relocated paths                                                  | `models.toml`                                                      | Whole file                                             |
+| `WATCHDOG.yml` / `WATCHDOG.yaml`                                                                         | `WATCHDOG.toml`                                                    | Whole file                                             |
+| `CHAINS.yml`                                                                                             | `CHAINS.toml`                                                      | Whole file                                             |
+| `keybindings.yml` / `keybindings.yaml` / legacy `keybindings.json`                                       | `keybindings.toml`                                                 | Whole file                                             |
+| `lsp.yml`, `.lsp.yml`, `dap.yml`, `.dap.yml` (and `.yaml`), plus plugin `lspServers` files               | `lsp.toml`, `.lsp.toml`, `dap.toml`, `.dap.toml`                   | Whole file                                             |
+| `secrets.yml`                                                                                            | `secrets.toml`, with the rule list under `secrets` (`[[secrets]]`) | Whole file                                             |
+| Markdown frontmatter in `X.md` / `X.mdc` (agents, skills, rules, commands, prompts, tools, instructions) | Sidecar `X.toml`                                                   | Whole frontmatter; the body stays in the markdown file |
+
+Cross-location precedence is unchanged: user before project, ancestors before the leaf directory, profile inheritance and provider shadowing behave as before. The TOML file only decides what one location contributes. `npi update` reads its channel and mode through the same main-settings precedence and saves a channel change to `config.toml`/`settings.toml` when one exists. Ctrl-G on session settings opens the session `settings.toml` when it exists.
+
+Invalid TOML fails closed. It is reported like invalid YAML for that file, and the YAML beside it is never used instead. "Invalid" means rejected by Bun's TOML reader, which accepts some malformed input such as an unclosed `[[table]` header. Editor, menu and RPC saves write the TOML file when it exists, through the same lock, atomic replacement and conflict checks as the YAML save, and leave YAML bytes untouched. A legacy JSON-to-YAML migration does not run when a TOML sibling exists. The explicit-null `[__npi]` convention above applies to every family.
+
+A frontmatter sidecar that is invalid, unreadable, or shared by both `X.md` and `X.mdc` skips that file with a warning instead of using its YAML fence. Saves from the agents hub, `npi agents unpack --force` and managed skills write metadata to an existing sidecar and only the body to the markdown file.
+
+For `WATCHDOG.toml` and `CHAINS.toml`, an editor save rewrites only an edited `advisors` or `chains` list, as `[[advisors]]` or `[[chains]]` tables at the end of the file; comments inside that list are not kept, while other keys and comments keep their bytes. An editor never recreates a TOML roster that was deleted while it was open.
+
+Run `npi config to-toml <file>` on any of these files to write its sibling from the full parsed YAML; for markdown, the sidecar receives the raw frontmatter keys and the markdown file is untouched. `npi config to-toml --all [--force]` converts every recognized file in the user agent directory and the current project's `.omp/`, including session sidecars and frontmatter files; if two sources would write the same TOML file, neither is converted. Files read only from the working directory or home root (for example a top-level `lsp.yml`) must be passed explicitly.
 
 ## Reading and writing settings
 

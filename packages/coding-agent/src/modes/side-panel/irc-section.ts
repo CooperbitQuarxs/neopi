@@ -4,7 +4,7 @@ import { sanitizeDisplaySingleLine } from "@oh-my-pi/pi-tui/overlays/extensions/
 import { clockTime } from "@oh-my-pi/pi-tui/overlays/irc-viewer";
 import { truncateToWidth } from "@oh-my-pi/pi-tui/render/render-utils";
 import { theme } from "@oh-my-pi/pi-tui/theme";
-import type { IrcLogEntry, IrcLogSource } from "@oh-my-pi/pi-tui/tools/irc";
+import { type IrcLogEntry, type IrcLogSource, ircRemotePartyLabel } from "@oh-my-pi/pi-tui/tools/irc";
 import type { SidePanelViewSection } from "../controllers/side-panel-controller";
 import { RowSelection, selectedRow } from "./row-selection";
 
@@ -55,7 +55,10 @@ class IrcContent implements MouseRoutable {
 
 	#entryLines(entry: IrcLogEntry, width: number): string[] {
 		const { message } = entry;
-		const names = `${sanitizeDisplaySingleLine(message.from)} ${theme.fg("accent", theme.nav.selected)} ${sanitizeDisplaySingleLine(message.to)}`;
+		const remote = message.remote;
+		const from = remote?.direction === "inbound" ? ircRemotePartyLabel(remote) : message.from;
+		const to = remote?.direction === "outbound" ? ircRemotePartyLabel(remote) : message.to;
+		const names = `${sanitizeDisplaySingleLine(from)} ${theme.fg("accent", theme.nav.selected)} ${sanitizeDisplaySingleLine(to)}`;
 		const failed = entry.outcome === "failed" ? theme.fg("error", " failed") : "";
 		const head = `${theme.fg("dim", clockTime(message.ts))} ${names}${failed}`;
 		const body = sanitizeDisplaySingleLine(message.body);

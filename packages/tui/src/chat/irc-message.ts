@@ -5,6 +5,7 @@ import { agentColored, agentColorHex } from "../overlays/agent-identity";
 import { sanitizeDisplaySingleLine, sanitizeDisplayText } from "../overlays/extensions/display-text";
 import { clockTime } from "../overlays/irc-viewer";
 import { getMarkdownTheme, getThemeEpoch, theme } from "../theme";
+import { type IrcRemoteMessage, ircRemotePartyLabel } from "../tools/irc";
 import type { Component } from "../tui";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
 import { Ellipsis, truncateToWidth, visibleWidth } from "../utils";
@@ -26,6 +27,7 @@ export interface IrcMessageDetails {
 	groupText?: string;
 	/** Other groups sender and recipient shared when it was sent. */
 	sharedGroups?: string[];
+	remote?: IrcRemoteMessage;
 }
 
 /** One peer message as the transcript shows it. */
@@ -45,6 +47,7 @@ export interface IrcMessageView {
 	/** True when `group` is where the message was sent; false when the message is a notice about it. */
 	sentToGroup?: boolean;
 	sharedGroups?: readonly string[];
+	remote?: IrcRemoteMessage;
 }
 
 /** The view of a stored `irc:incoming` / `irc:relay` entry. */
@@ -66,6 +69,7 @@ export function ircMessageView(
 		group: details?.group,
 		sentToGroup: typeof details?.groupText === "string",
 		sharedGroups: Array.isArray(details?.sharedGroups) ? details.sharedGroups : undefined,
+		remote: details?.remote,
 	};
 }
 
@@ -133,8 +137,10 @@ export class IrcMessageBlock implements Component {
 
 	constructor(view: IrcMessageView) {
 		this.#view = view;
-		this.#fromId = typeof view.from === "string" ? view.from.trim() : "";
-		this.#from = lineLabel(view.from) || "?";
+		const remote = view.remote;
+		const sender = remote?.direction === "inbound" ? remote.actingId : view.from;
+		this.#fromId = typeof sender === "string" ? sender.trim() : "";
+		this.#from = lineLabel(remote?.direction === "inbound" ? ircRemotePartyLabel(remote) : sender) || "?";
 		this.#body = sanitizeDisplayText(typeof view.body === "string" ? view.body : "")
 			.replace(/^(?:[ \t]*\n)+/, "")
 			.trimEnd();
@@ -172,6 +178,9 @@ export class IrcMessageBlock implements Component {
 	/** Where the message went, when that is not simply this session: a group or a recipient. */
 	#route(): { group: string } | { to: string; toId: string } | undefined {
 		const view = this.#view;
+		if (view.remote?.direction === "outbound") {
+			return { to: lineLabel(ircRemotePartyLabel(view.remote)), toId: view.remote.primaryId };
+		}
 		const group = lineLabel(view.group);
 		if (group && view.sentToGroup) return { group };
 		const toId = view.kind !== "incoming" && typeof view.to === "string" ? view.to.trim() : "";
