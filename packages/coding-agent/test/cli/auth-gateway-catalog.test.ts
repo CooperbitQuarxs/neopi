@@ -1,10 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { type Api, AuthStorage, type Model } from "@oh-my-pi/pi-ai";
-import {
-	AuthGatewayClientTable,
-	createAuthGatewayRouter,
-	hashAuthGatewayToken,
-} from "@oh-my-pi/pi-ai/auth-gateway";
+import { AuthGatewayClientTable, createAuthGatewayRouter, hashAuthGatewayToken } from "@oh-my-pi/pi-ai/auth-gateway";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModels } from "@oh-my-pi/pi-catalog/models";
 import { modelKind } from "@oh-my-pi/pi-catalog/types";
@@ -363,7 +359,10 @@ describe("Decisions through pass-through", () => {
 		await storage.credentials.set("openrouter", { type: "api_key", key: "or-secret" });
 		const settings = Settings.isolated({});
 		const registry = new ModelRegistry(storage, undefined, { ignoreLocalModelConfig: true, settings });
-		const index = indexModelsByRequestId(gatewayRoutableModels(registry), gatewayRoutableProviders(storage, settings));
+		const index = indexModelsByRequestId(
+			gatewayRoutableModels(registry),
+			gatewayRoutableProviders(storage, settings),
+		);
 		const upstream: { url: string; body: unknown }[] = [];
 		const router = createAuthGatewayRouter({
 			storage,
