@@ -11,10 +11,8 @@ import { createMCPProxyTools, type ExecutorOptions } from "../../src/task/execut
 import { setCurrentThreadId } from "../../src/thread/identity";
 import type { WorkerThreadLink } from "../../src/thread/protocol";
 import { type RpcFrame, RpcLink } from "../../src/thread/rpc";
-import { authService } from "../../src/thread/services/auth";
-import { integrationsThreadService } from "../../src/thread/services/integrations";
 import { RemoteMCPManager } from "../../src/thread/services/mcp-remote";
-import { settingsThreadService } from "../../src/thread/services/settings";
+import { INTEGRATIONS_WORKER_SERVICES } from "./integrations-worker-services";
 
 /** Outcome of one tool call made from the worker. */
 export interface ToolCallOutcome {
@@ -216,11 +214,10 @@ port.once("message", (init: { sync: MessagePort; counter: SharedArrayBuffer }) =
 		},
 		{ name: "integrations-fixture", sync: { port: init.sync, counter: new Int32Array(init.counter) } },
 	);
-	const services = [settingsThreadService, authService, integrationsThreadService];
-	for (const service of services) service.installWorker?.(link);
+	for (const service of INTEGRATIONS_WORKER_SERVICES) service.installWorker?.(link);
 	link.handle("ping", nonce => nonce);
 	link.handle("boot", async globals => {
-		for (const service of services) await service.boot?.(globals[service.name], link);
+		for (const service of INTEGRATIONS_WORKER_SERVICES) await service.boot?.(globals[service.name], link);
 		const test = globals.test;
 		if (!isTestGlobals(test)) throw new Error("integrations fixture: missing test globals");
 		await test.ready(buildProbe());

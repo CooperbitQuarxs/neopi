@@ -1360,29 +1360,39 @@ describe("createAgentSession defaultInactive tool activation", () => {
 		});
 
 		try {
+			const stalledActivationEntered = Promise.withResolvers<void>();
 			const originalSetPresentation = session.setActiveToolPresentation.bind(session);
-			vi.spyOn(session, "setActiveToolPresentation")
-				.mockImplementationOnce((_toolNames, _mountedToolNames, _forcePromptRefresh, signal) =>
-					untilAborted(signal, Promise.withResolvers<void>().promise),
-				)
-				.mockImplementation(originalSetPresentation);
+			vi.spyOn(session, "setActiveToolPresentation").mockImplementation(
+				(toolNames, mountedToolNames, forcePromptRefresh, signal) => {
+					if (toolNames.includes("stalled_registration_tool")) {
+						stalledActivationEntered.resolve();
+						return untilAborted(signal, Promise.withResolvers<void>().promise);
+					}
+					return originalSetPresentation(toolNames, mountedToolNames, forcePromptRefresh, signal);
+				},
+			);
 			const runner = session.extensionRunner;
 			if (!runner) throw new Error("expected extension runner");
 			const errors: string[] = [];
 			const unsubscribe = runner.onError(error => {
-				errors.push(error.error);
-				// The 10ms budget exists only to reap the stalled first handler
-				// quickly; handlers run sequentially and the budget is read per
-				// handler, so restoring it here keeps machine load from timing out
-				// the genuine recovery registration too (flaked in full-suite runs).
-				testSetExtensionHandlerTimeoutMs(EXTENSION_HANDLER_TIMEOUT_MS);
+				if (error.extensionPath === "<inline-0>" && error.event === "session_start") errors.push(error.error);
 			});
-			testSetExtensionHandlerTimeoutMs(10);
 
-			await runner.emit({ type: "session_start" });
+			// The timeout budget is captured for the whole emission. Expire only
+			// the stalled activation on a fake clock, then restore real timers
+			// before the next handler starts with the normal budget.
+			vi.useFakeTimers();
+			const emission = runner.emit({ type: "session_start" });
+			try {
+				await stalledActivationEntered.promise;
+				vi.advanceTimersByTime(EXTENSION_HANDLER_TIMEOUT_MS);
+			} finally {
+				vi.useRealTimers();
+			}
+			await emission;
 			unsubscribe();
 
-			expect(errors).toContain("handler timed out after 10ms");
+			expect(errors).toEqual([`handler timed out after ${EXTENSION_HANDLER_TIMEOUT_MS}ms`]);
 			expect(session.getToolByName("stalled_registration_tool")).toBeUndefined();
 			expect(session.getToolByName("recovered_registration_tool")?.label).toBe("recovered_registration_tool");
 			expect(session.getEnabledToolNames()).toContain("recovered_registration_tool");
