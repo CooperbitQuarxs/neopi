@@ -32,14 +32,11 @@ on:
          - ".github/**"
          - "!.github/workflows/deck.yml"
          - "!.github/scripts/deck-*"
-   # "Use workflow from" selects the exact branch/tag to compile; manual runs
-   # always publish a stable release, including when selecting nightly.
+   # Manual releases use the channel of the selected branch: nightly or stable.
    workflow_dispatch:
 
-# Supersede stale PR heads and stale nightly builds: a newer nightly push cancels
-# the running nightly build, so only the newest nightly head builds and publishes
-# its prerelease.
-# Unique groups preserve every running and queued neopi push/manual release.
+# Supersede stale PR heads and nightly checks. Unique groups preserve every
+# running and queued neopi push and manual run.
 concurrency:
    group: "${{ github.workflow }}-${{ (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/nightly')) && github.ref || github.run_id }}"
    cancel-in-progress: "${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/nightly') }}"
@@ -65,6 +62,7 @@ jobs:
    release_metadata:
       name: Resolve release metadata
       # This short version probe gates binary builds.
+      if: (github.event_name == 'push' && github.ref == 'refs/heads/neopi') || (github.event_name == 'workflow_dispatch' && (github.ref == 'refs/heads/neopi' || github.ref == 'refs/heads/nightly'))
       runs-on: ubuntu-22.04
       outputs:
          github-release: ${{ steps.fork.outputs.is-release }}
@@ -74,14 +72,13 @@ jobs:
          - uses: actions/checkout@v4
          - name: Resolve append-only GitHub release tag
            id: fork
-           if: github.event_name != 'pull_request'
            shell: bash
            run: |
               set -euo pipefail
               version=$(node -p "require('./packages/coding-agent/package.json').version")
               channel=stable
               release_tag="v${version}+build.${GITHUB_RUN_ID}.${GITHUB_RUN_ATTEMPT}"
-              if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/nightly ]]; then
+              if [[ "$GITHUB_REF" == refs/heads/nightly ]]; then
                 channel=nightly
                 release_tag="v${version}-nightly.${GITHUB_SHA:0:12}.${GITHUB_RUN_ID}.${GITHUB_RUN_ATTEMPT}"
               fi
@@ -259,8 +256,8 @@ jobs:
    # The darwin, arm64, musl and win32 addons feed only release jobs.
    native_legs_cross:
       name: "Native addon: ${{ matrix.target }}"
-      if: github.event_name != 'pull_request'
-      needs: [native_targets]
+      if: needs.release_metadata.outputs.github-release == 'true'
+      needs: [native_targets, release_metadata]
       runs-on: ubuntu-22.04
       # One uncached hosted target took up to 34 min (darwin-arm64, run
       # 47085791517); all seven serially took 1h51m-2h12m.

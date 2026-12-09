@@ -173,19 +173,16 @@ replace an assigned key when needed.
 
 ## GitHub releases
 
-The existing **CI** workflow builds and publishes downloadable binaries on every
-push to `nightly` and `neopi`, including documentation-only pushes. A merge into
-`neopi` publishes a stable release; a `nightly` push publishes a prerelease that
-does not replace the latest stable release. Publishing waits for the binary
-builds and their platform smoke checks, not the unrelated CI validation jobs.
+The **CI** workflow publishes a stable release on pushes to `neopi`. Pushes to
+`nightly` run checks without publishing. Publishing waits for the binary builds
+and their platform smoke checks, not the unrelated CI validation jobs.
 
-To compile and publish a stable version manually, open **Actions → CI → Run
-workflow**, choose a branch or tag in **Use workflow from**, and run it. That
-selection determines the exact source commit; manual runs are always stable,
-even when selecting `nightly`. The CLI equivalent is:
+To publish manually, open **Actions → CI → Run workflow**. Under **Use workflow
+from**, choose `nightly` for a prerelease or `neopi` for a stable release. The
+selected branch determines the source commit. For example:
 
 ```sh
-gh workflow run ci.yml --repo PsychedelicShayna/neopi --ref neopi
+gh workflow run ci.yml --repo PsychedelicShayna/neopi --ref nightly
 ```
 
 Tags derive from `packages/coding-agent/package.json`: stable builds use
@@ -196,19 +193,17 @@ include all platform binaries, the browser relay extension, legal notices and
 `SHA256SUMS.txt`. The fork publishes only to GitHub; the inherited npm,
 build.stencil.so and upstream Homebrew publishing jobs have been removed.
 
-The workflow must reach the default branch before GitHub exposes its manual
-dispatch controls. After the first merge into `nightly`, watch that push's
-**Publish GitHub release** job and check the prerelease's commit and assets.
-After promotion to `neopi`, check that its push publishes a stable release
-marked **Latest**. Builds run in GitHub Actions; a local `./build.sh` does not
-publish a release or change your installed binary automatically.
+After promotion to `neopi`, check that its push publishes a stable release marked
+**Latest**. A manual run on `nightly` publishes a prerelease without replacing
+that stable release. A local `./build.sh` does not publish a release or change
+your installed binary automatically.
 
 ### CI checks and platform coverage
 
 GitHub's checks summary counts the jobs created by `.github/workflows/ci.yml`,
 including separate matrix jobs. PRs run Linux validation and reuse cached Linux
-native addons. Pushes to `nightly` and `neopi` also validate Rust, build the
-remaining native targets, and cross-compile eight release binaries on Linux:
+native addons. Every release run builds the remaining native targets and
+cross-compiles eight release binaries on Linux:
 Linux glibc and musl on x64 and ARM64, macOS on Intel and Apple Silicon, and
 Windows on x64 and ARM64.
 
