@@ -23,28 +23,63 @@ NeoPi develops around an operator-driven backlog. The links below are plans and 
 - **TUI glyphs and navigation.** Restore intentional terminal glyphs, support keyboard-driven lists and external editing, and bound browser screenshot size ([#32](https://github.com/PsychedelicShayna/neopi/issues/32), [#33](https://github.com/PsychedelicShayna/neopi/issues/33), [#34](https://github.com/PsychedelicShayna/neopi/issues/34), [#35](https://github.com/PsychedelicShayna/neopi/issues/35), [#36](https://github.com/PsychedelicShayna/neopi/issues/36), [#37](https://github.com/PsychedelicShayna/neopi/issues/37), [#51](https://github.com/PsychedelicShayna/neopi/issues/51)).
 - **NeoPi identity and ecosystem.** Give the fork an independent release path while exploring compatible frontends and neighboring harness projects ([#66](https://github.com/PsychedelicShayna/neopi/issues/66), [#69](https://github.com/PsychedelicShayna/neopi/issues/69)).
 
-## What has landed
+## What the fork adds
 
-The following work is merged in the repository:
+Everything below is in `nightly` today and absent from upstream Oh My Pi. Upstream's own features are in its [README](https://github.com/can1357/oh-my-pi/blob/main/README.md).
 
-- [PR #48](https://github.com/PsychedelicShayna/neopi/pull/48): portable build and encrypted flash baseline, including the bounded RAM wrapper.
-- [PR #50](https://github.com/PsychedelicShayna/neopi/pull/50): corrected the speech-to-text hold gesture when capture began from a chord.
-- [PR #60](https://github.com/PsychedelicShayna/neopi/pull/60): per-advisor system-prompt overrides.
-- [PR #61](https://github.com/PsychedelicShayna/neopi/pull/61): native session Chronicler capture. Hierarchical recall remains tracked in [#46](https://github.com/PsychedelicShayna/neopi/issues/46).
-- [PR #63](https://github.com/PsychedelicShayna/neopi/pull/63): severity-aware advisor delivery boundaries.
-- [PR #62](https://github.com/PsychedelicShayna/neopi/pull/62) and [PR #67](https://github.com/PsychedelicShayna/neopi/pull/67): upstream release synchronization.
+### Agents that talk to each other
 
-Built-in operator commands added by the fork:
+- **IRC.** Agents message each other directly, broadcast, and form named groups with the [`irc`](docs/tools/irc.md) tool. You can join in too: **Alt+I** opens the IRC client, **Alt+Shift+I** jumps to the newest traffic, **Alt+R** quick-replies, and `/irc` messages peers or manages groups as you.
+- **Agent Hub.** **Alt+A** (or `/hub`) shows every running agent live and opens any agent's transcript. `/monitor` opens a tmux session with one pane per subagent and advisor.
+- **Advisors.** Independent reviewer agents ride alongside the main agent, with per-advisor system prompts, severity-aware delivery, and role-based assignment that carries into spawned subagents.
+- **Mixture of Agents.** `/moa` configures, selects and inspects mixture models: several models answering together as one.
+- **Spawning.** `/spawn` launches an agent from its definition or edits its launch settings.
 
-| Command | Purpose |
-| --- | --- |
-| `/persona` | Edit and switch system-prompt personas |
-| `/live configure` | Edit live voice personas and choose which one `/live` uses |
-| `/loadout` | Switch runtime model loadouts |
-| `/repl`, `/kernel` | Point the composer at a JavaScript, Python, or Bash kernel |
-| `/notice <text>` | Send a literal operator-authored developer notice to the current session |
+### Models, roles and prompts
 
-See [docs/neopi-fork.md](docs/neopi-fork.md) for the committed fork history and boundaries.
+- `/roles` sets which model plays each role. `/loadout` swaps whole bundles of roles, fallback chains and task-agent models at once.
+- `/persona` and `/personality` edit and switch system-prompt personas.
+- `/chat`, `/raw` and `/erp` switch the system prompt to conversation-first, none, or roleplay.
+- `/chain` runs a prompt through ordered model steps before it is sent.
+- `/notice` sends an operator-authored system notice into the session. `/defer` submits composer input after a delay.
+
+### Voice
+
+- Live voice mode: **Ctrl+L** or `/live`. Mute with **Alt+Shift+M**; **Ctrl+Alt+L** cycles where Enter sends text (primary agent, voice agent, or both). `/live configure` edits live voice personas.
+- **Ctrl+Alt+Space** toggles your configured dictation. `/voice` toggles local voice for the session only. `/sounds` controls event sounds.
+
+### Memory
+
+- **Chronicler** captures durable facts from your sessions as you work. `/chron` pauses, blinds or indexes capture and recalls past sessions; `npi chronicle` does the same from the shell.
+
+### REPL
+
+- `/repl` points the composer at a JavaScript, Python or Bash kernel instead of the agent; **Alt+Shift+R** toggles back. `/kernel` shows, resets or interrupts kernels.
+
+### NeoProxy and auth
+
+- **NeoProxy** is a self-hosted proxy that holds provider accounts and routes inference. `npi login neoproxy --url …` connects with an administrator-assigned key; `/neoproxy` shows or changes the server and keys. See [Connect to NeoProxy](#connect-to-neoproxy).
+- **Auth gateway** additions: scoped keys, dollar budgets and an owner admin page.
+
+### Interface
+
+- **Side panel:** **Alt+T** opens it or moves focus between it and the transcript; **Alt+Shift+↑/↓** scrolls it.
+- **Navigation:** **Ctrl+O** goes back to the previous menu; **Escape** leaves the current view; **Ctrl+D** in the main composer opens the agent menu.
+- **Transcript copy mode:** **Ctrl+\\** then **Ctrl+N** from the composer's Vim Normal mode.
+- **Alt+S** opens Settings without touching your draft; **Alt+X** cancels a pending ask dialog.
+- `/statusline` arranges status-line widgets. `/language` (or `/idioma`) switches the interface between English and Spanish.
+
+### Configuration
+
+- Settings accept a **TOML** file beside the YAML: put `config.toml` in `~/.omp/agent/` or a project's `.omp/`, and its keys overlay `config.yml`. Keep only one TOML file per directory (`settings.toml` is the older name). Wider TOML support is in progress.
+
+### Elsewhere in the repository
+
+- **[NeoDeck](deck/README.md)**, the web interface for cards, routines, inbox and messaging, lives in `deck/` with its own workspace. It hasn't been adapted to recent NeoPi changes yet.
+- **Portable build:** a bootable, encrypted flash build that runs from RAM.
+- **Release channels:** `npi update stable`, `npi update nightly` and `npi update rollback` (see [Updating](#updating)).
+
+For the history of committed fork work and its boundaries, see [docs/neopi-fork.md](docs/neopi-fork.md).
 
 ## Install from source
 
