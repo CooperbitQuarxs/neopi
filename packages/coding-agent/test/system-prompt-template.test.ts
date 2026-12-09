@@ -459,25 +459,24 @@ describe("systemPromptTemplates config validation", () => {
 		}
 	}
 
-	it("rejects a config.yml naming blank keys and non-absolute paths, and accepts valid entries", async () => {
-		const error = await loadConfig({
+	it("warns and falls back on an invalid config.yml, and accepts valid entries", async () => {
+		const invalid = await loadConfig({
 			"": "/tmp/blank.md",
 			glm: "prompts/x.md",
 			qwen: null,
 			claude: "~/x.md",
 			"openrouter/gpt": "/tmp/x.md",
-		}).then(
-			() => undefined,
-			(err: unknown) => err,
-		);
-		expect(error).toBeInstanceOf(Error);
-		const message = (error as Error).message;
+		});
+		expect(cfgSystemPromptTemplates.get(invalid)).toEqual({});
+		expect(invalid.startupWarnings).toHaveLength(1);
+		const [message] = invalid.startupWarnings;
 		expect(message).toContain(
 			'model patterns must not be blank (use SYSTEM.md or APPEND_SYSTEM.md for every model): ""',
 		);
 		expect(message).toContain("template paths must be absolute or start with ~/: glm, qwen");
 		expect(message).not.toContain("claude");
 		expect(message).not.toContain("openrouter/gpt");
+		expect(message).toContain("using the default");
 
 		const settings = await loadConfig({ claude: "~/x.md", "openrouter/gpt": "/tmp/x.md" });
 		expect(cfgSystemPromptTemplates.get(settings)).toEqual({ claude: "~/x.md", "openrouter/gpt": "/tmp/x.md" });
