@@ -160,6 +160,8 @@ describe("web search directive pipeline", () => {
 		let parallelCalls = 0;
 		const context = await stubRoleProvider("parallel", async () => {
 			parallelCalls++;
+			// Timestamp the injected 429 so its process-wide cooldown has expired when afterEach restores the clock.
+			vi.spyOn(Date, "now").mockReturnValue(0);
 			throw new SearchProviderError("parallel", "parallel: MCP rate limit reached (429)", 429);
 		});
 		cfgRetryFallbackChains.set(settings, { web: ["web/exa"] });
