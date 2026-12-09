@@ -34,6 +34,7 @@ import type {
 	PlanReviewRequestedEvent,
 } from "../extensibility/extensions/types";
 import type { Skill } from "../extensibility/skills";
+import type { ComposerAgentMentionSource } from "../irc/agent-mentions";
 import type { IrcClientOpenRequest, OperatorIrcClient } from "../irc/operator";
 import type { MCPManager } from "../mcp";
 import type { PlanApprovalDetails } from "../plan-mode/approved-plan";
@@ -84,6 +85,12 @@ export type CompactionQueuedMessage = {
 	text: string;
 	mode: "steer" | "followUp";
 	images?: ImageContent[];
+	/** A queue payload: deliver as literal prompt text, never re-interpret as slash/skill/template input on flush. */
+	literalPayload?: boolean;
+	/** Fires once this held message is actually dispatched on flush; never on restore/dequeue. */
+	onDispatched?: () => void;
+	/** Unquoted agent-mention tokens in text: not auto-read as files when it dispatches. */
+	excludeFileMentions?: readonly string[];
 };
 
 /**
@@ -132,6 +139,14 @@ export type SubmittedUserInput = {
 	entryId?: string;
 	/** Reserved entry ids for `followUps`, by index. */
 	followUpEntryIds?: string[];
+	followUpDispatch?: readonly (
+		| { onPromptDispatched?: () => void; excludeFileMentions?: readonly string[] }
+		| undefined
+	)[];
+	/** Fires once the session actually dispatches this submission (live run or real queue). */
+	onPromptDispatched?: () => void;
+	/** Unquoted agent-mention tokens in text: not auto-read as files when it dispatches. */
+	excludeFileMentions?: readonly string[];
 	/** Set by `submitInteractiveInput` for a custom-message submission: the session took it (started a turn or queued it into one). */
 	dispatched?: boolean;
 	cancelled: boolean;
@@ -265,6 +280,8 @@ export interface InteractiveModeContext {
 	readonly ircClient: OperatorIrcClient | undefined;
 	/** Send an IRC message as the operator (to a peer id or `all`); resolves with the delivery summary. */
 	sendAsIrcOperator(to: string, message: string, replyTo?: string): Promise<{ text: string; isError: boolean }>;
+	/** Agent Hub agents for composer `@` mentions; a sent mention DMs each one it names. */
+	readonly agentMentions?: ComposerAgentMentionSource;
 	/** Set while a tool-approval dialog owns the composer: its drafts steer the main session awaiting that approval, even from a focused agent's view. */
 	approvalOwnsComposer?: boolean;
 	/** The mounted dialog that currently hands typing to the composer, if any. */
@@ -530,7 +547,7 @@ export interface InteractiveModeContext {
 		text: string,
 		mode: "steer" | "followUp",
 		images?: ImageContent[],
-		options?: { preserveDraft?: boolean },
+		options?: { preserveDraft?: boolean; onDispatched?: () => void; excludeFileMentions?: readonly string[] },
 	): void;
 	flushCompactionQueue(options?: { willRetry?: boolean }): Promise<void>;
 	/** Start the compaction queued for the next yield, if any; it runs once the session is idle. */
@@ -564,6 +581,10 @@ export interface InteractiveModeContext {
 			followUps?: string[];
 			entryId?: string;
 			followUpEntryIds?: string[];
+			followUpDispatch?: readonly (
+				| { onPromptDispatched?: () => void; excludeFileMentions?: readonly string[] }
+				| undefined
+			)[];
 		},
 		options?: { preserveDraft?: boolean; clearEditor?: boolean },
 	): SubmittedUserInput;
@@ -798,6 +819,7 @@ export interface InteractiveModeContext {
 	handleQueueCommand(
 		message: string,
 		detached?: Pick<SubmittedUserInput, "text" | "images" | "imageLinks">,
+		typedText?: string,
 	): Promise<void>;
 	handleBtwCommand(question: string, images?: ImageContent[], title?: string): Promise<boolean>;
 	handleTanCommand(work: string, images?: ImageContent[]): Promise<boolean>;

@@ -47,6 +47,7 @@ const api = (() => {
 		source: id => call("GET", "mixtures/source?id=" + encodeURIComponent(id)),
 		draft: (sourceId, draftDoc) => call("POST", "mixtures/draft", { sourceId, doc: draftDoc }),
 		save: list => call("PUT", "mixtures/save", { files: list }),
+		agent: (source, name, member) => call("GET", "mixtures/agents?" + new URLSearchParams({ source, name, member })),
 	};
 })();
 /* Whatever cannot be saved right now can still be taken away: one button per file that holds anything of yours,
@@ -524,6 +525,11 @@ function renderDock() {
 			disabled: locked,
 			title: T("dock.model.title"),
 		}),
+		b("layers", T("add.agent"), "A", () => createAt("agent", ...centerSpot()), {
+			cls: "lead",
+			disabled: locked,
+			title: T("dock.agent.title"),
+		}),
 		b("scale", T("add.verdict"), "V", () => createAt("verdict", ...centerSpot()), {
 			cls: "lead",
 			disabled: locked,
@@ -993,6 +999,7 @@ function openKeys() {
 				"div",
 				{ class: "keys", style: { borderTop: "1px solid var(--line)", paddingTop: "10px" } },
 				row(T("help.k.model"), "M"),
+				row(T("help.k.agent"), "A"),
 				row(T("help.k.verdict"), "V"),
 				row(T("help.k.connect"), "C"),
 				row(T("help.k.rename"), "Enter"),

@@ -365,6 +365,7 @@ test.each(dialogCases)("%s opens %s on the %s path (%s): %s", async (boundary, d
 		showExtensionError: () => {},
 		showStatus: () => {},
 		closeLinkBrowser: () => {},
+		closeTranscriptCopyMode: () => {},
 		statusLine: { setAwaitingAnswer: () => {} },
 	} as unknown as InteractiveModeContext;
 	const ui = new ExtensionUiController(ctx);

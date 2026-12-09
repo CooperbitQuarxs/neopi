@@ -28,7 +28,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
 import { WorkerCore } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-worker";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools/index";
-import { getPuppeteerDir } from "@oh-my-pi/pi-utils";
+import { getPuppeteerDir, TempDir } from "@oh-my-pi/pi-utils";
 import puppeteer, { type Browser, type Page } from "puppeteer-core";
 import { rejectionOf } from "../helpers/rejection";
 import { chromiumAvailable } from "./chromium-probe";
@@ -546,7 +546,8 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("relay tab ownership", () => {
 	it("leaves password-manager menus intact and retries the same tab after the user closes its menu", async () => {
 		// A stand-in password manager: a focused password field opens its inline menu, a chrome-extension:// frame in
 		// a closed shadow root, the way 1Password draws it.
-		const vaultDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-relay-vault-"));
+		using vault = TempDir.createSync("@omp-relay-vault-");
+		const vaultDir = vault.path();
 		await fs.writeFile(
 			path.join(vaultDir, "manifest.json"),
 			JSON.stringify({
@@ -573,6 +574,7 @@ document.addEventListener("keydown", event => {
 });`,
 		);
 		const fixture = await launchRelayFixture(undefined, [vaultDir]);
+		await using _fixtureCleanup = { [Symbol.asyncDispose]: fixture.close };
 		const menuOpen = (page: Page) => page.frames().some(frame => frame.url().startsWith("chrome-extension://"));
 		const driven = await fixture.browser.newPage();
 		await driven.goto(`${fixture.origin}/login?who=driven`);
@@ -607,8 +609,6 @@ document.addEventListener("keydown", event => {
 		} finally {
 			await releaseTab(name).catch(() => undefined);
 			await releaseBrowser(relay, { kill: false });
-			await fixture.close();
-			await fs.rm(vaultDir, { recursive: true, force: true });
 		}
 	}, 60_000);
 

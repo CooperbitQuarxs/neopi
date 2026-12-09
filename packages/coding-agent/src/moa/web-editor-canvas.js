@@ -490,7 +490,7 @@ function createAt(kind, wx, wy, { from, rename = true } = {}) {
 	}
 	let n, made;
 	commit(
-		kind === "verdict" ? T("act.addVerdict") : T("act.addModel"),
+		kind === "verdict" ? T("act.addVerdict") : kind === "agent" ? T("act.addAgent") : T("act.addModel"),
 		() => {
 			const [x, y] = freeSpot(wx, wy);
 			n = addNode(kind, x, y);
@@ -513,6 +513,7 @@ function addMenu(at, wx, wy, from) {
 		[
 			h("h4", {}, from ? T("add.menu.from", { from }) : T("add.menu")),
 			mi("spark", T("add.model"), () => createAt("model", wx, wy, { from }), { hint: "M" }),
+			mi("layers", T("add.agent"), () => createAt("agent", wx, wy, { from }), { hint: "A" }),
 			mi("scale", T("add.verdict"), () => createAt("verdict", wx, wy, { from }), { hint: "V" }),
 		],
 		{ at },
@@ -1258,6 +1259,7 @@ document.addEventListener("keydown", ev => {
 	}
 	const run = {
 		m: () => createAt("model", ...centerSpot()),
+		a: () => createAt("agent", ...centerSpot()),
 		v: () => createAt("verdict", ...centerSpot()),
 		c: () =>
 			connect ? endConnect() : startConnect({ from: sel?.kind === "node" && isModel(node(sel.id)) ? sel.id : null }),

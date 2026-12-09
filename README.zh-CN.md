@@ -562,31 +562,11 @@ bun dev
 
 `bun setup` 会安装 Bun 工作区依赖并构建 `@oh-my-pi/pi-natives`。修改 Rust crate 或 `packages/natives` 后，请重新运行 `bun run build:native`。
 
-Nix 用户可以获得固定版本的 Bun 和 Rust 工具链以及所有原生构建依赖：
-
-```sh
-nix develop
-bun setup
-bun dev
-```
-
-使用 `nix build .#omp` 构建并冒烟测试可分发的 Nix 包。Wayland 屏幕录制支持默认关闭（将 libpipewire 加入插件的库搜索路径会增加约 750 MB 的运行时闭包）；可通过 `omp.override { withWaylandScreencast = true; }` 开启。发布构建使用 fat LTO 链接 `omp-natives`；`omp.override { withFatLto = false; }` 改用 thin LTO，本地重新构建会快得多。Rust 依赖和原生插件在不同的 derivation 中构建，因此修改 Rust 代码会复用已编译的依赖，修改 TypeScript 会复用已构建的插件。`nix/bun.nix` 只在 `bun.lock` 变化时生成；发布时会自动重新生成。依赖变更后，请运行：
-
-```sh
-bun run gen:nix
-```
-
-该命令会优先使用 `nix develop` 中的 `bun2nix`；若不可用，则通过 Nix 进入开发 shell，最后回退到固定版本的 `bunx bun2nix@2.1.2`。请勿手动编辑 `nix/bun.nix`。
-
 非交互式冒烟检查：
 
 ```sh
 bun dev -- --version
 ```
-
-#### Apple Silicon 上的 Nix 构建
-
-在 Apple Silicon 上，`nix build .#omp` 会使用 nixpkgs 的 Swift 编译器和 `apple-sdk_27` 编译 Apple Foundation Models bridge。构建过程不会使用宿主机的 Xcode 或 Command Line Tools。如果无法编译该 bridge，构建会直接失败，而不是发布一个缺少 bridge 的版本。这两者都只是构建期依赖。要使用这些模型，仍需要 macOS 27+、受支持的设备，并开启 Apple Intelligence。如需在不包含该 bridge 的情况下构建，请使用 `omp.override { withAppleFm = false; }`。
 
 ### 调试命令
 

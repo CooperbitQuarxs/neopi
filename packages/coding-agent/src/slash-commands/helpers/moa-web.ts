@@ -30,6 +30,7 @@ export async function launchMixtureWebEditor(ctx: TuiSlashCommandRuntime["ctx"],
 			sessionManager.getSessionId() === sessionId &&
 			sessionManager.getCwd() === cwd,
 		selectedMixture: () => (session.model?.provider === MIXTURE_PROVIDER ? session.model.id : undefined),
+		agentContexts: (name, path) => (ctx.session === session ? session.mixtureAgentContexts(name, path) : undefined),
 		onSaved: message => {
 			ctx.showStatus(message);
 			refreshStatusLine(ctx);

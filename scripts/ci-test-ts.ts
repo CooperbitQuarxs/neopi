@@ -15,9 +15,10 @@ type Mode =
 	| "coding-agent-ui"
 	| "coding-agent-runtime"
 	| "coding-agent-native"
-	| "coding-agent-heavy";
+	| "coding-agent-heavy"
+	| "coding-agent-quarantine";
 
-type CodingAgentBucket = "singleton" | "ui" | "runtime" | "native";
+type CodingAgentBucket = "singleton" | "ui" | "runtime" | "native" | "quarantine";
 
 interface TestCommand {
 	label: string;
@@ -62,6 +63,7 @@ const validModes: Record<Mode, true> = {
 	"coding-agent-runtime": true,
 	"coding-agent-native": true,
 	"coding-agent-heavy": true,
+	"coding-agent-quarantine": true,
 };
 
 // `chunkSize` caps how many files of a bucket share one `bun test` child process.
@@ -89,6 +91,7 @@ const codingAgentBucketPlans: Record<CodingAgentBucket, { label: string; paralle
 	ui: { label: "UI/TUI bucket", parallel: 1, chunkSize: 5 },
 	runtime: { label: "runtime/session bucket", parallel: 1, chunkSize: 10 },
 	native: { label: "native/tooling/browser/unit bucket", parallel: 1, chunkSize: 10 },
+	quarantine: { label: "quarantined integration tests", parallel: 1, chunkSize: 1 },
 };
 
 // Smaller workspace packages stay separate from native/TUI/integration suites so
@@ -120,10 +123,6 @@ const projectToolTestCommand: TestCommand = {
 	command: ["bun", "test", ...onlyFailuresArgs, "./.omp/tests/tui.test.ts"],
 	parallel: 1,
 };
-
-// Packages the CI buckets deliberately skip but a local full run should still
-// cover. robomp-web lives under python/robomp and is outside every CI TS bucket.
-const localOnlyWorkspacePackages = ["python/robomp/web"];
 
 const codingAgentNativePathPatterns = [
 	// Real broker subprocess startup needs a short-lived test process rather
@@ -294,9 +293,18 @@ function matchesAnyPath(testFile: string, patterns: RegExp[]): boolean {
 function matchesAnyContentPattern(content: string, patterns: RegExp[]): boolean {
 	return patterns.some(pattern => pattern.test(content));
 }
+
+const quarantinedCodingAgentTests: Record<string, true> = {
+	// A cancelled pipe worker can exit before its external is reaped; the termination test timed out on Linux CI.
+	"test/shell-process-worker-termination.test.ts": true,
+	// Real Chromium extension iframes do not reliably attach in the headless fixture.
+	"test/tools/browser-relay-tab-isolation.test.ts": true,
+};
+
 // Native/tooling tests are classified first because they need the lowest
 // concurrency; all coding-agent buckets run with the native addon available in CI.
 function classifyCodingAgentTest(testFile: string, content: string): CodingAgentBucket {
+	if (Object.hasOwn(quarantinedCodingAgentTests, testFile)) return "quarantine";
 	if (
 		matchesAnyPath(testFile, codingAgentNativePathPatterns) ||
 		hasAnyMarker(content, codingAgentNativeContentMarkers)
@@ -331,6 +339,7 @@ async function getCodingAgentTestPartition(): Promise<CodingAgentTestPartition> 
 			ui: [],
 			runtime: [],
 			native: [],
+			quarantine: [],
 		};
 
 		for (const testFile of testFiles) {
@@ -574,6 +583,8 @@ async function commandsForMode(mode: Mode): Promise<TestCommand[]> {
 			return await codingAgentTestCommands("runtime");
 		case "coding-agent-native":
 			return await codingAgentTestCommands("native");
+		case "coding-agent-quarantine":
+			return await codingAgentTestCommands("quarantine");
 		case "coding-agent-heavy":
 			return [
 				...(await codingAgentTestCommands("singleton")),
@@ -587,18 +598,15 @@ async function commandsForMode(mode: Mode): Promise<TestCommand[]> {
 				...(await commandsForMode("native")),
 				...(await commandsForMode("coding-agent-heavy")),
 			];
-		// `local-ts` is the full local TypeScript run that root `bun run test:ts`
-		// drives: every package the old `--workspaces` fan-out covered (the CI
-		// `all` set plus robomp-web, which CI omits), routed through
-		// this one quiet runner so the whole suite shares one progress stream and
-		// one failure report.
+		// `local-ts` runs every NeoPi TypeScript bucket with one progress and
+		// failure report. Deck and RoboMP have separate installs and test runs.
 		case "local-ts":
 			return [
 				...fastWorkspacePackages.map(pkg => workspaceTestCommand(pkg, 8, { extraArgs: onlyFailuresArgs })),
 				...nativeAndIntegrationPackages.map(pkg => workspaceTestCommand(pkg, 4, { extraArgs: onlyFailuresArgs })),
 				projectToolTestCommand,
-				...localOnlyWorkspacePackages.map(pkg => workspaceTestCommand(pkg, 4, { extraArgs: onlyFailuresArgs })),
 				...(await commandsForMode("coding-agent-heavy")),
+				...(await commandsForMode("coding-agent-quarantine")),
 			];
 		// `local` is what root `bun run test` drives: the full TS suite plus the
 		// Rust task, so a single invocation reports TS and Rust together. The Rust

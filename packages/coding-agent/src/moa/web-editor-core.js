@@ -360,6 +360,8 @@ function sync() {
 
 /* ── graph queries ── */
 const isModel = n => !!n && n.kind !== "verdict";
+/* An agent is a model member that keeps its own context between turns. */
+const isAgent = n => !!n && n.kind === "agent";
 const node = id => mix.members.find(n => n.id === id);
 const isFan = e => Array.isArray(e.to);
 const targets = e => (isFan(e) ? e.to : [e.to]);
@@ -386,7 +388,7 @@ const freeId = (base, taken) => {
 };
 function nextNodeId(kind) {
 	const taken = new Set(mix.members.map(n => n.id));
-	const base = kind === "verdict" ? "verdict" : "model";
+	const base = kind === "verdict" ? "verdict" : kind === "agent" ? "agent" : "model";
 	return taken.has(base) ? freeId(base + "-", taken) : base;
 }
 /* Effective tools, as the engine resolves them: explicit, else on for a model nothing leads on from. */
@@ -547,6 +549,7 @@ function tomlMember(lines, n) {
 		else if (q.criteria) lines.push("criteria = " + tomlYesNo(q.criteria));
 		return;
 	}
+	if (isAgent(n)) lines.push('kind = "agent"');
 	lines.push("model = " + tomlString(n.model ?? ""));
 	if (n.role !== undefined) lines.push("role = " + tomlString(n.role));
 	if (n.systemPrompt !== undefined) lines.push("system_prompt = " + tomlString(n.systemPrompt));
@@ -1243,9 +1246,17 @@ function addNode(kind, x, y) {
 	const n =
 		kind === "verdict"
 			? { id, kind: "verdict", question: { type: "noul", instructions: "" }, $x: x, $y: y }
-			: { id, model: starterModel("@task", "@default"), systemPrompt: "", tools: false, $x: x, $y: y };
+			: {
+					id,
+					...(kind === "agent" ? { kind: "agent" } : {}),
+					model: starterModel("@task", "@default"),
+					systemPrompt: "",
+					tools: false,
+					$x: x,
+					$y: y,
+				};
 	mix.members.push(n);
-	if (kind === "model" && !isModel(node(mix.entry))) mix.entry = id; // the first model becomes the start
+	if (kind !== "verdict" && !isModel(node(mix.entry))) mix.entry = id; // the first model becomes the start
 	return n;
 }
 /* Adding a second path installs the route in the same step: one intent, one undo. */

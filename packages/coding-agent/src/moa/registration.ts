@@ -176,7 +176,7 @@ export async function discoverRegistrableMixtures(ctx: MixtureRegistrationContex
 			}
 			continue;
 		}
-		registrable.push(resolved);
+		registrable.push({ ...resolved, sourcePath: entry.path });
 	}
 	return registrable;
 }

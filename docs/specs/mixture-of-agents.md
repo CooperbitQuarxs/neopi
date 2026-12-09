@@ -24,9 +24,26 @@ and chat routes) can select and run it without knowing what it is.
 
 The runner is **model-shaped**: it is invoked exactly like a provider,
 `(model, context, options) → AssistantMessageEventStream`, and inside one such
-call it walks the graph. Each hop is a fresh, stateless call to a member's
-model with `[role prompt] + [envelope(x)]`; continuity between hops is carried
-only by the declared transit context `x`, which is why `x` is mandatory.
+call it walks the graph. Each hop of a model member is a fresh, stateless call
+to its model with `[role prompt] + [envelope(x)]`; continuity between members is
+carried only by the declared transit context `x`, which is why `x` is mandatory.
+An agent member (`kind = "agent"`) additionally gets its own earlier exchanges
+in this conversation before the envelope: `[role prompt] + [its envelopes and
+answers so far] + [envelope(x)]`. That context is per member id, is never
+checkpointed, survives from one run to the next, and ends when the host drops
+its runs (`/clear`, session switch, branch, restart). After its first exchange
+an agent's envelope renders `{{conversation}}` empty, and when the retained
+context no longer fits the model its oldest exchanges are dropped.
+An exchange is recorded when that agent's hop succeeds, even if a later member
+fails. A failed hop neither adds an exchange nor evicts an earlier one. Evicting
+history does not reintroduce the operator conversation. The saved source and
+member id identify the agent: editing its prompt in place keeps its exchanges;
+switching to a different source with the same mixture name starts a new bank.
+If a model does not report a context window, fitting has no window-based
+eviction bound; retained exchanges remain until the conversation is cleared.
+If a provider rejects a request that the local estimate considered small enough,
+the failed hop leaves history untouched; a retry can therefore fail again.
+Clearing the conversation or reducing the current handoff can recover it.
 
 Five invariants, each forced by a verified property of the codebase:
 
@@ -299,7 +316,7 @@ interface MemberBase {
 }
 
 export interface ModelMember extends MemberBase {
-  kind?: "model";
+  kind?: "model" | "agent";             // agent: its own exchanges precede each later hop's envelope
   model: string;                        // `provider/id[:effort]` or `@role[:effort]`
   role?: string;                        // role preset name
   systemPrompt?: string;                // inline role prompt; wins over `role`

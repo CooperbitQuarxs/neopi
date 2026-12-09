@@ -16,6 +16,25 @@ describe("auth-gateway serve --clients reload", () => {
 		await fs.rm(dir, { recursive: true, force: true });
 	});
 
+	it("leaves a file that does not exist yet alone, then serves it once it appears", async () => {
+		const file = path.join(dir, "clients.json");
+		const applied: string[][] = [];
+		const reload = createAuthGatewayClientsReloader(file, undefined, clients => {
+			applied.push(clients.map(client => client.name));
+		});
+
+		await reload();
+		expect(applied).toEqual([]);
+
+		await Bun.write(file, JSON.stringify({ ci: { tokenSha256: hashAuthGatewayToken("ci-token") } }));
+		await reload();
+		expect(applied).toEqual([["ci"]]);
+
+		await fs.rm(file);
+		await reload();
+		expect(applied).toEqual([["ci"], []]);
+	});
+
 	it("applies edits, refuses every client while the file is invalid, and recovers once it is fixed", async () => {
 		const file = path.join(dir, "clients.json");
 		const original = JSON.stringify({ ci: { tokenSha256: hashAuthGatewayToken("ci-token") } });
