@@ -32,15 +32,13 @@ function usageReport(fetchedAt: number, credentialId: number, limits: readonly L
 		provider: "anthropic",
 		fetchedAt,
 		metadata: { credentialId },
-		limits: limits.map(
-			(spec): UsageLimit => ({
-				id: spec.id ?? "5h",
-				label: spec.id ?? "5h",
-				scope: { provider: "anthropic", modelId: spec.modelId },
-				window: { id: spec.id ?? "5h", label: spec.id ?? "5h", resetsAt: spec.resetsAt, durationMs: 5 * HOUR_MS },
-				amount: { used: spec.usedPct, limit: 100, unit: "percent" },
-			}),
-		),
+		limits: limits.map((spec): UsageLimit => ({
+			id: spec.id ?? "5h",
+			label: spec.id ?? "5h",
+			scope: { provider: "anthropic", modelId: spec.modelId },
+			window: { id: spec.id ?? "5h", label: spec.id ?? "5h", resetsAt: spec.resetsAt, durationMs: 5 * HOUR_MS },
+			amount: { used: spec.usedPct, limit: 100, unit: "percent" },
+		})),
 	};
 }
 
@@ -433,7 +431,10 @@ describe("auth-gateway drain through the router", () => {
 					messages: [{ role: "user", content: "hi" }],
 				}),
 			});
-		const turn = (costUsd: number) => ({ content: ["ok"], usage: { input: 10, output: 5, cost: { total: costUsd } } });
+		const turn = (costUsd: number) => ({
+			content: ["ok"],
+			usage: { input: 10, output: 5, cost: { total: costUsd } },
+		});
 		const reading = (usedPct: number): UsageReport => ({
 			...usageReport(Date.now(), credentialId, [{ usedPct }]),
 			provider: "drain-mock",

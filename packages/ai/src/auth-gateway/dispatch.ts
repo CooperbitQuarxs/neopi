@@ -502,7 +502,10 @@ function gatewaySpendCharge(model: Model<Api>, usage: Usage, settle: GatewayUsag
 		settle.at,
 	);
 	if (billedUsd === undefined) {
-		return { estimatedInputUsd: estimate.input + estimate.cacheRead + estimate.cacheWrite, estimatedOutputUsd: estimate.output };
+		return {
+			estimatedInputUsd: estimate.input + estimate.cacheRead + estimate.cacheWrite,
+			estimatedOutputUsd: estimate.output,
+		};
 	}
 	return {
 		estimatedInputUsd: estimate.input + estimate.cacheRead + estimate.cacheWrite,
@@ -542,7 +545,12 @@ export function recordGatewayUsage(
 	} else if (opts.client?.spend && opts.spendLedger) {
 		opts.spendLedger.charge(opts.client.name, gatewaySpendCharge(model, usage, settle), settle.onceKey);
 	}
-	const tokens = { input: usage.input, output: usage.output, cacheRead: usage.cacheRead, cacheWrite: usage.cacheWrite };
+	const tokens = {
+		input: usage.input,
+		output: usage.output,
+		cacheRead: usage.cacheRead,
+		cacheWrite: usage.cacheWrite,
+	};
 	opts.storage.usage.observe({
 		provider: model.provider,
 		model: model.id,

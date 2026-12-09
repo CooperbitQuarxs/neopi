@@ -328,7 +328,13 @@ export class AuthGatewayDrainMeter implements AuthGatewayDrainRecorder {
 			list = [];
 			this.#pending.set(usage.credentialId, list);
 		}
-		list.push({ client: usage.client ?? GATEWAY_CLIENT, model: usage.model, weight, costUsd, at: usage.at ?? this.#now() });
+		list.push({
+			client: usage.client ?? GATEWAY_CLIENT,
+			model: usage.model,
+			weight,
+			costUsd,
+			at: usage.at ?? this.#now(),
+		});
 		if (list.length > PENDING_PER_CREDENTIAL) list.splice(0, list.length - PENDING_PER_CREDENTIAL);
 	}
 
@@ -462,7 +468,12 @@ export class AuthGatewayDrainMeter implements AuthGatewayDrainRecorder {
 			if (!win) continue;
 			let account = accounts.get(win.account);
 			if (!account) {
-				account = { account: win.account, provider: win.provider, credentialIds: [...win.credentialIds], windows: [] };
+				account = {
+					account: win.account,
+					provider: win.provider,
+					credentialIds: [...win.credentialIds],
+					windows: [],
+				};
 				accounts.set(win.account, account);
 			}
 			account.windows.push(windowReport(win));
@@ -710,10 +721,7 @@ function learnedRate(win: WindowState, model: string, current?: CalibrationSampl
  * rate of the window's other models (the cost-proportional prior) at full
  * relative error; with none learned it stays without a rate.
  */
-function poolRates(
-	win: WindowState,
-	current?: { model: string; sample: CalibrationSample },
-): Map<string, ModelRate> {
+function poolRates(win: WindowState, current?: { model: string; sample: CalibrationSample }): Map<string, ModelRate> {
 	const rateOf = (model: string): ModelRate =>
 		learnedRate(win, model, current?.model === model ? current.sample : undefined);
 	const rates = new Map<string, ModelRate>();

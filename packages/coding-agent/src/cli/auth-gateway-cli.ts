@@ -424,8 +424,7 @@ export function resolveGatewayModel(
 	const templates = index.templates.get(provider);
 	if (!templates) return undefined;
 	const modelId = id.slice(slash + 1);
-	const model =
-		resolveProviderModelReference(provider, modelId, index.models) ?? passThroughModel(modelId, templates);
+	const model = resolveProviderModelReference(provider, modelId, index.models) ?? passThroughModel(modelId, templates);
 	return model && accepts(model) ? model : undefined;
 }
 
@@ -615,7 +614,9 @@ async function runServe(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
 		clients,
 		spendLedger,
 		// The owner's `/admin` page edits the served clients file (or the default one it would create).
-		admin: gatewayToken ? createAuthGatewayAdminHook(clientsPath ?? getAuthGatewayClientsPath(), { drainReport: () => drain.report() }) : undefined,
+		admin: gatewayToken
+			? createAuthGatewayAdminHook(clientsPath ?? getAuthGatewayClientsPath(), { drainReport: () => drain.report() })
+			: undefined,
 		drain,
 	});
 	process.stdout.write(`${t("cli.commands.auth-gateway.listening", { url: handle.url })}\n`);

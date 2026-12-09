@@ -333,7 +333,14 @@ describe("auth-gateway admin", () => {
 
 		const response = await admin("GET", "/admin/api/refusals");
 		const { refusals: all } = (await response.json()) as {
-			refusals: Array<{ client: string; model?: string; route: string; status: number; type: string; message: string }>;
+			refusals: Array<{
+				client: string;
+				model?: string;
+				route: string;
+				status: number;
+				type: string;
+				message: string;
+			}>;
 		};
 		expect(all).toHaveLength(4);
 		expect(all[0]).toMatchObject({ client: "ci", route: "/v1/usage", status: 403, type: "permission_error" });
@@ -345,7 +352,12 @@ describe("auth-gateway admin", () => {
 			type: "insufficient_quota",
 			message: expect.stringContaining("$0.6 spent of the $0.5 total limit per day"),
 		});
-		expect(logged[1]).toMatchObject({ client: "ci", model: "mock/missing", status: 404, message: "Unknown model: mock/missing" });
+		expect(logged[1]).toMatchObject({
+			client: "ci",
+			model: "mock/missing",
+			status: 404,
+			message: "Unknown model: mock/missing",
+		});
 		expect(logged[2]).toMatchObject({
 			client: "ci",
 			model: "mock/beta",
@@ -413,7 +425,13 @@ describe("AuthGatewayRefusalLog", () => {
 		let now = 0;
 		const log = new AuthGatewayRefusalLog({ capacity: 3, now: () => ++now });
 		for (const client of ["a", "b", "c", "d", "e"]) {
-			log.record({ client, route: "/v1/chat/completions", status: 404, type: "invalid_request_error", message: "x" });
+			log.record({
+				client,
+				route: "/v1/chat/completions",
+				status: 404,
+				type: "invalid_request_error",
+				message: "x",
+			});
 		}
 		expect(log.recent().map(entry => [entry.client, entry.at])).toEqual([
 			["e", 5],

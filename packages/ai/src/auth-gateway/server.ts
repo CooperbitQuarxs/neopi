@@ -1110,7 +1110,14 @@ export function createAuthGatewayRouter(hostOpts: AuthGatewayRouteOptions): Auth
 		const credentialId = req.headers.get(NEOPROXY_CREDENTIAL_HEADER);
 		const refuse = (status: number, type: string, message: string, model?: string): void => {
 			if (!client) return;
-			baseOpts.refusals?.record({ client: client.name, model, route: loggablePath(pathname), status, type, message });
+			baseOpts.refusals?.record({
+				client: client.name,
+				model,
+				route: loggablePath(pathname),
+				status,
+				type,
+				message,
+			});
 		};
 		if (client && (pathname === "/v1/neoproxy/accounts" || credentialId !== null)) {
 			refuse(403, "permission_error", "NeoProxy account sharing requires the gateway bearer");
