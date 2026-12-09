@@ -492,17 +492,22 @@ describe("LiveCommandController", () => {
 		cfgLiveSubmitSilenceMs.set(h.ctx.settings, 10);
 		cfgLiveQuietFloorMs.set(h.ctx.settings, 60);
 		await h.controller.handleCommand();
+		// The release is a timer armed from Date.now(); a real clock let a slow CI runner miss the window.
+		vi.useFakeTimers();
 		try {
 			h.controller.cycleDestination();
 			speak(h, 1, "fix the cache. THANKS!", true);
-			await Bun.sleep(25);
+			vi.advanceTimersByTime(25);
+			await Promise.resolve();
 			expect(forced).not.toHaveBeenCalled();
 			expect(h.submitted).toEqual([]);
-			await Bun.sleep(55);
+			vi.advanceTimersByTime(55);
+			await Promise.resolve();
 			expect(forced).not.toHaveBeenCalled();
 			expect(h.submitted).toEqual(["fix the cache."]);
 			expect(h.sentToVoice).toEqual([]);
 		} finally {
+			vi.useRealTimers();
 			await h.controller.stop();
 		}
 	});
