@@ -166,6 +166,11 @@ docker compose exec robomp robomp cleanup owner/repo#123   # force workspace rem
 lifecycle commands (`robomp:dev`, `robomp:build`, `robomp:up`, `robomp:down`,
 `robomp:logs`, `robomp:restart`, `robomp:reset`).
 
+The SolidJS dashboard has its own dependencies. From the NeoPi repository root,
+run `bun --cwd=python/robomp/web install --frozen-lockfile` before using
+`bun run robomp:web:dev` or `bun run robomp:web:build`. Run the dashboard's tests
+with `bun --cwd=python/robomp/web test`.
+
 ## Tests
 
 ```bash
