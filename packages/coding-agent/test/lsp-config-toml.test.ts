@@ -9,13 +9,11 @@ import * as discovery from "../src/discovery/helpers";
 import { loadConfig, parseConfigContent } from "../src/lsp/config";
 import { configFileSources } from "../src/utils/config-file-sources";
 
-const scratch = "/mnt/alias/m2/agents/scratch/toml34";
 let root: string;
 let cwd: string;
 
 beforeEach(async () => {
-	await fs.mkdir(scratch, { recursive: true });
-	root = await fs.mkdtemp(path.join(scratch, "lsp-"));
+	root = await fs.mkdtemp(path.join(os.tmpdir(), "lsp-"));
 	cwd = path.join(root, "project");
 	const getConfigDirPaths = config.getConfigDirPaths;
 	spyOn(config, "getConfigDirPaths").mockImplementation((subpath, options) =>

@@ -1,10 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
+import * as os from "node:os";
 import * as path from "node:path";
 import { parseSettingsToml } from "@oh-my-pi/pi-utils/settings-toml";
 import { chainsConfigFilePath, discoverChains, loadChainsConfigFile, saveChainsConfigFile } from "../src/chains/config";
-
-const SCRATCH = "/mnt/alias/m2/agents/scratch/toml34";
 
 describe("CHAINS.toml sibling", () => {
 	let root = "";
@@ -12,8 +11,7 @@ describe("CHAINS.toml sibling", () => {
 	let agentDir = "";
 
 	beforeEach(async () => {
-		await fs.mkdir(SCRATCH, { recursive: true });
-		root = await fs.mkdtemp(path.join(SCRATCH, "chains-"));
+		root = await fs.mkdtemp(path.join(os.tmpdir(), "chains-"));
 		project = path.join(root, "project");
 		agentDir = path.join(root, "agent");
 		await fs.mkdir(path.join(project, ".git"), { recursive: true });

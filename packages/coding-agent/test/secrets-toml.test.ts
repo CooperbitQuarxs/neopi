@@ -1,18 +1,17 @@
 import { afterEach, beforeEach, expect, spyOn, test, vi } from "bun:test";
 import * as fs from "node:fs/promises";
+import * as os from "node:os";
 import * as path from "node:path";
 import { logger } from "@oh-my-pi/pi-utils";
 import { loadSecrets } from "../src/secrets";
 
-const scratch = "/mnt/alias/m2/agents/scratch/toml34";
 let root: string;
 let cwd: string;
 let agent: string;
 let project: string;
 
 beforeEach(async () => {
-	await fs.mkdir(scratch, { recursive: true });
-	root = await fs.mkdtemp(path.join(scratch, "secrets-"));
+	root = await fs.mkdtemp(path.join(os.tmpdir(), "secrets-"));
 	cwd = path.join(root, "project");
 	agent = path.join(root, "agent");
 	project = path.join(cwd, ".omp");

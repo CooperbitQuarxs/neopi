@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import * as fs from "node:fs/promises";
+import * as os from "node:os";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import { ConfigError, ConfigFile } from "@oh-my-pi/pi-coding-agent/config/config-file";
@@ -8,7 +9,6 @@ import { ModelsConfigFile } from "@oh-my-pi/pi-coding-agent/config/models-config
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 
-const scratch = "/mnt/alias/m2/agents/scratch/toml34";
 const yaml = "# keep YAML unchanged\nproviders:\n  yaml-only:\n    baseUrl: https://yaml.example.test/v1\n";
 const toml = '# keep this TOML comment\n\n[providers.toml-only]\nbaseUrl = "https://toml.example.test/v1"\n';
 
@@ -18,8 +18,7 @@ let yamlPath: string;
 let tomlPath: string;
 
 beforeEach(async () => {
-	await fs.mkdir(scratch, { recursive: true });
-	directory = await fs.mkdtemp(path.join(scratch, "models-"));
+	directory = await fs.mkdtemp(path.join(os.tmpdir(), "models-"));
 	ymlPath = path.join(directory, "models.yml");
 	yamlPath = path.join(directory, "models.yaml");
 	tomlPath = path.join(directory, "models.toml");

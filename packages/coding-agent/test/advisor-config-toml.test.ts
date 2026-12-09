@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
+import * as os from "node:os";
 import * as path from "node:path";
 import { parseSettingsToml } from "@oh-my-pi/pi-utils/settings-toml";
 import {
@@ -12,16 +13,13 @@ import {
 } from "../src/advisor/config";
 import { watchAdvisorConfigs } from "../src/advisor/config-watcher";
 
-const SCRATCH = "/mnt/alias/m2/agents/scratch/toml34";
-
 describe("WATCHDOG.toml sibling", () => {
 	let root = "";
 	let project = "";
 	let agentDir = "";
 
 	beforeEach(async () => {
-		await fs.mkdir(SCRATCH, { recursive: true });
-		root = await fs.mkdtemp(path.join(SCRATCH, "watchdog-"));
+		root = await fs.mkdtemp(path.join(os.tmpdir(), "watchdog-"));
 		project = path.join(root, "project");
 		agentDir = path.join(root, "agent");
 		await fs.mkdir(path.join(project, ".git"), { recursive: true });

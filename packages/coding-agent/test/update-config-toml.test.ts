@@ -1,17 +1,16 @@
 import { afterEach, expect, test } from "bun:test";
 import * as fs from "node:fs/promises";
+import * as os from "node:os";
 import * as path from "node:path";
 import { parseSettingsToml } from "@oh-my-pi/pi-utils/settings-toml";
 import { persistUpdateChannel, readUpdatePreferences } from "../src/cli/update-config";
 
-const scratch = "/mnt/alias/m2/agents/scratch/toml34";
 const roots: string[] = [];
 afterEach(async () => {
 	await Promise.all(roots.splice(0).map(root => fs.rm(root, { recursive: true, force: true })));
 });
 async function profile(files: Record<string, string>): Promise<string> {
-	await fs.mkdir(scratch, { recursive: true });
-	const root = await fs.mkdtemp(path.join(scratch, "update-config-"));
+	const root = await fs.mkdtemp(path.join(os.tmpdir(), "update-config-"));
 	roots.push(root);
 	await Promise.all(Object.entries(files).map(([name, content]) => fs.writeFile(path.join(root, name), content)));
 	return root;

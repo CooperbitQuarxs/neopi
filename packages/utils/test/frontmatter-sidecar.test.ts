@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 import {
 	FrontmatterSidecarError,
@@ -12,14 +13,11 @@ import {
 } from "@oh-my-pi/pi-utils";
 import * as logger from "@oh-my-pi/pi-utils/logger";
 
-const SCRATCH = "/mnt/alias/m2/agents/scratch/toml34";
-
 describe("frontmatter TOML sidecar", () => {
 	let dir: string;
 
 	beforeEach(() => {
-		fs.mkdirSync(SCRATCH, { recursive: true });
-		dir = fs.mkdtempSync(path.join(SCRATCH, "frontmatter-"));
+		dir = fs.mkdtempSync(path.join(os.tmpdir(), "frontmatter-"));
 	});
 
 	afterEach(() => {

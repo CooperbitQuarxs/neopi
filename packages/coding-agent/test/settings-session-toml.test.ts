@@ -1,18 +1,17 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
+import * as os from "node:os";
 import * as path from "node:path";
 import { parseSettingsToml } from "@oh-my-pi/pi-utils/settings-toml";
 import { Settings } from "../src/config/settings";
 import { cfgAutoResume, cfgColorBlindMode } from "../src/modes/settings";
 
-const scratch = "/mnt/alias/m2/agents/scratch/toml34";
 let root: string;
 let sidecarDir: string;
 let yamlPath: string;
 let tomlPath: string;
 beforeEach(async () => {
-	await fs.mkdir(scratch, { recursive: true });
-	root = await fs.mkdtemp(path.join(scratch, "settings-session-"));
+	root = await fs.mkdtemp(path.join(os.tmpdir(), "settings-session-"));
 	sidecarDir = path.join(root, "sessions", "conversation");
 	yamlPath = path.join(sidecarDir, "settings.yml");
 	tomlPath = path.join(sidecarDir, "settings.toml");
