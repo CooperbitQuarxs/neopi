@@ -13,6 +13,7 @@
 - Renamed `/agent launch` to `/spawn`; the `/agent` command is removed. Both `/spawn task@task` and `/spawn agent task@task` select the `task` agent type with the `@task` model role ([#840](https://github.com/PsychedelicShayna/neopi/issues/840)).
 - `--tools` now restricts CLI and RPC sessions to the named built-in model tools, without discovered or host-registered extras. RPC hosts can require `restricted_tool_loadout` in `ready` and verify the live tool list using `get_state` ([#698](https://github.com/PsychedelicShayna/neopi/issues/698)).
 - Source installs and binary updates no longer wait for a manual install hold.
+- Removed the bundled Nix flake and modules. NixOS configurations that install a GitHub release binary can continue using that binary.
 
 ### Added
 
