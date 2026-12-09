@@ -1731,7 +1731,8 @@ export class ModelRegistry {
 	}
 
 	#reloadStaticModels(options?: { force?: boolean; preserveRuntimeDiscovery?: boolean }): void {
-		if (!options?.force && this.#modelsConfigVersion() === this.#lastStaticLoadVersion) {
+		const staticConfigUnchanged = this.#modelsConfigVersion() === this.#lastStaticLoadVersion;
+		if (!options?.force && staticConfigUnchanged) {
 			// Config is unchanged, but OAuth credentials can change independently.
 			// A modifier can touch any provider, including cached lazy lookups.
 			if (this.#runtimeModelModifiers.size > 0) {
