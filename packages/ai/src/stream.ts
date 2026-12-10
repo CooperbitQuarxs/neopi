@@ -25,7 +25,6 @@ import {
 	isEnoent,
 	isPidAlive,
 	logger,
-	type CredentialRequestScope,
 	untilAborted,
 	wrapFetchForCredentialScope,
 } from "@oh-my-pi/pi-utils";
@@ -36,6 +35,7 @@ import {
 	isApiKeyResolver,
 	preferAuthRetryError,
 	resolvedApiKeyBearer,
+	type ResolvedApiKey,
 	resolveNextAuthRetryKey,
 } from "./auth-retry";
 import type { OAuthRequestIdentity } from "./auth/types";
@@ -1484,7 +1484,7 @@ function streamSimpleRequest<TApi extends Api>(
 			apiKey?: string,
 			credentialId?: number,
 			oauthIdentity?: OAuthRequestIdentity,
-			credentialScope?: CredentialRequestScope,
+			credentialScope?: ResolvedApiKey,
 		): Promise<AuthRetryFailure | undefined> => {
 			const bufferedEvents: AssistantMessageEvent[] = [];
 			let emittedReplayUnsafeEvent = false;
@@ -1505,10 +1505,11 @@ function streamSimpleRequest<TApi extends Api>(
 					oauthIdentity,
 					fetch: wrapFetchForCredentialScope(requestOptions.fetch ?? fetch, credentialScope),
 				};
+				const attemptContext = credentialScope?.prepareContext?.(context, model) ?? context;
 				const inner =
 					observation && canObserve
-						? providerSendScope.run(send, () => streamSimpleRequest(model, context, attemptOptions))
-						: streamSimpleRequest(model, context, attemptOptions);
+						? providerSendScope.run(send, () => streamSimpleRequest(model, attemptContext, attemptOptions))
+						: streamSimpleRequest(model, attemptContext, attemptOptions);
 				for await (const event of inner) {
 					if (credentialId !== undefined) {
 						if ("partial" in event) event.partial.credentialId = credentialId;
@@ -1610,7 +1611,7 @@ function streamSimpleRequest<TApi extends Api>(
 			let lastKey: string | undefined;
 			let credentialId: number | undefined;
 			let oauthIdentity: OAuthRequestIdentity | undefined;
-			let credentialScope: CredentialRequestScope | undefined;
+			let credentialScope: ResolvedApiKey | undefined;
 			try {
 				const resolved = await apiKeyResolver({ lastChance: false, error: undefined, signal });
 				lastKey = resolvedApiKeyBearer(resolved);
@@ -1647,7 +1648,7 @@ function streamSimpleRequest<TApi extends Api>(
 				if (signal?.aborted) break;
 				let nextCredentialId: number | undefined;
 				let nextOAuthIdentity: OAuthRequestIdentity | undefined;
-				let nextScope: CredentialRequestScope | undefined;
+				let nextScope: ResolvedApiKey | undefined;
 				const nextKey = await resolveNextAuthRetryKey(
 					retryState,
 					apiKeyResolver,

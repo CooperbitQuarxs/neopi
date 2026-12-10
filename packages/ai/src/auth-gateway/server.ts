@@ -74,6 +74,7 @@ import {
 	withCors,
 } from "./http";
 import { AuthGatewayRefusalLog, recordModelRefusals } from "./refusals";
+import { GatewayReplayProvenance } from "./replay-provenance";
 import { handleEmbeddings } from "./routes/embeddings";
 import { handleImageEdits, handleImageGenerations } from "./routes/images";
 import { handleRerank } from "./routes/rerank";
@@ -216,9 +217,10 @@ function buildStreamOptions(parsed: ParsedFormatRequest, model: Model<Api>, sign
 	if (options.topP !== undefined && sampling) opts.topP = options.topP;
 	if (options.topK !== undefined && sampling) opts.topK = options.topK;
 	if (options.minP !== undefined && sampling) opts.minP = options.minP;
-	// Stop strings are independent of sampling; Anthropic still accepts them
-	// on models that reject temperature/top_p. The provider owns wire support.
-	if (options.stopSequences !== undefined) opts.stopSequences = options.stopSequences;
+	// Claude can accept a stop string independently of temperature/top_p.
+	if (options.stopSequences !== undefined && (sampling || model.api === "anthropic-messages")) {
+		opts.stopSequences = options.stopSequences;
+	}
 	if (options.presencePenalty !== undefined && sampling) opts.presencePenalty = options.presencePenalty;
 	if (options.frequencyPenalty !== undefined && sampling) opts.frequencyPenalty = options.frequencyPenalty;
 	if (options.repetitionPenalty !== undefined && sampling) opts.repetitionPenalty = options.repetitionPenalty;
@@ -332,6 +334,7 @@ async function handleFormatEndpoint(
 	req: Request,
 	peer: string,
 	sessionStates: AuthGatewaySessionStateStore,
+	replayProvenance: GatewayReplayProvenance,
 ): Promise<Response> {
 	const startedAt = performance.now();
 	const requestId = crypto.randomUUID();
@@ -376,14 +379,6 @@ async function handleFormatEndpoint(
 	try {
 		parsed = route.module.parseRequest(body, req.headers);
 		if (route.module === openaiChat) openaiChat.adoptReplayedGeminiSignatures(parsed.context, model);
-		if (route.module === openaiResponses && supportsResponsesWire(model.api)) {
-			for (const message of parsed.context.messages) {
-				if (message.role !== "assistant") continue;
-				message.api = model.api;
-				message.provider = model.provider;
-				message.model = model.id;
-			}
-		}
 	} catch (error) {
 		if (controller.signal.aborted) return clientClosedResponse(route);
 		const message = error instanceof Error ? error.message : String(error);
@@ -432,6 +427,7 @@ async function handleFormatEndpoint(
 	// request, and the Anthropic encoder answers its `anthropic-beta`.
 	applyCallerTrust(streamOpts, req, bootOpts.client !== undefined);
 	if (bootOpts.fetch) streamOpts.fetch = bootOpts.fetch;
+	const replay = replayProvenance.bind(streamOpts, bootOpts, route.module === openaiResponses);
 	// Per-session provider learning (sticky strict-tools / fast-mode / thinking
 	// fallbacks, Codex transport sessions). Owned by this gateway instance: the
 	// map is non-serializable, so no client can supply it and every turn would
@@ -449,18 +445,11 @@ async function handleFormatEndpoint(
 	streamOpts.providerSessionState = lease.states;
 	// The credential the turn finally ran on, after any rotation, for the drain meter.
 	let ranOn = apiKey.credentialId;
-	streamOpts.apiKey = buildGatewayApiKeyResolver(
-		bootOpts,
-		model,
-		sessionId,
-		apiKey,
-		controller.signal,
-		route.label,
-		peer,
-		resolved => {
+	streamOpts.apiKey = replay.wrap(
+		buildGatewayApiKeyResolver(bootOpts, model, sessionId, apiKey, controller.signal, route.label, peer, resolved => {
 			lease.updateAccount(resolveGatewayAccount(resolved));
 			ranOn = resolved.credentialId;
-		},
+		}),
 	);
 
 	logger.info("auth-gateway request", {
@@ -478,6 +467,7 @@ async function handleFormatEndpoint(
 		try {
 			if (controller.signal.aborted) return clientClosedResponse(route);
 			const message = await completeSimple(model, parsed.context, streamOpts);
+			replay.record(message);
 			recordGatewayUsage(bootOpts, model, client, message.usage, {
 				at: message.timestamp || undefined,
 				credentialId: ranOn,
@@ -544,12 +534,13 @@ async function handleFormatEndpoint(
 		if (controller.signal.aborted) return clientClosedResponse(route);
 		void events
 			.result()
-			.then(message =>
+			.then(message => {
+				replay.record(message);
 				recordGatewayUsage(bootOpts, model, client, message.usage, {
 					at: message.timestamp || undefined,
 					credentialId: ranOn,
-				}),
-			)
+				});
+			})
 			.catch(() => {})
 			.finally(settle);
 		streamOwnsLease = true;
@@ -599,6 +590,7 @@ async function handlePiNative(
 	req: Request,
 	peer: string,
 	sessionStates: AuthGatewaySessionStateStore,
+	replayProvenance: GatewayReplayProvenance,
 ): Promise<Response> {
 	const startedAt = performance.now();
 	const requestId = crypto.randomUUID();
@@ -671,24 +663,19 @@ async function handlePiNative(
 	let ranOn = apiKey.credentialId;
 	normalizeGatewayThinking(model, streamOpts);
 	if (bootOpts.fetch) streamOpts.fetch = bootOpts.fetch;
-	streamOpts.apiKey = buildGatewayApiKeyResolver(
-		bootOpts,
-		model,
-		sessionId,
-		apiKey,
-		controller.signal,
-		"pi-native",
-		peer,
-		resolved => {
+	const replay = replayProvenance.bind(streamOpts, bootOpts);
+	streamOpts.apiKey = replay.wrap(
+		buildGatewayApiKeyResolver(bootOpts, model, sessionId, apiKey, controller.signal, "pi-native", peer, resolved => {
 			lease.updateAccount(resolveGatewayAccount(resolved));
 			ranOn = resolved.credentialId;
-		},
+		}),
 	);
 	if (model.compat && "supportsSamplingParams" in model.compat && model.compat.supportsSamplingParams === false) {
 		delete streamOpts.temperature;
 		delete streamOpts.topP;
 		delete streamOpts.topK;
 		delete streamOpts.minP;
+		if (model.api !== "anthropic-messages") delete streamOpts.stopSequences;
 		delete streamOpts.presencePenalty;
 		delete streamOpts.frequencyPenalty;
 		delete streamOpts.repetitionPenalty;
@@ -716,6 +703,7 @@ async function handlePiNative(
 		try {
 			if (controller.signal.aborted) return aborted();
 			const message = await completeSimple(model, parsed.context, streamOpts);
+			replay.record(message);
 			recordGatewayUsage(bootOpts, model, client, message.usage, {
 				at: message.timestamp || undefined,
 				credentialId: ranOn,
@@ -778,12 +766,13 @@ async function handlePiNative(
 		if (controller.signal.aborted) return aborted();
 		void events
 			.result()
-			.then(message =>
+			.then(message => {
+				replay.record(message);
 				recordGatewayUsage(bootOpts, model, client, message.usage, {
 					at: message.timestamp || undefined,
 					credentialId: ranOn,
-				}),
-			)
+				});
+			})
 			.catch(() => {})
 			.finally(settle);
 		streamOwnsLease = true;
@@ -1111,6 +1100,7 @@ function spendingRouteErrorEncoder(method: string, pathname: string): RouteError
  */
 export function createAuthGatewayRouter(hostOpts: AuthGatewayRouteOptions): AuthGatewayRouter {
 	const sessionStates = new AuthGatewaySessionStateStore();
+	const replayProvenance = new GatewayReplayProvenance();
 	const spendLedger = hostOpts.spendLedger ?? new AuthGatewaySpendLedger();
 	const baseOpts: AuthGatewayRouteOptions = hostOpts.spendLedger ? hostOpts : { ...hostOpts, spendLedger };
 	const route = async (req: Request, peer: string, client?: AuthGatewayClientScope): Promise<Response> => {
@@ -1204,13 +1194,13 @@ export function createAuthGatewayRouter(hostOpts: AuthGatewayRouteOptions): Auth
 			// Provider-format dispatch.
 			const formatRoute = FORMAT_ROUTES[pathname];
 			if (formatRoute && req.method === "POST") {
-				return await handleFormatEndpoint(formatRoute, opts, req, peer, sessionStates);
+				return await handleFormatEndpoint(formatRoute, opts, req, peer, sessionStates, replayProvenance);
 			}
 
 			// Pi-native fast path. Same auth + provider plumbing as the
 			// foreign-wire routes, just without the wire-format translation.
 			if (req.method === "POST" && pathname === "/v1/pi/stream") {
-				return await handlePiNative(opts, req, peer, sessionStates);
+				return await handlePiNative(opts, req, peer, sessionStates, replayProvenance);
 			}
 
 			// TypeSafe System One judgments (jev). TypeSafe SDKs and NeoPi's own

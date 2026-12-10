@@ -2,6 +2,7 @@ import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { startAuthGateway } from "@oh-my-pi/pi-ai/auth-gateway";
 import { AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai/auth-storage";
+import { withCredentialRedaction } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { completeSimple } from "@oh-my-pi/pi-ai/stream";
 import type {
 	Api,
@@ -147,7 +148,12 @@ function anthropicEvents(
 	];
 }
 
-async function fixture(model: Model<Api>, key: string, initialEvents: Wire[]) {
+async function fixture(
+	model: Model<Api>,
+	key: string,
+	initialEvents: Wire[],
+	setup?: { otherDeployment?: Model<Api>; secondKey?: string },
+) {
 	let events = initialEvents;
 	const sent: { body: Wire; auth: string | null; url: string }[] = [];
 	const transport: FetchImpl = async (input, init) => {
@@ -161,20 +167,29 @@ async function fixture(model: Model<Api>, key: string, initialEvents: Wire[]) {
 			auth: req.headers.get("authorization"),
 			url: req.url,
 		});
-		return new Response(events.map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""), {
-			headers: { "content-type": "text/event-stream" },
-		});
+		return new Response(
+			events
+				.map(event => `${event.type ? `event: ${event.type}\n` : ""}data: ${JSON.stringify(event)}\n\n`)
+				.join("") + (model.api === "openai-completions" ? "data: [DONE]\n\n" : ""),
+			{
+				headers: { "content-type": "text/event-stream" },
+			},
+		);
 	};
 	const storage = new AuthStorage(new SqliteAuthCredentialStore(new Database(":memory:")), {
 		usageProviderResolver: () => undefined,
 		rankingStrategyResolver: () => undefined,
 	});
-	await storage.credentials.set(model.provider, {
-		type: "oauth",
-		access: key,
-		refresh: "unused-fake-refresh",
-		expires: Date.now() + 3_600_000,
-	});
+	await storage.credentials.set(
+		model.provider,
+		(setup?.secondKey ? [key, setup.secondKey] : [key]).map((access, index) => ({
+			type: "oauth" as const,
+			access,
+			refresh: `unused-fake-refresh-${index}`,
+			expires: Date.now() + 3_600_000,
+			accountId: setup?.secondKey ? `fixture-account-${index}` : undefined,
+		})),
+	);
 	const rowId = storage.credentials.list(model.provider)[0].id;
 	const gateway = startAuthGateway({
 		storage,
@@ -183,10 +198,16 @@ async function fixture(model: Model<Api>, key: string, initialEvents: Wire[]) {
 		clients: [{ name: "fixture-member", tokenSha256: new Bun.CryptoHasher("sha256").update(MEMBER).digest("hex") }],
 		version: "test",
 		fetch: transport,
-		resolveModel: id => (id === `${model.provider}/${model.id}` ? model : undefined),
+		resolveModel: id =>
+			id === "alternate-deployment"
+				? setup?.otherDeployment
+				: id === `${model.provider}/${model.id}`
+					? model
+					: undefined,
 	});
 	return {
 		sent,
+		credentials: storage.credentials.list(model.provider),
 		respond(next: Wire[]): void {
 			events = next;
 		},
@@ -199,14 +220,21 @@ async function fixture(model: Model<Api>, key: string, initialEvents: Wire[]) {
 				providerSessionState: new Map(),
 			});
 		},
-		request(route: Route, stream: boolean, fields: Wire = {}, session = SESSION, scoped = false): Promise<Response> {
+		request(
+			route: Route,
+			stream: boolean,
+			fields: Wire = {},
+			session = SESSION,
+			scoped = false,
+			credentialId = rowId,
+		): Promise<Response> {
 			return fetch(`${gateway.url}/v1/${route}`, {
 				method: "POST",
 				headers: {
 					authorization: `Bearer ${scoped ? MEMBER : BEARER}`,
 					"content-type": "application/json",
 					"x-session-id": session,
-					...(scoped ? {} : { "x-neopi-credential-id": String(rowId) }),
+					...(scoped ? {} : { "x-neopi-credential-id": String(credentialId) }),
 				},
 				body: JSON.stringify({ ...requestBody(route, model, stream), ...fields }),
 			});
@@ -346,7 +374,9 @@ for (const route of routes) {
 					if (stream)
 						expect(parts).toContainEqual(
 							expect.objectContaining({
-								choices: [expect.objectContaining({ delta: { refusal: details.explanation } })],
+								choices: [
+									expect.objectContaining({ delta: { refusal: details.explanation, refusal_terminal: true } }),
+								],
 							}),
 						);
 					break;
@@ -623,7 +653,7 @@ test("NeoPi using the Chat gateway recovers the refusal kind rather than generic
 	await using f = await fixture(
 		anthropic,
 		ANTHROPIC_KEY,
-		anthropicEvents({ stop_reason: "refusal", stop_details: details }),
+		anthropicEvents({ stop_reason: "refusal", stop_details: details }, []),
 	);
 	const chat = buildModel({
 		id: `anthropic/${anthropic.id}`,
@@ -638,7 +668,12 @@ test("NeoPi using the Chat gateway recovers the refusal kind rather than generic
 		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 	});
 	const result = await completeSimple(chat, { messages: context.messages }, { maxTokens: MAX, apiKey: BEARER });
-	expect(result).toMatchObject({ stopReason: "error", stopDetails: details, errorMessage: details.explanation });
+	expect(result).toMatchObject({
+		content: [],
+		stopReason: "error",
+		stopDetails: details,
+		errorMessage: details.explanation,
+	});
 });
 
 test("a bare Chat content_filter keeps the ordinary provider error contract", async () => {
@@ -675,4 +710,253 @@ test("a bare Chat content_filter keeps the ordinary provider error contract", as
 	expect(result.stopReason).toBe("error");
 	expect(result.errorMessage).toBe("Provider finish_reason: content_filter");
 	expect(result.stopDetails).toBeUndefined();
+});
+
+function chatModel(id = "gpt-4o"): Model<"openai-completions"> {
+	return buildModel({
+		id,
+		name: id,
+		api: "openai-completions",
+		provider: "openai",
+		baseUrl: "https://api.openai.com/v1",
+		reasoning: false,
+		input: ["text"],
+		maxTokens: MAX,
+		contextWindow: 32_768,
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+	});
+}
+
+function chatEvents(...deltas: Wire[]): Wire[] {
+	return [...deltas, {}].map((delta, index) => ({
+		id: "chatcmpl-fidelity",
+		object: "chat.completion.chunk",
+		created: 0,
+		choices: [{ index: 0, delta, finish_reason: index === deltas.length ? "stop" : null }],
+	}));
+}
+
+test("Responses SSE item completion agrees with terminal output after a separate Chat refusal block", async () => {
+	await using f = await fixture(
+		chatModel(),
+		"fixture-chat-key",
+		chatEvents({ content: ordinaryPart.text }, { refusal: refusalPart.refusal }),
+	);
+	const response = await f.request("responses", true);
+	const data = await response.text();
+	expect(response.status).toBe(200);
+	const events = frames(data);
+	expect(
+		events.filter(event => event.type === "response.output_text.delta" || event.type === "response.refusal.delta"),
+	).toEqual([
+		expect.objectContaining({ type: "response.output_text.delta", content_index: 0, delta: ordinaryPart.text }),
+		expect.objectContaining({ type: "response.refusal.delta", content_index: 1, delta: refusalPart.refusal }),
+	]);
+	const content = [ordinaryPart, refusalPart];
+	expect(events).toContainEqual(
+		expect.objectContaining({ type: "response.output_item.done", item: expect.objectContaining({ content }) }),
+	);
+	expect(events).toContainEqual(
+		expect.objectContaining({
+			type: "response.completed",
+			response: expect.objectContaining({ output: [expect.objectContaining({ content })] }),
+		}),
+	);
+});
+
+test("Chat SSE sends refusal found only in a Responses output-item snapshot", async () => {
+	await using f = await fixture(codex, CODEX_KEY, [
+		codexOutput[2],
+		{ type: "response.output_item.done", output_index: 1, item: { ...messageItem, content: [refusalPart] } },
+		codexOutput.at(-1)!,
+	]);
+	const response = await f.request("chat/completions", true);
+	const data = await response.text();
+	expect(response.status).toBe(200);
+	expect(frames(data).slice(-2)).toEqual([
+		expect.objectContaining({
+			choices: [expect.objectContaining({ delta: { refusal: refusalPart.refusal }, finish_reason: null })],
+		}),
+		expect.objectContaining({ choices: [expect.objectContaining({ finish_reason: "content_filter" })] }),
+	]);
+});
+
+for (const id of ["o3", "o4-mini"]) {
+	test(`Chat and pi-native ingress do not forward unsupported stop for ${id}`, async () => {
+		await using f = await fixture(chatModel(id), "fixture-chat-key", chatEvents({ content: "Result." }));
+		for (const route of ["chat/completions", "pi/stream"] as const) {
+			const response = await f.request(route, false);
+			expect(response.status).toBe(200);
+			await response.text();
+		}
+		expect(f.sent).toHaveLength(2);
+		for (const request of f.sent) expect(request.body).not.toHaveProperty("stop");
+	});
+}
+
+test("Claude replay keeps signed thinking on its issuing account and strips it on a sibling", async () => {
+	const otherKey = "sk-ant-oat01-fidelity-sibling";
+	const signed = { type: "thinking", thinking: "Plan using the tool.", signature: "cred_a_signature" };
+	const redacted = { type: "redacted_thinking", data: "only_credential_a" };
+	const call = { type: "tool_use", id: "toolu_provenance", name: "lookup", input: { n: 42 } };
+	await using f = await fixture(
+		anthropic,
+		ANTHROPIC_KEY,
+		anthropicEvents({ stop_reason: "tool_use" }, [
+			{ type: "content_block_start", index: 0, content_block: { type: "thinking", thinking: "" } },
+			{ type: "content_block_delta", index: 0, delta: { type: "thinking_delta", thinking: signed.thinking } },
+			{ type: "content_block_delta", index: 0, delta: { type: "signature_delta", signature: signed.signature } },
+			{ type: "content_block_stop", index: 0 },
+			{ type: "content_block_start", index: 1, content_block: redacted },
+			{ type: "content_block_stop", index: 1 },
+			{ type: "content_block_start", index: 2, content_block: call },
+			{ type: "content_block_stop", index: 2 },
+		]),
+		{ secondKey: otherKey },
+	);
+	const [accountA, accountB] = f.credentials;
+	const options = { ...directOptions, reasoning: Effort.High };
+	const first = await f.request("pi/stream", false, { options });
+	expect(first.status).toBe(200);
+	const native = (await first.json()) as { message: AssistantMessage };
+	expect(native.message).not.toHaveProperty("credentialId");
+	expect(native.message.content).toEqual(
+		expect.arrayContaining([
+			expect.objectContaining({ type: "thinking", thinkingSignature: signed.signature }),
+			{ type: "redactedThinking", data: redacted.data },
+		]),
+	);
+	f.respond(anthropicEvents({ stop_reason: "end_turn" }));
+	const followup: Context = {
+		...context,
+		messages: [
+			...context.messages,
+			native.message,
+			{
+				role: "toolResult",
+				toolCallId: call.id,
+				toolName: tool.name,
+				content: [{ type: "text", text: "42" }],
+				isError: false,
+				timestamp: 1,
+			},
+		],
+	};
+	const messages = [
+		{ role: "user", content: USER },
+		{ role: "assistant", content: [signed, redacted, call] },
+		{ role: "user", content: [{ type: "tool_result", tool_use_id: call.id, content: "42" }] },
+	];
+	for (const route of ["pi/stream", "messages"] as const) {
+		for (const [index, account] of [accountA, accountB].entries()) {
+			const session = `cold-${route}-${index}`;
+			const body =
+				route === "pi/stream"
+					? { context: followup, options: { ...options, sessionId: session } }
+					: { messages, thinking: { type: "adaptive" }, output_config: { effort: "high" } };
+			const response = await f.request(route, false, body, session, false, account.id);
+			expect(response.status).toBe(200);
+			await response.text();
+			const request = f.sent.at(-1)!;
+			const json = JSON.stringify(request.body.messages);
+			expect(json).toContain(call.id);
+			if (index === 0) {
+				expect(request.auth).toBe(`Bearer ${ANTHROPIC_KEY}`);
+				expect(json).toContain(signed.signature);
+				expect(json).toContain(redacted.data);
+			} else {
+				expect(request.auth).toBe(`Bearer ${otherKey}`);
+				expect(json).not.toContain(signed.signature);
+				expect(json).not.toContain(redacted.data);
+			}
+		}
+	}
+});
+
+test("Responses cannot replay unissued reasoning or borrow a sibling deployment's provenance", async () => {
+	const other = { ...codex, baseUrl: "https://other-codex.test/backend-api" };
+	await using f = await fixture(codex, CODEX_KEY, codexOutput, { otherDeployment: other });
+	const first = await f.request("responses", false);
+	expect(first.status).toBe(200);
+	await first.text();
+	const resultText = "Safe earlier output.";
+	const functionCall = {
+		type: "function_call",
+		name: "lookup",
+		call_id: "call_provenance",
+		arguments: JSON.stringify({ n: 42 }),
+	};
+	const input = [
+		{ role: "user", content: USER },
+		reasoningItem,
+		{ ...messageItem, content: [{ type: "output_text", text: resultText }] },
+		functionCall,
+		{ type: "function_call_output", call_id: functionCall.call_id, output: "42" },
+		{ role: "user", content: "Continue" },
+	];
+	for (const [fields, forbidden] of [
+		[{ model: "alternate-deployment", input }, reasoningItem.encrypted_content],
+		[
+			{
+				input: [
+					{
+						...reasoningItem,
+						encrypted_content: "unissued_blob",
+						summary: [{ type: "summary_text", text: "Safe summary" }],
+					},
+					...input.slice(2),
+				],
+			},
+			"unissued_blob",
+		],
+	] as const) {
+		const response = await f.request("responses", false, fields);
+		expect(response.status).toBe(200);
+		await response.text();
+		const request = f.sent.at(-1)!;
+		if ("model" in fields) expect(request.url.startsWith(other.baseUrl)).toBe(true);
+		const json = JSON.stringify(request.body.input);
+		expect(json).toContain(resultText);
+		expect(json).toContain(functionCall.call_id);
+		expect(json).not.toContain(forbidden);
+	}
+});
+
+test("actual Responses request redacts native refusal parts, including a token split between parts", async () => {
+	await using f = await fixture(codex, CODEX_KEY, codexOutput);
+	const prior = await f.direct();
+	const token = "ghp_AbCd1234EfGh5678IjKl9012MnOp3456QrSt";
+	await withCredentialRedaction(true, () =>
+		f.direct({
+			...context,
+			messages: [
+				...context.messages,
+				{
+					...prior,
+					providerPayload: undefined,
+					content: [
+						{
+							type: "text",
+							text: `Refusal: ${token}`,
+							refusalParts: [{ type: "refusal", refusal: `Refusal: ${token}` }],
+						},
+						{
+							type: "text",
+							text: `Boundary: ${token}`,
+							refusalParts: [
+								{ type: "output_text", text: `Boundary: ${token.slice(0, 12)}`, annotations: [] },
+								{ type: "refusal", refusal: token.slice(12) },
+							],
+						},
+					],
+				},
+				{ role: "user", content: "Continue", timestamp: 1 },
+			],
+		}),
+	);
+	const input = JSON.stringify(f.sent.at(-1)!.body.input);
+	expect(input).not.toContain(token);
+	expect(input).not.toContain(token.slice(12));
+	expect(input).toContain(JSON.stringify({ type: "refusal", refusal: "Refusal: [github_token_redacted]" }));
+	expect(input).toContain("Boundary: [github_token_redacted]");
 });

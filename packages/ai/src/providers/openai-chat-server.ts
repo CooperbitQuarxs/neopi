@@ -644,6 +644,19 @@ export function encodeStream(
 			let nextToolIndex = 0;
 			let hasToolCalls = false;
 			let finishReason: string = "stop";
+			let refusalSent: Map<number, string> | undefined;
+			const reconcileRefusal = (index: number, block: AssistantMessage["content"][number] | undefined) => {
+				if (block?.type !== "text" || !block.refusalParts) return;
+				let text = "";
+				for (const part of block.refusalParts) {
+					if (part.type === "refusal") text += part.refusal;
+				}
+				const sent = refusalSent?.get(index) ?? "";
+				// Append-only streams cannot retract a corrected provider snapshot.
+				if (text.length <= sent.length || !text.startsWith(sent)) return;
+				(refusalSent ??= new Map()).set(index, text);
+				writeSse(controller, baseChunk({ refusal: text.slice(sent.length) }, null));
+			};
 
 			keepaliveTimer = setInterval(() => {
 				try {
@@ -671,11 +684,20 @@ export function encodeStream(
 					switch (event.type) {
 						case "text_delta":
 							if (event.delta.length > 0) {
+								if (event.refusal) {
+									(refusalSent ??= new Map()).set(
+										event.contentIndex,
+										(refusalSent?.get(event.contentIndex) ?? "") + event.delta,
+									);
+								}
 								writeSse(
 									controller,
 									baseChunk(event.refusal ? { refusal: event.delta } : { content: event.delta }, null),
 								);
 							}
+							break;
+						case "text_end":
+							reconcileRefusal(event.contentIndex, event.partial.content[event.contentIndex]);
 							break;
 
 						case "thinking_delta":
@@ -794,8 +816,11 @@ export function encodeStream(
 								controller.close();
 								return;
 							}
+							for (let index = 0; index < message.content.length; index++)
+								reconcileRefusal(index, message.content[index]);
 							const refusal = terminalRefusalText(message);
-							if (refusal !== undefined) writeSse(controller, baseChunk({ refusal }, null));
+							if (refusal !== undefined)
+								writeSse(controller, baseChunk({ refusal, refusal_terminal: true }, null));
 							finishReason = blocked ? "content_filter" : mapFinishReason(message.stopReason, hasToolCalls);
 							writeSse(controller, baseChunk({}, finishReason, message));
 							if (includeUsage) writeUsage(controller, message);
@@ -804,8 +829,7 @@ export function encodeStream(
 							return;
 						}
 
-						// Drop start / *_start and text/thinking *_end — chat-completions
-						// wire only surfaces deltas and the terminal finish_reason.
+						// Chat has no start or thinking-end payload on this wire.
 						default:
 							break;
 					}

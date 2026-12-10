@@ -1018,6 +1018,7 @@ export function encodeStream(
 			const state: { open: OpenItem | null } = { open: null };
 			const openToolCalls = new Map<number, OpenFunctionCall | OpenComputerCall>();
 			const openItemsByContentIndex = new Map<number, OpenItem>();
+			const textPartStarts = new Map<number, number>();
 			const finishedItems: OutputItem[] = [];
 			const allocateOutputIndex = (): number => outputIndex++;
 			const removeOpenItem = (item: OpenItem): void => {
@@ -1316,6 +1317,7 @@ export function encodeStream(
 							emit("response.in_progress", { response: responseSnapshot("in_progress", []) });
 							break;
 						}
+						// Each canonical block owns a slice of the wire message, not index zero.
 						case "text_start": {
 							let cur: OpenMessage;
 							const textBlock = ev.partial.content[ev.contentIndex];
@@ -1338,6 +1340,7 @@ export function encodeStream(
 							} else {
 								cur = openMessage(signature, ev.contentIndex);
 							}
+							textPartStarts.set(ev.contentIndex, cur.contentIndex);
 							// Refusal identity may only be known when the first delta arrives.
 							break;
 						}
@@ -1375,11 +1378,12 @@ export function encodeStream(
 								break;
 							}
 							// The snapshot can carry refusal text that never arrived as deltas.
-							const alreadyEmitted = item.contentIndex;
+							const offset = textPartStarts.get(ev.contentIndex) ?? item.contentIndex;
+							const alreadyEmitted = item.contentIndex - offset;
 							for (let index = 0; index < nativeParts.length; index++) {
 								const part = nativeParts[index];
 								if (index < alreadyEmitted) {
-									item.content[index] = part;
+									item.content[offset + index] = part;
 									continue;
 								}
 								if (!item.currentPartKind) startTextPart(item, part.type);

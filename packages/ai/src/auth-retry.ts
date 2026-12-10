@@ -5,6 +5,7 @@ import * as AIError from "./error";
 import { isAuthRetryableError, isInvalidatedOAuthTokenError } from "./error/auth-classify";
 import { isAccountPolicyError, isUsageLimit } from "./error/flags";
 import { isConcurrencyCapExclusion, isUsageLimitOutcome } from "./error/rate-limit";
+import type { Api, Context, Model } from "./types";
 
 /**
  * Context passed to an {@link ApiKeyResolver} on each resolution attempt.
@@ -62,6 +63,8 @@ export interface ResolvedApiKey {
 	afterSiblingWait?: boolean;
 	/** Non-secret request scope belonging to this bearer, replaced on account rotation. */
 	oauthIdentity?: OAuthRequestIdentity;
+	/** @internal Prepare replay against this exact credential, after codec/model selection. */
+	prepareContext?: (context: Context, model: Model<Api>) => Context;
 }
 
 export type ApiKeyResolution = string | ResolvedApiKey | undefined;

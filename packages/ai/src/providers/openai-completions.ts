@@ -1376,6 +1376,7 @@ const streamOpenAICompletionsOnce = (
 			// cache-read details in a trailing usage-only chunk, so only the
 			// no-choice terminal path may break while those details are pending.
 			let streamFinishedAt: number | undefined;
+			let terminalRefusal = "";
 			let sawUsagePayload = false;
 			let awaitTrailingUsageDetails = false;
 			/** Server-declared repetition stop; classified after the finalization sweep. */
@@ -1498,7 +1499,7 @@ const streamOpenAICompletionsOnce = (
 						// Only the structured gateway stop can carry an Anthropic refusal kind.
 						if (details) {
 							output.stopDetails = details;
-							output.errorMessage = details.explanation ?? finishReasonResult.errorMessage;
+							output.errorMessage = details.explanation ?? (terminalRefusal || finishReasonResult.errorMessage);
 						}
 					}
 					const stopSequence = Reflect.get(choice, "stop_sequence");
@@ -1599,8 +1600,13 @@ const streamOpenAICompletionsOnce = (
 						}
 					}
 					if (typeof choice.delta.refusal === "string" && choice.delta.refusal.length > 0) {
-						if (!firstTokenTime) firstTokenTime = performance.now();
-						appendText(choice.delta.refusal, true);
+						if (deltaRecord.refusal_terminal === true) {
+							// The gateway supplied a diagnostic, not a model-produced sample.
+							terminalRefusal += choice.delta.refusal;
+						} else {
+							if (!firstTokenTime) firstTokenTime = performance.now();
+							appendText(choice.delta.refusal, true);
+						}
 					}
 
 					if (choice?.delta?.tool_calls && choice.delta.tool_calls.length > 0) {
