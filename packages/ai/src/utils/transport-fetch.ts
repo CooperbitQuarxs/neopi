@@ -91,7 +91,9 @@ export function transportFetch(
 			const receipt = providerSendScope.getStore();
 			const post = (init?.method ?? (input instanceof Request ? input.method : "GET")) === "POST";
 			if (post && !(init?.signal ?? (input instanceof Request ? input.signal : undefined))?.aborted) {
-				providerTransportAttemptScope.getStore()?.();
+				providerTransportAttemptScope.getStore()?.(
+					init?.headers ?? (input instanceof Request ? input.headers : undefined),
+				);
 			}
 			if (receipt && post) {
 				receipt.sent = true;

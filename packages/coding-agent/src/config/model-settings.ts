@@ -64,6 +64,16 @@ export const cfgAuthAccountPolicies = register({
 	type: "array",
 	default: EMPTY_AUTH_ACCOUNT_POLICIES,
 });
+export const cfgOperatorAuthAccountPolicies = operatorValue(cfgAuthAccountPolicies);
+
+/** Only operator layers may authorize spending saved credits on proxy traffic. */
+export const cfgProxyRedeemCodexResetCredits = operatorValue(
+	register({
+		id: "auth.proxy.redeemCodexResetCredits",
+		type: "boolean",
+		default: false,
+	}),
+);
 
 /** Providers the auth rules pause (`disabled "<reason>"`), offered as opt-back-in choices. */
 const PAUSED_PROVIDER_CHOICES = authProviders()

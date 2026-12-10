@@ -524,7 +524,7 @@ export class ResponsesWebSocketConnection {
 			if (frame.type === "response.create") {
 				const receipt = providerSendScope.getStore();
 				if (receipt) receipt.sent = true;
-				providerTransportAttemptScope.getStore()?.();
+				providerTransportAttemptScope.getStore()?.(this.#options.headers);
 			}
 		} catch (error) {
 			throw new ResponsesWebSocketTransportError(

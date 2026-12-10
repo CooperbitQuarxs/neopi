@@ -36,6 +36,7 @@ import type {
 	SnapshotStreamRemovedEvent,
 	SnapshotStreamSnapshotEvent,
 } from "./types";
+import { usageReportForWire } from "../auth/usage-report";
 import {
 	AUTH_BROKER_CAPABILITIES_HEADER,
 	AUTH_BROKER_CAPABILITY_CODEX_METER_BLOCK_SCOPES,
@@ -931,6 +932,7 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 						// that request behind unrelated providers' cold usage probes.
 						const provider = url.searchParams.get("provider") ?? undefined;
 						const includeMeter = url.searchParams.get("meter") === "1";
+						const includeResetOffers = url.searchParams.get("resetOffers") === "1";
 						let meterObservations: MeterObservation[] = [];
 						const reports =
 							(await opts.storage.usage.reports?.({
@@ -945,10 +947,8 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 										}
 									: undefined,
 							})) ?? [];
-						// Drop the `raw` field — it's the provider-specific upstream body,
-						// large and unstable. Everything UI-relevant lives in `limits` and
-						// `metadata`.
-						const trimmed = reports.map(({ raw: _raw, ...rest }) => rest);
+						// The authorized gateway may opt into opaque offer references for its private ranking cache.
+						const trimmed = reports.map(report => usageReportForWire(report, includeResetOffers));
 						logger.info("auth-broker usage served", { peer, reports: trimmed.length });
 						const generatedAt = Date.now();
 						return includeMeter
@@ -957,7 +957,11 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 									{ generatedAt, reports: trimmed, meterObservations },
 									{ "Cache-Control": "no-store", [METER_REPORT_SERVER_TIME_HEADER]: String(generatedAt) },
 								)
-							: json(200, { generatedAt, reports: trimmed });
+							: json(
+									200,
+									{ generatedAt, reports: trimmed },
+									includeResetOffers ? { "Cache-Control": "no-store" } : undefined,
+								);
 					} catch (error) {
 						const message = error instanceof Error ? error.message : String(error);
 						logger.warn("auth-broker usage fetch failed", { peer, error: message });

@@ -96,6 +96,8 @@ export interface UsageLimit {
 export interface UsageResetCreditDetail {
 	/** Opaque provider credit/grant identifier. */
 	id?: string;
+	/** Server-side Codex offer identity; never an upstream credit ID or redemption capability. */
+	offerFingerprint?: string;
 	/** Human-facing name for the reset. */
 	title?: string;
 	/** Provider reset program/family. */

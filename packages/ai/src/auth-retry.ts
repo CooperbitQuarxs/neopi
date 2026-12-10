@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import type { ProviderTlsTrust } from "@oh-my-pi/pi-utils";
 import { extractHttpStatusFromError } from "@oh-my-pi/pi-utils";
 import type { CredentialRotation, LimitsApi, OAuthAccess, OAuthApi, OAuthRequestIdentity } from "./auth/types";
@@ -36,6 +37,10 @@ export interface ApiKeyResolveContext {
 	signal?: AbortSignal;
 }
 
+/** Internal provenance carried by a resolved key through replay and sibling rotation. */
+export const providerCredentialBinding = Symbol("providerCredentialBinding");
+export const providerCredentialBindingScope = new AsyncLocalStorage<object | undefined>();
+
 /**
  * Resolves the API key to send for a request, retried through the a/b/c policy
  * described on {@link ApiKeyResolveContext}.
@@ -65,9 +70,18 @@ export interface ResolvedApiKey {
 	oauthIdentity?: OAuthRequestIdentity;
 	/** @internal Prepare replay against this exact credential and resolved upstream. */
 	prepareReplayContext?: PrepareReplayContext;
+	[providerCredentialBinding]?: object;
 }
 
 export type ApiKeyResolution = string | ResolvedApiKey | undefined;
+
+/** Keep the exact accepted resolution in scope through a send or its recovery. */
+export function withProviderCredentialBinding<T>(resolution: ApiKeyResolution, run: () => T): T {
+	const binding = typeof resolution === "object" ? resolution[providerCredentialBinding] : undefined;
+	return binding || providerCredentialBindingScope.getStore()
+		? providerCredentialBindingScope.run(binding, run)
+		: run();
+}
 
 export type ApiKeyResolver = (ctx: ApiKeyResolveContext) => Promise<ApiKeyResolution> | ApiKeyResolution;
 
@@ -404,7 +418,9 @@ export async function withAuth<T>(
 	let lastError: unknown;
 	let reportedError: unknown;
 	try {
-		return await attempt(initialKey, typeof resolution === "object" ? resolution : undefined);
+		return await withProviderCredentialBinding(resolution, () =>
+			attempt(initialKey, typeof resolution === "object" ? resolution : undefined),
+		);
 	} catch (error) {
 		if (!isAuthError(error)) throw error;
 		lastError = error;
@@ -412,12 +428,16 @@ export async function withAuth<T>(
 	}
 
 	while (true) {
-		const nextKey = await resolveNextAuthRetryKey(state, resolver, lastError, signal, resolved => {
-			resolution = resolved;
-		});
+		const nextKey = await withProviderCredentialBinding(resolution, () =>
+			resolveNextAuthRetryKey(state, resolver, lastError, signal, resolved => {
+				resolution = resolved;
+			}),
+		);
 		if (nextKey === undefined) break;
 		try {
-			return await attempt(nextKey, typeof resolution === "object" ? resolution : undefined);
+			return await withProviderCredentialBinding(resolution, () =>
+				attempt(nextKey, typeof resolution === "object" ? resolution : undefined),
+			);
 		} catch (error) {
 			if (!isAuthError(error)) throw error;
 			lastError = error;

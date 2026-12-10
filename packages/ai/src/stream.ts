@@ -37,6 +37,7 @@ import {
 	resolvedApiKeyBearer,
 	type ResolvedApiKey,
 	resolveNextAuthRetryKey,
+	withProviderCredentialBinding,
 } from "./auth-retry";
 import type { OAuthRequestIdentity } from "./auth/types";
 import { AUTHENTICATED_SENTINEL } from "./registry/types";
@@ -1554,7 +1555,9 @@ function streamSimpleRequest<TApi extends Api>(
 				) {
 					pin.refuse("unsupported_adapter");
 				}
-				const inner = pin ? providerWirePinScope.run({ ...pin, bearer: apiKey }, start) : start();
+				const inner = withProviderCredentialBinding(credentialScope, () =>
+					pin ? providerWirePinScope.run({ ...pin, bearer: apiKey }, start) : start(),
+				);
 				for await (const event of inner) {
 					if (credentialId !== undefined) {
 						if ("partial" in event) event.partial.credentialId = credentialId;
@@ -1698,16 +1701,13 @@ function streamSimpleRequest<TApi extends Api>(
 				let nextCredentialId: number | undefined;
 				let nextOAuthIdentity: OAuthRequestIdentity | undefined;
 				let nextScope: ResolvedApiKey | undefined;
-				const nextKey = await resolveNextAuthRetryKey(
-					retryState,
-					apiKeyResolver,
-					failure.error,
-					signal,
-					resolved => {
+				const error = failure.error;
+				const nextKey = await withProviderCredentialBinding(credentialScope, () =>
+					resolveNextAuthRetryKey(retryState, apiKeyResolver, error, signal, resolved => {
 						nextCredentialId = typeof resolved === "string" ? undefined : resolved?.credentialId;
 						nextOAuthIdentity = typeof resolved === "string" ? undefined : resolved?.oauthIdentity;
 						nextScope = typeof resolved === "object" ? resolved : undefined;
-					},
+					}),
 				);
 				if (nextKey === undefined) break;
 				if (
@@ -1717,6 +1717,7 @@ function streamSimpleRequest<TApi extends Api>(
 					providerObservationScope.getStore()?.abandoned(failure.attempt);
 				}
 				settleDiscarded(failure);
+				credentialScope = nextScope;
 				const next = await runAttempt(nextKey, nextCredentialId, nextOAuthIdentity, nextScope);
 				if (!next) return;
 				reportedFailure =

@@ -73,6 +73,7 @@ import type { Settings } from "../config/settings";
 import {
 	type AuthBrokerClientConfig,
 	applyUnpausedProviders,
+	gatewaySelectionPolicy,
 	loadEffectiveAuthAccountPolicyConfig,
 	resolveAuthBrokerConfig,
 	resolveEffectiveSettings,
@@ -495,6 +496,7 @@ async function serveGateway(
 	const settings = await resolveEffectiveSettings();
 	applyUnpausedProviders(settings);
 	const { accountPolicies, defaultReservePct } = await loadEffectiveAuthAccountPolicyConfig({ settings });
+	const { accountPolicies: declared } = await loadEffectiveAuthAccountPolicyConfig({ settings, operatorOnly: true });
 	const client = createBrokerClient(brokerConfig);
 	const initial = await client.fetchSnapshot({ signal });
 	if (initial.status !== 200) throw new Error(t("cli.commands.auth-gateway.noInitialSnapshot"));
@@ -503,6 +505,7 @@ async function serveGateway(
 		client,
 		initialSnapshot,
 		accountPool,
+		includeResetOffers: true,
 	});
 	// Refresh + usage both flow through the store's broker hooks automatically —
 	// `RemoteAuthCredentialStore.refreshOAuthCredential` and `.fetchUsageReports`.
@@ -510,7 +513,17 @@ async function serveGateway(
 	// gateway only needs to construct the store and pass it in.
 	const storage = new AuthStorage(store, {
 		sourceLabel: `broker ${brokerConfig.url}`,
-		accountPolicies,
+		accountPolicies: accountPolicies.flatMap(({ capacityClass, ...policy }) =>
+			capacityClass === undefined ||
+			policy.priority !== undefined ||
+			policy.reservePct !== undefined ||
+			policy.reclaimAbovePct !== undefined
+				? [policy]
+				: [],
+		),
+		gatewayCapacityPolicies: declared.flatMap(({ provider, account, capacityClass }) =>
+			capacityClass === undefined ? [] : [{ provider, account, capacityClass }],
+		),
 		defaultReservePct,
 	});
 	resources.defer(() => storage.close());
@@ -647,6 +660,7 @@ async function serveGateway(
 		excludeProviders: excludedProviders,
 		clients,
 		spendLedger,
+		selection: gatewaySelectionPolicy(storage, settings),
 		activity,
 		probePresets,
 		probeBrokerBearer: brokerConfig.token,

@@ -296,6 +296,8 @@ export interface RemoteAuthCredentialStoreOptions {
 	 * authorization.
 	 */
 	accountPool?: AuthBrokerAccountPool;
+	/** Broker-backed gateway only: keep opaque reset-offer identities in its private usage cache. */
+	includeResetOffers?: true;
 	/** Flush cadence for batched observed-usage reports. Default 10s. */
 	observedUsageFlushMs?: number;
 	/**
@@ -310,6 +312,7 @@ export interface RemoteAuthCredentialStoreOptions {
 
 export class RemoteAuthCredentialStore implements AuthCredentialStore {
 	readonly #client: AuthBrokerClient;
+	readonly #includeResetOffers: boolean;
 	readonly #streamSnapshots: boolean;
 	readonly #onSnapshot?: (snapshot: SnapshotResponse, generation: number) => void;
 	readonly #accountPool?: ReadonlyMap<string, ResolvedProviderPool>;
@@ -385,6 +388,7 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 
 	constructor(opts: RemoteAuthCredentialStoreOptions) {
 		this.#client = opts.client;
+		this.#includeResetOffers = opts.includeResetOffers === true;
 		this.#streamSnapshots = opts.streamSnapshots ?? true;
 		this.#observedUsageFlushMs = opts.observedUsageFlushMs ?? 10_000;
 		this.#backgroundIdleMs = opts.backgroundIdleMs ?? BACKGROUND_IDLE_MS;
@@ -1488,12 +1492,16 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 		provider: Provider,
 		credential: OAuthCredential,
 		signal?: AbortSignal,
+		options?: { gatewayPool: true },
 	): Promise<UsageReport | null> {
 		this.#noteActivity();
 		const reports = (await raceSignal(this.#loadUsageReports(provider), signal, "auth-broker request aborted"))
 			?.reports;
 		const visibleReports = reports ? this.#filterUsageReports(reports) : null;
 		const matched = visibleReports ? matchUsageReport(visibleReports, provider, credential) : null;
+		// A sole unattributed report or a locally overlaid clock is not evidence
+		// for a gateway seat. Preserve the looser display/native-session behavior.
+		if (options?.gatewayPool) return matched && usageReportMatchesCredential(matched, credential) ? matched : null;
 		const overlay = this.#getActiveUsageOverlay(provider, credential);
 		if (matched && overlay) return mergeUsageReports(matched, overlay);
 		return overlay ?? matched;
@@ -1645,6 +1653,7 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 				provider,
 				maxAccountsPerProvider: this.#maxBrokerUsageAccounts(provider),
 				...(includeMeter && { includeMeter }),
+				...(this.#includeResetOffers && { includeResetOffers: true }),
 			})
 			.then(body => {
 				if (epoch !== this.#usageCacheEpoch) {

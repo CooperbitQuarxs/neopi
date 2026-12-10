@@ -406,6 +406,60 @@ keeps up to 4,096 records and retains any known upstream job ID, original
 transport, and credential binding. Archived jobs do not consume admission
 slots; known debits awaiting persistence stay eligible for replay.
 
+#### Account selection
+
+The HTTP proxy uses layered selection only when a permitted account has an
+operator-declared capacity class. Unconfigured pools keep the native account
+selector and retry behavior. Within a configured pool, the proxy checks model
+entitlement and active quota/auth blocks before comparing capacity. Set classes
+in the operator's `config.toml`:
+
+```toml
+[[auth.accountPolicies]]
+provider = "openai-codex"
+account = { accountId = "account-id-from-the-broker" }
+capacityClass = 5
+```
+
+Classes are positive integers meaningful only within one provider's pool.
+An explicit class overrides a provider tier. The proxy recognizes Claude's
+current Max 5x and 20x profile tiers as classes 5 and 20; other unverified tiers
+are unknown. Set all classes on the same scale if overriding those defaults.
+Unknown capacity sorts after known capacity; subscription dollar prices are
+not used as capacity. A configured class also takes effect for native session
+ranking; native sessions without classes keep their existing selection.
+
+At equal capacity the proxy considers quota health and reserves, expiring reset
+credits only when redemption is authorized, then observed headroom divided by
+time to reset. Stale observations, last-good quota after a failed poll, elapsed
+resets, and clockless windows cannot create urgency. Account-specific thread
+affinity breaks ties where switching can lose cache; Claude OAuth need
+not stay on one account. Fable/Mythos requests check the scoped and shared
+weekly counters; their percentages are not added together. Meter forecasts
+are diagnostic only.
+
+`GET /v1/selection?model=<provider/id>` previews a configured pool using the
+gateway bearer and a listed model. It can read usage but never sends inference
+or redeems a reset. Unconfigured previews report that native policy applies
+without changing pins or rotating accounts. `GET /v1/selection?requestId=<x-request-id>`
+shows decisions attached to actual upstream sends, including owner-pinned
+requests and retries. A video submission reports how its account was chosen,
+not the internal pin that keeps the job on that account. Unverified attempts
+are not attributed to an account.
+Oversized owner detail may be omitted without affecting the member receipt.
+Scoped bearers see only their own request outcome and the last upstream
+attempt's plan class, if verified, without comparisons or other accounts.
+Owner and member receipts have separate in-memory retention limits.
+
+By default an eligible, expiring Codex credit is explained but not spent.
+To authorize salvage (a useful credit that expires before the observed natural
+reset), set `redeemCodexResetCredits = true` under `[auth.proxy]` in the
+operator's profile `config.toml`. Project settings cannot authorize spending.
+The proxy revalidates the exact account and live offer under the same
+cross-process account fence as `npi usage reset`. It spends once per request
+and keeps the redeemed account if it can still serve. It never schedules or
+assumes a future free reset.
+
 #### Owner diagnostics
 
 These APIs require the gateway bearer in `Authorization`; scoped keys and

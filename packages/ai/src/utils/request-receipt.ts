@@ -25,8 +25,8 @@ export interface ProviderSendReceipt {
 }
 export const providerSendScope = new AsyncLocalStorage<ProviderSendReceipt>();
 export const providerObservationScope = new AsyncLocalStorage<ProviderObservation>();
-/** Counts real inference transport attempts without retaining account or wire metadata. */
-export const providerTransportAttemptScope = new AsyncLocalStorage<() => void>();
+/** Observe a real inference send; transport credentials are available only synchronously at the boundary. */
+export const providerTransportAttemptScope = new AsyncLocalStorage<(headers?: RequestInit["headers"]) => void>();
 /** Optional HTTP evidence for owner diagnostics. Never carries headers or the response body. */
 export const providerProbeResponseScope = new AsyncLocalStorage<(status: number) => void>();
 

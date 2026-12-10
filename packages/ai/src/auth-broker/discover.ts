@@ -149,6 +149,7 @@ function parseAuthAccountPolicies(value: unknown): AuthAccountPolicies {
 			key =>
 				key !== "provider" &&
 				key !== "account" &&
+				key !== "capacityClass" &&
 				key !== "priority" &&
 				key !== "reservePct" &&
 				key !== "reclaimAbovePct",
@@ -192,6 +193,14 @@ function parseAuthAccountPolicies(value: unknown): AuthAccountPolicies {
 			throw new AIError.ConfigurationError(`${path}.priority must be a finite number`);
 		}
 		if (
+			policy.capacityClass !== undefined &&
+			(typeof policy.capacityClass !== "number" ||
+				!Number.isSafeInteger(policy.capacityClass) ||
+				policy.capacityClass < 1)
+		) {
+			throw new AIError.ConfigurationError(`${path}.capacityClass must be a positive safe integer`);
+		}
+		if (
 			policy.reservePct !== undefined &&
 			(typeof policy.reservePct !== "number" ||
 				!Number.isFinite(policy.reservePct) ||
@@ -215,6 +224,7 @@ function parseAuthAccountPolicies(value: unknown): AuthAccountPolicies {
 				...(typeof rawAccount.projectId === "string" ? { projectId: rawAccount.projectId } : {}),
 				...(typeof rawAccount.orgId === "string" ? { orgId: rawAccount.orgId } : {}),
 			},
+			...(typeof policy.capacityClass === "number" ? { capacityClass: policy.capacityClass } : {}),
 			...(typeof policy.priority === "number" ? { priority: policy.priority } : {}),
 			...(typeof policy.reservePct === "number" ? { reservePct: policy.reservePct } : {}),
 			...(typeof policy.reclaimAbovePct === "number" ? { reclaimAbovePct: policy.reclaimAbovePct } : {}),

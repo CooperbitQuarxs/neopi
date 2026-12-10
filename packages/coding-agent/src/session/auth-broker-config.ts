@@ -34,9 +34,11 @@ import {
 	openAuthCredentialStore,
 	resolveAuthBrokerConfig as resolveAuthBrokerConfigShared,
 } from "@oh-my-pi/pi-ai/auth-broker/discover";
+import { fingerprintCredential } from "@oh-my-pi/pi-ai/auth/credential-binding";
+import type { AuthGatewaySelectionPolicy } from "@oh-my-pi/pi-ai/auth-gateway";
 import { MissingApiKeyError } from "@oh-my-pi/pi-ai/error";
 import { setUnpausedProviders } from "@oh-my-pi/pi-ai/oauth";
-import { APP_NAME, getAgentDir, isInteractiveHost, logger } from "@oh-my-pi/pi-utils";
+import { APP_NAME, getAgentDbPath, getAgentDir, isInteractiveHost, logger } from "@oh-my-pi/pi-utils";
 import type { ModelRegistry } from "../config/model-registry";
 import { combine, effectsSettings, type ScopeLike } from "../config/registry";
 import { resolveConfigValue } from "../config/resolve-config-value";
@@ -47,8 +49,12 @@ import {
 	cfgAuthAccountPolicies,
 	cfgAuthBrokerToken,
 	cfgAuthBrokerUrl,
+	cfgOperatorAuthAccountPolicies,
 	cfgOperatorUnpausedProviders,
+	cfgProxyRedeemCodexResetCredits,
 } from "../config/model-settings";
+import { planGatewayCodexReset, resetAccountLockKey } from "./codex-auto-reset";
+import { resetLockPath, withResetFence } from "./reset-fence";
 import { cfgRetryUsageReservePct } from "./settings";
 
 export { type AuthBrokerClientConfig, getAuthBrokerTokenFilePath };
@@ -85,13 +91,81 @@ export async function resolveEffectiveSettings({
 
 /** Resolve `auth.accountPolicies` + `retry.usageReservePct` from effective settings (SDK discovery, auth-gateway). */
 export async function loadEffectiveAuthAccountPolicyConfig(
-	scope: EffectiveSettingsScope = {},
+	scope: EffectiveSettingsScope & { operatorOnly?: true } = {},
 ): Promise<AuthAccountPolicyConfig> {
 	const settings = await resolveEffectiveSettings(scope);
 	return loadAuthAccountPolicyConfig({
-		accountPolicies: cfgAuthAccountPolicies.get(settings),
+		accountPolicies: (scope.operatorOnly ? cfgOperatorAuthAccountPolicies : cfgAuthAccountPolicies).get(settings),
 		usageReservePct: cfgRetryUsageReservePct.get(settings),
 	});
+}
+
+/** Compose the gateway's planner with the operator-only, cross-process fenced Codex executor. */
+export function gatewaySelectionPolicy(storage: AuthStorage, settings: Settings): AuthGatewaySelectionPolicy {
+	const policy: AuthGatewaySelectionPolicy = {
+		planReset: (model, row, report, now) => planGatewayCodexReset(model.id, row, report, now),
+	};
+	if (cfgProxyRedeemCodexResetCredits.get(settings) !== true) return policy;
+	const db = getAgentDbPath(settings.getAgentDir());
+	policy.redeemReset = async (model, row, planned, signal) => {
+		if (row.provider !== "openai-codex" || row.credential.type !== "oauth" || !row.credential.accountId)
+			return "not_redeemed";
+		const { accountId, orgId } = row.credential;
+		const key = resetAccountLockKey({ provider: row.provider, accountId, orgId });
+		const fingerprint = fingerprintCredential(row);
+		if (!key || !fingerprint) return "not_redeemed";
+		try {
+			return await withResetFence<"redeemed" | "not_redeemed">(
+				resetLockPath(key, db),
+				async () => "not_redeemed",
+				async redeem => {
+					signal.throwIfAborted();
+					await storage.credentials.revalidate();
+					const current = storage.credentials.list(row.provider).find(candidate => candidate.id === row.id);
+					if (!current || fingerprintCredential(current) !== fingerprint) return "not_redeemed";
+					const report = await storage.usage.report(row.provider, current.credential, {
+						signal,
+						gatewayPool: true,
+					});
+					const confirmed = report && planGatewayCodexReset(model.id, current, report, Date.now());
+					if (
+						!confirmed ||
+						!confirmed.offerFingerprint ||
+						confirmed.offerFingerprint !== planned.offerFingerprint ||
+						confirmed.expiresAt !== planned.expiresAt ||
+						confirmed.naturalResetAt !== planned.naturalResetAt ||
+						confirmed.window !== planned.window
+					)
+						return "not_redeemed";
+					const { offerFingerprint } = confirmed;
+					const { outcome } = await redeem(() =>
+						storage.resets.redeem({
+							target: {
+								provider: row.provider,
+								credentialId: row.id,
+								accountId,
+								orgId,
+							},
+							codexPlan: {
+								fingerprint,
+								offerFingerprint,
+								expiresAt: confirmed.expiresAt,
+								naturalResetAt: confirmed.naturalResetAt,
+							},
+							signal,
+						}),
+					);
+					return outcome.ok ? "redeemed" : "not_redeemed";
+				},
+				{ signal, strictMarker: true },
+			);
+		} catch {
+			signal.throwIfAborted();
+			logger.warn("Proxy Codex saved reset could not be confirmed");
+			return "not_redeemed";
+		}
+	};
+	return policy;
 }
 
 /**

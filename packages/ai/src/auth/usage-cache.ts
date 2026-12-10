@@ -237,7 +237,13 @@ export class UsageCache {
 	/** Last successful report under `key` while inside its retention window; the failure-path fallback. */
 	lastGood(key: string): UsageReport | null {
 		const report = this.getStale<UsageReport | null>(key)?.value;
-		return report && Date.now() < retentionDeadline(report) ? report : null;
+		if (!report || Date.now() >= retentionDeadline(report)) return null;
+		return report.metadata?.quotaFallback === true
+			? report
+			: {
+					...report,
+					metadata: { ...report.metadata, quotaFallback: true },
+				};
 	}
 
 	set<T>(key: string, entry: UsageCacheEntry<T>, strict = false): void {

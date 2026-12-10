@@ -18,6 +18,12 @@ import {
 } from "../auth-retry";
 import type { AuthApiKeyOptions, AuthStorage } from "../auth-storage";
 import { fingerprintCredential } from "../auth/credential-binding";
+import {
+	explainGatewayPool,
+	type GatewayPoolCandidate,
+	type GatewayPoolRanking,
+	type GatewayPoolReason,
+} from "../auth/rank";
 import { bindMeterCredential, pickMeterHeaders } from "../auth/meter-observation";
 import { type CredentialBinding, oauthAccountKey, type StoredAuthCredential } from "../auth/types";
 import * as AIError from "../error";
@@ -31,6 +37,7 @@ import { authGatewayPriceDisposition, type AuthGatewayClientScope } from "./clie
 import { type AuthGatewayDrainRecorder, authGatewayDrainMatchKey, UNLISTED_PROBE_MODEL_LABEL } from "./drain";
 import type { AuthGatewayProbePresets, AuthGatewayProbeTrace } from "./probe";
 import type { AuthGatewayRefusalLog } from "./refusals";
+import type { AuthGatewaySelection, AuthGatewaySelectionHistory, AuthGatewaySelectionPolicy } from "./selection";
 import type { AuthGatewaySpendCharge, AuthGatewaySpendLedger, AuthGatewaySpendReservation } from "./spend";
 import type { AuthGatewayServerOptions } from "./types";
 import type { AuthGatewayVideoTracker } from "./video-tracker";
@@ -125,6 +132,10 @@ export interface AuthGatewayRouteOptions {
 	videoShutdownGraceMs?: number;
 	/** Measure-only account drain meter; every settled request is reported to it, nothing reads it back. */
 	drain?: AuthGatewayDrainRecorder;
+	/** When present, stored credentials use the layered, fail-closed gateway pool. */
+	selection?: AuthGatewaySelectionPolicy;
+	/** Private per-router decision receipts, never derived from caller input. */
+	selectionHistory?: AuthGatewaySelectionHistory;
 }
 
 /** The route options settling a request's usage reads. */
@@ -136,7 +147,15 @@ export type AuthGatewayUsageOptions = Pick<
 /** The route options a request's credential lookups read. */
 export type AuthGatewayCredentialOptions = Pick<
 	AuthGatewayRouteOptions,
-	"storage" | "client" | "credentialId" | "spendReservation" | "refusals" | "activityRequest" | "probe"
+	| "storage"
+	| "client"
+	| "credentialId"
+	| "spendReservation"
+	| "refusals"
+	| "activityRequest"
+	| "probe"
+	| "selection"
+	| "drain"
 >;
 
 /** The HTTP server's options: the routes' plus its listener and inbound auth. */
@@ -149,6 +168,7 @@ export interface AuthGatewayBootOptions extends AuthGatewayServerOptions, AuthGa
 /** Server-owned binding retained across provider retries; never accepted from a request body. */
 export interface GatewayResolvedApiKey extends ResolvedApiKey {
 	credentialPin?: { id: number; fingerprint: string };
+	poolBinding?: { id: number; fingerprint: string };
 	oauthExpiresAt?: number;
 	oauthRenewed?: boolean;
 }
@@ -170,20 +190,26 @@ export async function resolvePinnedGatewayApiKey(
 	pin: { id: number; fingerprint: string },
 	forceRefresh = false,
 	rejectedAccessToken?: string,
+	gatewayPool?: true,
 ): Promise<GatewayResolvedApiKey | undefined> {
 	if (signal.aborted) return undefined;
 	const row = storage.credentials.list(model.provider).find(candidate => candidate.id === pin.id);
 	if (!row || !gatewayCredentialAllowsModel(row, model)) return undefined;
 	const before = row.credential.type === "oauth" ? row.credential : undefined;
-	const apiKey = await storage.keys.getPinned(pin.id, deterministicUuid(`neoproxy\u0000${pin.id}\u0000${sessionId}`), {
-		expectedProvider: model.provider,
-		expectedFingerprint: pin.fingerprint,
-		modelId: model.id,
-		signal,
-		forceRefresh,
-		refreshReason: forceRefresh ? "auth-recovery" : undefined,
-		rejectedAccessToken,
-	});
+	const apiKey = await storage.keys.getPinned(
+		pin.id,
+		gatewayPool ? sessionId : deterministicUuid(`neoproxy\u0000${pin.id}\u0000${sessionId}`),
+		{
+			expectedProvider: model.provider,
+			expectedFingerprint: pin.fingerprint,
+			modelId: model.id,
+			signal,
+			forceRefresh,
+			refreshReason: forceRefresh ? "auth-recovery" : undefined,
+			rejectedAccessToken,
+			gatewayPool,
+		},
+	);
 	if (apiKey === undefined || signal.aborted) return undefined;
 	const latest = storage.credentials.list(model.provider).find(candidate => candidate.id === pin.id);
 	if (
@@ -205,6 +231,7 @@ export async function resolvePinnedGatewayApiKey(
 						before !== undefined &&
 						(credential.access !== before.access || credential.expires !== before.expires),
 					oauthIdentity: {
+						...(gatewayPool ? { accountId: credential.accountId } : {}),
 						orgId: credential.orgId,
 						region: credential.region,
 						inferenceRegion: credential.inferenceRegion,
@@ -253,6 +280,223 @@ export function gatewayRequestLogFields(
 	return fields;
 }
 
+async function hasLayeredGatewayPool(opts: AuthGatewayCredentialOptions, model: Model<Api>): Promise<boolean> {
+	return (
+		opts.selection !== undefined &&
+		(await opts.storage.keys.hasGatewayCapacity?.(
+			model.provider,
+			row =>
+				gatewayCredentialAllowsModel(row, model) &&
+				(!opts.client || opts.client.allowsCredential(model.provider, row)),
+		)) === true
+	);
+}
+
+function singleGatewayDecision(
+	model: Model<Api>,
+	reason: GatewayPoolReason,
+	credentialId?: number,
+	capacityClass?: number,
+): AuthGatewaySelection {
+	const selected: GatewayPoolCandidate | null =
+		credentialId === undefined
+			? null
+			: {
+					credentialId,
+					capacityClass: capacityClass ?? null,
+					capacitySource: capacityClass === undefined ? "unknown" : "operator",
+					quota: "missing",
+					observedAt: null,
+					windows: [],
+				};
+	return {
+		model: `${model.provider}/${model.id}`,
+		at: Date.now(),
+		selected,
+		reason,
+		eligible: selected ? [selected] : [],
+		blocked: [],
+		forecasts: [],
+	};
+}
+
+function stageDirectGatewaySelection<T extends ResolvedApiKey>(
+	opts: AuthGatewayCredentialOptions,
+	model: Model<Api>,
+	resolved: T,
+	reason: "pinned" | "native_policy" | "keyless",
+): T {
+	const journal = opts.activityRequest?.selection;
+	if (!journal) return resolved;
+	const row =
+		resolved.credentialId === undefined
+			? undefined
+			: opts.storage.credentials.list(model.provider).find(candidate => candidate.id === resolved.credentialId);
+	const identity = row?.credential.type === "oauth" ? row.credential : undefined;
+	const capacity =
+		reason === "pinned" && row ? opts.storage.keys.gatewayCapacityClass?.(model.provider, row.credential) : undefined;
+	const accountId =
+		resolved.oauthIdentity?.accountId ??
+		(identity && identity.access === resolved.oauthAccess ? identity.accountId : undefined);
+	return journal.stage(resolved, singleGatewayDecision(model, reason, resolved.credentialId, capacity), accountId);
+}
+
+async function rankGatewayAccounts(
+	opts: AuthGatewayCredentialOptions,
+	model: Model<Api>,
+	signal: AbortSignal,
+	affinitySessionId?: string,
+	excludeCredentialId?: number,
+	prioritizeReset = opts.selection?.redeemReset !== undefined && excludeCredentialId === undefined,
+): Promise<GatewayPoolRanking> {
+	const keys = opts.storage.keys;
+	if (!keys.rankGatewayPool)
+		throw new AIError.ConfigurationError("Gateway pool selection requires local auth storage");
+	const planReset = opts.selection?.planReset;
+	return keys.rankGatewayPool({
+		provider: model.provider,
+		modelId: model.id,
+		signal,
+		affinitySessionId,
+		excludeCredentialId,
+		accepts: row => {
+			if (opts.client && !opts.client.allowsCredential(model.provider, row)) return "outside_grant";
+			if (!gatewayCredentialAllowsModel(row, model)) return "not_entitled";
+			return undefined;
+		},
+		planReset: planReset && ((row, report, now) => planReset(model, row, report, now)),
+		prioritizeReset,
+	});
+}
+
+function projectGatewaySelection(
+	opts: AuthGatewayCredentialOptions,
+	model: Model<Api>,
+	ranking: GatewayPoolRanking,
+	redeemed?: true,
+): AuthGatewaySelection {
+	const result = explainGatewayPool(`${model.provider}/${model.id}`, ranking, redeemed);
+	const forecasts: AuthGatewaySelection["forecasts"] = [];
+	if (opts.drain?.forecastFor) {
+		for (const { row, view } of ranking.eligible) {
+			const binding = bindMeterCredential(row);
+			if (!binding) continue;
+			for (const window of view.windows) {
+				forecasts.push({
+					credentialId: view.credentialId,
+					limitId: window.id,
+					...opts.drain.forecastFor(binding, window.id),
+				});
+			}
+		}
+	}
+	return { ...result, forecasts };
+}
+
+export async function previewGatewaySelection(
+	opts: AuthGatewayCredentialOptions,
+	model: Model<Api>,
+	signal: AbortSignal,
+): Promise<AuthGatewaySelection> {
+	// Do not advance native round-robin, read/record an affinity pin or refresh keys for an unconfigured preview.
+	if (!(await hasLayeredGatewayPool(opts, model))) return singleGatewayDecision(model, "native_policy");
+	return projectGatewaySelection(opts, model, await rankGatewayAccounts(opts, model, signal));
+}
+
+function gatewayPoolSessionId(opts: AuthGatewayCredentialOptions, sessionId: string): string {
+	return deterministicUuid(JSON.stringify(["gateway-pool", opts.client?.memberId ?? null, sessionId]));
+}
+
+async function resolveLayeredGatewayApiKey(
+	opts: AuthGatewayCredentialOptions,
+	model: Model<Api>,
+	sessionId: string,
+	signal: AbortSignal,
+	excludeCredentialId?: number,
+): Promise<GatewayResolvedApiKey | undefined> {
+	const { storage } = opts;
+	const affinitySessionId = gatewayPoolSessionId(opts, sessionId);
+	let ranking = await rankGatewayAccounts(opts, model, signal, affinitySessionId, excludeCredentialId);
+	let redeemedId: number | undefined;
+	let resetAttempt: AuthGatewaySelection["resetAttempt"];
+	let resetPlan: GatewayPoolRanking["eligible"][number]["view"]["reset"];
+	let resolved: GatewayResolvedApiKey | undefined;
+	while (ranking.eligible.length) {
+		const { row, view, reset } = ranking.eligible[0]!;
+		const key =
+			row.credential.type === "api_key" ? await storage.keys.resolveStoredSecret?.(row.credential) : undefined;
+		const fingerprint = fingerprintCredential(row, key);
+		const picked =
+			fingerprint &&
+			(await resolvePinnedGatewayApiKey(
+				storage,
+				model,
+				affinitySessionId,
+				signal,
+				{ id: row.id, fingerprint },
+				false,
+				undefined,
+				true,
+			));
+		const latest = picked && storage.credentials.list(model.provider).find(candidate => candidate.id === row.id);
+		if (!picked || !latest || (opts.client && !opts.client.allowsCredential(model.provider, latest))) {
+			ranking.blocked.push({ ...view, block: "credential_unavailable" });
+			ranking.eligible.shift();
+			signal.throwIfAborted();
+			continue;
+		}
+		if (!resetAttempt && excludeCredentialId === undefined && reset && opts.selection?.redeemReset) {
+			resetPlan = view.reset;
+			const outcome = await opts.selection.redeemReset(model, latest, reset, signal);
+			resetAttempt = { credentialId: row.id, outcome };
+			const trace = opts.activityRequest;
+			trace?.selection?.reset(resetAttempt, trace.listedModel);
+			signal.throwIfAborted();
+			// Do not spend on A and route to B just because B still has a credit.
+			ranking = await rankGatewayAccounts(opts, model, signal, affinitySessionId, excludeCredentialId, false);
+			if (outcome === "redeemed") {
+				const index = ranking.eligible.findIndex(
+					candidate => candidate.row.id === row.id && fingerprintCredential(candidate.row) === fingerprint,
+				);
+				if (index !== -1) {
+					redeemedId = row.id;
+					const [redeemed] = ranking.eligible.splice(index, 1);
+					if (redeemed) ranking.eligible.unshift(redeemed);
+				}
+			}
+			continue;
+		}
+		const { credentialPin, ...result } = picked;
+		resolved = { ...result, poolBinding: credentialPin };
+		break;
+	}
+	const decision = projectGatewaySelection(
+		opts,
+		model,
+		ranking,
+		redeemedId !== undefined && resolved?.credentialId === redeemedId ? true : undefined,
+	);
+	if (resetAttempt) {
+		decision.resetAttempt = resetAttempt;
+		const resetCandidate = [...decision.eligible, ...decision.blocked].find(
+			row => row.credentialId === resetAttempt.credentialId,
+		);
+		if (resetCandidate && resetPlan) resetCandidate.reset = resetPlan;
+	}
+	if (
+		!resolved &&
+		!decision.blocked.length &&
+		!model.accountAccess &&
+		(!opts.client || opts.client.allowsCredential(model.provider, undefined))
+	) {
+		if (getProviderDefinition(model.provider)?.allowsMissingApiKey) {
+			resolved = { apiKey: NO_AUTH_SENTINEL };
+			decision.reason = "keyless";
+		}
+	}
+	return resolved ? (opts.activityRequest?.selection?.stage(resolved, decision) ?? resolved) : undefined;
+}
+
 /**
  * Resolve the credential for one request from broker-backed storage.
  *
@@ -289,6 +533,7 @@ export async function resolveGatewayApiKey(
 		return unpriced;
 	}
 	let apiKey: GatewayResolvedApiKey | undefined;
+	let layered = false;
 	try {
 		const { storage } = opts;
 		credentialId ??= opts.credentialId;
@@ -329,12 +574,16 @@ export async function resolveGatewayApiKey(
 					message: `Selected credential is unavailable or not entitled to ${model.provider}/${model.id}`,
 				};
 			}
+			apiKey = stageDirectGatewaySelection(opts, model, apiKey, "pinned");
+		} else if ((layered = await hasLayeredGatewayPool(opts, model))) {
+			apiKey = await resolveLayeredGatewayApiKey(opts, model, sessionId, signal);
 		} else {
 			apiKey = await storage.keys.getWithCredential(
 				model.provider,
 				gatewayCredentialSessionId(opts, model, sessionId),
 				modelKeyOptions(model, signal),
 			);
+			if (apiKey) apiKey = stageDirectGatewaySelection(opts, model, apiKey, "native_policy");
 		}
 	} catch (error) {
 		const classified = classifyGatewayError(error);
@@ -343,7 +592,9 @@ export async function resolveGatewayApiKey(
 		return classified;
 	}
 	if (apiKey) return apiKey;
-	if (getProviderDefinition(model.provider)?.allowsMissingApiKey) return { apiKey: NO_AUTH_SENTINEL };
+	if (!layered && getProviderDefinition(model.provider)?.allowsMissingApiKey) {
+		return stageDirectGatewaySelection(opts, model, { apiKey: NO_AUTH_SENTINEL }, "keyless");
+	}
 	opts.activityRequest?.refuse("credential_unavailable");
 	return {
 		status: 401,
@@ -371,6 +622,7 @@ async function refreshGatewayApiKeyAfterAuthError(
 	signal: AbortSignal,
 	format: string,
 	peer: string,
+	resolveSibling?: () => Promise<ResolvedApiKey | undefined>,
 ): Promise<ResolvedApiKey | undefined> {
 	const rotation = await storage.limits.rotate(provider, sessionId, {
 		error,
@@ -388,8 +640,10 @@ async function refreshGatewayApiKeyAfterAuthError(
 		afterSiblingWait: rotation.afterSiblingWait,
 		error: error instanceof Error ? error.message : String(error),
 	});
-	return resolveAfterRotation(rotation, error, () =>
-		storage.keys.getWithCredential(provider, sessionId, modelKeyOptions(model, signal)),
+	return resolveAfterRotation(
+		rotation,
+		error,
+		resolveSibling ?? (() => storage.keys.getWithCredential(provider, sessionId, modelKeyOptions(model, signal))),
 	);
 }
 
@@ -429,6 +683,7 @@ export function buildGatewayApiKeyResolver(
 ): ApiKeyResolver {
 	const { storage } = opts;
 	let lastKey = initialKey.apiKey;
+	const poolBindings = initialKey.poolBinding ? new Map([[initialKey.apiKey, initialKey.poolBinding]]) : undefined;
 	// One resolver serves many requests, and they fail out of order, so the
 	// token a 401 rejected is looked up from the bearer that request sent.
 	const provenance = createOAuthProvenance();
@@ -443,7 +698,7 @@ export function buildGatewayApiKeyResolver(
 			// A pinned request may refresh this row, but never rotate to a sibling.
 			if (lastChance && error !== undefined) return undefined;
 			await storage.credentials.revalidate();
-			const pinned = await resolvePinnedGatewayApiKey(
+			let pinned = await resolvePinnedGatewayApiKey(
 				storage,
 				model,
 				sessionId,
@@ -460,15 +715,62 @@ export function buildGatewayApiKeyResolver(
 				opts.probe.binding.expiresAt = pinned.oauthExpiresAt ?? null;
 			}
 			provenance.record(pinned);
-			if (pinned) onResolvedKey?.(pinned);
+			if (pinned) {
+				// Revalidating a pin keeps the admission decision, including video job pins
+				// created after normal selection. It is not a new owner choice.
+				pinned = opts.activityRequest?.selection?.inherit(pinned, initialKey) ?? pinned;
+				onResolvedKey?.(pinned);
+			}
 			return pinned;
 		}
 		if (error === undefined) {
 			lastKey = initialKey.apiKey;
 			return initialKey;
 		}
+		if (poolBindings) {
+			const failedBearer = previousKey ?? lastKey;
+			const binding = poolBindings.get(failedBearer);
+			if (!binding) return undefined;
+			let next: GatewayResolvedApiKey | undefined;
+			if (lastChance) {
+				next = await refreshGatewayApiKeyAfterAuthError(
+					storage,
+					model,
+					gatewayCredentialSessionId(opts, model, sessionId),
+					model.provider,
+					failedBearer,
+					error,
+					sig,
+					format,
+					peer,
+					() => resolveLayeredGatewayApiKey(opts, model, sessionId, sig, binding.id),
+				);
+			} else {
+				const current = storage.credentials.list(model.provider).find(row => row.id === binding.id);
+				if (!opts.client || opts.client.allowsCredential(model.provider, current)) {
+					next = await resolvePinnedGatewayApiKey(
+						storage,
+						model,
+						gatewayPoolSessionId(opts, sessionId),
+						sig,
+						binding,
+						true,
+						rejectedAccessToken,
+						true,
+					);
+				}
+			}
+			if (next) {
+				if (!lastChance) next = opts.activityRequest?.selection?.inherit(next) ?? next;
+				provenance.record(next);
+				poolBindings.set(next.apiKey, next.poolBinding ?? binding);
+				lastKey = next.apiKey;
+				onResolvedKey?.(next);
+			}
+			return next;
+		}
 		if (!lastChance) {
-			const refreshed = await storage.keys.getWithCredential(
+			let refreshed = await storage.keys.getWithCredential(
 				model.provider,
 				gatewayCredentialSessionId(opts, model, sessionId),
 				{
@@ -480,10 +782,13 @@ export function buildGatewayApiKeyResolver(
 			);
 			provenance.record(refreshed);
 			lastKey = refreshed?.apiKey ?? lastKey;
-			if (refreshed) onResolvedKey?.(refreshed);
+			if (refreshed) {
+				refreshed = stageDirectGatewaySelection(opts, model, refreshed, "native_policy");
+				onResolvedKey?.(refreshed);
+			}
 			return refreshed;
 		}
-		const next = await refreshGatewayApiKeyAfterAuthError(
+		let next = await refreshGatewayApiKeyAfterAuthError(
 			storage,
 			model,
 			gatewayCredentialSessionId(opts, model, sessionId),
@@ -496,7 +801,10 @@ export function buildGatewayApiKeyResolver(
 		);
 		provenance.record(next);
 		lastKey = next?.apiKey ?? lastKey;
-		if (next) onResolvedKey?.(next);
+		if (next) {
+			next = stageDirectGatewaySelection(opts, model, next, "native_policy");
+			onResolvedKey?.(next);
+		}
 		return next;
 	};
 }

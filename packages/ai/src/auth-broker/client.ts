@@ -301,6 +301,7 @@ export class AuthBrokerClient {
 			maxAccountsPerProvider?: number;
 			provider?: string;
 			includeMeter?: boolean;
+			includeResetOffers?: boolean;
 		} = {},
 	): Promise<UsageResponse> {
 		const requestedAccountCount = options.maxAccountsPerProvider;
@@ -313,6 +314,7 @@ export class AuthBrokerClient {
 		const params = new URLSearchParams();
 		if (options.provider !== undefined) params.set("provider", options.provider);
 		if (options.includeMeter) params.set("meter", "1");
+		if (options.includeResetOffers) params.set("resetOffers", "1");
 		const query = params.size > 0 ? `?${params}` : "";
 		const startedAt = options.includeMeter ? this.#now() : 0;
 		let receivedAt = startedAt;

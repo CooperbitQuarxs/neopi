@@ -2,6 +2,7 @@ import type { ProviderTlsTrust } from "@oh-my-pi/pi-utils";
 import type { ApiKeyResolver, ResolvedApiKey } from "../auth-retry";
 import type { MeterObservation } from "./meter-observation";
 import type { SessionCredential } from "./affinity";
+import type { GatewayPoolOptions, GatewayPoolRanking } from "./rank";
 import type {
 	OAuthAuthInfo,
 	OAuthController,
@@ -68,6 +69,8 @@ export interface AuthAccountSelector {
 export interface AuthAccountPolicy {
 	readonly provider: string;
 	readonly account: AuthAccountSelector;
+	/** Comparable operator-declared capacity within this provider's pool; higher is larger. */
+	readonly capacityClass?: number;
 	/** Higher values win after hard, plan, reserve and hot-window safety checks, and ahead of a missing usage report. */
 	readonly priority?: number;
 	/** Protected remaining quota percentage for this account. */
@@ -378,6 +381,8 @@ export type AuthStorageOptions = {
 	usageProviderResolver?: (provider: Provider) => UsageProvider | undefined;
 	rankingStrategyResolver?: (provider: Provider) => CredentialRankingStrategy | undefined;
 	accountPolicies?: AuthAccountPolicies;
+	/** Operator-supplied proxy capacities, kept separate from the native account-policy cascade. */
+	gatewayCapacityPolicies?: AuthAccountPolicies;
 	/** Global reserve fallback for accounts without a matching reservePct policy. */
 	defaultReservePct?: number;
 	usageFetch?: typeof fetch;
@@ -555,6 +560,8 @@ export type AuthApiKeyOptions = {
 	rejectedAccessToken?: string;
 	/** When false, select as `sessionId` would without recording the choice as that session's sticky credential. */
 	recordAffinity?: boolean;
+	/** Gateway pool checks ignore stale quota snapshots and elapsed windows. */
+	gatewayPool?: true;
 };
 
 /**
@@ -881,6 +888,8 @@ export type ListResetCreditsOptions = {
 /** Select a saved reset credit and optional provider endpoint. */
 export type RedeemResetCreditOptions = {
 	target: ResetCreditTarget;
+	/** Bind an automatic Codex spend to the exact row, live offer and expiry collision. */
+	codexPlan?: { fingerprint: string; offerFingerprint: string; expiresAt: number; naturalResetAt: number };
 	baseUrlResolver?: (provider: string) => string | undefined;
 	signal?: AbortSignal;
 };
@@ -1049,6 +1058,12 @@ export interface KeysApi {
 		sessionId?: string,
 		options?: AuthApiKeyOptions,
 	): Promise<ResolvedApiKey | undefined>;
+	/** Stored-account gateway ranking, with no ambient credential or blocked-account fallback. */
+	rankGatewayPool?(options: GatewayPoolOptions): Promise<GatewayPoolRanking>;
+	/** Whether the active, entitled gateway pool has an operator-declared capacity. */
+	hasGatewayCapacity?(provider: string, accepts: (row: StoredAuthCredential) => boolean): Promise<boolean>;
+	/** Operator-declared class for the exact gateway account, not native routing policy. */
+	gatewayCapacityClass?(provider: string, credential: AuthCredential): number | undefined;
 	/** Fingerprint one active stored row without consulting ambient runtime/config/env overrides. */
 	fingerprintPinned(credentialId: number, expectedProvider: string): Promise<string | undefined>;
 	/** Resolve a stored key reference for local secret checks; never refresh or select another row. */
@@ -1065,6 +1080,7 @@ export interface KeysApi {
 			forceRefresh?: boolean;
 			refreshReason?: OAuthRefreshReason;
 			rejectedAccessToken?: string;
+			gatewayPool?: true;
 		},
 	): Promise<string | undefined>;
 	/**
@@ -1362,7 +1378,7 @@ export interface UsageApi {
 	report(
 		provider: Provider,
 		credential: AuthCredential,
-		options?: { baseUrl?: string; timeoutMs?: number; signal?: AbortSignal },
+		options?: { baseUrl?: string; timeoutMs?: number; signal?: AbortSignal; gatewayPool?: true },
 	): Promise<UsageReport | null>;
 	/** Fetch usage reports for configured providers, optionally restricted to one provider. */
 	reports(options?: {

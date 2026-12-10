@@ -7,6 +7,7 @@ export * from "./http";
 export * from "./link";
 export * from "./probe";
 export * from "./refusals";
+export * from "./selection";
 export * from "./session-state";
 export * from "./spend";
 export * from "./stdio";
