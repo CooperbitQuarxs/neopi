@@ -2,6 +2,7 @@ import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { logger } from "@oh-my-pi/pi-utils";
 import { fingerprintCredential } from "../auth/credential-binding";
 import type { Api, Model, Usage } from "../types";
+import { raceWithSignal } from "../utils/abort";
 import { deterministicUuid } from "../utils/deterministic-id";
 import { pollVideo } from "../video";
 import type { VideoJob } from "../video/types";
@@ -21,6 +22,7 @@ import type { GatewayTrackedVideo, GatewayVideoBinding } from "./video-store";
 
 const POLL_INTERVAL_MS = 5_000;
 const VIDEO_REQUEST_TIMEOUT_MS = 30_000;
+const VIDEO_SHUTDOWN_GRACE_MS = 2_000;
 const BACKGROUND_ROUTE = "/v1/videos/:id (settlement)";
 
 export function videoSessionId(model: Model<Api>): string {
@@ -96,13 +98,23 @@ export class AuthGatewayVideoTracker {
 		readonly interval = POLL_INTERVAL_MS,
 	) {}
 
+	requestSignal(caller?: AbortSignal): AbortSignal {
+		const timeout = AbortSignal.timeout(VIDEO_REQUEST_TIMEOUT_MS);
+		return AbortSignal.any(caller ? [this.#controller.signal, timeout, caller] : [this.#controller.signal, timeout]);
+	}
+
 	get jobs() {
 		return this.activity.videoJobs;
 	}
 
+	get stopped(): boolean {
+		return this.#controller.signal.aborted;
+	}
+
 	submit(run: (signal: AbortSignal) => Promise<VideoJob>): Promise<VideoJob> | undefined {
 		if (!this.#acceptingSubmissions) return undefined;
-		const task = run(AbortSignal.timeout(VIDEO_REQUEST_TIMEOUT_MS));
+		const signal = this.requestSignal();
+		const task = raceWithSignal(run(signal), signal);
 		this.#submissions.add(task);
 		const remove = () => this.#submissions.delete(task);
 		void task.then(remove, remove);
@@ -111,7 +123,9 @@ export class AuthGatewayVideoTracker {
 
 	async drainSubmissions(): Promise<void> {
 		this.#acceptingSubmissions = false;
-		await Promise.allSettled(this.#submissions);
+		if (!this.#submissions.size) return;
+		const deadline = AbortSignal.timeout(this.host.videoShutdownGraceMs ?? VIDEO_SHUTDOWN_GRACE_MS);
+		await raceWithSignal(Promise.allSettled(this.#submissions), deadline).catch(() => {});
 	}
 
 	start(track?: (task: Promise<void>) => void): void {
@@ -130,8 +144,17 @@ export class AuthGatewayVideoTracker {
 	}
 
 	stop(): Promise<void> | undefined {
+		if (this.stopped) return this.#sweep;
 		clearInterval(this.#timer);
+		this.#acceptingSubmissions = false;
 		this.#controller.abort();
+		// No continuation may change these rows after stopping, even on direct router close.
+		try {
+			this.jobs.recoverSubmissions();
+		} catch {
+			// Keep the dispatched rows for startup recovery if the archive is unavailable.
+			logger.warn("auth-gateway video acknowledgments require startup recovery");
+		}
 		return this.#sweep;
 	}
 
@@ -157,7 +180,8 @@ export class AuthGatewayVideoTracker {
 		client?: AuthGatewayClientScope,
 	): Promise<GatewayResolvedApiKey | undefined> {
 		if (job.credentialId !== null) {
-			await this.host.storage.credentials.revalidate();
+			await raceWithSignal(this.host.storage.credentials.revalidate(), signal);
+			signal.throwIfAborted();
 			if (
 				client &&
 				!client.allowsCredential(
@@ -178,13 +202,9 @@ export class AuthGatewayVideoTracker {
 			: key;
 	}
 
-	async observe(
-		job: GatewayTrackedVideo,
-		result: VideoJob,
-		model: Model<Api>,
-		trace?: AuthGatewayActivityRequest,
-	): Promise<void> {
-		if (job.state === "done") return;
+	/** Persist billing evidence without waiting for the spend snapshot; the worker can replay it. */
+	stageOutcome(job: GatewayTrackedVideo, result: VideoJob): GatewayTrackedVideo | undefined {
+		if (this.#controller.signal.aborted || job.state !== "polling") return;
 		if (
 			result.status === "pending" ||
 			result.status === "queued" ||
@@ -196,16 +216,27 @@ export class AuthGatewayVideoTracker {
 		if (billedUsd !== undefined) {
 			const observedAt = Date.now();
 			if (this.jobs.stage(job.id, billedUsd, observedAt)) {
-				await this.#reconcile({ ...job, state: "debit", billedUsd, observedAt }, model, trace);
+				return { ...job, state: "debit", billedUsd, observedAt };
 			}
-		} else if ((job.state === "polling" || job.state === "unreconciled") && this.jobs.finish(job.id, job.state)) {
+		} else if (this.jobs.finish(job.id, "polling")) {
 			this.#pruneMemberSpend();
 		}
+	}
+
+	async observe(
+		job: GatewayTrackedVideo,
+		result: VideoJob,
+		model: Model<Api>,
+		trace?: AuthGatewayActivityRequest,
+	): Promise<void> {
+		const debit = this.stageOutcome(job, result);
+		if (debit) await this.#reconcile(debit, model, trace);
 	}
 
 	async #run(): Promise<void> {
 		const now = Date.now();
 		this.jobs.expire(now);
+		this.jobs.expirePolling(now);
 		this.ledger.expireDelayed(now, this.jobs.pendingDebits());
 		for (const job of this.jobs.ready(now)) {
 			if (this.#controller.signal.aborted) return;
@@ -216,10 +247,10 @@ export class AuthGatewayVideoTracker {
 					await this.#reconcile(job, model);
 					continue;
 				}
-				const signal = AbortSignal.any([this.#controller.signal, AbortSignal.timeout(VIDEO_REQUEST_TIMEOUT_MS)]);
+				const signal = this.requestSignal();
 				const key = this.host.excludeProviders?.has(job.provider)
 					? undefined
-					: await this.credential(job, model, signal);
+					: await raceWithSignal(this.credential(job, model, signal), signal);
 				if (this.#controller.signal.aborted) break;
 				if (!key) {
 					this.jobs.pollIssue(job, "credential_unavailable", Date.now());
@@ -228,7 +259,8 @@ export class AuthGatewayVideoTracker {
 				const trace = this.#trace(job);
 				const options = videoCallOptions(this.host, model, key, signal, "video-reconciliation");
 				options.fetch = trace.wrapFetch(options.fetch ?? fetch);
-				const result = await pollVideo(model, job.upstreamId, options);
+				const result = await raceWithSignal(pollVideo(model, job.upstreamId, options), signal);
+				signal.throwIfAborted();
 				this.jobs.pollIssue(job, null, Date.now());
 				await this.observe(job, result, model, trace);
 			} catch {
@@ -238,7 +270,7 @@ export class AuthGatewayVideoTracker {
 				}
 			}
 		}
-		this.#pruneMemberSpend();
+		if (!this.#controller.signal.aborted) this.#pruneMemberSpend();
 	}
 
 	#trace(job: GatewayTrackedVideo): AuthGatewayActivityRequest {
@@ -259,7 +291,11 @@ export class AuthGatewayVideoTracker {
 		if (billedUsd === null || at === null) throw new Error("Invalid staged video settlement");
 		const charge = { estimatedInputUsd: 0, estimatedOutputUsd: 0, billedUsd };
 		const pending = (async () => {
-			await this.ledger.settleDelayed(job, job.capName ?? undefined, job.memberId ?? undefined, charge, at);
+			await raceWithSignal(
+				this.ledger.settleDelayed(job, job.capName ?? undefined, job.memberId ?? undefined, charge, at),
+				this.#controller.signal,
+			);
+			if (this.#controller.signal.aborted) return;
 			if (!this.jobs.finish(job.id, "debit")) return;
 			const trace = requestTrace ?? this.#trace(job);
 			const usage: Usage = {

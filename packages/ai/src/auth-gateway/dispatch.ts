@@ -117,6 +117,8 @@ export interface AuthGatewayRouteOptions {
 	ownerVideoPrincipal?: string;
 	/** Worker cadence override for tests. */
 	videoPollIntervalMs?: number;
+	/** Maximum shutdown wait for dispatched video acknowledgments. Test seam. */
+	videoShutdownGraceMs?: number;
 	/** Measure-only account drain meter; every settled request is reported to it, nothing reads it back. */
 	drain?: AuthGatewayDrainRecorder;
 }
@@ -159,6 +161,7 @@ export async function resolvePinnedGatewayApiKey(
 	forceRefresh = false,
 	rejectedAccessToken?: string,
 ): Promise<GatewayResolvedApiKey | undefined> {
+	if (signal.aborted) return undefined;
 	const row = storage.credentials.list(model.provider).find(candidate => candidate.id === pin.id);
 	if (!row || !gatewayCredentialAllowsModel(row, model)) return undefined;
 	const apiKey = await storage.keys.getPinned(pin.id, deterministicUuid(`neoproxy\u0000${pin.id}\u0000${sessionId}`), {
@@ -170,7 +173,7 @@ export async function resolvePinnedGatewayApiKey(
 		refreshReason: forceRefresh ? "auth-recovery" : undefined,
 		rejectedAccessToken,
 	});
-	if (apiKey === undefined) return undefined;
+	if (apiKey === undefined || signal.aborted) return undefined;
 	const latest = storage.credentials.list(model.provider).find(candidate => candidate.id === pin.id);
 	if (
 		!latest ||

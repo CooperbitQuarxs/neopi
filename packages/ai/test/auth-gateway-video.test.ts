@@ -53,16 +53,20 @@ function model(id: string, api: Api = "openrouter-video", kind: "video" | undefi
 
 interface HarnessOptions extends Pick<
 	AuthGatewayBootOptions,
-	"activity" | "clients" | "spendLedger" | "videoPollIntervalMs"
+	"activity" | "clients" | "spendLedger" | "videoPollIntervalMs" | "videoShutdownGraceMs"
 > {
 	bearerTokens?: AuthGatewayBootOptions["bearerTokens"];
 	beforeSubmit?: (signal: AbortSignal) => Promise<void>;
+	submitResponse?: (signal: AbortSignal) => Promise<Response>;
+	beforePoll?: () => Response | undefined;
 	serveVideo?: boolean;
 	upstreamKey?: string;
 }
 
 async function boot({
 	beforeSubmit,
+	submitResponse,
+	beforePoll,
 	serveVideo = true,
 	upstreamKey = "openrouter-secret",
 	bearerTokens = ["gw-token"],
@@ -85,6 +89,7 @@ async function boot({
 			...(body !== undefined && { body }),
 		});
 		if (url.endsWith("/videos") && method === "POST") {
+			if (submitResponse && init?.signal) return submitResponse(init.signal);
 			if (beforeSubmit && init?.signal) await raceWithSignal(beforeSubmit(init.signal), init.signal);
 			init?.signal?.throwIfAborted();
 			return Response.json(
@@ -97,6 +102,8 @@ async function boot({
 			);
 		}
 		if (url.endsWith("/videos/job-upstream-123") && method === "GET") {
+			const override = beforePoll?.();
+			if (override) return override;
 			return Response.json({
 				id: "job-upstream-123",
 				generation_id: "generation-456",
@@ -434,6 +441,150 @@ describe("auth-gateway asynchronous video generation", () => {
 			await close(second);
 			reopened.close();
 			await fs.rm(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("ignores an acknowledgment that arrives after the shutdown deadline and database close", async () => {
+		const activity = new AuthGatewayActivity();
+		const entered = Promise.withResolvers<void>();
+		const acknowledgment = Promise.withResolvers<Response>();
+		const accept = vi.spyOn(activity.videoJobs, "accept");
+		const first = await boot({
+			activity,
+			videoShutdownGraceMs: 20,
+			videoPollIntervalMs: 60_000,
+			submitResponse: () => {
+				entered.resolve();
+				return acknowledgment.promise;
+			},
+		});
+		const request = submit(first).catch(() => undefined);
+		let closed = false;
+		try {
+			await entered.promise;
+			await raceWithSignal(first.handle.close(), AbortSignal.timeout(1_000));
+			await request;
+			expect(activity.videoJobs.unreconciled({})).toMatchObject([{ reason: "acknowledgment_unknown" }]);
+			activity.close();
+			closed = true;
+			acknowledgment.resolve(Response.json({ id: "late-id", status: "pending" }, { status: 202 }));
+			// Let the deliberately late fetch/body continuation finish its microtasks.
+			const turn = Promise.withResolvers<void>();
+			setImmediate(turn.resolve);
+			await turn.promise;
+			expect(accept).not.toHaveBeenCalled();
+		} finally {
+			acknowledgment.resolve(Response.json({ id: "late-id", status: "pending" }, { status: 202 }));
+			await close(first);
+			if (!closed) activity.close();
+		}
+	});
+
+	it("does not count archived ambiguous submissions against the issuing bearer's queue", async () => {
+		const activity = new AuthGatewayActivity();
+		let ambiguous = true;
+		const gateway = await boot({
+			activity,
+			beforeSubmit: async () => {
+				if (ambiguous) throw new DOMException("fixture lost the acknowledgment", "TimeoutError");
+			},
+		});
+		try {
+			const earliest = (await submit(gateway)).response.headers.get("x-request-id") ?? "";
+			for (let i = 1; i <= 64; i++) expect((await submit(gateway)).response.status).not.toBe(429);
+			ambiguous = false;
+			expect((await submit(gateway)).response.status).toBe(202);
+			expect(gateway.upstream).toHaveLength(66);
+			const report = await fetch(`${gateway.url}/admin/api/activity?requestId=${earliest}`, {
+				headers: gatewayHeaders(),
+			});
+			expect(await report.json()).toMatchObject({
+				unreconciledVideo: [{ requestId: earliest, reason: "acknowledgment_unknown" }],
+			});
+		} finally {
+			await close(gateway);
+			activity.close();
+		}
+	});
+
+	it("settles a late completion once after a transient poll failure beyond the old grace deadline", async () => {
+		const activity = new AuthGatewayActivity();
+		const ledger = new AuthGatewaySpendLedger();
+		const client = {
+			name: "late",
+			tokenSha256: hashAuthGatewayToken("late-token"),
+			spend: { period: "total", limitUsd: 0.3 },
+		} as const;
+		const first = await boot({ activity, clients: [client], spendLedger: ledger, videoPollIntervalMs: 60_000 });
+		let ref: string;
+		try {
+			const { response, body } = await submit(first, "late-token");
+			expect(response.status).toBe(202);
+			ref = String(body.id);
+		} finally {
+			await close(first);
+		}
+		const day = 86_400_000;
+		const now = Date.now();
+		// Age this persisted job without faking timers for other suites.
+		activity.videoJobs.db
+			.query("UPDATE gateway_video_jobs SET at = ?, expiresAt = ?, dueAt = ? WHERE id = ?")
+			.run(now - 3 * day, now - 2 * day, now, ref);
+		let failures = 0;
+		const second = await boot({
+			activity,
+			clients: [client],
+			spendLedger: ledger,
+			videoPollIntervalMs: 10,
+			beforePoll: () => (failures++ === 0 ? new Response(null, { status: 503 }) : undefined),
+		});
+		const backedOff = Promise.withResolvers<number>();
+		const settled = Promise.withResolvers<void>();
+		const issue = activity.videoJobs.pollIssue.bind(activity.videoJobs);
+		vi.spyOn(activity.videoJobs, "pollIssue").mockImplementation((job, reason, at) => {
+			issue(job, reason, at);
+			if (reason === "poll_failed") backedOff.resolve(at);
+		});
+		vi.spyOn(second.storage.usage, "observe").mockImplementation(() => settled.resolve());
+		try {
+			const failedAt = await backedOff.promise;
+			const row = activity.videoJobs.db
+				.query<{ state: string; dueAt: number }, [string]>(
+					"SELECT state, dueAt FROM gateway_video_jobs WHERE id = ?",
+				)
+				.get(ref);
+			expect(row).toEqual({ state: "polling", dueAt: failedAt + 60_000 });
+			activity.videoJobs.postpone(ref, Date.now());
+			await settled.promise;
+			expect(second.upstream).toHaveLength(2);
+			expect(ledger.status("late").windows.total.enforcedTotalUsd).toBe(0.4);
+			expect(activity.videoJobs.unreconciled({ key: "late" })).toEqual([]);
+			expect(activity.query({ key: "late" }).filter(outcome => outcome.billedUsd !== null)).toHaveLength(1);
+		} finally {
+			await close(second);
+			await ledger.close();
+			activity.close();
+		}
+	});
+
+	it("archives a still-running job at the hard polling ceiling without keeping its admission slot", async () => {
+		const activity = new AuthGatewayActivity();
+		const gateway = await boot({ activity, videoPollIntervalMs: 60_000 });
+		try {
+			const { body, response } = await submit(gateway);
+			expect(response.status).toBe(202);
+			const day = 86_400_000;
+			activity.videoJobs.expirePolling(Date.now() + 8 * day);
+			const requestId = response.headers.get("x-request-id") ?? "";
+			expect(activity.videoJobs.unreconciled({ requestId })).toMatchObject([
+				{ requestId, reason: "polling_deadline" },
+			]);
+			expect(activity.videoJobs.ready(Date.now() + 8 * day)).toEqual([]);
+			expect((await fetch(`${gateway.url}/v1/videos/${body.id}`, { headers: gatewayHeaders() })).status).toBe(404);
+			expect(gateway.upstream).toHaveLength(1);
+		} finally {
+			await close(gateway);
+			activity.close();
 		}
 	});
 

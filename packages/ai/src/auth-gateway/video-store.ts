@@ -1,11 +1,13 @@
 import type { Database } from "bun:sqlite";
 import type { AuthGatewayPriceDisposition } from "./clients";
 
-/** A job can outlive its public reference. Only unverifiable polls have a retry cutoff. */
+/** Polling may outlive the public reference, but must not retain jobs indefinitely. */
 const REFERENCE_LIFETIME_MS = 86_400_000;
-const UNAVAILABLE_GRACE_MS = 86_400_000;
+const POLLING_LIFETIME_MS = 7 * REFERENCE_LIFETIME_MS;
+const FAILED_POLL_DELAY_MS = 60_000;
 const MAX_JOBS_PER_KEY = 64;
 const MAX_JOBS = 4096;
+const MAX_ARCHIVED_JOBS = 4096;
 const BATCH_SIZE = 16;
 
 export interface GatewayVideoBinding {
@@ -30,22 +32,30 @@ export interface GatewayTrackedVideo extends GatewayVideoSubmission {
 	id: string;
 	upstreamId: string;
 	expiresAt: number;
-	state: "polling" | "debit" | "done" | "unreconciled";
+	state: "polling" | "debit" | "done";
 	billedUsd: number | null;
 	observedAt: number | null;
 }
 
-type VideoIssue = "acknowledgment_unknown" | "credential_unavailable" | "poll_failed";
+type VideoIssue = "acknowledgment_unknown" | "credential_unavailable" | "poll_failed" | "polling_deadline";
+type PollIssue = "credential_unavailable" | "poll_failed";
 
 /** Server-held ownership and the recoverable outbox of deferred debits. Contains no bearer tokens. */
 export class AuthGatewayVideoStore {
+	readonly #archive: (
+		state: "dispatched" | "polling" | "unreconciled",
+		cutoff: number | null,
+		id: string | null,
+		reason: VideoIssue,
+	) => void;
+
 	constructor(readonly db: Database) {
 		db.run(`CREATE TABLE IF NOT EXISTS gateway_video_jobs (
 			id TEXT PRIMARY KEY, principal TEXT NOT NULL, memberId TEXT, keyName TEXT, capName TEXT, requestId TEXT NOT NULL,
 			provider TEXT NOT NULL, modelId TEXT NOT NULL, listedModel TEXT, priceDisposition TEXT NOT NULL,
 			baseUrl TEXT NOT NULL, credentialId INTEGER, fingerprint TEXT NOT NULL,
 			upstreamId TEXT, expiresAt INTEGER NOT NULL, dueAt INTEGER NOT NULL, at INTEGER NOT NULL,
-			state TEXT NOT NULL CHECK(state IN ('reserved','dispatched','polling','debit','done','unreconciled')),
+			state TEXT NOT NULL CHECK(state IN ('reserved','dispatched','polling','debit','done')),
 			issue TEXT, billedUsd REAL, observedAt INTEGER
 		) STRICT`);
 		db.run("CREATE INDEX IF NOT EXISTS gateway_video_due ON gateway_video_jobs (state, dueAt)");
@@ -54,13 +64,28 @@ export class AuthGatewayVideoStore {
 			"CREATE UNIQUE INDEX IF NOT EXISTS gateway_video_upstream ON gateway_video_jobs (provider, baseUrl, fingerprint, upstreamId)",
 		);
 		db.run("CREATE INDEX IF NOT EXISTS gateway_video_cap ON gateway_video_jobs (capName, state)");
+		db.run(`CREATE TABLE IF NOT EXISTS gateway_video_archive (
+			id TEXT NOT NULL UNIQUE, requestId TEXT NOT NULL, at INTEGER NOT NULL,
+			keyName TEXT, listedModel TEXT, issue TEXT NOT NULL
+		) STRICT`);
+		const selected = "WHERE state = ?1 AND (?2 IS NULL OR at <= ?2) AND (?3 IS NULL OR id = ?3)";
+		const archive = db.query(`INSERT INTO gateway_video_archive (id, requestId, at, keyName, listedModel, issue)
+			SELECT id, requestId, at, keyName, listedModel, COALESCE(issue, ?4) FROM gateway_video_jobs ${selected}`);
+		const remove = db.query(`DELETE FROM gateway_video_jobs ${selected}`);
+		const trim = db.query(`DELETE FROM gateway_video_archive WHERE rowid <= (
+			SELECT rowid FROM gateway_video_archive ORDER BY rowid DESC LIMIT 1 OFFSET ?
+		)`);
+		this.#archive = db.transaction((state, cutoff, id, reason) => {
+			if (archive.run(state, cutoff, id, reason).changes === 0) return;
+			remove.run(state, cutoff, id);
+			trim.run(MAX_ARCHIVED_JOBS);
+		});
 	}
 
 	/** A process that died during submission cannot prove the POST was rejected. */
 	recoverSubmissions(): void {
-		this.db.run(
-			"UPDATE gateway_video_jobs SET state = 'unreconciled', issue = 'acknowledgment_unknown' WHERE state = 'dispatched'",
-		);
+		this.#archive("dispatched", null, null, "acknowledgment_unknown");
+		this.#archive("unreconciled", null, null, "acknowledgment_unknown");
 		this.db.run("DELETE FROM gateway_video_jobs WHERE state = 'reserved'");
 	}
 
@@ -115,11 +140,7 @@ export class AuthGatewayVideoStore {
 			return;
 		}
 		this.db.query("DELETE FROM gateway_video_jobs WHERE id = ? AND state = 'reserved'").run(id);
-		this.db
-			.query(
-				"UPDATE gateway_video_jobs SET state = 'unreconciled', issue = 'acknowledgment_unknown' WHERE id = ? AND state = 'dispatched'",
-			)
-			.run(id);
+		this.#archive("dispatched", null, id, "acknowledgment_unknown");
 	}
 
 	lookup(id: string, principal: string, now: number): GatewayTrackedVideo | undefined {
@@ -142,12 +163,12 @@ export class AuthGatewayVideoStore {
 		return (
 			this.db
 				.query(`UPDATE gateway_video_jobs SET billedUsd = ?, observedAt = ?, state = 'debit', issue = NULL
-			WHERE id = ? AND state IN ('polling','unreconciled')`)
+			WHERE id = ? AND state = 'polling'`)
 				.run(billedUsd, observedAt, id).changes > 0
 		);
 	}
 
-	finish(id: string, state: "polling" | "debit" | "unreconciled"): boolean {
+	finish(id: string, state: "polling" | "debit"): boolean {
 		return (
 			this.db
 				.query("UPDATE gateway_video_jobs SET state = 'done', issue = NULL WHERE id = ? AND state = ?")
@@ -159,11 +180,22 @@ export class AuthGatewayVideoStore {
 		this.db.query("UPDATE gateway_video_jobs SET dueAt = ? WHERE id = ?").run(dueAt, id);
 	}
 
-	pollIssue(job: GatewayTrackedVideo, issue: Exclude<VideoIssue, "acknowledgment_unknown"> | null, now: number): void {
-		const state = issue && now >= job.expiresAt + UNAVAILABLE_GRACE_MS ? "unreconciled" : "polling";
-		this.db
-			.query("UPDATE gateway_video_jobs SET issue = ?, state = ? WHERE id = ? AND state = 'polling'")
-			.run(issue, state, job.id);
+	pollIssue(job: GatewayTrackedVideo, issue: PollIssue | null, now: number): void {
+		if (issue === null) {
+			this.db
+				.query(
+					"UPDATE gateway_video_jobs SET issue = NULL WHERE id = ? AND state = 'polling' AND issue IS NOT NULL",
+				)
+				.run(job.id);
+		} else {
+			this.db
+				.query("UPDATE gateway_video_jobs SET issue = ?, dueAt = ? WHERE id = ? AND state = 'polling'")
+				.run(issue, now + FAILED_POLL_DELAY_MS, job.id);
+		}
+	}
+
+	expirePolling(now: number): void {
+		this.#archive("polling", now - POLLING_LIFETIME_MS, null, "polling_deadline");
 	}
 
 	unreconciled({ requestId, model, key }: { requestId?: string; model?: string; key?: string }) {
@@ -171,9 +203,11 @@ export class AuthGatewayVideoStore {
 			.query<
 				{ requestId: string; at: number; key: string | null; model: string | null; reason: VideoIssue },
 				[string | null, string | null, string | null]
-			>(`SELECT requestId, at, keyName AS key, listedModel AS model, issue AS reason
-			FROM gateway_video_jobs WHERE issue IS NOT NULL AND (?1 IS NULL OR requestId = ?1)
-			AND (?2 IS NULL OR listedModel = ?2) AND (?3 IS NULL OR keyName = ?3) ORDER BY rowid DESC LIMIT 50`)
+			>(`SELECT requestId, at, keyName AS key, listedModel AS model, issue AS reason FROM (
+				SELECT requestId, at, keyName, listedModel, issue FROM gateway_video_jobs WHERE issue IS NOT NULL
+				UNION ALL SELECT requestId, at, keyName, listedModel, issue FROM gateway_video_archive
+			) WHERE (?1 IS NULL OR requestId = ?1) AND (?2 IS NULL OR listedModel = ?2)
+			AND (?3 IS NULL OR keyName = ?3) ORDER BY at DESC LIMIT 50`)
 			.all(requestId ?? null, model ?? null, key ?? null);
 	}
 

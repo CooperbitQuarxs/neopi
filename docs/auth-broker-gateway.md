@@ -347,21 +347,25 @@ profile's key configuration and should remain owner-only.
 
 Video references are opaque and bound to the issuing scoped or owner bearer
 and the original upstream credential. Anonymous jobs have a separate
-namespace, and a reference stops working after 24 hours. The gateway drains
-dispatched video submits on orderly shutdown and uses the recorded transport
-to collect accepted jobs even after a disconnect, rotation, or catalog
-change. A known pending debit blocks stale cap admission until the debit and
-receipt are saved together and synced to disk. The gateway can replay an
-interrupted debit after restart without charging again.
+namespace, and a reference stops working after 24 hours. On orderly shutdown,
+the gateway waits up to two seconds for dispatched video acknowledgments
+before proceeding without an unresponsive transport. Accepted
+jobs are collected using the recorded transport even after a disconnect,
+rotation, or catalog change. A known pending debit blocks stale cap admission
+until the debit and receipt are saved together and synced to disk. The gateway
+can replay an interrupted debit after restart without charging again.
 
 The owner activity response includes `unreconciledVideo`: submissions whose
 acknowledgment was ambiguous and jobs whose original credential or transport
 is unavailable. The list uses the same filters and contains no upstream job
 IDs, URLs, credentials, or raw errors. OpenRouter does not document
 submission idempotency or a job-listing endpoint, so the gateway does not
-automatically resubmit an ambiguous POST. Acknowledged jobs with unavailable
-credentials or failed polls are retried for up to 24 hours beyond reference
-expiry. Jobs still reported as running remain eligible for settlement.
+automatically resubmit an ambiguous POST. It waits a minute after an
+unsuccessful poll and retries acknowledged jobs for up to seven days from
+submission, even after their references expire. Ambiguous submits and jobs
+still unresolved at seven days go into a separate archive of up to 4,096
+owner-visible records; archived jobs do not consume admission slots. Known
+debits still awaiting persistence stay eligible for replay.
 
 #### Protocol fidelity and limits
 

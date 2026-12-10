@@ -136,6 +136,76 @@ function waitForListener(stdout: ReadableStream<Uint8Array>): Promise<string> {
 }
 
 test(
+	"managed stop releases the profile lease while a sent video POST never acknowledges",
+	async () => {
+		const home = await fs.mkdtemp(path.join(os.tmpdir(), "npi-proxy-video-stop-"));
+		const broker = mockBroker("video-stop", ["openrouter"]);
+		const dispatched = Promise.withResolvers<void>();
+		const notification = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			fetch() {
+				dispatched.resolve();
+				return new Response(null, { status: 204 });
+			},
+		});
+		const client = profile(
+			home,
+			"video-stop",
+			broker,
+			{
+				NPI_TEST_STALLED_VIDEO_NOTIFICATION: notification.url.origin,
+			},
+			NETWORK_GUARD,
+		);
+		const start = () => client.spawn(["proxy", "start", "--foreground", "--bind=127.0.0.1:0"]);
+		const first = start();
+		let replacement: Bun.Subprocess | undefined;
+		try {
+			const url = await waitForListener(first.stdout);
+			const token = (await Bun.file(path.join(client.root, "auth-gateway.token")).text()).trim();
+			const submit = api(url, "/v1/videos", token, {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({ model: "openrouter/google/veo-3.1", prompt: "Lighthouse" }),
+			});
+			void submit.catch(() => {});
+			await raceWithSignal(
+				Promise.race([
+					dispatched.promise,
+					submit.then(async response => {
+						throw new Error(`video did not reach transport (${response.status}): ${await response.text()}`);
+					}),
+				]),
+				AbortSignal.timeout(10_000),
+			);
+			const stopped = await raceWithSignal(client.cmd("proxy", "stop"), AbortSignal.timeout(12_000));
+			expect(stopped.exit).toBe(0);
+			expect(await raceWithSignal(first.exited, AbortSignal.timeout(5_000))).toBe(0);
+
+			const next = start();
+			replacement = next;
+			const nextUrl = await waitForListener(next.stdout);
+			const ownerActivity = await api(nextUrl, "/admin/api/activity", token);
+			expect(await ownerActivity.json()).toMatchObject({
+				unreconciledVideo: [{ model: "openrouter/google/veo-3.1", reason: "acknowledgment_unknown" }],
+			});
+			expect((await client.cmd("proxy", "stop")).exit).toBe(0);
+			expect(await next.exited).toBe(0);
+		} finally {
+			for (const proc of [first, replacement]) {
+				if (proc && proc.exitCode === null) proc.kill("SIGKILL");
+				await proc?.exited;
+			}
+			await notification.stop(true);
+			await broker.server.stop(true);
+			await fs.rm(home, { recursive: true, force: true });
+		}
+	},
+	DEADLINE,
+);
+
+test(
 	"one foreground lease per canonical profile, without disclosing the nonce in directory entries",
 	async () => {
 		const home = await fs.mkdtemp(path.join(os.tmpdir(), "npi-proxy-alias-"));

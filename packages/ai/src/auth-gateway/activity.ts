@@ -92,6 +92,7 @@ interface OutcomeFilter {
 export class AuthGatewayActivity {
 	readonly #db: Database;
 	readonly videoJobs: AuthGatewayVideoStore;
+	#closed = false;
 	// Members are not visible until the host supplies the verified roster.
 	#activeMembers: ReadonlySet<string> = new Set();
 	readonly #pruneMembers: Statement<unknown, [string]>;
@@ -162,6 +163,8 @@ export class AuthGatewayActivity {
 	}
 
 	close(): void {
+		if (this.#closed) return;
+		this.#closed = true;
 		this.#db.close();
 	}
 
@@ -172,6 +175,7 @@ export class AuthGatewayActivity {
 	}
 
 	record(outcome: StoredOutcome, memberId: string | null, key: string | null, ownerModel: string | null): void {
+		if (this.#closed) return;
 		try {
 			this.#write(outcome, memberId, key, ownerModel);
 		} catch {
