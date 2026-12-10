@@ -43,10 +43,11 @@ export function setGatewayActivityHeaders(
 	headers.set("x-request-id", requestId);
 	headers.set("request-id", requestId);
 	headers.set("x-neopi-price-disposition", priceDisposition);
-	if (headers.has("x-litellm-response-cost")) {
-		if (billedUsd !== null) headers.set("x-litellm-response-cost", billedUsd.toString());
-		else if (priceDisposition === "unknown") headers.delete("x-litellm-response-cost");
-	}
+	const cost = headers.get("x-litellm-response-cost");
+	if (cost === null) return;
+	if (billedUsd !== null) headers.set("x-litellm-response-cost", billedUsd.toString());
+	// Without a catalog price a zero is invented; a nonzero provider-reported cost is real.
+	else if (priceDisposition === "unknown" && Number(cost) === 0) headers.delete("x-litellm-response-cost");
 }
 
 /** Error body of the media routes (embeddings, images, rerank, speech, transcriptions, video): `{ error: { code, type, message } }`. */
