@@ -39,6 +39,7 @@ import {
 	type SnapshotResponse,
 } from "@oh-my-pi/pi-ai/auth-broker";
 import {
+	AUTH_GATEWAY_HEALTH_SERVICE,
 	type AuthGatewayClient,
 	AuthGatewayDrainMeter,
 	AuthGatewaySpendFileStore,
@@ -822,20 +823,15 @@ async function runStatus(flags: AuthGatewayCommandArgs["flags"]): Promise<void> 
 /** Probe the live listener without ever sending the stored owner token. */
 async function probeGatewayPairing(baseUrl: string): Promise<"unavailable" | "auth-required" | "no-auth"> {
 	try {
-		const init: RequestInit = { signal: AbortSignal.timeout(2000), redirect: "manual" };
-		const res = await fetch(`${baseUrl}/healthz`, init);
+		const res = await fetch(`${baseUrl}/healthz`, { signal: AbortSignal.timeout(2000), redirect: "manual" });
 		if (!res.ok) {
 			await res.body?.cancel();
 			return "unavailable";
 		}
-		const body = (await res.json()) as { ok?: unknown };
-		if (body.ok !== true) return "unavailable";
-
-		// Health is public even on authenticated gateways; model discovery is not.
-		const models = await fetch(`${baseUrl}/v1/models`, init);
-		await models.body?.cancel();
-		if (models.status === 401) return "auth-required";
-		if (models.ok) return "no-auth";
+		const body = (await res.json()) as { ok?: unknown; service?: unknown; auth?: unknown };
+		if (body.ok !== true || body.service !== AUTH_GATEWAY_HEALTH_SERVICE) return "unavailable";
+		if (body.auth === "owner-bearer") return "auth-required";
+		if (body.auth === "none") return "no-auth";
 	} catch {
 		// A failed probe must never produce a link with the stored token.
 	}

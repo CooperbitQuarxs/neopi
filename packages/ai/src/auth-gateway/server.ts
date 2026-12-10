@@ -9,7 +9,7 @@
  * NeoPi events → foreign wire.
  *
  * Endpoints:
- *   GET  /healthz                          → unauth; ok + version
+ *   GET  /healthz                          → unauth; identity, auth mode, ok + version
  *   GET  /v1/usage                         → aggregated provider usage (5-min per-credential cache via AuthStorage)
  *   GET  /v1/credentials/check             → per-credential auth probe (diagnose 401s in a multi-account pool)
  *   GET  /v1/models                        → list known models from the registry
@@ -91,7 +91,7 @@ import type {
 	AuthGatewayFormatModule as FormatModule,
 	AuthGatewayParsedRequest as ParsedFormatRequest,
 } from "./types";
-import { DEFAULT_AUTH_GATEWAY_BIND, NEOPROXY_CREDENTIAL_HEADER } from "./types";
+import { AUTH_GATEWAY_HEALTH_SERVICE, DEFAULT_AUTH_GATEWAY_BIND, NEOPROXY_CREDENTIAL_HEADER } from "./types";
 
 // `parseBind` lives in ../utils/parse-bind so the gateway and broker can't
 // drift on accepted inputs (e.g. empty hostname, IPv6 brackets).
@@ -1359,7 +1359,15 @@ export function startAuthGateway(opts: AuthGatewayBootOptions): AuthGatewayServe
 				return new Response(null, { status: 204, headers: corsHeaders(req) });
 			}
 			if (req.method === "GET" && pathname === "/healthz") {
-				return withCors(json(200, { ok: true, version }), req);
+				const auth = tokens.size > 0 ? "owner-bearer" : requireBearer ? "scoped-bearer" : "none";
+				return withCors(
+					json(
+						200,
+						{ ok: true, service: AUTH_GATEWAY_HEALTH_SERVICE, auth, version },
+						{ "Cache-Control": "no-store" },
+					),
+					req,
+				);
 			}
 			if (admin && isAuthGatewayAdminPath(pathname)) {
 				if (hasMisplacedBearer(req, url, tokens)) {

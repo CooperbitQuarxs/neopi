@@ -116,13 +116,23 @@ function api(url: string, route: string, token?: string, init: RequestInit = {})
 }
 
 /** Read the data listener even when the optional legacy runtime record is unavailable. */
-async function waitForListener(stdout: ReadableStream<Uint8Array>): Promise<string> {
+function waitForListener(stdout: ReadableStream<Uint8Array>): Promise<string> {
+	const listener = Promise.withResolvers<string>();
 	const decoder = new TextDecoder();
-	for await (const line of readLines(stdout, AbortSignal.timeout(20_000))) {
-		const url = /http:\/\/127\.0\.0\.1:\d+/.exec(decoder.decode(line))?.[0];
-		if (url) return url;
-	}
-	throw new Error("Gateway exited without opening a listener.");
+	void (async () => {
+		let announced = false;
+		// Keep draining stdout after readiness: closing it can stop the daemon on its next write.
+		for await (const line of readLines(stdout)) {
+			if (announced) continue;
+			const url = /http:\/\/127\.0\.0\.1:\d+/.exec(decoder.decode(line))?.[0];
+			if (url) {
+				announced = true;
+				listener.resolve(url);
+			}
+		}
+		if (!announced) listener.reject(new Error("Gateway exited without opening a listener."));
+	})().catch(listener.reject);
+	return raceWithSignal(listener.promise, AbortSignal.timeout(20_000));
 }
 
 test(
@@ -218,6 +228,35 @@ test.skipIf(process.platform === "win32")(
 	DEADLINE,
 );
 
+test.skipIf(process.platform === "win32")(
+	"Darwin resolves its lease in the user cache directory, not the temp directory",
+	async () => {
+		const home = await fs.mkdtemp(path.join(os.tmpdir(), "npi-proxy-cache-lease-"));
+		const broker = mockBroker("darwin-lease", []);
+		await fs.mkdir(path.join(home, "cache"), { mode: 0o700 });
+		await fs.mkdir(path.join(home, "temp"), { mode: 0o700 });
+		const client = profile(home, "lease", broker, { NPI_TEST_DARWIN_USER_DIRS: home }, HOST_FIXTURE);
+		const proc = client.spawn(["proxy", "start", "--foreground", "--bind=127.0.0.1:0"]);
+		const stderr = proc.stderr.text();
+		try {
+			const url = await waitForListener(proc.stdout).catch(async error => {
+				if (proc.exitCode === null && proc.signalCode === null) proc.kill();
+				throw new Error(`${error}: ${await stderr}`);
+			});
+			expect((await api(url, "/healthz")).ok).toBe(true);
+			proc.kill();
+			expect(await proc.exited, await stderr).toBe(0);
+			const queries = (await stderr).split("\n").filter(line => line.startsWith("fixture: getconf "));
+			expect(queries).toEqual(["fixture: getconf DARWIN_USER_CACHE_DIR"]);
+		} finally {
+			if (proc.exitCode === null && proc.signalCode === null) proc.kill("SIGKILL");
+			await Promise.all([proc.exited, broker.server.stop(true)]);
+			await fs.rm(home, { recursive: true, force: true });
+		}
+	},
+	DEADLINE,
+);
+
 test(
 	"legacy serves and pairs when runtime publication fails, but managed foreground start fails closed",
 	async () => {
@@ -281,7 +320,7 @@ test(
 );
 
 test(
-	"explicit pairing refuses a live no-auth listener even with a stored owner token",
+	"pairing refuses a live no-auth gateway even behind an unrelated 401",
 	async () => {
 		const home = await fs.mkdtemp(path.join(os.tmpdir(), "npi-proxy-no-auth-link-"));
 		const broker = mockBroker("no-auth-link", []);
@@ -293,6 +332,7 @@ test(
 		await Bun.write(path.join(client.root, "auth-gateway.token"), token);
 		const proc = client.spawn(["auth-gateway", "serve", "--no-auth", "--bind=127.0.0.1:0"]);
 		const stderr = proc.stderr.text();
+		let front: Bun.Server<undefined> | undefined;
 		try {
 			const url = await waitForListener(proc.stdout).catch(async error => {
 				if (proc.exitCode === null && proc.signalCode === null) proc.kill();
@@ -301,16 +341,41 @@ test(
 			const models = await api(url, "/v1/models");
 			expect(models.status).toBe(200);
 			await models.body?.cancel();
-			const reply = await client.cmd("auth-gateway", "link", "--json", `--bind=${new URL(url).host}`);
-			expect(reply.exit, reply.stderr).toBe(1);
-			const result = JSON.parse(reply.stdout);
-			expect(result.running).toBe(true);
-			expect(result.error).toContain("--no-auth");
-			expect(result.link).toBeUndefined();
-			expect(`${reply.stdout}${reply.stderr}`).not.toContain(token);
+			const refused = async (address: string, noAuth: boolean) => {
+				const reply = await client.cmd("auth-gateway", "link", "--json", `--bind=${new URL(address).host}`);
+				expect(reply.exit, reply.stderr).toBe(1);
+				const result = JSON.parse(reply.stdout);
+				if (noAuth) {
+					expect(result.running).toBe(true);
+					expect(result.error).toContain("--no-auth");
+				}
+				expect(result.link).toBeUndefined();
+				expect(`${reply.stdout}${reply.stderr}`).not.toContain(token);
+			};
+			await refused(url, true);
+
+			let health: "forward" | "missing-identity" | "missing-mode" = "forward";
+			front = Bun.serve({
+				hostname: "127.0.0.1",
+				port: 0,
+				fetch(req) {
+					if (new URL(req.url).pathname === "/healthz") {
+						if (health === "forward") return api(url, "/healthz");
+						if (health === "missing-identity") return Response.json({ ok: true, auth: "owner-bearer" });
+						return Response.json({ ok: true, service: "neopi-auth-gateway" });
+					}
+					return new Response(null, { status: 401, headers: { "WWW-Authenticate": 'Basic realm="fixture"' } });
+				},
+			});
+			expect((await api(front.url.origin, "/v1/models")).status).toBe(401);
+			await refused(front.url.origin, true);
+			health = "missing-identity";
+			await refused(front.url.origin, false);
+			health = "missing-mode";
+			await refused(front.url.origin, false);
 		} finally {
 			if (proc.exitCode === null && proc.signalCode === null) proc.kill();
-			await Promise.all([proc.exited, broker.server.stop(true)]);
+			await Promise.all([proc.exited, broker.server.stop(true), front?.stop(true)]);
 			await fs.rm(home, { recursive: true, force: true });
 		}
 	},

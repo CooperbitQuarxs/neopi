@@ -6,7 +6,7 @@ import * as stream from "node:stream";
 import { hashAuthGatewayToken, isWildcardHost } from "@oh-my-pi/pi-ai/auth-gateway";
 import { FileLock } from "@oh-my-pi/pi-natives";
 import { APP_NAME, getConfigRootDir, isEnoent, logger, postmortem, VERSION } from "@oh-my-pi/pi-utils";
-import { $ } from "bun";
+import * as bun from "bun";
 import { spawnDetached } from "../subprocess/detached";
 import { resolveCliEntryCmd, workerEnvFromParent } from "../subprocess/worker-client";
 import { generateToken } from "./token-file";
@@ -99,7 +99,7 @@ async function gatewayLeaseKey(canonicalRoot: string): Promise<string> {
 	// Use its private cache directory instead, independent of the caller's TMPDIR.
 	let dir: string;
 	if (platform === "darwin") {
-		const userCache = (await $`/usr/bin/getconf DARWIN_USER_CACHE_DIR`.quiet()).text().trim();
+		const userCache = (await bun.$`/usr/bin/getconf DARWIN_USER_CACHE_DIR`.quiet()).text().trim();
 		if (!path.isAbsolute(userCache)) throw new Error("Could not locate the per-user proxy lease directory.");
 		dir = await fs.realpath(userCache);
 	} else {
