@@ -37,6 +37,7 @@ import {
 	iterateWithIdleTimeout,
 } from "../utils/idle-iterator";
 import { normalizeProviderResponse } from "../utils/provider-response";
+import { getRetryAfterMsFromHeaders } from "../utils/retry-after";
 
 /**
  * Fields that must not cross the wire — either non-serializable (functions,
@@ -120,7 +121,13 @@ async function decodeGatewayError(
 	}
 	// An intermediary's unstructured error can reflect the bearer in an
 	// encoded form that literal redaction cannot safely recognize.
-	if (bearer) return new AIError.AuthGatewayError(`auth-gateway ${status}`, status);
+	if (bearer) {
+		const delay = getRetryAfterMsFromHeaders(headers);
+		// Retain retry policy without attaching any of the original header text.
+		const timing =
+			delay === undefined || !Number.isFinite(delay) ? undefined : new Headers({ "retry-after-ms": String(delay) });
+		return new AIError.AuthGatewayError(`auth-gateway ${status}`, status, timing);
+	}
 	return new AIError.AuthGatewayError(`auth-gateway ${status}: ${text || response.statusText}`, status, headers);
 }
 
