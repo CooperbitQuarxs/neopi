@@ -34,7 +34,13 @@
  * version's requests share that session's account pin.
  */
 import { isRecord } from "@oh-my-pi/pi-utils";
-import type { SessionRestrictionLease, SessionsApi } from "../auth/types";
+import { resolveCredentialIdentityKey } from "../auth/sqlite-credential-store";
+import {
+	oauthAccountKey,
+	type SessionRestrictionLease,
+	type SessionsApi,
+	type StoredAuthCredential,
+} from "../auth/types";
 import type { GatewayErrorClassification } from "../error/gateway";
 import type { Api, Model } from "../types";
 
@@ -75,7 +81,7 @@ export interface AuthGatewayClientScope {
 	/** The client's money cap, if any; enforced by the spend ledger keyed on `name`. */
 	readonly spend?: AuthGatewaySpendCap;
 	/** Whether the client may call `model`. */
-	allows(model: Model<Api>): boolean;
+	allows(model: Model<Api>, listCredentials?: (provider: string) => readonly StoredAuthCredential[]): boolean;
 	/**
 	 * The 403 a capped client gets for `model` when the catalog prices neither
 	 * its input nor its output, so its spend could not be counted against the
@@ -250,7 +256,7 @@ class ClientScope implements AuthGatewayClientScope {
 	readonly #models = new Set<string>();
 	/** Providers granted with `provider/*`. */
 	readonly #providers = new Set<string>();
-	readonly #accounts = new Map<string, readonly string[]>();
+	readonly #accounts = new Map<string, ReadonlySet<string>>();
 	/** Whether `models` was given; absent allows every served model `accounts` permits. */
 	readonly #grantsModels: boolean;
 	/** Whether `accounts` was given, which makes it a provider allow-list too. */
@@ -299,7 +305,7 @@ class ClientScope implements AuthGatewayClientScope {
 			if (!keys.every(key => key.length > 0 && key.trim() === key)) {
 				throw invalid(`${name}.accounts`, 'expected identity keys such as "email:you@example.com|org:<org-id>"');
 			}
-			this.#accounts.set(provider, keys);
+			this.#accounts.set(provider, new Set(keys));
 		}
 		if (this.#bindsAccounts) {
 			// A grant `accounts` cannot serve is a typo or a misunderstanding; refusing it at load beats a silent 404.
@@ -318,10 +324,28 @@ class ClientScope implements AuthGatewayClientScope {
 		]);
 	}
 
-	allows(model: Model<Api>): boolean {
-		if (this.#bindsAccounts && !this.#accounts.has(model.provider)) return false;
-		if (!this.#grantsModels) return true;
-		return this.#providers.has(model.provider) || this.#models.has(`${model.provider}/${model.id}`);
+	allows(model: Model<Api>, listCredentials?: (provider: string) => readonly StoredAuthCredential[]): boolean {
+		const accounts = this.#accounts.get(model.provider);
+		if (this.#bindsAccounts && !accounts?.size) return false;
+		if (
+			this.#grantsModels &&
+			!this.#providers.has(model.provider) &&
+			!this.#models.has(`${model.provider}/${model.id}`)
+		)
+			return false;
+		const { accountAccess } = model;
+		if (!accounts || accountAccess === undefined) return true;
+		// Model discovery keys and credential restriction keys are not the
+		// same namespace (e.g. "abc" vs "account:abc"); join via actual rows.
+		return (
+			listCredentials?.(model.provider).some(({ credential, disabledCause }) => {
+				if (disabledCause !== null || credential.type !== "oauth") return false;
+				const account = oauthAccountKey(credential);
+				if (account === undefined || !Object.hasOwn(accountAccess, account)) return false;
+				const identity = resolveCredentialIdentityKey(model.provider, credential);
+				return identity !== null && accounts.has(identity);
+			}) ?? false
+		);
 	}
 
 	unpricedRefusal(model: Model<Api>): GatewayErrorClassification | undefined {
@@ -357,7 +381,7 @@ class ClientScope implements AuthGatewayClientScope {
 	restrict(sessions: RestrictionSessions): void {
 		this.#sessions = sessions;
 		for (const [provider, keys] of this.#accounts) {
-			this.#leases.push([provider, sessions.restrict(provider, this.#sessionId, keys)]);
+			this.#leases.push([provider, sessions.restrict(provider, this.#sessionId, [...keys])]);
 		}
 	}
 

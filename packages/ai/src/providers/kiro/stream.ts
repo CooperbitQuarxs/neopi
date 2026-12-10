@@ -167,8 +167,6 @@ class KiroAttempt {
 	metered = false;
 	stopReason: string | undefined;
 	refusal: Record<string, unknown> | undefined;
-	tokenUsage: Record<string, unknown> = {};
-	contextUsagePercentage: number | undefined;
 	firstOutputTime: number | undefined;
 	emittedTools = 0;
 	readonly #stream: AssistantMessageEventStream;
@@ -322,23 +320,23 @@ class KiroAttempt {
 		for (const index of dropped.reverse()) this.output.content.splice(index, 1);
 	}
 
-	/**
-	 * Usage comes from `metadataEvent.tokenUsage` (the runtime's `TokenUsage`;
-	 * `uncachedInputTokens` excludes cache reads and writes). `contextUsageEvent`
-	 * reports occupancy as a share of the model's window.
-	 */
-	finalizeUsage(model: Model): void {
+	/** Metadata token usage counts uncached input separately from reads and writes. */
+	reportTokenUsage(model: Model, tokens: Record<string, unknown>): void {
 		const count = (value: unknown) => (typeof value === "number" && value >= 0 ? value : 0);
 		const usage = this.output.usage;
-		usage.input = count(this.tokenUsage.uncachedInputTokens);
-		usage.output = count(this.tokenUsage.outputTokens);
-		usage.cacheRead = count(this.tokenUsage.cacheReadInputTokens);
-		usage.cacheWrite = count(this.tokenUsage.cacheWriteInputTokens);
+		usage.input = count(tokens.uncachedInputTokens);
+		usage.output = count(tokens.outputTokens);
+		usage.cacheRead = count(tokens.cacheReadInputTokens);
+		usage.cacheWrite = count(tokens.cacheWriteInputTokens);
 		usage.totalTokens = usage.input + usage.output + usage.cacheRead + usage.cacheWrite;
-		if (this.contextUsagePercentage !== undefined && model.contextWindow) {
-			usage.contextTokens = Math.round((this.contextUsagePercentage / 100) * model.contextWindow);
-		}
-		calculateCost(model, usage);
+		calculateCost(model, usage, this.output.timestamp);
+		this.#stream.reportProviderUsage(this.output);
+	}
+
+	reportContextUsage(model: Model, percentage: number): void {
+		if (!model.contextWindow) return;
+		this.output.usage.contextTokens = Math.round((percentage / 100) * model.contextWindow);
+		this.#stream.reportProviderUsage(this.output);
 	}
 }
 
@@ -431,7 +429,7 @@ export function streamKiro(model: Model, context: Context, options: KiroOptions 
 								if (isRecord(event.stopDetails) && isRecord(event.stopDetails.refusal)) {
 									attempt.refusal = event.stopDetails.refusal;
 								}
-								if (isRecord(event.tokenUsage)) attempt.tokenUsage = event.tokenUsage;
+								if (isRecord(event.tokenUsage)) attempt.reportTokenUsage(model, event.tokenUsage);
 								break;
 							case "reasoningContentEvent":
 								attempt.thinking(kiroString(event.text) ?? "", kiroString(event.signature));
@@ -448,7 +446,7 @@ export function streamKiro(model: Model, context: Context, options: KiroOptions 
 							case "contextUsageEvent": {
 								const percentage = event.contextUsagePercentage;
 								if (typeof percentage === "number" && percentage >= 0 && percentage <= 100) {
-									attempt.contextUsagePercentage = percentage;
+									attempt.reportContextUsage(model, percentage);
 								}
 								break;
 							}
@@ -469,7 +467,6 @@ export function streamKiro(model: Model, context: Context, options: KiroOptions 
 				const contentFiltered = attempt.stopReason === "CONTENT_FILTERED" || attempt.refusal !== undefined;
 				const truncated = attempt.stopReason === "MAX_TOKENS" || attempt.stopReason === "LENGTH";
 				attempt.finish(contentFiltered || truncated);
-				attempt.finalizeUsage(model);
 				if (contentFiltered) {
 					const category = kiroString(attempt.refusal?.category);
 					const explanation = kiroString(attempt.refusal?.explanation);
@@ -502,7 +499,6 @@ export function streamKiro(model: Model, context: Context, options: KiroOptions 
 				provider: model.provider,
 				signal: options.signal,
 			});
-			attempt.finalizeUsage(model);
 			attempt.output.stopReason = result.stopReason;
 			attempt.output.errorMessage = result.message;
 			attempt.output.errorStatus = result.status;

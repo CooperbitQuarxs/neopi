@@ -1699,6 +1699,8 @@ export interface Model<TApi extends Api = Api> {
 	 * everything local (selection, caching, usage attribution) keys on `id`.
 	 */
 	requestModelId?: string;
+	/** Exact selector from a NeoPi gateway catalog. Only the pi-native transport consumes it. */
+	gatewayModelId?: string;
 	/**
 	 * Fixed policy of a derived Codex catalog slug. Explicit slug policy wins
 	 * over ambient tier/context settings; the unsuffixed row retains legacy controls.

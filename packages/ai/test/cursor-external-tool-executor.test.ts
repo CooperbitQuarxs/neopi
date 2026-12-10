@@ -4,6 +4,8 @@ import { AuthGatewaySessionStateStore } from "@oh-my-pi/pi-ai/auth-gateway";
 import { encodeStream as encodeAnthropicMessagesStream } from "@oh-my-pi/pi-ai/providers/anthropic-messages-server";
 import { buildGrpcRequest, type CursorOptions, streamCursor } from "@oh-my-pi/pi-ai/providers/cursor";
 import { encodeStream as encodeChatCompletionsStream } from "@oh-my-pi/pi-ai/providers/openai-chat-server";
+import { streamCursor as streamWithWatchdog } from "@oh-my-pi/pi-ai/providers/register-builtins";
+import { raceWithSignal } from "@oh-my-pi/pi-ai/utils/abort";
 import type {
 	AssistantMessage,
 	Message,
@@ -816,6 +818,50 @@ describe("Cursor runs relayed across an external executor's requests", () => {
 			// The turn-end count spans both responses; each reports only its share.
 			expect(handedOff.usage.output + resumed.usage.output).toBe(12);
 			expect(states.size).toBe(0);
+		});
+	});
+
+	it("settles only the remaining turn usage on caller abort after turnEnded", async () => {
+		const cursor = drivenCursor();
+		const states = new Map<string, ProviderSessionState>();
+		const controller = new AbortController();
+		const deadline = AbortSignal.timeout(2_000);
+		await withCursorServer(cursor.serve, async baseUrl => {
+			try {
+				const first = respond(baseUrl, [user], relayOptions(states));
+				const run = await raceWithSignal(cursor.run(0), deadline);
+				await raceWithSignal(
+					run.send(
+						Buffer.concat([
+							interactionFrame({ case: "tokenDelta", value: create(TokenDeltaUpdateSchema, { tokens: 5 }) }),
+							readCall(1),
+							listed(1),
+						]),
+					),
+					deadline,
+				);
+				const handedOff = await raceWithSignal(first, deadline);
+				expect(handedOff.stopReason).toBe("toolUse");
+				expect(handedOff.usage.output).toBe(5);
+				const resumed = streamWithWatchdog(
+					model(baseUrl),
+					{ messages: [user, handedOff, fileResult(1)], tools },
+					relayOptions(states, { signal: controller.signal }),
+				);
+				await raceWithSignal(run.answered(1), deadline);
+				await raceWithSignal(run.send(finished("Fixed.")), deadline);
+				expect(run.cancelled).toBe(false);
+				controller.abort();
+				const result = await raceWithSignal(resumed.result(), deadline);
+				expect(result.stopReason).toBe("aborted");
+				expect(handedOff.usage.output + result.usage.output).toBe(12);
+				expect(result.usage.totalTokens).toBe(7);
+				await raceWithSignal(run.closed, deadline);
+				expect(run.cancelled).toBe(true);
+				expect(cursor.runs).toHaveLength(1);
+			} finally {
+				controller.abort();
+			}
 		});
 	});
 

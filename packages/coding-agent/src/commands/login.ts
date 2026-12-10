@@ -12,12 +12,12 @@ export default class Login extends Command {
 	static description = commandHelp.description;
 	static args = {
 		provider: Args.string({
-			description: "Provider id (e.g. anthropic, openai-codex, neoproxy); omit to pick interactively",
+			description: "Provider id (e.g. anthropic, proxy, neoproxy); omit to pick interactively",
 			required: false,
 		}),
 	};
 	static flags = {
-		url: Flags.string({ description: "NeoProxy server URL (HTTPS, or loopback HTTP)" }),
+		url: Flags.string({ description: "Proxy server URL (HTTPS, or loopback HTTP)" }),
 	};
 
 	static get examples() {

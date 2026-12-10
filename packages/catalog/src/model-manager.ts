@@ -103,6 +103,8 @@ export interface ModelManagerOptions<TApi extends Api = Api, TModelsDevPayload =
 	restoreCachedHeaders?: (model: Readonly<Model>) => Pick<Model, "headers" | "resolveHeaders"> | undefined;
 	/** Optional dynamic endpoint fetcher. */
 	fetchDynamicModels?: () => Promise<readonly ModelSpec<TApi>[] | null>;
+	/** A trusted, already resolved catalog, such as a NeoPi gateway. Do not run local model rules on its rows. */
+	fetchResolvedDynamicModels?: () => Promise<readonly Model<TApi>[] | null>;
 	/** Optional stencil.so fallback hook. */
 	modelsDev?: ModelsDevFallback<TApi, TModelsDevPayload>;
 	/** Clock override for deterministic tests. */
@@ -314,8 +316,8 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 		!cacheHasUnresolvedHeaders &&
 		!cacheNeedsModelMigration &&
 		(!dynamicModelsAuthoritative || cacheFingerprintMatches);
-	const dynamicFetcher = options.fetchDynamicModels;
-	const hasDynamicFetcher = typeof dynamicFetcher === "function";
+	const hasDynamicFetcher =
+		options.fetchResolvedDynamicModels !== undefined || options.fetchDynamicModels !== undefined;
 	const hasModelsDevFetcher = options.modelsDev !== undefined;
 	const hasRemoteFetcher = hasDynamicFetcher || hasModelsDevFetcher;
 	const hasAuthoritativeCache = ((cache?.authoritative ?? false) && hasUsableFreshCache) || !hasRemoteFetcher;
@@ -347,7 +349,7 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 	const [fetchedModelsDevModels, dynamicFetch, catalogAvailability] = shouldFetchFromNetwork
 		? await Promise.all([
 				fetchModelsDev(options),
-				dynamicFetcher ? fetchDynamicModels(dynamicFetcher) : undefined,
+				hasDynamicFetcher ? fetchDynamicModels(options) : undefined,
 				options.fetchCatalogAvailability?.().catch(() => undefined),
 			])
 		: [null, undefined, undefined];
@@ -558,11 +560,15 @@ async function fetchModelsDev<TApi extends Api, TModelsDevPayload>(
 
 /** The endpoint's catalog (`models: null` when it answered none), and why it threw, if it did. */
 async function fetchDynamicModels<TApi extends Api>(
-	fetcher: () => Promise<readonly ModelSpec<TApi>[] | null>,
+	options: Pick<ModelManagerOptions<TApi>, "fetchDynamicModels" | "fetchResolvedDynamicModels">,
 ): Promise<{ models: DiscoveredModelSet<TApi> | null; error?: string }> {
 	try {
-		const models = await fetcher();
-		return { models: models === null ? null : await buildDiscoveredModelSpecs<TApi>(models) };
+		if (options.fetchResolvedDynamicModels) {
+			const rows = await options.fetchResolvedDynamicModels();
+			return { models: rows === null ? null : { models: [...rows], explicitKindModels: new Set(rows) } };
+		}
+		const specs = await options.fetchDynamicModels?.();
+		return { models: specs == null ? null : await buildDiscoveredModelSpecs<TApi>(specs) };
 	} catch (error) {
 		return { models: null, error: error instanceof Error ? error.message : String(error) };
 	}

@@ -5,13 +5,14 @@
  * `discoverModelsByProviderType` with a `DiscoveryContext`; built-in provider
  * discovery lives in pi-catalog's provider-models.
  */
+import { NATIVE_PROXY_PROVIDER_ID, parseAuthGatewayCatalog } from "@oh-my-pi/pi-ai/auth-gateway/catalog";
 import { type ApiKey, withAuth } from "@oh-my-pi/pi-ai/auth-retry";
 import { getAppleFoundationModelsAvailability } from "@oh-my-pi/pi-ai/providers/apple-foundation-models";
 import type { Api, FetchImpl, Model, RemoteCompactionConfig } from "@oh-my-pi/pi-ai/types";
 import { buildDiscoveredModel, buildModel } from "@oh-my-pi/pi-catalog/build";
 import { apiRouteFor } from "@oh-my-pi/pi-catalog/compat/behavior";
 import { resolveModelPolicy } from "@oh-my-pi/pi-catalog/compat/resolve";
-import { AmbiguousIdentityError } from "@oh-my-pi/pi-catalog/compat/taxonomy";
+import { AmbiguousIdentityError, classifyModel } from "@oh-my-pi/pi-catalog/compat/taxonomy";
 import {
 	getBundledModelReferenceIndex,
 	inheritReferenceThinking,
@@ -212,6 +213,7 @@ export interface DiscoveryProviderConfig {
 	headers?: Record<string, string>;
 	compat?: ModelSpec<Api>["compat"];
 	remoteCompaction?: RemoteCompactionConfig<Api>;
+	transport?: Model["transport"];
 	discovery: ProviderDiscovery;
 	optional?: boolean;
 	/**
@@ -220,6 +222,15 @@ export interface DiscoveryProviderConfig {
 	 * and current (9931) default ports are discovered.
 	 */
 	fallbackBaseUrls?: string[];
+}
+
+/** Native discovery is opt-in; a hand-configured generic provider named `proxy` stays generic. */
+export function isNativeProxyDiscovery(config: DiscoveryProviderConfig): boolean {
+	return (
+		config.provider === NATIVE_PROXY_PROVIDER_ID &&
+		config.discovery.type === "proxy" &&
+		config.transport === "pi-native"
+	);
 }
 
 /** Registry-provided capabilities the protocol probes need; never the registry itself. */
@@ -239,7 +250,7 @@ export interface DiscoveryContext {
 	 */
 	getBearerApiKeyResolver(provider: string): Promise<ApiKey | undefined>;
 	/**
-	 * Every stored API key of a per-key discovery provider (NeoProxy), with its
+	 * Every stored API key of a per-key discovery provider, with its
 	 * request scope. Empty when a runtime/config override, env var, or OAuth
 	 * credential authenticates the provider instead of stored keys.
 	 */
@@ -1522,6 +1533,7 @@ export async function discoverProxyModels(
 ): Promise<Model<Api>[]> {
 	const baseUrl = normalizeOpenAIModelsListBaseUrl(providerConfig.baseUrl);
 	const modelsUrl = `${baseUrl}/models`;
+	const native = isNativeProxyDiscovery(providerConfig);
 
 	const baseHeaders: Record<string, string> = { ...providerConfig.headers };
 	const timeoutMs = providerConfig.discovery.timeoutMs ?? 10_000;
@@ -1530,28 +1542,33 @@ export async function discoverProxyModels(
 			const res = await fetcher(modelsUrl, {
 				headers: h,
 				signal,
+				...(native && { redirect: "error", credentials: "omit" }),
 			});
 			if (!res.ok) {
 				throw new DiscoveryHttpError(res.status, modelsUrl);
 			}
-			return (await res.json()) as { data?: ProxyModelEntry[] };
+			return (await res.json()) as unknown;
 		});
-	const parse = (payload: { data?: ProxyModelEntry[] }) =>
-		proxyModelsFromPayload(payload.data ?? [], providerConfig, baseUrl, baseHeaders);
-	const keyAccounts =
-		providerConfig.provider === NEOPROXY_PROVIDER_ID
-			? ((await ctx.listApiKeyAccounts?.(providerConfig.provider)) ?? [])
-			: [];
+	const parse = (payload: unknown) => {
+		if (native) return nativeProxyModelsFromPayload(payload, baseUrl);
+		const rows: ProxyModelEntry[] = isRecord(payload) && Array.isArray(payload.data) ? payload.data : [];
+		return proxyModelsFromPayload(rows, providerConfig, baseUrl, baseHeaders);
+	};
+	const perKey = native || providerConfig.provider === NEOPROXY_PROVIDER_ID;
+	const accounts = perKey ? ((await ctx.listApiKeyAccounts?.(providerConfig.provider)) ?? []) : [];
+	const origin = native ? new URL(baseUrl).origin : undefined;
+	const keyAccounts = native ? accounts.filter(account => account.requestOrigin === origin) : accounts;
+	if (native && keyAccounts.length === 0) throw new DiscoveryHttpError(401, modelsUrl);
 	if (keyAccounts.length > 0) {
-		// NeoProxy administrators grant models per key: fetch each key's roster and
-		// record which keys serve each model so requests route to a granting key.
+		// Fetch each key's roster and record which keys serve each model so
+		// requests route to a key with the right grant.
 		const catalogs: Model<Api>[][] = [];
 		let rejection: unknown;
 		for (const account of keyAccounts) {
-			let payload: { data?: ProxyModelEntry[] };
+			let payload: unknown;
 			try {
 				payload = await attempt(
-					{ ...baseHeaders, Authorization: `Bearer ${account.apiKey}` },
+					{ ...(native ? undefined : baseHeaders), Authorization: `Bearer ${account.apiKey}` },
 					wrapFetchForCredentialScope(ctx.fetch, account),
 				);
 			} catch (error) {
@@ -1578,6 +1595,45 @@ export async function discoverProxyModels(
 			)
 		: await attempt(baseHeaders);
 	return parse(payload);
+}
+
+function nativeProxyModelsFromPayload(payload: unknown, baseUrl: string): Model<Api>[] {
+	const models: Model<Api>[] = [];
+	for (const row of parseAuthGatewayCatalog(payload)) {
+		// The other kinds have separate gateway endpoints, not /v1/pi/stream.
+		if (row.kind !== undefined && row.kind !== "chat" && row.kind !== "tiny") continue;
+		const thinking = row.thinking;
+		models.push({
+			id: `${row.owned_by}/${row.model_id}`,
+			gatewayModelId: row.id,
+			name: row.display_name,
+			kind: row.kind,
+			api: "pi-native",
+			provider: NATIVE_PROXY_PROVIDER_ID,
+			baseUrl,
+			transport: "pi-native",
+			identity: classifyModel(row.owned_by, row.model_id, { lenient: true }),
+			compat: undefined,
+			reasoning: row.reasoning,
+			thinking: thinking && {
+				mode: thinking.mode,
+				efforts: thinking.efforts,
+				defaultLevel: thinking.defaultLevel,
+				effortMap: thinking.effortMap,
+				requiresEffort: thinking.requiresEffort || (!thinking.unverified && !thinking.canDisable) || undefined,
+				suppressWhenOff: thinking.canDisable ? thinking.suppressWhenOff : undefined,
+				unverified: thinking.unverified,
+			},
+			input: row.input_modalities,
+			supportsTools: row.supports_tools,
+			contextWindow: row.context_length ?? null,
+			contextWindowAuthoritative: true,
+			maxTokens: row.max_output_tokens ?? null,
+			cost: row.cost,
+			pricingStatus: row.pricing_status === "fixed" ? undefined : row.pricing_status,
+		});
+	}
+	return models;
 }
 
 type ProxyModelEntry = {

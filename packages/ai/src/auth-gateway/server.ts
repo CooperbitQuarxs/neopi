@@ -34,6 +34,7 @@ import { clampThinkingLevelForModel, getSupportedEfforts } from "@oh-my-pi/pi-ca
 import { type ModelKind, modelKind } from "@oh-my-pi/pi-catalog/types";
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import { USAGE_REPORT_TTL_MS } from "../auth/sqlite-credential-store";
+import type { StoredAuthCredential } from "../auth/types";
 import { isUsageLimitExhausted } from "../auth/usage-report";
 import { classifyGatewayError } from "../error/gateway";
 import * as anthropicMessages from "../providers/anthropic-messages-server";
@@ -49,6 +50,7 @@ import { parseBind } from "../utils/parse-bind";
 import { resolvePeer } from "../utils/resolve-peer";
 import { type AuthGatewayAdminContext, handleAuthGatewayAdmin, isAuthGatewayAdminPath } from "./admin";
 import { applyCallerTrust } from "./caller-options";
+import { AUTH_GATEWAY_CATALOG_VERSION, type AuthGatewayCatalogRow, authGatewayCatalogRow } from "./catalog";
 import { type AuthGatewayClient, type AuthGatewayClientScope, AuthGatewayClientTable } from "./clients";
 import {
 	type AuthGatewayBootOptions,
@@ -841,51 +843,21 @@ async function handleCredentialsCheck(opts: AuthGatewayRouteOptions, signal: Abo
 	return json(200, { generatedAt: Date.now(), credentials });
 }
 
-/**
- * Row shape for `GET /v1/models`. Beyond the OpenAI-standard `id`/`object`/
- * `owned_by`, rows advertise the catalog metadata OpenAI-compatible clients
- * (NeoPi's own proxy discovery, Zed's openai_compatible provider, ...) read to
- * size and capability-gate discovered models: `context_length`,
- * `max_output_tokens`, `input_modalities`, and `supports_tools` (only emitted
- * when the catalog explicitly reports `false`; absent means usable). `kind` is
- * emitted for non-chat rows (`judge`, `image`, `tts`, `stt`, `embedding`,
- * `rerank`, `video`) so clients can keep them off chat routes; absent means chat.
- */
-interface ModelListRow {
-	id: string;
-	object: "model";
-	owned_by: string;
-	api: Api;
-	kind?: ModelKind;
-	display_name: string;
-	context_length?: number;
-	max_output_tokens?: number;
-	input_modalities: ("text" | "image")[];
-	supports_tools?: boolean;
-}
-
+/** OpenAI-compatible list with versioned NeoPi extensions for native discovery. */
 function handleModelsList(opts: AuthGatewayRouteOptions): Response {
 	const seen = new Set<string>();
-	const data: ModelListRow[] = [];
+	const data: AuthGatewayCatalogRow[] = [];
 	for (const model of opts.listModels?.() ?? []) {
 		const id = `${model.provider}/${model.id}`;
 		if (seen.has(id)) continue;
 		seen.add(id);
-		const row: ModelListRow = {
-			id,
-			object: "model",
-			owned_by: model.provider,
-			api: model.api,
-			display_name: model.name,
-			input_modalities: model.input,
-		};
-		if (modelKind(model) !== "chat") row.kind = modelKind(model);
-		if (model.contextWindow != null) row.context_length = model.contextWindow;
-		if (model.maxTokens != null) row.max_output_tokens = model.maxTokens;
-		if (model.supportsTools === false) row.supports_tools = false;
-		data.push(row);
+		data.push(authGatewayCatalogRow(model));
 	}
-	return json(200, { object: "list", data });
+	return json(
+		200,
+		{ object: "list", pi_catalog: AUTH_GATEWAY_CATALOG_VERSION, data },
+		{ "Cache-Control": "no-store" },
+	);
 }
 
 /** Why a scoped client cannot force `/v1/models/refresh`: discovery runs for the whole gateway. */
@@ -1065,17 +1037,28 @@ function scopeRouteOptions(
 ): AuthGatewayRouteOptions {
 	if (!client.limitsModels) return { ...opts, client, spendReservation };
 	const { resolveModel, listModels } = opts;
+	let credentialsByProvider: Map<string, StoredAuthCredential[]> | undefined;
+	const listCredentials = (provider: string): StoredAuthCredential[] => {
+		credentialsByProvider ??= new Map();
+		let result = credentialsByProvider.get(provider);
+		if (result === undefined) {
+			result = opts.storage.credentials.list(provider);
+			credentialsByProvider.set(provider, result);
+		}
+		return result;
+	};
 	return {
 		...opts,
 		client,
 		spendReservation,
 		resolveModel: (id, options) => {
-			const accepts = (model: Model<Api>): boolean => client.allows(model) && (options?.accepts?.(model) ?? true);
+			const accepts = (model: Model<Api>): boolean =>
+				client.allows(model, listCredentials) && (options?.accepts?.(model) ?? true);
 			const model = resolveModel(id, { ...options, accepts });
 			// Checked again so a resolver that ignores `accepts` still never serves a refused model.
 			return model && accepts(model) ? model : undefined;
 		},
-		listModels: listModels && (() => [...listModels()].filter(model => client.allows(model))),
+		listModels: listModels && (() => [...listModels()].filter(model => client.allows(model, listCredentials))),
 	};
 }
 

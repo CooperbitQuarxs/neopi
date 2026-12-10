@@ -306,10 +306,8 @@ export class CredentialHealth implements HealthApi {
 			const cred = row.credential;
 			let initialRequest: UsageRequestDescriptor;
 			if (cred.type === "api_key") {
-				// Stored keys may be references (env var name, "!command") — probe
-				// with the resolved secret, not the reference string, so both the
-				// usage probe and the completion probe exercise the real bytes.
-				const apiKey = await this.#deps.overrides.resolve(cred.key);
+				// Only unbound stored keys can be local env or command references.
+				const apiKey = await this.#deps.overrides.resolveStored(cred);
 				if (!apiKey) {
 					base.reason = "api key reference could not be resolved";
 					results.push(base);

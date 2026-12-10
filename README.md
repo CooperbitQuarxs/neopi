@@ -197,6 +197,34 @@ that an approved tailnet client with a scoped key can GET `/v1/models`, the
 same client without a key gets 401, and an unauthorized tailnet or non-tailnet
 client cannot connect. To unpublish, run `tailscale serve --https=443 off`.
 
+## Connect to the NeoPi gateway
+
+Use an inference key assigned by your administrator:
+
+```sh
+npi login proxy --url https://gateway.example.com
+```
+
+The same certificate confirmation and hidden key prompt described below for
+NeoProxy apply. The key is bound to the exact origin, including its port.
+You can keep both connections in one profile; `proxy` and `neoproxy` store
+their endpoints, keys, and trust separately.
+
+Select a granted chat model with `/model proxy/<provider>/<model>`, for
+example `proxy/anthropic/claude-opus-5-5`. The qualified name disambiguates
+models with the same slug on different providers. NeoPi uses the gateway's
+reasoning controls, modalities, limits, and price card, and sends requests
+over its native protocol without using local upstream credentials. Refresh
+the grant list with `npi models refresh proxy`. An explicit CLI selector
+`--model proxy/<provider>/<model>` reports a missing grant rather than
+falling back to another provider with the same model ID.
+
+For direct gateway API callers, the `id` in `GET /v1/models` is the exact
+request selector. Bare model IDs choose the highest-priority eligible
+provider; a denied qualified ID never falls back to another provider.
+The gateway can accept an unlisted qualified ID when a grant permits it,
+but inferred metadata for that ID is not published in the catalog.
+
 ## Connect to NeoProxy
 
 NeoProxy keeps provider accounts and routing on the proxy. Connect NeoPi with
