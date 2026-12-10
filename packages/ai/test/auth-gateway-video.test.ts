@@ -3,6 +3,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import {
+	AUTH_GATEWAY_SELECTION_PATH,
 	AuthGatewayActivity,
 	type AuthGatewayBootOptions,
 	type AuthGatewayClient,
@@ -55,7 +56,7 @@ function model(id: string, api: Api = "openrouter-video", kind: "video" | undefi
 
 interface HarnessOptions extends Pick<
 	AuthGatewayBootOptions,
-	"activity" | "clients" | "drain" | "spendLedger" | "videoPollIntervalMs" | "videoShutdownGraceMs"
+	"activity" | "clients" | "drain" | "selection" | "spendLedger" | "videoPollIntervalMs" | "videoShutdownGraceMs"
 > {
 	bearerTokens?: AuthGatewayBootOptions["bearerTokens"];
 	beforeSubmit?: (signal: AbortSignal) => Promise<void>;
@@ -265,8 +266,8 @@ describe("auth-gateway asynchronous video generation", () => {
 		}
 	});
 
-	it("submits with the broker credential and returns an opaque gateway job id", async () => {
-		harness = await boot();
+	it("submits with the selected broker credential and reports the unpinned decision", async () => {
+		harness = await boot({ selection: {} });
 		const { response, body } = await submit(harness);
 		expect(response.status).toBe(202);
 		const gatewayId = body.id;
@@ -300,6 +301,24 @@ describe("auth-gateway asynchronous video generation", () => {
 				},
 			},
 		]);
+		const requestId = response.headers.get("x-request-id");
+		const receipt = await fetch(`${harness.url}${AUTH_GATEWAY_SELECTION_PATH}?requestId=${requestId}`, {
+			headers: gatewayHeaders(),
+		});
+		expect(receipt.status).toBe(200);
+		expect(await receipt.json()).toMatchObject({
+			requestId,
+			outcome: "succeeded",
+			attempts: [
+				{
+					number: 1,
+					selection: {
+						reason: "native_policy",
+						selected: { credentialId: harness.storage.credentials.list("openrouter")[0]!.id },
+					},
+				},
+			],
+		});
 	});
 
 	it("polls upstream, rewrites content URLs, and records reported completion cost", async () => {

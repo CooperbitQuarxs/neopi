@@ -147,9 +147,13 @@ export class AuthGatewayRequestSelection {
 		);
 	}
 
-	inherit<T extends ResolvedApiKey>(next: T): T {
-		const previous = this.#accepted();
-		return previous && previous.credentialId === next.credentialId ? this.#bind(next, previous) : next;
+	inherit<T extends ResolvedApiKey>(next: T, source?: ResolvedApiKey): T {
+		const binding =
+			source === undefined ? providerCredentialBindingScope.getStore() : source[providerCredentialBinding];
+		const previous = binding && this.#staged.get(binding);
+		return previous && previous.credentialId === next.credentialId
+			? this.#bind(next, previous, next.oauthIdentity?.accountId ?? previous.accountId)
+			: next;
 	}
 
 	#bind<T extends ResolvedApiKey>(

@@ -716,7 +716,9 @@ export function buildGatewayApiKeyResolver(
 			}
 			provenance.record(pinned);
 			if (pinned) {
-				pinned = stageDirectGatewaySelection(opts, model, pinned, "pinned");
+				// Revalidating a pin keeps the admission decision, including video job pins
+				// created after normal selection. It is not a new owner choice.
+				pinned = opts.activityRequest?.selection?.inherit(pinned, initialKey) ?? pinned;
 				onResolvedKey?.(pinned);
 			}
 			return pinned;
