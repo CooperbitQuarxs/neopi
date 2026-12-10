@@ -78,6 +78,10 @@ for (const command of BUILTIN_SLASH_COMMAND_REGISTRY) {
 
 export const BUILTIN_SLASH_COMMAND_RESERVED_NAMES: ReadonlySet<string> = new Set(BUILTIN_SLASH_COMMAND_LOOKUP.keys());
 
+function lookupBuiltinAliasProvenance(alias: string) {
+	return entryProvenance("commands", alias);
+}
+
 /** Builtin command metadata used for slash-command autocomplete and help text. */
 export const BUILTIN_SLASH_COMMAND_DEFS: ReadonlyArray<BuiltinSlashCommand> = BUILTIN_SLASH_COMMAND_REGISTRY.map(
 	command => ({
@@ -92,6 +96,7 @@ export const BUILTIN_SLASH_COMMAND_DEFS: ReadonlyArray<BuiltinSlashCommand> = BU
 		},
 		icon: command.icon,
 		provenance: entryProvenance("commands", command.name),
+		getAliasProvenance: command.aliases || command.hiddenAliases ? lookupBuiltinAliasProvenance : undefined,
 		subcommands: command.subcommands,
 		subcommandOptional: command.subcommandOptional,
 		get inlineHint() {

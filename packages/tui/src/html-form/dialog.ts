@@ -84,6 +84,7 @@ import { OrderedPastes } from "../prompt/ordered-pastes";
 import type { AskDialogInputGuard } from "../overlays/ask-dialog";
 import { wrapPrefixedLine } from "../render/hanging-wrap";
 import { ImageProtocol, TERMINAL } from "../terminal-capabilities";
+import { provenanceColor, uiProvenance, uiProvenanceSuffix } from "../theme/provenance";
 import { getEditorTheme, type ThemeColor, theme } from "../theme/theme";
 import { optionMarker } from "../tools/ask";
 import type { Component, Focusable } from "../tui";
@@ -1626,7 +1627,7 @@ export class HtmlFormDialog implements Component, Focusable {
 
 	#titleText(): string {
 		const progress = this.#progress();
-		const title = `${this.#options.title ?? DEFAULT_TITLE}${progress ? ` · ${progress}` : ""}`;
+		const title = `${this.#options.title ?? DEFAULT_TITLE}${uiProvenanceSuffix("features", "html-form", true)}${progress ? ` · ${progress}` : ""}`;
 		return this.#remaining === undefined ? title : `${title} (${this.#remaining}s)`;
 	}
 
@@ -2156,6 +2157,10 @@ export class HtmlFormDialog implements Component, Focusable {
 			}
 		});
 		return askCard({
+			tag: [
+				span("ask", "accent"),
+				span(uiProvenanceSuffix("features", "html-form"), provenanceColor(uiProvenance("features", "html-form"))),
+			],
 			progress: this.#progress(),
 			body,
 			skip,

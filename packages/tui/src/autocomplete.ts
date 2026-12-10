@@ -273,6 +273,8 @@ export interface SlashCommand {
 	/** Named icon for TSP terminals, drawn instead of the {@link icon} glyph. */
 	iconName?: string;
 	provenance?: EntryProvenance;
+	/** Lookup for alternate accepted spellings. An undefined result leaves the alias unmarked. */
+	getAliasProvenance?: (alias: string) => EntryProvenance | undefined;
 	argumentHint?: string;
 	/** Whether the command consumes argument text after the command name. False means the full input stays normal prompt text once args are present. */
 	allowArgs?: boolean;
@@ -442,6 +444,11 @@ function getAutocompleteCommandName(cmd: CommandEntry): string | undefined {
 	return ("getAutocompleteName" in cmd && cmd.getAutocompleteName?.()) || getCommandName(cmd);
 }
 
+function getCommandProvenance(cmd: CommandEntry, name: string): EntryProvenance | undefined {
+	if ("name" in cmd && name !== cmd.name && cmd.getAliasProvenance) return cmd.getAliasProvenance(name);
+	return cmd.provenance;
+}
+
 export function scoreCommandTextMatch(lowerPrefix: string, lowerTarget: string): number {
 	if (lowerPrefix.length === 0) return 1;
 	if (lowerPrefix === lowerTarget) return 1000;
@@ -510,7 +517,7 @@ function buildSlashCommandCompletions(
 			const fullDesc = resolveFullDesc();
 			best = {
 				value: name,
-				label: ("name" in cmd ? name : cmd.label) + provenanceSuffix(cmd.provenance),
+				label: ("name" in cmd ? name : cmd.label) + provenanceSuffix(getCommandProvenance(cmd, name)),
 				score: primaryScore,
 				usage,
 				...(cmd.icon && { icon: cmd.icon }),
@@ -533,7 +540,7 @@ function buildSlashCommandCompletions(
 				const fullDesc = resolveFullDesc();
 				best = {
 					value: alias,
-					label: alias + provenanceSuffix(cmd.provenance),
+					label: alias + provenanceSuffix(getCommandProvenance(cmd, alias)),
 					score: aliasScore,
 					usage,
 					...(cmd.icon && { icon: cmd.icon }),
@@ -564,7 +571,7 @@ function buildSlashCommandCompletions(
 				if (!alias.toLowerCase().startsWith(lowerPrefix)) continue;
 				matches.push({
 					value: alias,
-					label: alias + provenanceSuffix(cmd.provenance),
+					label: alias + provenanceSuffix(getCommandProvenance(cmd, alias)),
 					description: getStaticCommandDescription(cmd),
 					score: scoreCommandTextMatch(lowerPrefix, alias.toLowerCase()),
 					usage: commandUsage?.(name) ?? 0,

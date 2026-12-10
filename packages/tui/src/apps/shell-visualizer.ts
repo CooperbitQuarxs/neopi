@@ -4,6 +4,7 @@ import { matchesKey } from "../keys";
 import { node } from "../native/describe";
 import type { DescribeContext, NativeNode, NativeUiEvent } from "../native/node";
 import { formatDuration } from "../render/render-utils";
+import { uiProvenanceSuffix } from "../theme/provenance";
 import { theme } from "../theme/theme";
 import type { Component } from "../tui";
 import { truncateToWidth, wrapTextWithAnsi } from "../utils";
@@ -125,7 +126,8 @@ export class ShellVisualizer implements Component {
 			layer => `${t(`cli.commands.shell_visualizer.layer.${layer}`)}:${prefs.layers[layer] ? on : off}`,
 		).join("  ");
 		const header = [
-			theme.bold(t("cli.commands.shell_visualizer.title", { close })),
+			theme.bold(t("cli.commands.shell_visualizer.title", { close })) +
+				uiProvenanceSuffix("features", "shell-visualizer", true),
 			headings,
 			layers,
 			t("cli.commands.shell_visualizer.controls", { split: prefs.split ? on : off }),

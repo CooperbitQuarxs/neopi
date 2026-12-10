@@ -2524,12 +2524,18 @@ export class ModelBrowser implements Component {
 		});
 		// Quick-role rows (`@role`) name the role and trail the model they apply.
 		const quickRole = item.provider === "" && item.id.startsWith("@");
+		const role = quickRole ? item.id.slice(1) : undefined;
+		const provenance = role && uiProvenance("roles", role);
+		const label = this.#pickerLabel(item);
 		const reason = this.#availabilityReason(item);
 		const value: TspPickerItem = {
 			id: item.selector,
-			label: item.discovery
-				? [span(`${theme.symbol("provenance.star")} `, item.discovery.color), span(this.#pickerLabel(item))]
-				: this.#pickerLabel(item),
+			label:
+				role && provenance
+					? [span(label), span(uiProvenanceSuffix("roles", role), provenanceColor(provenance))]
+					: item.discovery
+						? [span(`${theme.symbol("provenance.star")} `, item.discovery.color), span(label)]
+						: label,
 			mark: providerMark(item.model.provider),
 			mono: true,
 			...(quickRole

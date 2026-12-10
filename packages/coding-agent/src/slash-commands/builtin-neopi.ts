@@ -11,6 +11,7 @@ import {
 	runWithoutDetachedDraft,
 } from "@oh-my-pi/pi-tui/draft-scope";
 import { formatVisionMarker } from "@oh-my-pi/pi-tui/prompt/composer-attachments";
+import { uiProvenanceSuffix } from "@oh-my-pi/pi-tui/theme/provenance";
 import { logger } from "@oh-my-pi/pi-utils";
 import { currentControlActor } from "../control/actor";
 import * as prompt from "@oh-my-pi/pi-utils/prompt";
@@ -882,7 +883,13 @@ export const BUILTIN_NEOPI_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		handleTui: async (command, runtime) => {
 			clearSubmittedText(runtime);
 			try {
-				runtime.ctx.showStatus(await runProxySlash(command.args));
+				const status = await runProxySlash(command.args);
+				const { verb } = parseSubcommand(command.args);
+				runtime.ctx.showStatus(
+					verb === "admin"
+						? `Auth gateway admin${uiProvenanceSuffix("features", "proxy-admin", true)}\n${status}`
+						: status,
+				);
 			} catch (error) {
 				runtime.ctx.showError(errorMessage(error));
 			}
@@ -911,7 +918,9 @@ export const BUILTIN_NEOPI_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			ctx.editor.setText("");
 			const { verb, rest } = parseSubcommand(command.args);
 			if (verb === "" || verb === "status") {
-				ctx.showStatus(describeNeoProxy(ctx.session.modelRegistry));
+				const status = describeNeoProxy(ctx.session.modelRegistry);
+				const marker = uiProvenanceSuffix("features", "neoproxy-panel", true);
+				ctx.showStatus(status.replace("NeoProxy", `NeoProxy${marker}`));
 				return;
 			}
 			if (verb === "url" && rest.trim()) {

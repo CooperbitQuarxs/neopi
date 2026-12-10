@@ -1004,8 +1004,9 @@ export class StatusLineConfigOverlayComponent implements Component {
 			case "widget": {
 				const { id, enabled } = line.row;
 				const templated = this.#templates[id] !== undefined ? " ✎" : "";
+				const provenanceId = parseUsageBarSegmentId(id) ? "usage:<provider>:<windowId>[:<tier>]" : id;
 				return style(
-					`[${enabled ? "x" : " "}] ${segmentLabel(id)}${uiProvenanceSuffix("statusSegments", parseUsageBarSegmentId(id) ? "usage" : id, true)} · ${sanitizeStatusText(id)}${templated}`,
+					`[${enabled ? "x" : " "}] ${segmentLabel(id)}${uiProvenanceSuffix("statusSegments", provenanceId, true)} · ${sanitizeStatusText(id)}${templated}`,
 					!enabled,
 				);
 			}

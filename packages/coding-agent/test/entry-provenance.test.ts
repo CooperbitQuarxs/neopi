@@ -34,6 +34,7 @@ test("amethyst Nerd Settings and builtin completions retain upstream stars and d
 			["tui.motion", "provenanceSilver", "provenance.star"],
 			["computer.backgroundFallback", "provenanceBronze", "provenance.star"],
 			["symbolBrandGlyph", "success", "provenance.moon"],
+			["irc.operator.directMessages", "provenancePurple", "provenance.moon"],
 			["settings.defaultScope", "provenancePurple", "provenance.moon"],
 			["language", "provenancePurple", "provenance.moon"],
 		] as const) {
@@ -62,7 +63,10 @@ test("amethyst Nerd Settings and builtin completions retain upstream stars and d
 			["commit", "provenanceGold", "provenance.star"],
 			["unpin", "provenanceSilver", "provenance.star"],
 			["local", "provenanceBronze", "provenance.star"],
+			["subagents", "provenanceBronze", "provenance.star"],
 			["persona", "success", "provenance.moon"],
+			["proxy", "provenancePurple", "provenance.moon"],
+			["idioma", "provenancePurple", "provenance.moon"],
 			["personality", "provenancePurple", "provenance.moon"],
 		] as const) {
 			const item = provider.trySyncSlashCompletion(`/${name}`)!.items.find(candidate => candidate.value === name)!;
@@ -70,6 +74,10 @@ test("amethyst Nerd Settings and builtin completions retain upstream stars and d
 			expect(provider.applyCompletion([`/${name}`], 0, name.length + 1, item, `/${name}`).lines).toEqual([
 				`/${name} `,
 			]);
+		}
+		for (const name of ["hub", "models"]) {
+			const item = provider.trySyncSlashCompletion(`/${name}`)!.items.find(candidate => candidate.value === name);
+			expect(item?.label).toBe(name);
 		}
 	} finally {
 		setThemeInstance(previousTheme);

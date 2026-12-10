@@ -1073,7 +1073,7 @@ export class CommandController {
 			this.ctx.ui.requestRender();
 			return;
 		}
-		this.#showMarkdownPanel(t("commands.controller.shortcuts"), buildHotkeysMarkdown(bindings));
+		this.#showMarkdownPanel(t("commands.controller.shortcuts"), buildHotkeysMarkdown(bindings, true));
 	}
 
 	handleToolsCommand(): void {

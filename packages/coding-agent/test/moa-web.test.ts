@@ -175,13 +175,13 @@ describe("Mixture web editor", () => {
 			const url = open();
 			const spanish = await (await request(url, "")).text();
 			expect(spanish).toContain('<html lang="es">');
-			expect(spanish).toContain("<title>Estudio de mezclas · NeoPi</title>");
+			expect(spanish).toContain("<title>Estudio de mezclas · NeoPi ☾</title>");
 			const payload = /<script type="application\/json" id="editor-i18n">([^<]*)<\/script>/.exec(spanish);
 			expect(JSON.parse(payload![1]!)).toMatchObject({ "app.title": "Estudio de mezclas" });
 
 			const english = await (await request(url, "?lang=en")).text();
 			expect(english).toContain('<html lang="en">');
-			expect(english).toContain("<title>Mixture Studio · NeoPi</title>");
+			expect(english).toContain("<title>Mixture Studio · NeoPi ☾</title>");
 			const scripts = (page: string) => page.match(/<script src="[^"]+"><\/script>/g);
 			expect(scripts(spanish)).toEqual(scripts(english));
 		} finally {

@@ -186,7 +186,7 @@ test("the model hub describes a data-first picker when the terminal has the kind
 		layout: "rows",
 		preview: "below",
 		icon: "cpu",
-		title: "Models",
+		title: `Models ${theme.symbol("provenance.moon")}`,
 		scope: "all",
 	});
 	expect(p.scopes).toEqual(
@@ -298,7 +298,10 @@ test.each([false, true])("pins and ages discovered models in the hub (session on
 		const picker = () => props(hub.describe(withPicker));
 		const folders = picker().scopes?.filter(scope => scope.group === "Folders") ?? [];
 		expect(folders.map(scope => scope.id)).toEqual(["newModels", "folder:Review"]);
-		expect(folders[0]?.label).toEqual([expect.objectContaining({ s: "provenancePurple" })]);
+		expect(folders[0]?.label).toEqual([
+			{ t: "New models" },
+			{ t: ` ${theme.symbol("provenance.moon")}`, s: "provenancePurple" },
+		]);
 		hub.handleNativeEvent({ type: "action", key: "", act: "scope", value: "newModels", mods: [] });
 		for (const act of ["folderRename", "folderDelete", "folderClear", "folderRemove"]) {
 			expect(picker().actions?.some(action => action.id === act)).toBe(false);
@@ -814,7 +817,7 @@ test("the fullscreen session picker toggles the configured temporary Task target
 	hub.handleInput("\x1bt");
 	const task = hub.navigationSnapshot();
 	expect(hub.describe(withPicker).p).toMatchObject({
-		title: "Task model",
+		title: `Task model ${theme.symbol("provenance.moon")}`,
 		tone: "error",
 		current: ["openai/gpt-5.6"],
 		selected: "openai/gpt-5.6",
@@ -826,12 +829,15 @@ test("the fullscreen session picker toggles the configured temporary Task target
 	hub.handleNativeEvent({ type: "action", key: "", act: "scope", value: "provider:openai", mods: [] });
 	hub.handleInput("\x1bt");
 	expect(hub.describe(withPicker).p).toMatchObject({
-		title: "Session model",
+		title: `Session model ${theme.symbol("provenance.moon")}`,
 		current: ["demo/demo"],
 		selected: "demo/demo",
 	});
 	hub.restoreNavigation(task);
-	expect(hub.describe(withPicker).p).toMatchObject({ title: "Task model", tone: "error" });
+	expect(hub.describe(withPicker).p).toMatchObject({
+		title: `Task model ${theme.symbol("provenance.moon")}`,
+		tone: "error",
+	});
 	hub.restoreNavigation(session);
 	hub.handleNativeEvent({ type: "activate", key: "", item: "demo/demo" });
 	expect(picked).toEqual(["task:openai/gpt-5.6", "session:demo/demo"]);

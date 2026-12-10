@@ -3,7 +3,7 @@
 		"tag": "v18.10.3+build.40993232157.1",
 		"commit": "4f821b135cda8a46ab7669c8522f9e58fe4a84d0"
 	},
-	"forkRevision": "d7cc72d14e296fbab25810f41a1c47be150dec3d",
+	"forkRevision": "c0b17f45c9125c34de1296d4cc59b9f365af24a9",
 	"fork": {
 		"stable": {
 			"settings": [
@@ -101,9 +101,7 @@
 				"eventAudio.minIntervalMs",
 				"eventAudio.streamIntervalMs",
 				"irc.history.maxEntries",
-				"irc.operator.directMessages",
 				"irc.operator.handle",
-				"irc.operator.notifyDefault",
 				"irc.operator.relayToMainTranscript",
 				"irc.operator.viewerEnabled",
 				"issues.checkouts",
@@ -158,7 +156,6 @@
 				"sidebar.side",
 				"sidebar.splitAt",
 				"sidebar.view",
-				"sidebar.width.columns",
 				"sidebar.width.max",
 				"sidebar.width.min",
 				"sidebar.width.ratio",
@@ -207,6 +204,7 @@
 				"issue",
 				"kernel",
 				"launch-profile",
+				"live model",
 				"loadout",
 				"moa",
 				"monitor",
@@ -224,12 +222,17 @@
 				"advisor.delivery.blocker",
 				"advisor.delivery.concern",
 				"advisor.delivery.nit",
-				"chronicler.recall.branchFloor",
+				"auth.proxy.redeemCodexResetCredits",
 				"chronicler.notices",
+				"chronicler.recall.branchFloor",
 				"customPersonalities",
 				"display.shortModelSlugs",
+				"irc.operator.directMessages",
+				"irc.operator.notifyDefault",
 				"language",
 				"live.persona",
+				"modelFolders",
+				"modelVariants",
 				"models.catalogProviderStalenessMinutes",
 				"models.catalogRefreshCycleMinutes",
 				"models.defaultScope",
@@ -237,6 +240,10 @@
 				"models.sessionPicker",
 				"notifyAgent.when",
 				"settings.defaultScope",
+				"sidebar.agents.autoscroll",
+				"sidebar.agents.filters",
+				"sidebar.agents.order",
+				"sidebar.width.columns",
 				"task.definitionGenerationConversationTtlMs",
 				"update.auto",
 				"update.channel"
@@ -244,6 +251,7 @@
 			"commands": [
 				"advisor restart",
 				"chron",
+				"idioma",
 				"language",
 				"live configure",
 				"moa web",
@@ -347,7 +355,7 @@
 		},
 		{
 			"version": "18.14.0",
-			"previous": "81e1d892",
+			"previous": "81e1d8927a3c16cfaff2e9456baa8c060e1e0e9b",
 			"through": "31147f9d1a76608549821c3759f8487b4d66c72d",
 			"entries": {
 				"settings": [
@@ -375,7 +383,108 @@
 					"tools.xdevNotices",
 					"tui.completeScrollback"
 				],
-				"commands": ["forget-approvals", "local"]
+				"commands": ["forget-approvals", "local", "subagents"]
+			}
+		},
+		{
+			"version": "18.10.3",
+			"previous": "cb0d5295e5edd48d000c1979e195186ec92aac79",
+			"through": "81e1d8927a3c16cfaff2e9456baa8c060e1e0e9b",
+			"entries": {
+				"settings": [
+					"archive.enabled",
+					"bash.gitGuard",
+					"compaction.modelThresholds",
+					"compaction.modelThresholdsEnabled",
+					"composer.predictions",
+					"contextFiles.extra",
+					"expandThinkingBlocks",
+					"providers.muse-code.storeResponses",
+					"retry.fallbackOn",
+					"speech.speed",
+					"task.agentAccountPools",
+					"task.agentSoftRequestBudget",
+					"task.completionProbe",
+					"task.structured",
+					"terminal.programStatus",
+					"title.generator",
+					"title.icons",
+					"tts.localSpeed",
+					"tui.autoGraph",
+					"tui.renderSvg",
+					"worktree.onExit",
+					"worktree.onStart"
+				],
+				"commands": ["effort"]
+			}
+		},
+		{
+			"version": "18.4.10",
+			"previous": "d3a32f6c9e2db84a54741464099422b8f2b2ad51",
+			"through": "cb0d5295e5edd48d000c1979e195186ec92aac79",
+			"entries": {
+				"settings": ["advisor.reviewInterval", "advisor.reviewMode"],
+				"commands": []
+			}
+		},
+		{
+			"version": "18.4.9",
+			"previous": "7853b4e499936f9dcc13c9b64adb55f6b342aabf",
+			"through": "d3a32f6c9e2db84a54741464099422b8f2b2ad51",
+			"entries": {
+				"settings": [
+					"browser.tern",
+					"display.subagentLivePreview",
+					"gc.stale",
+					"gc.staleRetainDays",
+					"gc.staleRetainNewest",
+					"input.bareExitOnEmptySession",
+					"input.bareSlashCommands",
+					"modelPresets",
+					"providers.cacheWarming",
+					"ratchet.enabled",
+					"task.speculativeLaunch",
+					"telemetry.otlpExportEnabled",
+					"tools.artifactMaxBytes"
+				],
+				"commands": ["modelpreset", "ratchet"]
+			}
+		},
+		{
+			"version": "18.3.2",
+			"previous": "e4151593ace2781d1dc2f06d760301f88af3e9dc",
+			"through": "7853b4e499936f9dcc13c9b64adb55f6b342aabf",
+			"entries": {
+				"settings": [
+					"advisor.evictStaleResults",
+					"auth.accountPolicies",
+					"edit.modelVariants",
+					"ida.installDir",
+					"ida.python",
+					"mcp.startupTimeoutMs",
+					"providers.anthropic.slowMode",
+					"providers.openaiLiveSteering",
+					"task.agentCompactionThresholdOverrides"
+				],
+				"commands": ["annotate", "slow"]
+			}
+		},
+		{
+			"version": "18.2.11",
+			"previous": "37273117021129e96bd05d8277b140ec3fd61990",
+			"through": "e4151593ace2781d1dc2f06d760301f88af3e9dc",
+			"entries": {
+				"settings": [
+					"claudeResets.keepCredits",
+					"claudeResets.minBlockedMinutes",
+					"claudeResets.salvageHorizonHours",
+					"eval.autoProvision",
+					"find.enabled",
+					"magicKeywords.jevify",
+					"skills.registryUrl",
+					"ttsr.judge"
+				],
+				"commands": ["record", "skills"]
 			}
 		}
 	]

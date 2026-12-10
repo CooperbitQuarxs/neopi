@@ -6,7 +6,8 @@ import { bottomBorder, divider, row, topBorder } from "../chrome/overlay-box";
 import { matchesKey } from "../keys";
 import { routeSgrMouseInput } from "../mouse";
 import { getSelectListTheme, theme } from "../theme";
-import { text } from "../native/describe";
+import { provenanceColor, uiProvenance, uiProvenanceSuffix } from "../theme/provenance";
+import { span, text } from "../native/describe";
 import type { DescribeContext, NativeNode, NativeUiEvent } from "../native/node";
 import { overlayCard } from "../native/overlay";
 import { picker, pickerAction, pickerEvent, routeSelectListPicker, selectListPicker } from "../native/picker";
@@ -294,7 +295,7 @@ export class AdvisorActivationSetOverlayComponent implements Component {
 						: this.#dirty
 							? t("overlaysModel.advisorActivationSets.unsavedSuffix")
 							: "",
-				}),
+				}) + uiProvenanceSuffix("features", "advisor-activation-sets", true),
 			),
 			...summary.map(line => row(line, width)),
 			divider(width),
@@ -310,7 +311,13 @@ export class AdvisorActivationSetOverlayComponent implements Component {
 	describe(_cx: DescribeContext): NativeNode {
 		return overlayCard(
 			"omp.overlay.advisor-activation-set",
-			t("overlaysModel.advisorActivationSets.roleHeading", { role: sanitizeDisplayLine(this.#role) }),
+			[
+				span(t("overlaysModel.advisorActivationSets.roleHeading", { role: sanitizeDisplayLine(this.#role) })),
+				span(
+					uiProvenanceSuffix("features", "advisor-activation-sets"),
+					provenanceColor(uiProvenance("features", "advisor-activation-sets")),
+				),
+			],
 			[
 				...this.#summary().map(line => text(line, { wrap: "word" })),
 				picker({

@@ -3,6 +3,7 @@
 		"tag": "v18.10.3+build.40993232157.1",
 		"commit": "4f821b135cda8a46ab7669c8522f9e58fe4a84d0"
 	},
+	"forkRevision": "c0b17f45c9125c34de1296d4cc59b9f365af24a9",
 	"fork": {
 		"stable": {
 			"keybindings": [
@@ -31,7 +32,7 @@
 				"tui.select.search",
 				"tui.select.toggle"
 			],
-			"statusSegments": ["context_bar", "live"],
+			"statusSegments": ["context_bar", "live", "usage:<provider>:<windowId>[:<tier>]"],
 			"roles": [
 				"agent-author",
 				"chronicler",
@@ -46,21 +47,39 @@
 				"title"
 			],
 			"composerShapes": [],
-			"features": []
+			"features": ["irc-viewer", "model-hub"]
 		},
 		"nightly": {
-			"keybindings": ["app.agent.menu", "app.chain.skipStep", "app.irc.quickReply", "app.irc.traffic", "app.navigation.dismiss", "app.transcript.copyMode", "tui.editor.redo"],
-			"statusSegments": ["irc_unread", "irc_unread_hex", "irc_unread_k"],
+			"keybindings": [
+				"app.agent.menu",
+				"app.ask.cancel",
+				"app.chain.skipStep",
+				"app.irc.quickReply",
+				"app.irc.traffic",
+				"app.navigation.dismiss",
+				"app.settings.open",
+				"app.transcript.copyMode",
+				"tui.editor.redo"
+			],
+			"statusSegments": ["irc_unread", "irc_unread_hex", "irc_unread_k", "live_meter"],
 			"roles": [],
 			"composerShapes": [],
 			"features": [
-				"agent-menu",
+				"advisor-activation-sets",
 				"agent-definition-editor",
+				"agent-menu",
+				"irc-client",
+				"moa-web-editor",
 				"model-folder-rules",
+				"model-folders",
 				"model-variants",
+				"neoproxy-panel",
 				"new-models",
+				"personality-editor",
+				"proxy-admin",
 				"side-panel-filters",
 				"spawn-screen",
+				"task-model-picker",
 				"transcript-copy-mode"
 			]
 		}
@@ -68,26 +87,32 @@
 	"upstream": [
 		{
 			"version": "19.0.0",
+			"previous": "679691a78141de0dd6ba1b7a5d5c1b1d7d967a63",
+			"through": "028f1d6b495425022db0a417e4bb134a919cfed3",
 			"entries": {
 				"keybindings": [],
 				"statusSegments": [],
 				"roles": [],
 				"composerShapes": [],
-				"features": []
+				"features": ["activity-tray", "btw-note"]
 			}
 		},
 		{
 			"version": "18.18.8",
+			"previous": "31147f9d1a76608549821c3759f8487b4d66c72d",
+			"through": "679691a78141de0dd6ba1b7a5d5c1b1d7d967a63",
 			"entries": {
-				"keybindings": [],
-				"statusSegments": [],
+				"keybindings": ["app.ask.note", "app.btw.inject"],
+				"statusSegments": ["cache"],
 				"roles": [],
 				"composerShapes": [],
-				"features": []
+				"features": ["html-form", "link-browser", "shell-visualizer", "spotlight-sheet"]
 			}
 		},
 		{
 			"version": "18.14.0",
+			"previous": "81e1d8927a3c16cfaff2e9456baa8c060e1e0e9b",
+			"through": "31147f9d1a76608549821c3759f8487b4d66c72d",
 			"entries": {
 				"keybindings": [
 					"app.approval.approve",
@@ -98,6 +123,66 @@
 				],
 				"statusSegments": [],
 				"roles": ["widget"],
+				"composerShapes": [],
+				"features": ["approval-dialog", "context-viewer", "local-file-picker"]
+			}
+		},
+		{
+			"version": "18.10.3",
+			"previous": "cb0d5295e5edd48d000c1979e195186ec92aac79",
+			"through": "81e1d8927a3c16cfaff2e9456baa8c060e1e0e9b",
+			"entries": {
+				"keybindings": ["app.ask.hide", "app.tree.nextBranch", "app.tree.previousBranch"],
+				"statusSegments": [],
+				"roles": [],
+				"composerShapes": [],
+				"features": []
+			}
+		},
+		{
+			"version": "18.4.10",
+			"previous": "d3a32f6c9e2db84a54741464099422b8f2b2ad51",
+			"through": "cb0d5295e5edd48d000c1979e195186ec92aac79",
+			"entries": {
+				"keybindings": [],
+				"statusSegments": [],
+				"roles": [],
+				"composerShapes": [],
+				"features": []
+			}
+		},
+		{
+			"version": "18.4.9",
+			"previous": "7853b4e499936f9dcc13c9b64adb55f6b342aabf",
+			"through": "d3a32f6c9e2db84a54741464099422b8f2b2ad51",
+			"entries": {
+				"keybindings": [],
+				"statusSegments": [],
+				"roles": [],
+				"composerShapes": [],
+				"features": ["jobs-panel"]
+			}
+		},
+		{
+			"version": "18.3.2",
+			"previous": "e4151593ace2781d1dc2f06d760301f88af3e9dc",
+			"through": "7853b4e499936f9dcc13c9b64adb55f6b342aabf",
+			"entries": {
+				"keybindings": [],
+				"statusSegments": [],
+				"roles": [],
+				"composerShapes": [],
+				"features": ["annotation-overlay"]
+			}
+		},
+		{
+			"version": "18.2.11",
+			"previous": "37273117021129e96bd05d8277b140ec3fd61990",
+			"through": "e4151593ace2781d1dc2f06d760301f88af3e9dc",
+			"entries": {
+				"keybindings": [],
+				"statusSegments": [],
+				"roles": ["dictation", "image", "judge", "memory", "speech", "web"],
 				"composerShapes": [],
 				"features": []
 			}
