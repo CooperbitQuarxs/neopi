@@ -25,6 +25,9 @@ import type {
 /** Default bind. Loopback-only — front with reverse proxy for remote access. */
 export const DEFAULT_AUTH_GATEWAY_BIND = "127.0.0.1:4000";
 
+/** Protocol identity advertised by the live gateway's health endpoint. */
+export const AUTH_GATEWAY_HEALTH_SERVICE = "neopi-auth-gateway";
+
 /** Gateway-private selector. It is consumed server-side, never forwarded to providers. */
 export const NEOPROXY_CREDENTIAL_HEADER = "x-neopi-credential-id";
 

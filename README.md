@@ -59,7 +59,7 @@ Everything below is in `nightly` today and absent from upstream Oh My Pi. Upstre
 ### NeoProxy and auth
 
 - **NeoProxy** is a self-hosted proxy that holds provider accounts and routes inference. `npi login neoproxy --url …` connects with an administrator-assigned key; `/neoproxy` shows or changes the server and keys. See [Connect to NeoProxy](#connect-to-neoproxy).
-- **Auth gateway** additions: scoped keys, dollar budgets and an owner admin page.
+- **NeoPi proxy** runs the built-in auth gateway with scoped keys, dollar budgets and an owner admin page. Use `npi proxy` or `/proxy`; see [Run the NeoPi proxy](#run-the-neopi-proxy).
 
 ### Interface
 
@@ -126,6 +126,76 @@ cp packages/coding-agent/dist/npi ~/.local/bin/npi        # a dedicated npi path
 ```
 
 This repository does not prescribe a remote installer or a global package-manager install. The existing package scope and protocol identifiers remain `@oh-my-pi/*`; configuration remains under `~/.omp` unless `PI_CONFIG_DIR` or the documented profile settings select another location.
+
+## Run the NeoPi proxy
+
+NeoPi's built-in proxy serves inference using the profile's configured
+[auth broker](docs/auth-broker-gateway.md#auth-broker). Keep the broker private to the proxy host.
+Use different profiles and brokers for personal and shared deployments; each
+profile has its own owner token, scoped keys, spend/drain state, and runtime
+record. Configure each broker's credentials on its own host. The proxy and
+NeoProxy can run side by side on different ports.
+
+```sh
+npi --profile office proxy start                 # 127.0.0.1:4000 by default
+npi --profile office proxy status --json         # actual listener and authenticated broker readiness
+npi --profile office proxy admin                 # local /admin URL, no secret embedded
+npi --profile office proxy key create ci --models='anthropic/*' --cap-usd=10
+npi --profile office proxy stop
+```
+
+`start` waits for readiness and leaves the service running after the shell or
+TUI exits. Output goes to `auth-gateway.log` in the profile root. For a service
+supervisor, use `start --foreground`; `SIGINT`, `SIGTERM`, and `proxy stop`
+close active streams and flush state. Detached start does not restart on crash
+or reboot. `status` exits nonzero if the listener is down or its broker cannot
+authenticate. Use `--bind=127.0.0.1:4001` for a different local port. A profile
+allows one listener; `npi auth-gateway serve` runs the same service in the
+foreground, and its existing token, pairing and offline key commands still
+work. If a legacy foreground service cannot publish its runtime record, it
+keeps serving but must be stopped through that process, not `npi proxy stop`.
+Pair with `npi auth-gateway link --bind=HOST:PORT` in that case. Without
+`--bind`, pairing uses the runtime record if readable or probes the default
+listener address. Pairing only emits a link if the live gateway's health
+response identifies it as a NeoPi gateway accepting an owner bearer token.
+Listeners running with `--no-auth`, and older listeners that don't advertise
+their identity and auth mode, won't produce a link.
+`auth-gateway.runtime.json` is a sensitive, owner-only file: it contains
+the local lifecycle credential. Do not share it or make it group-readable.
+
+In the TUI, use `/proxy start`, `/proxy status` (or `/proxy`), `/proxy admin`,
+`/proxy key …`, and `/proxy stop` in the active profile. Key actions use the
+running proxy's owner API, so changes take effect immediately. A new key has
+no model grants unless you give it `--models` or explicitly use `--all-models`.
+`key set` with any spend limit replaces the whole cap; specify any other limits
+and the period you want to retain. `key revoke` removes the key. Create and
+rotate (`key set NAME --rotate`) return the new token once: shell stdout or a
+TUI clipboard transfer. Give callers only scoped keys. The owner token file,
+`auth-gateway.token` in the profile root, is for the administrator and goes into
+the admin page's token field, never the URL.
+
+### Publish to your tailnet only
+
+On an enrolled host, enable MagicDNS and HTTPS for
+[Tailscale Serve](https://tailscale.com/docs/reference/tailscale-cli/serve).
+In the tailnet's ACLs or grants, allow the intended identities to reach this
+host on TCP 443. Keep the proxy bound to `127.0.0.1` and bearer auth enabled.
+Publish **only** its inference HTTP port (not the broker, nor the local control
+listener):
+
+```sh
+tailscale serve --bg http://127.0.0.1:4000
+tailscale serve status
+```
+
+Share the reported `https://…ts.net` origin and the recipient's scoped NeoPi
+key separately. Tailscale restricts who can reach the listener; NeoPi's bearer
+still controls access to `/v1/*` and `/admin/api/*`. Use **Serve, not Funnel**;
+do not bind to `0.0.0.0`, forward the gateway port on your router, or use the
+legacy gateway's `--no-auth` when publishing. Before inviting users, check
+that an approved tailnet client with a scoped key can GET `/v1/models`, the
+same client without a key gets 401, and an unauthorized tailnet or non-tailnet
+client cannot connect. To unpublish, run `tailscale serve --https=443 off`.
 
 ## Connect to the NeoPi gateway
 
