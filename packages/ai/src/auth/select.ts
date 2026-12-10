@@ -119,10 +119,14 @@ export class CredentialSelector {
 
 	async hasGatewayCapacity(provider: string, accepts: (row: StoredAuthCredential) => boolean): Promise<boolean> {
 		await this.#deps.pool.adoptExternalChanges();
-		const capacities = this.#deps.gatewayCapacityPolicies ?? this.#deps.policies;
 		return this.#deps.pool
 			.list(provider)
-			.some(row => capacities.forCredential(provider, row.credential)?.capacityClass !== undefined && accepts(row));
+			.some(row => this.gatewayCapacityClass(provider, row.credential) !== undefined && accepts(row));
+	}
+
+	gatewayCapacityClass(provider: string, credential: AuthCredential): number | undefined {
+		const capacities = this.#deps.gatewayCapacityPolicies ?? this.#deps.policies;
+		return capacities.forCredential(provider, credential)?.capacityClass;
 	}
 
 	/** Rank canonical stored rows without borrowing the native session's fallback policy. */
@@ -189,7 +193,7 @@ export class CredentialSelector {
 			const liveReport = sameBinding && report?.provider === provider ? report : null;
 			const fresh = liveReport !== null && isFreshGatewayQuota(liveReport, at);
 			const policy = this.#deps.policies.forCredential(provider, before.credential);
-			const configuredCapacity = capacities.forCredential(provider, before.credential)?.capacityClass;
+			const configuredCapacity = this.gatewayCapacityClass(provider, before.credential);
 			const observedCapacity = fresh ? claudeUsageCapacityClass(liveReport) : undefined;
 			const limits = liveReport ? reserveUsageLimits(strategy, liveReport, context) : [];
 			const windows: GatewayPoolWindow[] = limits.map(limit => {

@@ -157,7 +157,12 @@ test("capacity wins only among eligible accounts; member receipts hide other acc
 			},
 		]),
 	);
-	const { storage, ids } = await pool(fable.provider, reports, capacities(fable.provider, [1, 5, 20]));
+	const { storage, ids } = await pool(
+		fable.provider,
+		reports,
+		[{ provider: fable.provider, account: { accountId: "two" }, priority: 10 }],
+		capacities(fable.provider, [1, 5, 20]),
+	);
 	const sent: (string | null)[] = [];
 	const server = startAuthGateway({
 		bind: "127.0.0.1:0",
@@ -212,6 +217,7 @@ test("capacity wins only among eligible accounts; member receipts hide other acc
 			outcome: "succeeded",
 		});
 		const memberReceipt = await selection(query, member);
+		expect(memberReceipt.status).toBe(200);
 		const memberBytes = await memberReceipt.text();
 		expect(JSON.parse(memberBytes)).toEqual({
 			model: `${fable.provider}/${fable.id}`,
@@ -241,8 +247,40 @@ test("capacity wins only among eligible accounts; member receipts hide other acc
 		const pinnedId = await postFable(server.url, owner, ids.get("two"));
 		expect(await (await selection(`requestId=${pinnedId}`, owner)).json()).toMatchObject({
 			requestId: pinnedId,
-			attempts: [{ selection: { reason: "pinned", selected: { credentialId: ids.get("two") } } }],
+			attempts: [
+				{
+					selection: {
+						reason: "pinned",
+						selected: { credentialId: ids.get("two"), capacityClass: 5, capacitySource: "operator" },
+					},
+				},
+			],
 		});
+
+		// Unknown, lower-ranked peers push only the owner's decision over its size limit.
+		await storage.credentials.set(fable.provider, [
+			...storage.credentials.list(fable.provider).map(row => row.credential),
+			...Array.from({ length: 384 }, (_, index) => ({
+				type: "oauth" as const,
+				accountId: `peer-${index}`,
+				access: `sk-ant-oat01-fixture-peer-${index}`,
+				refresh: `fixture-refresh-peer-${index}`,
+				expires: Date.now() + HOUR,
+			})),
+		]);
+		const preview = await selection(`model=${fable.id}`, owner);
+		expect(preview.status).toBe(200);
+		expect(Buffer.byteLength(await preview.text())).toBeGreaterThan(32 * 1024);
+		const crowdedId = await postFable(server.url, member);
+		expect(sent.at(-1)).toBe("Bearer sk-ant-oat01-fixture-two");
+		const crowdedOwner = await selection(`requestId=${crowdedId}`, owner);
+		expect(crowdedOwner.status).toBe(200);
+		expect(await crowdedOwner.json()).toMatchObject({
+			attempts: [{ number: 1, selection: null, detailOmitted: true }],
+		});
+		const crowdedMember = await selection(`requestId=${crowdedId}`, member);
+		expect(crowdedMember.status).toBe(memberReceipt.status);
+		expect(await crowdedMember.text()).toBe(memberBytes);
 	} finally {
 		await server.close();
 		storage.close();

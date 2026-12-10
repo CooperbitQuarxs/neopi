@@ -435,6 +435,10 @@ export class KeyCascade implements KeysApi {
 		return this.#deps.selector.hasGatewayCapacity(provider, accepts);
 	}
 
+	gatewayCapacityClass(provider: string, credential: AuthCredential): number | undefined {
+		return this.#deps.selector.gatewayCapacityClass(provider, credential);
+	}
+
 	rankGatewayPool(options: GatewayPoolOptions): Promise<GatewayPoolRanking> {
 		return this.#deps.selector.rankGatewayPool(options);
 	}

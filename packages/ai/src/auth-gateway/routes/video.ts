@@ -1,5 +1,6 @@
 import type { Api, Model } from "@oh-my-pi/pi-catalog/types";
 import { logger } from "@oh-my-pi/pi-utils";
+import { withProviderCredentialBinding } from "../../auth-retry";
 import { classifyGatewayError, type GatewayErrorClassification } from "../../error/gateway";
 import * as videoServer from "../../providers/video-server";
 import { raceWithSignal } from "../../utils/abort";
@@ -164,7 +165,7 @@ export async function handleVideoSubmit(opts: AuthGatewayRouteOptions, req: Requ
 				}
 				return send(input, init);
 			};
-			return submitVideo(model, parsed.request, options);
+			return withProviderCredentialBinding(pinned, () => submitVideo(model, parsed.request, options));
 		});
 		if (!submission) return codedErrorResponse(503, "api_error", "Video submission is shutting down");
 		const job = await submission;

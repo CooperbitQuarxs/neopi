@@ -1062,6 +1062,8 @@ export interface KeysApi {
 	rankGatewayPool?(options: GatewayPoolOptions): Promise<GatewayPoolRanking>;
 	/** Whether the active, entitled gateway pool has an operator-declared capacity. */
 	hasGatewayCapacity?(provider: string, accepts: (row: StoredAuthCredential) => boolean): Promise<boolean>;
+	/** Operator-declared class for the exact gateway account, not native routing policy. */
+	gatewayCapacityClass?(provider: string, credential: AuthCredential): number | undefined;
 	/** Fingerprint one active stored row without consulting ambient runtime/config/env overrides. */
 	fingerprintPinned(credentialId: number, expectedProvider: string): Promise<string | undefined>;
 	/** Resolve a stored key reference for local secret checks; never refresh or select another row. */

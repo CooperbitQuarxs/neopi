@@ -443,10 +443,11 @@ gateway bearer and a listed model. It can read usage but never sends inference
 or redeems a reset. Unconfigured previews report that native policy applies
 without changing pins or rotating accounts. `GET /v1/selection?requestId=<x-request-id>`
 shows decisions attached to actual upstream sends, including owner-pinned
-requests and retries. An attempt without verifiable transport auth is not
-attributed to any account. Scoped bearers see only their own request outcome
-and the plan class of the last attributed attempt (or unknown), without
-comparisons or other accounts. Receipts are bounded and in memory.
+requests and retries. Unverified attempts are not attributed to an account.
+Oversized owner detail may be omitted without affecting the member receipt.
+Scoped bearers see only their own request outcome and the last upstream
+attempt's plan class, if verified, without comparisons or other accounts.
+Owner and member receipts have separate in-memory retention limits.
 
 By default an eligible, expiring Codex credit is explained but not spent.
 To authorize salvage (a useful credit that expires before the observed natural
