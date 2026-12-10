@@ -40,6 +40,7 @@ test("model listing exposes one provider-qualified route per upstream model", as
 					reasoning: false,
 					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 					pricing_status: "unknown",
+					price_disposition: "unknown",
 				},
 				{
 					id: "devin/shared-model",
@@ -54,6 +55,7 @@ test("model listing exposes one provider-qualified route per upstream model", as
 					reasoning: false,
 					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 					pricing_status: "unknown",
+					price_disposition: "unknown",
 				},
 			],
 		});

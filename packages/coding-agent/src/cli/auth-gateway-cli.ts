@@ -40,11 +40,12 @@ import {
 } from "@oh-my-pi/pi-ai/auth-broker";
 import {
 	AUTH_GATEWAY_HEALTH_SERVICE,
-	type AuthGatewayClient,
+	AuthGatewayActivity,
 	AuthGatewayDrainMeter,
 	AuthGatewaySpendFileStore,
 	AuthGatewaySpendLedger,
 	type AuthGatewayModelRefresh,
+	type AuthGatewayServerHandle,
 	authGatewayLinkBaseUrl,
 	DEFAULT_AUTH_GATEWAY_BIND,
 	defaultAuthGatewayLinkHost,
@@ -203,18 +204,18 @@ const CREDENTIAL_SYNC_INTERVAL_MS = 10 * 1000;
 const CLIENTS_RELOAD_INTERVAL_MS = 10 * 1000;
 
 /**
- * Re-read a `--clients` file and apply it when its text changed. A file that
- * cannot be read or parsed, or that the gateway rejects, revokes every client
- * token until it is fixed: keeping the previous table would keep serving a
- * client the operator just removed. Polls never overlap, so a slow read cannot
- * apply an older file over a newer one. `appliedText` is the file text the
- * gateway started with, or `undefined` when it started without the file: a
- * missing file is then left alone until it appears.
+ * Re-read a `--clients` file and apply it when its text changed. A read, parse,
+ * or gateway validation failure disables scoped admission without retiring
+ * the last valid roster. A valid empty roster sends `[]` and retires the keys.
+ * Polls never overlap, so a slow read cannot apply an older file over a newer
+ * one. `appliedText` is the file text the gateway started with, or `undefined`
+ * when it started without the file: a missing file is then left alone until
+ * it appears.
  */
 export function createAuthGatewayClientsReloader(
 	filePath: string,
 	appliedText: string | undefined,
-	setClients: (clients: readonly AuthGatewayClient[]) => void,
+	setClients: AuthGatewayServerHandle["setClients"],
 ): () => Promise<void> {
 	let applied: string | undefined = appliedText;
 	let inFlight: Promise<void> | undefined;
@@ -228,7 +229,7 @@ export function createAuthGatewayClientsReloader(
 		} catch (error) {
 			if (applied === undefined) return;
 			applied = undefined;
-			setClients([]);
+			setClients(undefined);
 			logger.error("auth-gateway clients file rejected; refusing every client token until it is fixed", {
 				path: filePath,
 				error: error instanceof Error ? error.message : String(error),
@@ -595,6 +596,8 @@ async function serveGateway(
 		store: await AuthGatewaySpendFileStore.open(path.join(getConfigRootDir(), "auth-gateway.spend.json")),
 	});
 	resources.defer(() => spendLedger.close());
+	const activity = await AuthGatewayActivity.open(path.join(getConfigRootDir(), "auth-gateway.activity.sqlite"));
+	resources.defer(() => activity.close());
 	// Measure-only account drain attribution; a bad state file restarts measurement, never blocks requests.
 	const drain = await AuthGatewayDrainMeter.open({
 		path: path.join(getConfigRootDir(), "auth-gateway.drain.json"),
@@ -613,10 +616,12 @@ async function serveGateway(
 		version: VERSION,
 		resolveModel: (id, options) => resolveGatewayModel(id, index, options),
 		listModels: () => index.qualified.values(),
+		isListedModel: model => index.qualified.has(`${model.provider}/${model.id}`),
 		refreshModels,
 		excludeProviders: new Set(cfgDisabledProviders.get(settings)),
 		clients,
 		spendLedger,
+		activity,
 		// The owner's `/admin` page edits the served clients file (or the default one it would create).
 		admin: gatewayToken
 			? createAuthGatewayAdminHook(clientsPath ?? getAuthGatewayClientsPath(), { drainReport: () => drain.report() })

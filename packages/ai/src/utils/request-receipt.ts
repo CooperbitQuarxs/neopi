@@ -25,6 +25,8 @@ export interface ProviderSendReceipt {
 }
 export const providerSendScope = new AsyncLocalStorage<ProviderSendReceipt>();
 export const providerObservationScope = new AsyncLocalStorage<ProviderObservation>();
+/** Counts real inference transport attempts without retaining account or wire metadata. */
+export const providerTransportAttemptScope = new AsyncLocalStorage<() => void>();
 let order = 0;
 
 export function stampProviderSettlement(): { order: number; at: number } {

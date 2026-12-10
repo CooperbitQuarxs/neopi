@@ -25,12 +25,13 @@ import { getProviderDefinition } from "../registry";
 import type { Api, FetchImpl, Model, Usage } from "../types";
 import type { ClientUsageIdentity } from "../usage";
 import { deterministicUuid } from "../utils/deterministic-id";
-import { extractProviderRetryHint } from "../utils/retry-after";
+import type { AuthGatewayActivity, AuthGatewayActivityRequest } from "./activity";
 import type { AuthGatewayClientScope } from "./clients";
 import type { AuthGatewayRefusalLog } from "./refusals";
 import type { AuthGatewayDrainRecorder } from "./drain";
 import type { AuthGatewaySpendCharge, AuthGatewaySpendLedger, AuthGatewaySpendReservation } from "./spend";
 import type { AuthGatewayServerOptions } from "./types";
+import type { AuthGatewayVideoTracker } from "./video-tracker";
 
 /** What a route knows about a request beyond the model id it names. */
 export interface ModelResolveOptions {
@@ -104,6 +105,20 @@ export interface AuthGatewayRouteOptions {
 	spendReservation?: AuthGatewaySpendReservation;
 	/** Where the router records the refusals it answers scoped clients, for the admin page. */
 	refusals?: AuthGatewayRefusalLog;
+	/** The journal shared by the admitted router and owner API. */
+	activity?: AuthGatewayActivity;
+	/** Set by the router only for a request whose outcome is journaled. */
+	activityRequest?: AuthGatewayActivityRequest;
+	/** Verify model identity against the live host catalog, not caller-derived inference. */
+	isListedModel?: (model: Model<Api>) => boolean;
+	/** Per-router video worker and its durable job references; never supplied on the wire. */
+	videoTracker?: AuthGatewayVideoTracker;
+	/** Opaque generation of the verified owner bearer, assigned only by the HTTP admission boundary. */
+	ownerVideoPrincipal?: string;
+	/** Worker cadence override for tests. */
+	videoPollIntervalMs?: number;
+	/** Maximum shutdown wait for dispatched video acknowledgments. Test seam. */
+	videoShutdownGraceMs?: number;
 	/** Measure-only account drain meter; every settled request is reported to it, nothing reads it back. */
 	drain?: AuthGatewayDrainRecorder;
 }
@@ -111,13 +126,13 @@ export interface AuthGatewayRouteOptions {
 /** The route options settling a request's usage reads. */
 export type AuthGatewayUsageOptions = Pick<
 	AuthGatewayRouteOptions,
-	"storage" | "client" | "spendLedger" | "spendReservation" | "drain"
+	"storage" | "client" | "spendLedger" | "spendReservation" | "drain" | "activityRequest"
 >;
 
 /** The route options a request's credential lookups read. */
 export type AuthGatewayCredentialOptions = Pick<
 	AuthGatewayRouteOptions,
-	"storage" | "client" | "credentialId" | "spendReservation" | "refusals"
+	"storage" | "client" | "credentialId" | "spendReservation" | "refusals" | "activityRequest"
 >;
 
 /** The HTTP server's options: the routes' plus its listener and inbound auth. */
@@ -137,7 +152,7 @@ export function gatewayCredentialAllowsModel(row: StoredAuthCredential, model: M
 	return account !== undefined && Object.hasOwn(model.accountAccess, account);
 }
 
-async function resolvePinnedGatewayApiKey(
+export async function resolvePinnedGatewayApiKey(
 	storage: AuthStorage,
 	model: Model<Api>,
 	sessionId: string,
@@ -146,6 +161,7 @@ async function resolvePinnedGatewayApiKey(
 	forceRefresh = false,
 	rejectedAccessToken?: string,
 ): Promise<GatewayResolvedApiKey | undefined> {
+	if (signal.aborted) return undefined;
 	const row = storage.credentials.list(model.provider).find(candidate => candidate.id === pin.id);
 	if (!row || !gatewayCredentialAllowsModel(row, model)) return undefined;
 	const apiKey = await storage.keys.getPinned(pin.id, deterministicUuid(`neoproxy\u0000${pin.id}\u0000${sessionId}`), {
@@ -157,7 +173,7 @@ async function resolvePinnedGatewayApiKey(
 		refreshReason: forceRefresh ? "auth-recovery" : undefined,
 		rejectedAccessToken,
 	});
-	if (apiKey === undefined) return undefined;
+	if (apiKey === undefined || signal.aborted) return undefined;
 	const latest = storage.credentials.list(model.provider).find(candidate => candidate.id === pin.id);
 	if (
 		!latest ||
@@ -245,11 +261,15 @@ export async function resolveGatewayApiKey(
 	// Only spending routes hold a reservation; a poll for a job already paid for is never refused here.
 	const unpriced = opts.spendReservation && opts.client?.unpricedRefusal(model);
 	if (unpriced) {
+		opts.activityRequest?.refuse("price_unknown");
 		opts.refusals?.record({
 			client: opts.client?.name ?? "",
-			model: `${model.provider}/${model.id}`,
+			model: opts.activityRequest?.listedModel,
 			route: "spending route",
 			...unpriced,
+			message: opts.activityRequest?.listedModel
+				? unpriced.message
+				: "Model has no price data, so a key with a spend cap cannot use it",
 		});
 		return unpriced;
 	}
@@ -295,6 +315,7 @@ export async function resolveGatewayApiKey(
 	}
 	if (apiKey) return apiKey;
 	if (getProviderDefinition(model.provider)?.allowsMissingApiKey) return { apiKey: NO_AUTH_SENTINEL };
+	opts.activityRequest?.refuse("credential_unavailable");
 	return {
 		status: 401,
 		type: "authentication_error",
@@ -461,13 +482,9 @@ function gatewayCredentialSessionId(opts: AuthGatewayCredentialOptions, model: M
 export interface GatewayUsageSettlement {
 	/** When the usage happened, epoch ms; defaults to now. Prices time-based models. */
 	at?: number;
-	/** Charges the spend ledger at most once per key (a video job polled again). */
-	onceKey?: string;
-	/**
-	 * What the upstream reported billing, for a route whose decoder stores it
-	 * in priced components (judgments put it on `cost.input`). Without it, a
-	 * cost whose `total` has no priced components is taken as billed.
-	 */
+	/** Verified key name for work collected after the admitted request is gone. */
+	clientName?: string;
+	/** Explicit USD charge decoded by a route, when it is not on {@link Usage.billedUsd}. */
 	billedUsd?: number;
 	/** The stored credential the request ran on, for the measure-only drain meter. */
 	credentialId?: number;
@@ -477,22 +494,18 @@ export interface GatewayUsageSettlement {
  * The spend ledger's view of one usage report: the catalog estimate per side
  * and the billed total when the upstream reported one.
  *
- * Without a billed total the usage's own priced components are the estimate
- * (they include provider adjustments such as service-tier rates). A billed
- * total comes from `settle.billedUsd`, or is the usage's `cost.total` when no
- * component is priced: decoders store an upstream-reported cost (OpenRouter's
- * `usage.cost`) that way, while catalog pricing always fills the components.
- * The usage's cost then carries the billed amount, so the estimate is priced
- * afresh from the catalog.
+ * Without a billed total the usage's priced components are the estimate
+ * (including provider adjustments such as service-tier rates). When an
+ * upstream bill has replaced those components, reprice the tokens at the
+ * catalog rate. An aggregate cost alone is not evidence of a bill.
  */
 function gatewaySpendCharge(model: Model<Api>, usage: Usage, settle: GatewayUsageSettlement): AuthGatewaySpendCharge {
 	const { cost } = usage;
-	const billedUsd =
-		settle.billedUsd ??
-		(cost.input + cost.output + cost.cacheRead + cost.cacheWrite === 0 && cost.total > 0 ? cost.total : undefined);
-	const priced = cost.input + cost.output + cost.cacheRead + cost.cacheWrite > 0;
-	if (billedUsd === undefined && priced) {
-		return { estimatedInputUsd: cost.input + cost.cacheRead + cost.cacheWrite, estimatedOutputUsd: cost.output };
+	const reported = settle.billedUsd ?? usage.billedUsd;
+	const billedUsd = reported !== undefined && Number.isFinite(reported) && reported >= 0 ? reported : undefined;
+	const estimatedInputUsd = cost.input + cost.cacheRead + cost.cacheWrite;
+	if (billedUsd === undefined && estimatedInputUsd + cost.output > 0) {
+		return { estimatedInputUsd, estimatedOutputUsd: cost.output };
 	}
 	// Billed, or tokens reported with no price on them: estimate from the catalog, so a
 	// capped key is never charged nothing for tokens it used.
@@ -501,16 +514,11 @@ function gatewaySpendCharge(model: Model<Api>, usage: Usage, settle: GatewayUsag
 		{ ...usage, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
 		settle.at,
 	);
-	if (billedUsd === undefined) {
-		return {
-			estimatedInputUsd: estimate.input + estimate.cacheRead + estimate.cacheWrite,
-			estimatedOutputUsd: estimate.output,
-		};
-	}
+	// No bill is different from a reported bill of zero.
 	return {
 		estimatedInputUsd: estimate.input + estimate.cacheRead + estimate.cacheWrite,
 		estimatedOutputUsd: estimate.output,
-		billedUsd,
+		...(billedUsd !== undefined && { billedUsd }),
 	};
 }
 
@@ -519,12 +527,10 @@ function gatewaySpendCharge(model: Model<Api>, usage: Usage, settle: GatewayUsag
  *
  * Attributes the usage to the originating client via the broker's
  * observed-usage channel (`AuthStorage.usage.observe`, batched by the remote
- * store), and charges a capped scoped client's spend ledger — against the
- * request's reservation when the router admitted one, otherwise directly
- * (a video job's cost, reported on a later poll; `onceKey` keeps repeated
- * polls from charging twice) — with the estimate per side and any billed
- * total recorded apart (see {@link gatewaySpendCharge}). Uncapped clients and
- * the gateway bearer are never charged. Error/aborted turns still record — the
+ * store), and settles synchronous inference against the spend ledger. The
+ * video worker commits its delayed debit separately before reporting it here.
+ * Member accounting
+ * records both capped and uncapped usage separately from the named cap. Error/aborted turns still record — the
  * provider billed whatever the partial turn consumed; results with neither
  * tokens nor cost (pre-flight failures) are skipped. A split judgment
  * reporting partial usage calls this once per report. Every settled request
@@ -539,11 +545,21 @@ export function recordGatewayUsage(
 	settle: GatewayUsageSettlement = {},
 ): void {
 	const costUsd = usage.cost.total;
-	if (usage.input + usage.output + usage.cacheRead + usage.cacheWrite === 0 && !(costUsd > 0)) return;
-	if (opts.spendReservation) {
-		opts.spendReservation.charge(gatewaySpendCharge(model, usage, settle));
-	} else if (opts.client?.spend && opts.spendLedger) {
-		opts.spendLedger.charge(opts.client.name, gatewaySpendCharge(model, usage, settle), settle.onceKey);
+	if (
+		usage.input + usage.output + usage.cacheRead + usage.cacheWrite === 0 &&
+		!(usage.totalTokens > 0) &&
+		!(costUsd > 0) &&
+		usage.billedUsd === undefined &&
+		settle.billedUsd === undefined
+	)
+		return;
+	if (opts.activityRequest || opts.spendReservation || (opts.client && opts.spendLedger)) {
+		const charge = gatewaySpendCharge(model, usage, settle);
+		opts.activityRequest?.usage(usage, charge);
+		if (opts.spendReservation) opts.spendReservation.charge(charge);
+		else if (opts.client) {
+			opts.spendLedger?.charge(opts.client.spend ? opts.client.name : undefined, charge, opts.client.memberId);
+		}
 	}
 	const tokens = {
 		input: usage.input,
@@ -560,7 +576,7 @@ export function recordGatewayUsage(
 		client,
 	});
 	opts.drain?.record({
-		client: opts.client?.name,
+		client: settle.clientName ?? opts.client?.name,
 		provider: model.provider,
 		model: model.id,
 		credentialId: settle.credentialId,

@@ -10,6 +10,7 @@ import type { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { getInstallId } from "@oh-my-pi/pi-utils";
 import type { Api, Model, ServiceTier } from "../types";
 import type { ClientUsageIdentity } from "../usage";
+import type { AuthGatewayPriceDisposition } from "./clients";
 
 const JSON_HEADERS = {
 	"Content-Type": "application/json",
@@ -27,6 +28,26 @@ const NO_STORE_JSON_HEADERS = {
 	"Content-Type": "application/json; charset=utf-8",
 	"Cache-Control": "no-store",
 } as const;
+
+export function privateJson(status: number, body: unknown): Response {
+	return json(status, body, NO_STORE_JSON_HEADERS);
+}
+
+/** Also applied to gateway refusals, which have no provider-format success headers. */
+export function setGatewayActivityHeaders(
+	headers: Headers,
+	requestId: string,
+	priceDisposition: AuthGatewayPriceDisposition,
+	billedUsd: number | null,
+): void {
+	headers.set("x-request-id", requestId);
+	headers.set("request-id", requestId);
+	headers.set("x-neopi-price-disposition", priceDisposition);
+	if (headers.has("x-litellm-response-cost")) {
+		if (billedUsd !== null) headers.set("x-litellm-response-cost", billedUsd.toString());
+		else if (priceDisposition === "unknown") headers.delete("x-litellm-response-cost");
+	}
+}
 
 /** Error body of the media routes (embeddings, images, rerank, speech, transcriptions, video): `{ error: { code, type, message } }`. */
 export function codedErrorResponse(status: number, type: string, message: string): Response {
@@ -309,7 +330,7 @@ const CORS_HEADERS: Record<string, string> = {
 	"Access-Control-Allow-Headers":
 		"authorization, content-type, anthropic-version, anthropic-beta, anthropic-user-profile-id, openai-organization, openai-project, x-stainless-*, x-api-key, x-neopi-credential-id",
 	"Access-Control-Expose-Headers":
-		"x-request-id, request-id, x-litellm-model-id, x-litellm-model-api-base, x-litellm-response-cost, x-litellm-response-duration-ms, openai-processing-ms",
+		"x-request-id, request-id, x-neopi-price-disposition, x-litellm-model-id, x-litellm-model-api-base, x-litellm-response-cost, x-litellm-response-duration-ms, openai-processing-ms",
 	"Access-Control-Max-Age": "86400",
 };
 

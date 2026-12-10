@@ -268,6 +268,8 @@ neopi-gateway://192.168.1.31:4000?token=Zq3…x8&name=blackswan
 | ------ | -------------------------- | ------ | ------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `GET`  | `/healthz`                 | none   | Liveness + version                                                                                                                               |
 | `GET`  | `/v1/usage`                | bearer | Aggregate `UsageReport[]` (proxied through `AuthStorage`)                                                                                        |
+| `GET`  | `/v1/me`                   | scoped bearer | This key's granted models, cap and spend details, and recent outcomes                                                                       |
+| `GET`  | `/admin/api/activity`      | gateway bearer | Recent sanitized outcomes, optionally filtered by `requestId`, `model` or `key`                                                             |
 | `GET`  | `/v1/models`               | bearer | Registry catalog filtered to providers with credentials                                                                                          |
 | `GET`  | `/v1/credentials/check`    | bearer | Per-credential auth health probe                                                                                                                 |
 | `GET`  | `/v1/neoproxy/accounts`    | gateway bearer | Secret-free per-credential NeoProxy account catalogue and native usage windows |
@@ -283,7 +285,7 @@ neopi-gateway://192.168.1.31:4000?token=Zq3…x8&name=blackswan
 | `POST` | `/v1/embeddings`           | bearer | Embeddings, OpenAI wire (`embedding` models on `openai-embeddings`; OpenAI + OpenRouter; 8 MiB cap)                                              |
 | `POST` | `/v1/rerank`               | bearer | Rerank, OpenRouter wire (`rerank` models on `openrouter-rerank`)                                                                                 |
 | `POST` | `/v1/videos`               | bearer | Submit a video generation job, OpenRouter wire (`video` models on `openrouter-video`); answers `202` with gateway-rewritten polling/content URLs |
-| `GET`  | `/v1/videos/:id`           | bearer | Poll a video job. `:id` is gateway-issued and stateless: it encodes provider, model, and upstream job id                                         |
+| `GET`  | `/v1/videos/:id`           | issuing bearer | Poll a video job using its opaque gateway reference, valid for 24 hours                                                                  |
 | `GET`  | `/v1/videos/:id/content`   | bearer | Stream the finished video bytes with the upstream content type                                                                                   |
 
 For `POST /v1/systemone`, TypeSafe models accept TypeSafe's inline `assets` form (`data_base64` only; multipart `part` assets are rejected), and every asset must be referenced in `state`, `instructions`, or `criteria`; other native APIs reject that form with `422`. The existing `images` field remains available for compatible backends and accepts inline data only, for example `images: [{type:'image',data:'<base64>',mimeType:'image/png',detail:'high'}]`; file paths are not supported. Image data must be non-empty standard base64 with valid padding and canonical trailing bits; padding may be omitted. Optional `detail` must be `auto`, `low`, `high`, or `original`. Invalid image fields, or images sent to a judge model without image input, return `422` before provider credential lookup or any upstream request; images are never silently dropped.
@@ -303,6 +305,72 @@ Inference routes record observed usage against `x-omp-install-id`, `x-omp-hostna
 TypeSafe clients using the default base-URL resolver can set `TYPESAFE_BASE_URL=http://gateway:4000` with `TYPESAFE_API_KEY=<gateway token>`. omp's catalog-backed `judge` role passes the model's explicit `baseUrl`, which takes precedence over that environment fallback; configure the TypeSafe provider's `baseUrl` and `apiKey` in `models.yml` to use the gateway. OpenAI-SDK-style clients use `http://gateway:4000/v1`.
 
 There is no raw provider passthrough path. All supported routes go through `pi-ai` provider logic so credential-specific request shaping, OAuth refresh-on-auth-error, and provider quirks stay centralized.
+
+#### Member spend and owner activity
+
+Send a scoped key as `Authorization: Bearer …` to `GET /v1/me`. `modelGrants`
+contains its configured selectors (`null` means no explicit model allow-list);
+`models` is the granted, account-filtered catalog. `spend.caps` lists each
+configured limit and the settled spend from this bearer against that side.
+`spend.windows` reports known dollar amounts by calendar window for capped
+and uncapped keys. Reservations affect admission, not settled spend.
+Combined and side caps use billed dollars where available, otherwise the
+catalog estimate; the amount reported as billed is never the estimate.
+
+The gateway bearer can query `GET /admin/api/activity?requestId=…&model=…&key=…`.
+Filters are optional exact matches, combined with AND. `model` is a qualified
+catalog ID; `key` is the name authenticated at admission, not a token or an
+install header. `/v1/me` keeps the newest 50 outcomes for each live bearer
+independently. The owner API returns up to 50 from the newest 4,096 outcomes
+across the profile. Each outcome carries the gateway
+request ID, start time, resolved model and provider where known, terminal
+status, safe reason, observed transport attempts, and any reported tokens,
+estimated dollars, or billed dollars. Unverified model selectors are not
+stored verbatim. An SSE outcome can be an error or abort even when its
+initial HTTP response was `200`. `null` means no evidence, not zero.
+
+The catalog's `price_disposition` and inference header
+`x-neopi-price-disposition` distinguish `priced`, explicitly `free`, and
+`unknown`. Capped keys cannot use `unknown` models: a missing dollar rate
+cannot be used to enforce a cap. Uncapped requests can proceed with a visible
+`unknown` disposition, and the outcome explains why no estimate exists. An
+upstream-reported charge, including zero, is shown separately where available.
+
+Rotation starts a new member-visible usage history; it does not reset the
+existing named key's cap. A retired generation's private spend is removed
+when its pending jobs settle. A temporarily unreadable or invalid clients
+file disables scoped admission without retiring the last valid roster. The
+owner can still query earlier outcomes by key name. Install attribution
+headers never select a member's data. The
+`auth-gateway.activity.sqlite` journal and the spend file live beside each
+profile's key configuration and should remain owner-only.
+
+Video references are opaque and bound to the issuing scoped or owner bearer
+and the original upstream credential. Anonymous jobs have a separate
+namespace, and a reference stops working after 24 hours. On orderly shutdown,
+the gateway waits up to two seconds for dispatched video acknowledgments
+before proceeding without an unresponsive transport. Accepted
+jobs are collected using the recorded transport even after a disconnect,
+rotation, or catalog change. A known pending debit blocks stale cap admission
+until the debit and receipt are saved together and synced to disk. The gateway
+can replay an interrupted debit after restart without charging again.
+A bill included in a completed submit response appears under the original
+POST request ID. If writing the outcome fails, settlement replay restores
+that same outcome without creating another billed entry.
+
+The owner activity response includes `unreconciledVideo`: submissions whose
+acknowledgment was ambiguous and jobs whose original credential or transport
+is unavailable. The list uses the same filters and contains no upstream job
+IDs, URLs, credentials, or raw errors. OpenRouter does not document
+submission idempotency or a job-listing endpoint, so the gateway does not
+automatically resubmit an ambiguous POST. It waits a minute after an
+unsuccessful poll and retries acknowledged jobs for up to seven days from
+submission, even after their references expire. The worker makes one final
+poll at the cutoff. If staging a bill from that poll fails, the job remains
+eligible for settlement rather than moving to the archive. The private archive
+keeps up to 4,096 records and retains any known upstream job ID, original
+transport, and credential binding. Archived jobs do not consume admission
+slots; known debits awaiting persistence stay eligible for replay.
 
 #### Protocol fidelity and limits
 

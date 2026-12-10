@@ -276,6 +276,8 @@ export interface Usage {
 		/** Final committed ACU cost, when reported. */
 		acuCost?: number;
 	};
+	/** USD charge explicitly reported by the upstream, including a reported zero. */
+	billedUsd?: number;
 	cost: {
 		input: number;
 		output: number;

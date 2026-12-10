@@ -1,4 +1,4 @@
-import { providerSendScope } from "../utils/request-receipt";
+import { providerSendScope, providerTransportAttemptScope } from "../utils/request-receipt";
 import * as fs from "node:fs/promises";
 import http2 from "node:http2";
 import { cursorModelParameters } from "@oh-my-pi/pi-catalog/compat/behavior";
@@ -792,6 +792,7 @@ interface CursorMessageWriter {
 }
 
 interface CursorRunTransport extends CursorMessageWriter {
+	write(frame: Uint8Array, onAccepted?: () => void): void;
 	readonly closed: boolean;
 	close(): void;
 	/**
@@ -813,8 +814,16 @@ function wrapHttp2RunTransport(request: http2.ClientHttp2Stream): CursorRunTrans
 		get closed() {
 			return request.closed;
 		},
-		write(frame) {
-			if (!request.writableEnded) request.write(frame);
+		write(frame, onAccepted) {
+			if (request.writableEnded) return;
+			if (onAccepted) {
+				// A write queued before HTTP/2 negotiation can still fail without dispatching.
+				request.write(frame, error => {
+					if (!error) onAccepted();
+				});
+			} else {
+				request.write(frame);
+			}
 		},
 		close() {
 			request.close();
@@ -941,12 +950,14 @@ function createHttp1RunTransport(options: CursorHttp1RunTransportOptions): Curso
 
 	const run = async (): Promise<void> => {
 		try {
-			const response = await fetchImpl(new URL(CURSOR_RUN_SSE_PATH, options.baseUrl), {
+			const responsePromise = fetchImpl(new URL(CURSOR_RUN_SSE_PATH, options.baseUrl), {
 				method: "POST",
 				headers: options.headers,
 				body: frameConnectMessage(toBinary(BidiRequestIdSchema, requestId)),
 				signal,
 			});
+			if (!signal.aborted) providerTransportAttemptScope.getStore()?.();
+			const response = await responsePromise;
 			const responseHeaders: http2.IncomingHttpHeaders = { ":status": String(response.status) };
 			response.headers.forEach((value, name) => {
 				responseHeaders[name] = value;
@@ -1805,7 +1816,11 @@ function streamCursorWithWireMode(
 			onTransportAbort = abortTransport;
 			options?.signal?.addEventListener("abort", abortTransport, { once: true });
 
-			runTransport.write(frameConnectMessage(requestBytes));
+			const onRunAttempt =
+				transportMode === "http2" && !options?.signal?.aborted
+					? providerTransportAttemptScope.getStore()
+					: undefined;
+			runTransport.write(frameConnectMessage(requestBytes), onRunAttempt);
 			const receipt = providerSendScope.getStore();
 			if (receipt && transportMode === "http2" && !runTransport.closed && !options?.signal?.aborted)
 				receipt.sent = true;

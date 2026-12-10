@@ -4,7 +4,7 @@ import { withInferenceUserAgent } from "../providers/inference-headers";
 import type { Api, FetchImpl, Model } from "../types";
 import { getProxyForProvider, withProxyInit } from "./proxy";
 import { createFetchRequestDebugSession, isRequestDebugEnabled } from "./request-debug";
-import { providerSendScope } from "./request-receipt";
+import { providerSendScope, providerTransportAttemptScope } from "./request-receipt";
 
 /** Stamped on a fetch already built by {@link transportFetch}. */
 const TRANSPORT_FETCH = Symbol("omp.transportFetch");
@@ -49,7 +49,11 @@ export function transportFetch(
 		if (proxyUrl) init = withProxyInit(input, init, proxyUrl);
 		const dispatch = () => {
 			const receipt = providerSendScope.getStore();
-			if (receipt && (init?.method ?? (input instanceof Request ? input.method : "GET")) === "POST") {
+			const post = (init?.method ?? (input instanceof Request ? input.method : "GET")) === "POST";
+			if (post && !(init?.signal ?? (input instanceof Request ? input.signal : undefined))?.aborted) {
+				providerTransportAttemptScope.getStore()?.();
+			}
+			if (receipt && post) {
 				receipt.sent = true;
 				try {
 					const actual = new URL(input instanceof Request ? input.url : input);

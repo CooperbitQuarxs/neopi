@@ -163,7 +163,7 @@ function forwardStream<TApi extends Api>(
 		} catch (error) {
 			const stopReason = abortTracker.wasCallerAbort() ? "aborted" : "error";
 			const message = createProviderStreamError(model, error, stopReason);
-			const report = stopReason === "aborted" ? providerStream?.providerReportedUsage : undefined;
+			const report = providerStream?.providerReportedUsage;
 			if (report) {
 				// Copy the cumulative report without waiting for the source to close.
 				message.usage = structuredClone(report.usage);

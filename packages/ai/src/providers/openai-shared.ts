@@ -511,6 +511,7 @@ export function applyProviderReportedCost(model: Pick<Model, "provider">, usage:
 		}
 	}
 	if (typeof reportedCost !== "number" || !Number.isFinite(reportedCost) || reportedCost < 0) return;
+	usage.billedUsd = reportedCost;
 
 	const estimatedCost = usage.cost.total;
 	if (Number.isFinite(estimatedCost) && estimatedCost > 0) {

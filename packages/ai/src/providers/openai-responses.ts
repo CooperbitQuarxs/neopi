@@ -1482,6 +1482,11 @@ const streamOpenAIResponsesOnce = (
 							error: streamFailure instanceof Error ? streamFailure.message : String(streamFailure),
 						});
 					}
+					if (options?.onRetriedUsage) {
+						const report = stream.providerReportedUsage;
+						stream.clearProviderUsage();
+						if (report) options.onRetriedUsage(report.usage, report.timestamp);
+					}
 					const retryOutput = createInitialResponsesAssistantMessage(model.api, model.provider, model.id);
 					output.content.length = 0;
 					output.responseId = undefined;

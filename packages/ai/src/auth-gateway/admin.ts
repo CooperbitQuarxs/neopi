@@ -18,6 +18,7 @@
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import type { GatewayErrorClassification } from "../error/gateway";
 import type { Api, Model } from "../types";
+import type { AuthGatewayActivity } from "./activity";
 import adminPage from "./admin.html" with { type: "text" };
 import {
 	type AuthGatewayClient,
@@ -77,6 +78,7 @@ export interface AuthGatewayAdminContext {
 	/** Admit `clients` now, without waiting for the file reload. */
 	applyClients(clients: readonly AuthGatewayClient[]): void;
 	spendLedger: AuthGatewaySpendLedger;
+	activity: AuthGatewayActivity;
 	refusals: AuthGatewayRefusalLog;
 	/** Resolve `modelId` for `client` exactly as the router's scoped resolver does. */
 	resolveForClient(client: AuthGatewayClientScope, modelId: string): Model<Api> | undefined;
@@ -208,7 +210,7 @@ function wouldAllow(ctx: AuthGatewayAdminContext, name: string, modelId: string)
 	const client = ctx.clientScope(name);
 	if (!client) throw new AdminRequestError(404, `key ${name} is not admitted by the running gateway`);
 	if (client.spend) {
-		const refusal = ctx.spendLedger.check(client.name, client.spend);
+		const refusal = ctx.spendLedger.check(client.name, client.spend, ctx.activity.videoJobs.blocksCap(client.name));
 		if (refusal) return { allowed: false, ...refusal };
 	}
 	const model = ctx.resolveForClient(client, modelId);
@@ -286,6 +288,46 @@ async function routeApi(req: Request, pathname: string, ctx: AuthGatewayAdminCon
 	return apiJson(404, { error: `No admin route: ${req.method} ${pathname}` });
 }
 
+export const AUTH_GATEWAY_ACTIVITY_PATH = "/admin/api/activity";
+
+type OwnerAuth = Pick<AuthGatewayAdminContext, "ownerTokens" | "authenticateClient">;
+
+function denyUnlessOwner(req: Request, auth: OwnerAuth): Response | undefined {
+	if (auth.ownerTokens.size > 0 && isAuthorized(req, auth.ownerTokens)) return undefined;
+	const bearer = readBearerToken(req);
+	if (bearer !== undefined && auth.authenticateClient(bearer)) {
+		return apiJson(403, { error: "the admin API requires the gateway bearer, not a client key" });
+	}
+	return apiJson(401, { error: "unauthorized" });
+}
+
+/** Read the safe activity projection, even on hosts without a writable key administration hook. */
+export function handleAuthGatewayActivity(req: Request, auth: OwnerAuth, activity: AuthGatewayActivity): Response {
+	const denied = denyUnlessOwner(req, auth);
+	if (denied) return denied;
+	if (req.method !== "GET") return apiJson(405, { error: "method not allowed" });
+	const query = new URL(req.url).searchParams;
+	for (const field of ["requestId", "model", "key"]) {
+		const values = query.getAll(field);
+		if (values.length > 1 || (values.length === 1 && !values[0])) {
+			return apiJson(400, { error: "activity filters must each have a single non-empty value" });
+		}
+	}
+	try {
+		const filters = {
+			requestId: query.get("requestId") ?? undefined,
+			model: query.get("model") ?? undefined,
+			key: query.get("key") ?? undefined,
+		};
+		return apiJson(200, {
+			activity: activity.query(filters),
+			unreconciledVideo: activity.videoJobs.unreconciled(filters),
+		});
+	} catch {
+		return apiJson(503, { error: "activity unavailable" });
+	}
+}
+
 /** Answer one admin request; `pathname` satisfies {@link isAuthGatewayAdminPath}. */
 export async function handleAuthGatewayAdmin(
 	req: Request,
@@ -297,13 +339,8 @@ export async function handleAuthGatewayAdmin(
 		return new Response(ADMIN_PAGE, { headers: PAGE_HEADERS });
 	}
 	if (!pathname.startsWith("/admin/api/")) return apiJson(404, { error: "not found" });
-	if (!isAuthorized(req, ctx.ownerTokens)) {
-		const bearer = readBearerToken(req);
-		if (bearer !== undefined && ctx.authenticateClient(bearer)) {
-			return apiJson(403, { error: "the admin API requires the gateway bearer, not a client key" });
-		}
-		return apiJson(401, { error: "unauthorized" });
-	}
+	const denied = denyUnlessOwner(req, ctx);
+	if (denied) return denied;
 	try {
 		return await routeApi(req, pathname, ctx);
 	} catch (error) {

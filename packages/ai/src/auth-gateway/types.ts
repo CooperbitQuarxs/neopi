@@ -201,6 +201,8 @@ export interface AuthGatewayServerHandle {
 	 * the next request on; a request already in flight keeps the models and
 	 * accounts it was admitted with, retries included, until it finishes.
 	 * Throws, changing nothing, when the table is invalid. Turns bearer auth on.
+	 * `undefined` suspends scoped admission until a valid roster is loaded;
+	 * it does not retire the last valid roster or erase its accounting.
 	 */
-	setClients(clients: readonly AuthGatewayClient[]): void;
+	setClients(clients: readonly AuthGatewayClient[] | undefined): void;
 }

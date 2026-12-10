@@ -237,6 +237,12 @@ export class AssistantMessageEventStream extends EventStream<AssistantMessageEve
 		this.#usageDelegate = source;
 	}
 
+	/** The interrupted attempt's report has already been consumed by the retry observer. */
+	clearProviderUsage(): void {
+		this.#usageDelegate = undefined;
+		this.#reportedUsage = undefined;
+	}
+
 	/** Read the latest real report synchronously, even after the provider resets its output. */
 	get providerReportedUsage(): UsageSnapshot | undefined {
 		const delegated = this.#usageDelegate?.providerReportedUsage;
