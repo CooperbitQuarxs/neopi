@@ -48,6 +48,7 @@ All surface labels share one color.
 | `deck` | The web interface to npi; folded in and low priority. |
 | `proxy` | The proxy layer serving inference. |
 | `daemon` | The planned session daemon. |
+| `infra` | CI, release publishing, and build or test infrastructure, where no product surface changes. |
 
 ## Markers
 
