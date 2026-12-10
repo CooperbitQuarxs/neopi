@@ -509,6 +509,8 @@ export const streamDevin: StreamFunction<"devin-agent"> = (
 						output.usage.cacheWrite = Number(msg.usage.cacheWriteTokens);
 						output.usage.totalTokens =
 							output.usage.input + output.usage.output + output.usage.cacheRead + output.usage.cacheWrite;
+						calculateCost(model, output.usage, output.timestamp);
+						stream.reportProviderUsage(output);
 					}
 					if (msg.creditCost || msg.committedCreditCost || msg.committedAcuCost) {
 						output.usage.credits ??= {};
@@ -516,6 +518,7 @@ export const streamDevin: StreamFunction<"devin-agent"> = (
 						if (msg.creditCost) credits.cost = msg.creditCost;
 						if (msg.committedCreditCost) credits.committedCost = msg.committedCreditCost;
 						if (msg.committedAcuCost) credits.acuCost = msg.committedAcuCost;
+						stream.reportProviderUsage(output);
 					}
 				}
 
@@ -538,7 +541,6 @@ export const streamDevin: StreamFunction<"devin-agent"> = (
 				toolBlocks.size > 0 ? "toolUse" : latestStopReason === StopReason.MAX_TOKENS ? "length" : "stop";
 			output.stopReason = doneReason;
 
-			calculateCost(model, output.usage, output.timestamp);
 			output.duration = performance.now() - startTime;
 			if (firstTokenTime) output.ttft = firstTokenTime - startTime;
 

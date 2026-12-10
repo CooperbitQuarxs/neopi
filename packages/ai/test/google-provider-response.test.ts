@@ -2,6 +2,7 @@ import { describe, expect, it } from "bun:test";
 import { streamGoogle } from "@oh-my-pi/pi-ai/providers/google";
 import { streamGoogleGeminiCli } from "@oh-my-pi/pi-ai/providers/google-gemini-cli";
 import { streamGoogleVertex } from "@oh-my-pi/pi-ai/providers/google-vertex";
+import { streamGoogleGeminiCli as streamCliWithWatchdog } from "@oh-my-pi/pi-ai/providers/register-builtins";
 import type {
 	AssistantMessage,
 	Context,
@@ -10,6 +11,7 @@ import type {
 	ProviderResponseMetadata,
 	StreamOptions,
 } from "@oh-my-pi/pi-ai/types";
+import { raceWithSignal } from "@oh-my-pi/pi-ai/utils/abort";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 
 const context: Context = { messages: [{ role: "user", content: "hi", timestamp: 1 }] };
@@ -276,6 +278,50 @@ describe("direct Google response observers", () => {
 });
 
 describe("Cloud Code Assist response observers", () => {
+	it("preserves reported usage on caller abort before the first candidate", async () => {
+		const controller = new AbortController();
+		const waitingForContent = Promise.withResolvers<void>();
+		const deadline = AbortSignal.timeout(2_000);
+		const frame = new TextEncoder().encode(
+			'data: {"response":{"usageMetadata":{"promptTokenCount":14,"cachedContentTokenCount":5,"totalTokenCount":14}}}\n\n',
+		);
+		let release: ReadableStreamDefaultController<Uint8Array> | undefined;
+		const body = new ReadableStream<Uint8Array>(
+			{
+				pull(stream) {
+					if (!release) {
+						release = stream;
+						stream.enqueue(frame);
+					} else {
+						waitingForContent.resolve();
+					}
+				},
+			},
+			{ highWaterMark: 0 },
+		);
+		const stream = streamCliWithWatchdog(cliModel, context, {
+			apiKey: cliAuth,
+			fetch: async () => new Response(body, { headers: { "content-type": "text/event-stream" } }),
+			signal: controller.signal,
+		});
+		try {
+			await raceWithSignal(waitingForContent.promise, deadline);
+			controller.abort();
+			expect((await raceWithSignal(stream[Symbol.asyncIterator]().next(), deadline)).value).toMatchObject({
+				type: "error",
+				reason: "aborted",
+				error: { usage: { input: 9, cacheRead: 5, totalTokens: 14 } },
+			});
+		} finally {
+			controller.abort();
+			try {
+				release?.close();
+			} catch {
+				// The provider may already have cancelled the reader.
+			}
+		}
+	});
+
 	it("tells the Gemini CLI observer about headers before the answer is read, and waits for that observer", async () => {
 		const state: BodyState = { delivered: false };
 		const { held, result } = await holdFirstNotification(state, onResponse =>

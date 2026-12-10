@@ -1003,6 +1003,7 @@ export async function consumeGoogleStream<T extends GoogleApiType>(args: {
 		if (chunk.usageMetadata) {
 			output.usage = mapGoogleUsage(chunk.usageMetadata);
 			calculateCost(model, output.usage, output.timestamp);
+			stream.reportProviderUsage(output);
 		}
 	}
 

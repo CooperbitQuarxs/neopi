@@ -215,6 +215,7 @@ const streamAzureOpenAIResponsesOnce = (
 			});
 			let sawTerminalResponseEvent = false;
 			await processResponsesStream(timedOpenaiStream, output, stream, model, {
+				onReportedUsage: () => stream.reportProviderUsage(output),
 				onFirstToken: () => {
 					if (!firstTokenTime) firstTokenTime = performance.now();
 				},

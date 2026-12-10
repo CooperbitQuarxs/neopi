@@ -12,6 +12,7 @@ import { fingerprintCredential } from "./credential-binding";
 import type { CredentialPool } from "./pool";
 import type { CredentialSelector, OAuthResolutionResult } from "./select";
 import type {
+	ApiKeyCredential,
 	AuthApiKeyOptions,
 	AuthPeekOptions,
 	AuthCredential,
@@ -24,6 +25,10 @@ import type {
 } from "./types";
 
 type OAuthKeyEncoder = NonNullable<ProviderDefinition["getApiKey"]>;
+
+function isOriginBoundKey(credential: ApiKeyCredential): boolean {
+	return credential.requestOrigin !== undefined || credential.tlsTrust !== undefined;
+}
 
 /**
  * Default config value resolver that checks env vars and treats as literal.
@@ -87,6 +92,15 @@ export class KeyOverrides {
 	/** Inspect the current resolved value without running a command or refreshing auth. */
 	peekConfigValue(config: string): string | undefined {
 		return this.#peekConfigValue?.(config);
+	}
+
+	/** Origin-bound credentials contain literal bearer bytes, never local config references. */
+	resolveStored(credential: ApiKeyCredential): string | Promise<string | undefined> {
+		return isOriginBoundKey(credential) ? credential.key : this.resolve(credential.key);
+	}
+
+	peekStored(credential: ApiKeyCredential): string | undefined {
+		return isOriginBoundKey(credential) ? credential.key : this.peekConfigValue(credential.key);
 	}
 
 	/**
@@ -346,7 +360,7 @@ export class KeyCascade implements KeysApi {
 				!this.isKeylessFallback(provider, credential),
 		);
 		if (loginApiKeySelection) {
-			return this.#deps.overrides.resolve(loginApiKeySelection.credential.key);
+			return this.#deps.overrides.resolveStored(loginApiKeySelection.credential);
 		}
 
 		const fallbackKey = this.#deps.overrides.fallbackKey(provider);
@@ -357,7 +371,7 @@ export class KeyCascade implements KeysApi {
 
 		const apiKeySelection = this.#deps.selector.selectByType(provider, "api_key");
 		if (apiKeySelection) {
-			return this.#deps.overrides.resolve(apiKeySelection.credential.key);
+			return this.#deps.overrides.resolveStored(apiKeySelection.credential);
 		}
 		return undefined;
 	}
@@ -403,7 +417,7 @@ export class KeyCascade implements KeysApi {
 		if (!entry) return undefined;
 		const credential = entry.credential;
 		if (credential.type === "api_key" && this.isKeylessFallback(expectedProvider, credential)) return undefined;
-		const key = credential.type === "api_key" ? await this.#deps.overrides.resolve(credential.key) : undefined;
+		const key = credential.type === "api_key" ? await this.#deps.overrides.resolveStored(credential) : undefined;
 		if (credential.type === "api_key" && !key) return undefined;
 		return fingerprintCredential(
 			{ id: credentialId, provider: expectedProvider, credential, disabledCause: null },
@@ -437,7 +451,7 @@ export class KeyCascade implements KeysApi {
 				return undefined;
 			const current = this.#deps.pool.entries(provider).find(row => row.id === credentialId);
 			if (!current || current.credential.type !== "api_key") return undefined;
-			const apiKey = await this.#deps.overrides.resolve(current.credential.key);
+			const apiKey = await this.#deps.overrides.resolveStored(current.credential);
 			if (!apiKey) return undefined;
 			await this.#deps.pool.adoptExternalChanges();
 			const latest = this.#deps.pool.entries(provider).find(row => row.id === credentialId);
@@ -589,7 +603,7 @@ export class KeyCascade implements KeysApi {
 			const credentialId = onCredentialId
 				? this.#deps.pool.entries(provider)[loginApiKeySelection.index]?.id
 				: undefined;
-			const apiKey = await this.#deps.overrides.resolve(loginApiKeySelection.credential.key);
+			const apiKey = await this.#deps.overrides.resolveStored(loginApiKeySelection.credential);
 			if (apiKey !== undefined && credentialId !== undefined)
 				onCredentialId?.(credentialId, undefined, undefined, loginApiKeySelection.credential);
 			return apiKey;
@@ -616,7 +630,7 @@ export class KeyCascade implements KeysApi {
 				this.#deps.affinity.record(provider, sessionId, "api_key", apiKeySelection.index);
 			}
 			const credentialId = onCredentialId ? this.#deps.pool.entries(provider)[apiKeySelection.index]?.id : undefined;
-			const apiKey = await this.#deps.overrides.resolve(apiKeySelection.credential.key);
+			const apiKey = await this.#deps.overrides.resolveStored(apiKeySelection.credential);
 			if (apiKey !== undefined && credentialId !== undefined)
 				onCredentialId?.(credentialId, undefined, undefined, apiKeySelection.credential);
 			return apiKey;
@@ -753,6 +767,7 @@ export class KeyCascade implements KeysApi {
 		const entry = this.#deps.pool.entries(provider).find(row => row.id === credentialId);
 		if (!entry) return;
 		if (entry.credential.type !== "api_key") return `stored:${credentialId}`;
+		if (isOriginBoundKey(entry.credential)) return `stored:${credentialId}:${apiKeyAccountKey(entry.credential)}`;
 		const reference = entry.credential.key;
 		if (reference.startsWith("!")) return;
 		const key = this.#deps.overrides.peekConfigValue(reference);

@@ -926,6 +926,7 @@ export const streamGoogleGeminiCli: StreamFunction<"google-gemini-cli"> = (
 					if (responseData.usageMetadata) {
 						output.usage = mapGoogleUsage(responseData.usageMetadata);
 						calculateCost(model, output.usage, output.timestamp);
+						stream.reportProviderUsage(output);
 					}
 				}
 

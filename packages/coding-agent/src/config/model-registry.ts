@@ -1,6 +1,7 @@
 import { ObservedModelFailures } from "../session/observed-model-failures";
 import * as path from "node:path";
 import type { ApiKeyResolver, FetchImpl, ResolvedApiKey, UsageProvider } from "@oh-my-pi/pi-ai";
+import { NATIVE_PROXY_PROVIDER_ID } from "@oh-my-pi/pi-ai/auth-gateway/catalog";
 import {
 	type AuthApiKeyOptions,
 	type AuthPeekOptions,
@@ -111,6 +112,7 @@ import {
 	getImplicitOllamaBaseUrl,
 	getOllamaContextLengthOverride,
 	isDiscoveryAuthRejection,
+	isNativeProxyDiscovery,
 	LLAMA_CPP_DEFAULT_BASE_URLS,
 	normalizeBareDiscoveryBaseUrl,
 	normalizeLiteLLMDiscoveryBaseUrl,
@@ -172,7 +174,7 @@ import {
 	type ModelVariantDefinition,
 	modelVariantRequestOverrides,
 } from "./model-variant-settings";
-import { registerNeoProxyLogin } from "../neopi/neoproxy-connect";
+import { registerNativeProxyLogin, registerNeoProxyLogin } from "../neopi/neoproxy-connect";
 import { Settings, settings } from "./settings";
 
 import { startCatalogRefresh } from "./catalog-refresh";
@@ -732,7 +734,7 @@ export class ModelRegistry {
 		let learned = models;
 		for (let index = 0; index < models.length; index++) {
 			const model = models[index];
-			if (!model.thinking?.unverified) continue;
+			if (!model.thinking?.unverified || model.gatewayModelId) continue;
 			const projected = withThinkingCapability(model, this.#cacheDbPath);
 			if (projected === model) continue;
 			if (learned === models) learned = models.slice();
@@ -946,6 +948,7 @@ export class ModelRegistry {
 		}
 		// Setup, /login, RPC hosts and the CLI share one built-in connection hook.
 		registerNeoProxyLogin(this);
+		registerNativeProxyLogin(this);
 	}
 
 	/**
@@ -2259,6 +2262,7 @@ export class ModelRegistry {
 			createModel: (provider, id) => {
 				const template = models.find(model => model.provider === provider);
 				const discovery = this.#discoverableProviders.find(entry => entry.provider === provider);
+				if (discovery && isNativeProxyDiscovery(discovery)) return undefined;
 				const api = template?.api ?? discovery?.api;
 				const baseUrl = template?.baseUrl ?? discovery?.baseUrl;
 				if (!api || !baseUrl) return undefined;
@@ -2707,7 +2711,25 @@ export class ModelRegistry {
 		});
 	}
 
+	#nativeProxyAccountKeys(config: DiscoveryProviderConfig): string[] {
+		const origin = config.baseUrl && URL.parse(config.baseUrl)?.origin;
+		if (!origin) return [];
+		return this.authStorage.credentials
+			.list(config.provider)
+			.flatMap(({ credential }) =>
+				credential.type === "api_key" && credential.requestOrigin === origin ? [apiKeyAccountKey(credential)] : [],
+			);
+	}
+
 	#normalizeDiscoverableModels(providerConfig: DiscoveryProviderConfig, models: Model<Api>[]): Model<Api>[] {
+		if (isNativeProxyDiscovery(providerConfig)) {
+			// A cached roster can outlive the last key that granted it.
+			const keys = this.#nativeProxyAccountKeys(providerConfig);
+			return models.filter(
+				({ gatewayModelId, accountAccess }) =>
+					gatewayModelId && accountAccess && keys.some(key => Object.hasOwn(accountAccess, key)),
+			);
+		}
 		const withDecoderMetadata =
 			providerConfig.discovery.type === "ollama" ||
 			providerConfig.discovery.type === "llama.cpp" ||
@@ -2959,6 +2981,7 @@ export class ModelRegistry {
 					headers: providerConfig.headers,
 					compat: mergeCompat(providerConfig.compat, disableStrictCompat),
 					remoteCompaction: providerConfig.remoteCompaction,
+					transport: providerConfig.transport,
 					discovery: providerConfig.discovery,
 					optional: false,
 				});
@@ -3262,6 +3285,7 @@ export class ModelRegistry {
 		reference: Model<Api> | undefined,
 		override: ProviderOverride | undefined,
 	): Model<Api> {
+		if (model.gatewayModelId) return model;
 		const now = Date.now();
 		const memo = (model as TaggedModel)[kDiscoveredMerge];
 		if (memo && memo.reference === reference && memo.override === override && now < memo.validUntil) {
@@ -3339,6 +3363,10 @@ export class ModelRegistry {
 				: `${providerConfig.provider}:openai-models-list-${this.advertisedReasoningCacheSuffix(providerConfig)}${facts}`;
 		}
 		if (providerConfig.discovery.type === "proxy") {
+			if (isNativeProxyDiscovery(providerConfig)) {
+				// Do not restore another origin's catalog after changing servers.
+				return `${providerConfig.provider}:native-v1:${providerConfig.baseUrl}`;
+			}
 			// proxy-v2 invalidates rows cached before a proxy row's advertised
 			// reasoning ladder was read; warm v1 rows (stored under the bare
 			// provider id) pinned gateway ids at `reasoning: false`. The opt-out
@@ -3369,35 +3397,40 @@ export class ModelRegistry {
 		const cacheProviderId = this.#configuredDiscoveryCacheProviderId(providerConfig);
 		const cached = readModelCache<Api>(cacheProviderId, 24 * 60 * 60 * 1000, Date.now, this.#cacheDbPath);
 		const cacheOlderThanConfig = cached !== null && this.#isDiscoveryCacheOlderThanModelsConfig(cached.updatedAt);
-		const bypassFreshCache = providerConfig.discovery.type === "llama.cpp" && strategy === "online-if-uncached";
+		const nativeProxy = isNativeProxyDiscovery(providerConfig);
+		const bypassFreshCache = providerConfig.discovery.type === "llama.cpp" || nativeProxy;
 		const effectiveStrategy =
 			strategy === "online-if-uncached" && (cacheOlderThanConfig || bypassFreshCache) ? "online" : strategy;
 		const willFetch =
 			effectiveStrategy === "online" || (effectiveStrategy === "online-if-uncached" && cached === null);
 		const requiresAuth = !this.#keylessProviders.has(providerConfig.provider);
-		if (requiresAuth && willFetch) {
-			const apiKey = await this.#peekApiKeyForProvider(providerConfig.provider);
-			if (!isAuthenticated(apiKey)) {
-				this.#providerDiscoveryStates.set(providerConfig.provider, {
-					provider: providerConfig.provider,
-					status: "unauthenticated",
-					optional: providerConfig.optional ?? false,
-					stale: cached !== null,
-					fetchedAt: cached?.updatedAt,
-					models: cached?.models.map(model => model.id) ?? [],
-				});
-				this.#lastDiscoveryWarnings.delete(providerConfig.provider);
-				return {
-					models: cached ? this.#normalizeDiscoverableModels(providerConfig, cached.models) : [],
-					replaceRuntimeModels: false,
-				};
-			}
+		const noNativeKeys = nativeProxy && this.#nativeProxyAccountKeys(providerConfig).length === 0;
+		if (
+			noNativeKeys ||
+			(!nativeProxy &&
+				requiresAuth &&
+				willFetch &&
+				!isAuthenticated(await this.#peekApiKeyForProvider(providerConfig.provider)))
+		) {
+			this.#providerDiscoveryStates.set(providerConfig.provider, {
+				provider: providerConfig.provider,
+				status: "unauthenticated",
+				optional: providerConfig.optional ?? false,
+				stale: !noNativeKeys && cached !== null,
+				fetchedAt: noNativeKeys ? undefined : cached?.updatedAt,
+				models: noNativeKeys ? [] : (cached?.models.map(model => model.id) ?? []),
+			});
+			this.#lastDiscoveryWarnings.delete(providerConfig.provider);
+			return {
+				models: !noNativeKeys && cached ? this.#normalizeDiscoverableModels(providerConfig, cached.models) : [],
+				replaceRuntimeModels: noNativeKeys,
+			};
 		}
 
 		const providerId = providerConfig.provider;
 		let discoveryError: string | undefined;
 		let discoveryAuthRejected = false;
-		const fetchDynamicModels = async (): Promise<readonly ModelSpec<Api>[] | null> => {
+		const fetchDynamicModels = async (): Promise<Model<Api>[] | null> => {
 			try {
 				const resolvedHeaders = await resolveConfigHeaders(providerConfig.headers);
 				const requestConfig = { ...providerConfig, headers: resolvedHeaders };
@@ -3406,7 +3439,7 @@ export class ModelRegistry {
 					await discoverModelsByProviderType(requestConfig, this.#discoveryContext()),
 				);
 				this.#lastDiscoveryWarnings.delete(providerId);
-				return models.map(toModelSpec);
+				return models;
 			} catch (error) {
 				discoveryError = error instanceof Error ? error.message : String(error);
 				// A 401/403 means the endpoint is reachable but rejected the
@@ -3414,6 +3447,7 @@ export class ModelRegistry {
 				// as an auth failure instead of a generic outage so the hub can
 				// tell the user to sign in (issue #12281).
 				discoveryAuthRejected = isDiscoveryAuthRejection(error);
+				if (nativeProxy && discoveryAuthRejected) return [];
 				return null;
 			}
 		};
@@ -3432,7 +3466,9 @@ export class ModelRegistry {
 			cacheDbPath: this.#cacheDbPath,
 			cacheProviderId,
 			cacheTtlMs: 24 * 60 * 60 * 1000,
-			fetchDynamicModels,
+			...(nativeProxy
+				? { fetchResolvedDynamicModels: fetchDynamicModels, dynamicModelsAuthoritative: true }
+				: { fetchDynamicModels: async () => (await fetchDynamicModels())?.map(toModelSpec) ?? null }),
 		});
 		const result = await manager.refresh(effectiveStrategy);
 		const status = discoveryError
@@ -4036,6 +4072,7 @@ export class ModelRegistry {
 			"baseUrl" | "baseUrlApis" | "headers" | "authHeader" | "apiKey" | "remoteCompaction" | "transport"
 		>,
 	): Model<Api> {
+		if (model.gatewayModelId) return this.#applyProviderTransportOverride(model, override);
 		// Every projection rebuilds the rows of runtime-overridden providers; an
 		// unchanged row under the same override object reuses its last build.
 		const now = Date.now();
@@ -4708,6 +4745,11 @@ export class ModelRegistry {
 			this.#discoverableProviders.some(provider => provider.provider === providerId) ||
 			this.#runtimeModelManagers.has(providerId)
 		);
+	}
+
+	/** A native proxy reserves its qualified selector namespace even with no granted models. */
+	hasNativeProxyDiscovery(): boolean {
+		return this.#discoverableProviders.some(isNativeProxyDiscovery);
 	}
 
 	getProviderDiscoveryState(provider: string): ProviderDiscoveryState | undefined {

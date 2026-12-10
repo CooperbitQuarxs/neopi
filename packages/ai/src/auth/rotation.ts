@@ -378,7 +378,7 @@ export class RateLimits implements LimitsApi {
 
 	async #credentialMatchesApiKey(credential: AuthCredential, apiKey: string): Promise<boolean> {
 		if (credential.type === "api_key") {
-			return (await this.#deps.overrides.resolve(credential.key)) === apiKey;
+			return (await this.#deps.overrides.resolveStored(credential)) === apiKey;
 		}
 		if (credential.access === apiKey) return true;
 		return this.#extractStructuredApiKeyToken(apiKey) === credential.access;
