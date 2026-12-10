@@ -26,6 +26,7 @@ import {
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { ModelRoleLookup } from "@oh-my-pi/pi-tui/overlays/model-browser";
 import type { Api, Effort, KnownProvider, Model, ModelSpec } from "@oh-my-pi/pi-ai";
+import { NATIVE_PROXY_PROVIDER_ID } from "@oh-my-pi/pi-ai/auth-gateway/catalog";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { roleDefaultModels } from "@oh-my-pi/pi-catalog/compat/behavior";
 import { resolveBareVariantSelector, resolveVariantSelector } from "@oh-my-pi/pi-catalog/compat/collapse";
@@ -596,7 +597,8 @@ export interface ModelMatchPreferences {
 }
 
 export type ModelLookupRegistry = Pick<ModelRegistry, "getAvailable">;
-type CliModelRegistry = Pick<ModelRegistry, "getAll" | "getAvailable"> & Partial<Pick<ModelRegistry, "hasProvider">>;
+type CliModelRegistry = Pick<ModelRegistry, "getAll" | "getAvailable"> &
+	Partial<Pick<ModelRegistry, "hasProvider" | "hasNativeProxyDiscovery">>;
 type InitialModelRegistry = Pick<ModelRegistry, "getAvailable" | "find" | "hasConcreteAuth">;
 type RestorableModelRegistry = Pick<ModelRegistry, "getAvailable" | "find" | "getApiKey" | "hasConcreteAuth">;
 
@@ -2381,6 +2383,8 @@ export interface ResolveCliModelResult {
 	 * instead of deferring it to a later resolution pass.
 	 */
 	disabledProvider?: string;
+	/** An explicit native selector must be resolved only against its gateway's grant list. */
+	nativeProxy?: boolean;
 }
 
 /** Inputs accepted by {@link resolveCliModel}. */
@@ -2424,6 +2428,37 @@ export function resolveCliModel(options: CliModelOptions): ResolveCliModelResult
 		return { model: undefined, selector: undefined, warning: undefined, error: undefined };
 	}
 
+	const trimmed = cliModel.trim();
+	const nativePrefix = `${NATIVE_PROXY_PROVIDER_ID}/`;
+	const hasNativePrefix = trimmed.toLowerCase().startsWith(nativePrefix);
+	if (
+		modelRegistry.hasNativeProxyDiscovery?.() &&
+		(cliProvider ? cliProvider.trim().toLowerCase() === NATIVE_PROXY_PROVIDER_ID : hasNativePrefix)
+	) {
+		if (disabledProviderIds(settings).has(NATIVE_PROXY_PROVIDER_ID)) {
+			return {
+				model: undefined,
+				warning: undefined,
+				error: `Provider "${NATIVE_PROXY_PROVIDER_ID}" is disabled.`,
+				disabledProvider: NATIVE_PROXY_PROVIDER_ID,
+			};
+		}
+		const id = hasNativePrefix ? trimmed.slice(nativePrefix.length) : trimmed;
+		const rows = modelRegistry
+			.getAll()
+			.filter(row => row.provider === NATIVE_PROXY_PROVIDER_ID && row.gatewayModelId);
+		const exact = resolveProviderModelReference(NATIVE_PROXY_PROVIDER_ID, id, rows);
+		const { base, level } = splitThinkingSuffix(id, -1, MAX_THINKING_SUFFIX_OPTIONS);
+		const model = exact ?? (level ? resolveProviderModelReference(NATIVE_PROXY_PROVIDER_ID, base, rows) : undefined);
+		return {
+			nativeProxy: true,
+			model,
+			selector: model && formatModelString(model),
+			thinkingLevel: exact ? undefined : level,
+			warning: undefined,
+			error: model ? undefined : `Model "${nativePrefix}${id}" is not granted by the configured NeoPi gateway.`,
+		};
+	}
 	const scoped = { ...options, cliModel };
 	const scope: CliModelScope = {
 		all: modelRegistry.getAll(),

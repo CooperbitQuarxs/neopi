@@ -396,6 +396,38 @@ describe("auth-gateway scoped clients", () => {
 		expect((await get(CI_TOKEN, "/v1/credentials/check")).status).toBe(403);
 	});
 
+	it("scopes discovered account entitlements as well as operator model grants", async () => {
+		const models = [
+			Object.assign(createMockModel({ provider: "mock", id: "only-a", handler: { content: ["a"] } }), {
+				accountAccess: { "acc-a": {} },
+			}),
+			Object.assign(createMockModel({ provider: "mock", id: "only-b", handler: { content: ["b"] } }), {
+				accountAccess: { "acc-b": {} },
+			}),
+			createMockModel({ provider: "mock", id: "not-granted" }),
+		];
+		boot(
+			models,
+			["a", "b"].map(suffix => ({
+				name: `scope-${suffix}`,
+				tokenSha256: hashAuthGatewayToken(`token-${suffix}`),
+				models: ["mock/only-a", "mock/only-b"],
+				accounts: { mock: [`account:acc-${suffix}`] },
+			})),
+		);
+		for (const [admitted, denied] of [
+			["a", "b"],
+			["b", "a"],
+		]) {
+			const token = `token-${admitted}`;
+			const listed = (await (await get(token, "/v1/models")).json()) as { data: Array<{ id: string }> };
+			expect(listed.data.map(row => row.id)).toEqual([`mock/only-${admitted}`]);
+			expect(JSON.stringify(listed)).not.toContain(`acc-${admitted}`);
+			expect((await chat(token, `mock/only-${denied}`)).status).toBe(404);
+			expect(await answer(await chat(token, `mock/only-${admitted}`))).toBe(admitted);
+		}
+	});
+
 	it("refuses every provider its accounts omit, even without a models list", async () => {
 		const unbound = createMockModel({ provider: "alpha", id: "free", handler: { content: ["unbound"] } });
 		const bound = createMockModel({

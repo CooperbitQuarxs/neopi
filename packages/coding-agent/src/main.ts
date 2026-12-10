@@ -8,6 +8,7 @@ import * as fsSync from "node:fs";
 import * as os from "node:os";
 import type { ThinkingLevel } from "@oh-my-pi/pi-agent-core/thinking";
 import type { ImageContent, Model } from "@oh-my-pi/pi-ai";
+import { NATIVE_PROXY_PROVIDER_ID } from "@oh-my-pi/pi-ai/auth-gateway/catalog";
 import { getModelPricingStatus } from "@oh-my-pi/pi-catalog/models";
 import { ensureSqliteLockShim, isEnoent, isEnotdir } from "@oh-my-pi/pi-utils";
 import { bindAgentMesh } from "./irc/mesh";
@@ -1676,14 +1677,25 @@ export async function buildSessionOptions(
 	// scoped thinking-level seed below must be deferred along with the model.
 	let deferredDefaultRole = false;
 	if (parsed.model) {
-		const resolved = resolveCliModel({
+		const cliModelOptions = {
 			cliProvider: parsed.provider,
 			cliModel: parsed.model,
 			modelRegistry,
 			availableModels: modelRegistry.getAvailable(),
 			settings: activeSettings,
 			preferences: modelMatchPreferences,
-		});
+		};
+		let resolved = resolveCliModel(cliModelOptions);
+		if (resolved.nativeProxy && !resolved.model) {
+			// Give a cold proxy catalog one scoped refresh, without passing a
+			// missing grant to the generic startup model fallback.
+			await modelRegistry.refreshProvider(NATIVE_PROXY_PROVIDER_ID, "online");
+			resolved = resolveCliModel({ ...cliModelOptions, availableModels: modelRegistry.getAvailable() });
+			if (!resolved.model) {
+				process.stderr.write(`${chalk.red(resolved.error)}\n`);
+				process.exit(1);
+			}
+		}
 		const requestedEffortSuffix = parseConfiguredThinkingLevel(parsed.model.slice(parsed.model.lastIndexOf(":") + 1));
 		if (
 			!parsed.thinking &&

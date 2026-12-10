@@ -735,7 +735,7 @@ export class UsageService implements UsageApi {
 				// already treats those as unknown attribution.
 				for (const entry of this.#deps.pool.entries(providerId)) {
 					if (entry.credential.type !== "api_key") continue;
-					const storedMaterial = await this.#deps.overrides.resolve(entry.credential.key);
+					const storedMaterial = await this.#deps.overrides.resolveStored(entry.credential);
 					if (entry.credential.key === apiKey || storedMaterial === apiKey) {
 						request.credentialId = entry.id;
 						break;
@@ -833,12 +833,8 @@ export class UsageService implements UsageApi {
 				const credential = entry.credential;
 				let request: UsageRequestDescriptor;
 				if (credential.type === "api_key") {
-					// Stored keys may be references (env var name, "!command") —
-					// resolve to the actual secret before it reaches a provider
-					// fetcher's Authorization header. Unresolvable references are
-					// skipped: probing with the literal reference string would
-					// 401 and flag a working credential as bad.
-					const apiKey = await this.#deps.overrides.resolve(credential.key);
+					// Resolve legacy unbound references, not origin-bound bearer bytes.
+					const apiKey = await this.#deps.overrides.resolveStored(credential);
 					if (!apiKey) continue;
 					request = usageRequest(provider, { type: "api_key", apiKey }, baseUrl);
 					request.localSources = [
@@ -846,9 +842,7 @@ export class UsageService implements UsageApi {
 							source: entry.id,
 							current: () => {
 								const current = this.#deps.pool.entries(provider).find(row => row.id === entry.id)?.credential;
-								return (
-									current?.type === "api_key" && this.#deps.overrides.peekConfigValue(current.key) === apiKey
-								);
+								return current?.type === "api_key" && this.#deps.overrides.peekStored(current) === apiKey;
 							},
 						},
 					];
@@ -915,7 +909,7 @@ export class UsageService implements UsageApi {
 		}
 		const usageCredential = buildUsageCredential(credential);
 		if (credential.type === "api_key") {
-			const resolvedApiKey = await this.#deps.overrides.resolve(credential.key);
+			const resolvedApiKey = await this.#deps.overrides.resolveStored(credential);
 			if (!resolvedApiKey) return null;
 			usageCredential.apiKey = resolvedApiKey;
 		}
