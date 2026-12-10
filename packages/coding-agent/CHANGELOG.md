@@ -226,6 +226,7 @@
 ### Fixed
 
 - In Tern, long IRC conversation names are shortened and unread counts stay in the sidebar instead of spilling into the message pane.
+- A failed `/statusline` save no longer clears the unread IRC count or its new-message highlight ([#932](https://github.com/PsychedelicShayna/neopi/issues/932)).
 - Model selection suggests the correct provider-qualified ID when a typo prevents an exact match.
 - RPC and control slash-command lists no longer expose internal Tab completion providers.
 - `npi prompts check` accepts the bundled project context, IRC invitation and incoming DM, and telemetry templates.

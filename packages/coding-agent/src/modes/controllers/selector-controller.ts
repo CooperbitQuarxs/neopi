@@ -1351,6 +1351,10 @@ export class SelectorController {
 				];
 				const segmentOptions = withUsageTemplates(statusLine?.segmentOptions, layout.usageTemplates);
 				this.#statusLineApplying = true;
+				// Settings writes below publish the provisional layout to live
+				// listeners before flush() settles; hold IRC unread tracking at
+				// the applied layout so a failed save cannot discard its tally.
+				const releaseIrcUnreadHold = this.ctx.statusLine.holdIrcUnreadTracking();
 				try {
 					cfgStatusLineLeftSegments.set(settings, layout.leftSegments);
 					cfgStatusLineRightSegments.set(settings, layout.rightSegments);
@@ -1377,6 +1381,7 @@ export class SelectorController {
 					throw error;
 				} finally {
 					this.#statusLineApplying = false;
+					releaseIrcUnreadHold();
 				}
 				restore = {
 					...restore,
