@@ -54,7 +54,7 @@ function makeReport(now: number, expiry: number): UsageReport {
 	};
 }
 
-test("proxy explains expiring Codex credit without consent and consumes it once across two consenting stores", async () => {
+test("proxy ignores overlay reset consent and redeems once across two stores with user consent", async () => {
 	const root = await fs.mkdtemp(path.join(os.tmpdir(), "npi-proxy-reset-"));
 	const agentDir = path.join(root, "agent");
 	const cwd = path.join(root, "project");
@@ -105,6 +105,8 @@ test("proxy explains expiring Codex credit without consent and consumes it once 
 	};
 	try {
 		await Bun.write(path.join(cwd, ".omp", "config.toml"), consentConfig);
+		const overlay = path.join(root, "operator-overlay.yml");
+		await Bun.write(overlay, "auth:\n  proxy:\n    redeemCodexResetCredits: true\n");
 		const a = await open();
 		await a.credentials.set(model.provider, [
 			{ type: "oauth", access: bearer, refresh: "fixture-refresh", expires: now + HOUR, accountId },
@@ -132,7 +134,7 @@ test("proxy explains expiring Codex credit without consent and consumes it once 
 				accountPolicies: [{ provider: model.provider, account: { accountId }, capacityClass: 5 }],
 				defaultReservePct: 10,
 			});
-		const defaults = await Settings.loadReadOnly({ agentDir, cwd });
+		const defaults = await Settings.loadReadOnly({ agentDir, cwd, configFiles: [overlay] });
 		const noConsent = { storage: a, selection: gatewaySelectionPolicy(a, defaults) };
 		const preview = await previewGatewaySelection(noConsent, model, signal);
 		expect(preview.selected?.reset).toEqual({

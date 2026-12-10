@@ -737,6 +737,7 @@ async function serveGateway(
 		hostname: handle.hostname,
 		port: handle.port,
 		ownerToken: gatewayToken,
+		catalogSize: () => index.qualified.size,
 		brokerHealth: async signal => {
 			try {
 				const result = await client.fetchSnapshot({ signal });

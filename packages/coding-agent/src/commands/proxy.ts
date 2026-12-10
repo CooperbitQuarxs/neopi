@@ -1,7 +1,7 @@
 import { isIP } from "node:net";
 import { AUTH_GATEWAY_SPEND_PERIODS, DEFAULT_AUTH_GATEWAY_BIND } from "@oh-my-pi/pi-ai/auth-gateway";
 import { parseBind } from "@oh-my-pi/pi-ai/utils/parse-bind";
-import { APP_NAME } from "@oh-my-pi/pi-utils";
+import { APP_NAME, getConfigRootDir } from "@oh-my-pi/pi-utils";
 import { Args, CliUsageError, Command, Flags } from "@oh-my-pi/pi-utils/cli";
 import { serveAuthGateway } from "../cli/auth-gateway-cli";
 import { AUTH_GATEWAY_KEY_VERBS, type AuthGatewayKeyFlags, parseAuthGatewayKeyChange } from "../cli/auth-gateway-keys";
@@ -170,10 +170,11 @@ export default class Proxy extends Command {
 			const stopped = await stopLiveGateway();
 			write({ stopped }, stopped ? "Proxy stopped." : "Proxy is not running in this profile.");
 		} else if (action === "status") {
+			const profilePath = getConfigRootDir();
 			const live = await findLiveGateway();
 			if (!live) {
 				write(
-					{ running: false, ready: false, listener: null, broker: null },
+					{ running: false, ready: false, profilePath, listener: null, broker: null, catalogSize: null },
 					"Proxy is not running in this profile.",
 				);
 				process.exitCode = 1;
@@ -183,7 +184,7 @@ export default class Proxy extends Command {
 			const url = gatewayLocalUrl(live.runtime);
 			const listener = { url, ...live.runtime };
 			write(
-				{ running: true, ready: broker.ready, listener, broker },
+				{ running: true, ready: broker.ready, profilePath, listener, broker, catalogSize: live.catalogSize },
 				`Proxy listening at ${url} (bound ${listener.hostname}:${listener.port}, PID ${listener.pid}); broker ${broker.ready ? "ready" : "unavailable"}.`,
 			);
 			if (!broker.ready) process.exitCode = 1;

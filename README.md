@@ -134,11 +134,14 @@ NeoPi's built-in proxy serves inference using the profile's configured
 Use different profiles and brokers for personal and shared deployments; each
 profile has its own owner token, scoped keys, spend/drain state, and runtime
 record. Configure each broker's credentials on its own host. The proxy and
-NeoProxy can run side by side on different ports.
+NeoProxy can run side by side. See the [operator cutover guide](docs/auth-broker-gateway.md#operate-two-proxies-and-cut-over)
+for separate credential stores, tailnet verification, a live pilot, and rollback.
+On a host with any public ingress, run the [listener preflight](docs/auth-broker-gateway.md#live-acceptance-checklist)
+before starting either the broker or the gateway.
 
 ```sh
 npi --profile office proxy start                 # 127.0.0.1:4000 by default
-npi --profile office proxy status --json         # actual listener and authenticated broker readiness
+npi --profile office proxy status --json         # profile, listener, broker readiness, catalog size
 npi --profile office proxy admin                 # local /admin URL, no secret embedded
 npi --profile office proxy key create ci --models='anthropic/*' --cap-usd=10
 npi --profile office proxy stop
@@ -188,6 +191,9 @@ tailscale serve --bg http://127.0.0.1:4000
 tailscale serve status
 ```
 
+Recheck both backend ports after publishing: the gateway is reachable only
+via your private Serve mapping, and the broker is not mapped at all.
+
 Share the reported `https://…ts.net` origin and the recipient's scoped NeoPi
 key separately. Tailscale restricts who can reach the listener; NeoPi's bearer
 still controls access to `/v1/*` and `/admin/api/*`. Use **Serve, not Funnel**;
@@ -209,6 +215,8 @@ The same certificate confirmation and hidden key prompt described below for
 NeoProxy apply. The key is bound to the exact origin, including its port.
 You can keep both connections in one profile; `proxy` and `neoproxy` store
 their endpoints, keys, and trust separately.
+There is one active native `proxy` origin per profile. To use both a personal
+and an office gateway, log in to each from a different profile.
 
 Select a granted chat model with `/model proxy/<provider>/<model>`, for
 example `proxy/anthropic/claude-opus-5-5`. The qualified name disambiguates
