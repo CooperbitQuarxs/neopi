@@ -156,7 +156,7 @@ work. If a legacy foreground service cannot publish its runtime record, it
 keeps serving but must be stopped through that process, not `npi proxy stop`.
 Pair with `npi auth-gateway link --bind=HOST:PORT` in that case. Without
 `--bind`, pairing uses the runtime record if readable or probes the default
-listener address.
+listener address. Pairing refuses a live listener running with `--no-auth`.
 `auth-gateway.runtime.json` is a sensitive, owner-only file: it contains
 the local lifecycle credential. Do not share it or make it group-readable.
 

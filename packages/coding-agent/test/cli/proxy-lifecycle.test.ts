@@ -200,6 +200,12 @@ test.skipIf(process.platform === "win32")(
 				throw new Error(`${error}: ${await stderr}`);
 			});
 			expect((await api(url, "/healthz")).ok).toBe(true);
+			if (process.platform === "linux") {
+				// Verify that the simulated flock path actually ran, not the kernel path.
+				const sidecarDir = await fs.stat(path.join(client.root, ".auth-gateway-locks"));
+				expect(sidecarDir.isDirectory()).toBe(true);
+				expect(sidecarDir.mode & 0o077).toBe(0);
+			}
 			expect((await client.cmd("proxy", "stop")).exit).toBe(0);
 			expect(await proc.exited, await stderr).toBe(0);
 			expect(await Bun.file(occupied).text()).toBe("not the gateway's directory");
@@ -239,15 +245,27 @@ test(
 				expect(new URL(pairing.link).searchParams.get("token")).toBe(token);
 			};
 			const bind = new URL(url);
-			assertPairing(
-				await client.cmd("auth-gateway", "link", "--json", `--bind=${bind.host}`, `--host=${bind.hostname}`),
-				bind,
+			const unreadable = { NPI_TEST_UNREADABLE_RUNTIME_FILE: blocked };
+			const explicit = profile(home, "legacy", broker, unreadable, HOST_FIXTURE);
+			const linked = await explicit.cmd(
+				"auth-gateway",
+				"link",
+				"--json",
+				`--bind=${bind.host}`,
+				`--host=${bind.hostname}`,
 			);
-			const implicit = profile(home, "legacy", broker, { NPI_TEST_IMPLICIT_HEALTH_TARGET: url }, HOST_FIXTURE);
-			assertPairing(
-				await implicit.cmd("auth-gateway", "link", "--json", "--host=127.0.0.1"),
-				new URL("http://127.0.0.1:4000"),
+			assertPairing(linked, bind);
+			expect(linked.stderr).not.toContain("fixture: attempted runtime read");
+			const implicit = profile(
+				home,
+				"legacy",
+				broker,
+				{ ...unreadable, NPI_TEST_IMPLICIT_HEALTH_TARGET: url },
+				HOST_FIXTURE,
 			);
+			const fallback = await implicit.cmd("auth-gateway", "link", "--json", "--host=127.0.0.1");
+			assertPairing(fallback, new URL("http://127.0.0.1:4000"));
+			expect(fallback.stderr).toContain("fixture: attempted runtime read");
 			legacy.kill();
 			expect(await legacy.exited).toBe(0);
 			const managed = await client.cmd("proxy", "start", "--foreground", "--bind=127.0.0.1:0");
@@ -256,6 +274,43 @@ test(
 		} finally {
 			if (legacy.exitCode === null && legacy.signalCode === null) legacy.kill("SIGKILL");
 			await Promise.all([legacy.exited, broker.server.stop(true)]);
+			await fs.rm(home, { recursive: true, force: true });
+		}
+	},
+	DEADLINE,
+);
+
+test(
+	"explicit pairing refuses a live no-auth listener even with a stored owner token",
+	async () => {
+		const home = await fs.mkdtemp(path.join(os.tmpdir(), "npi-proxy-no-auth-link-"));
+		const broker = mockBroker("no-auth-link", []);
+		const client = profile(home, "legacy", broker);
+		const token = "stored-owner-token-from-authenticated-run";
+		const blocked = path.join(client.root, "auth-gateway.runtime.json");
+		await fs.mkdir(blocked, { recursive: true });
+		await Bun.write(path.join(blocked, "keep"), "unpublishable");
+		await Bun.write(path.join(client.root, "auth-gateway.token"), token);
+		const proc = client.spawn(["auth-gateway", "serve", "--no-auth", "--bind=127.0.0.1:0"]);
+		const stderr = proc.stderr.text();
+		try {
+			const url = await waitForListener(proc.stdout).catch(async error => {
+				if (proc.exitCode === null && proc.signalCode === null) proc.kill();
+				throw new Error(`${error}: ${await stderr}`);
+			});
+			const models = await api(url, "/v1/models");
+			expect(models.status).toBe(200);
+			await models.body?.cancel();
+			const reply = await client.cmd("auth-gateway", "link", "--json", `--bind=${new URL(url).host}`);
+			expect(reply.exit, reply.stderr).toBe(1);
+			const result = JSON.parse(reply.stdout);
+			expect(result.running).toBe(true);
+			expect(result.error).toContain("--no-auth");
+			expect(result.link).toBeUndefined();
+			expect(`${reply.stdout}${reply.stderr}`).not.toContain(token);
+		} finally {
+			if (proc.exitCode === null && proc.signalCode === null) proc.kill();
+			await Promise.all([proc.exited, broker.server.stop(true)]);
 			await fs.rm(home, { recursive: true, force: true });
 		}
 	},

@@ -1,7 +1,6 @@
 import { timingSafeEqual } from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as http from "node:http";
-import * as os from "node:os";
 import * as path from "node:path";
 import * as stream from "node:stream";
 import { hashAuthGatewayToken, isWildcardHost } from "@oh-my-pi/pi-ai/auth-gateway";
@@ -91,17 +90,18 @@ function controlAuthorization(root: string, nonce: string): string {
 
 async function gatewayLeaseKey(canonicalRoot: string): Promise<string> {
 	// Linux and Windows use kernel-owned names: no file is written at the key.
-	const platform = os.platform();
+	const platform = process.platform;
 	if (platform === "linux" || platform === "win32") {
 		return path.join(canonicalRoot, "auth-gateway.runtime.json.lock");
 	}
 	// macOS flock needs a writable sidecar even for read-only legacy profiles.
-	// Use the OS's per-user directory, not a caller's TMPDIR, so launches agree.
+	// The OS may purge temporary files while the gateway still locks their inode.
+	// Use its private cache directory instead, independent of the caller's TMPDIR.
 	let dir: string;
 	if (platform === "darwin") {
-		const userTemp = (await $`/usr/bin/getconf DARWIN_USER_TEMP_DIR`.quiet()).text().trim();
-		if (!path.isAbsolute(userTemp)) throw new Error("Could not locate the per-user proxy lease directory.");
-		dir = await fs.realpath(userTemp);
+		const userCache = (await $`/usr/bin/getconf DARWIN_USER_CACHE_DIR`.quiet()).text().trim();
+		if (!path.isAbsolute(userCache)) throw new Error("Could not locate the per-user proxy lease directory.");
+		dir = await fs.realpath(userCache);
 	} else {
 		dir = path.join(canonicalRoot, ".auth-gateway-locks");
 		await fs.mkdir(dir, { recursive: true, mode: 0o700 });

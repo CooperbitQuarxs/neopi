@@ -819,16 +819,27 @@ async function runStatus(flags: AuthGatewayCommandArgs["flags"]): Promise<void> 
 	}
 }
 
-/** `/healthz` answers unauthenticated; a short deadline keeps `link` snappy when nothing listens. */
-async function probeGatewayHealth(baseUrl: string): Promise<boolean> {
+/** Probe the live listener without ever sending the stored owner token. */
+async function probeGatewayPairing(baseUrl: string): Promise<"unavailable" | "auth-required" | "no-auth"> {
 	try {
-		const res = await fetch(`${baseUrl}/healthz`, { signal: AbortSignal.timeout(2000), redirect: "manual" });
-		if (!res.ok) return false;
+		const init: RequestInit = { signal: AbortSignal.timeout(2000), redirect: "manual" };
+		const res = await fetch(`${baseUrl}/healthz`, init);
+		if (!res.ok) {
+			await res.body?.cancel();
+			return "unavailable";
+		}
 		const body = (await res.json()) as { ok?: unknown };
-		return body.ok === true;
+		if (body.ok !== true) return "unavailable";
+
+		// Health is public even on authenticated gateways; model discovery is not.
+		const models = await fetch(`${baseUrl}/v1/models`, init);
+		await models.body?.cancel();
+		if (models.status === 401) return "auth-required";
+		if (models.ok) return "no-auth";
 	} catch {
-		return false;
+		// A failed probe must never produce a link with the stored token.
 	}
+	return "unavailable";
 }
 
 /**
@@ -846,7 +857,8 @@ async function runLink(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
 				: parseBind(DEFAULT_AUTH_GATEWAY_BIND);
 	const localUrl = gatewayLocalUrl(bind);
 
-	if (!(await probeGatewayHealth(localUrl))) {
+	const pairing = await probeGatewayPairing(localUrl);
+	if (pairing === "unavailable") {
 		const serveCommand = flags.bind
 			? `${APP_NAME} auth-gateway serve --bind=${flags.bind}`
 			: `${APP_NAME} auth-gateway serve`;
@@ -874,11 +886,10 @@ async function runLink(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
 		return;
 	}
 
-	const sameListener = runtime !== null && runtime.hostname === bind.hostname && runtime.port === bind.port;
-	const token = await readTokenFile(getTokenFilePath());
+	const token = pairing === "auth-required" ? await readTokenFile(getTokenFilePath()) : null;
 	const outputLocale = flags.json ? "en" : getLocale();
 	const failure =
-		sameListener && runtime.auth === "none"
+		pairing === "no-auth"
 			? t(outputLocale, "cli.commands.auth-gateway.linkNoAuth", { url: localUrl })
 			: token === null
 				? t(outputLocale, "cli.commands.auth-gateway.linkNoToken", { path: getTokenFilePath(), app: APP_NAME })
