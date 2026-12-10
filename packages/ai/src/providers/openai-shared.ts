@@ -3440,6 +3440,7 @@ function getOpenAIResponsesTerminalEvent(event: ResponseStreamEvent): OpenAIResp
 }
 
 export interface ProcessResponsesStreamOptions {
+	onReportedUsage?: () => void;
 	onFirstToken?: () => void;
 	onOutputItemDone?: (item: ResponseOutputItem) => void;
 	/**
@@ -4104,15 +4105,7 @@ export async function processResponsesStream<TApi extends Api>(
 			if (response?.id) {
 				output.responseId = response.id;
 			}
-			populateResponsesUsageFromResponse(output, response?.usage);
-			calculateCost(model, output.usage, output.timestamp);
-			applyProviderReportedCost(model, output.usage, response?.usage);
-			output.serviceTier = applyOpenAIResponsesServiceTierCost(
-				model,
-				output.usage,
-				(response as { service_tier?: unknown } | undefined)?.service_tier,
-				options?.requestServiceTier,
-			);
+			applyOpenAIResponsesTerminalUsage(output, model, response, options);
 			output.stopReason = mapOpenAIResponsesStopReason(response?.status);
 			const nativeError = getNativeFinishReasonError(
 				(response as { native_finish_reason?: unknown } | undefined)?.native_finish_reason,
@@ -4124,7 +4117,7 @@ export async function processResponsesStream<TApi extends Api>(
 				);
 			}
 			if (response?.status === "failed" || response?.status === "cancelled") {
-				throwOpenAIResponsesEventError(event, output, model.provider);
+				throwOpenAIResponsesEventError(event, output, model, options);
 			}
 			if (response?.status === "incomplete" && response.incomplete_details?.reason === "content_filter") {
 				// A content-filtered turn is a failure, not a token-cap truncation —
@@ -4157,10 +4150,8 @@ export async function processResponsesStream<TApi extends Api>(
 			// Breaking unwinds the iterator chain (the consumer's `.return()`
 			// reaches the SDK stream), actively releasing the connection.
 			break;
-		} else if (event.type === "error") {
-			throwOpenAIResponsesEventError(event, output, model.provider);
-		} else if (event.type === "response.failed") {
-			throwOpenAIResponsesEventError(event, output, model.provider);
+		} else if (event.type === "error" || event.type === "response.failed") {
+			throwOpenAIResponsesEventError(event, output, model, options);
 		}
 	}
 }
@@ -4710,11 +4701,32 @@ export function isOpenAIResponsesRefusedEncryptedReasoningError(error: unknown):
 	);
 }
 
+/** Normalize and price a terminal provider report before a retry can reset the message. */
+function applyOpenAIResponsesTerminalUsage(
+	output: AssistantMessage,
+	model: Model,
+	response: Partial<OpenAIResponse> | undefined,
+	options: ProcessResponsesStreamOptions | undefined,
+): void {
+	const usage = response?.usage;
+	populateResponsesUsageFromResponse(output, usage);
+	calculateCost(model, output.usage, output.timestamp);
+	applyProviderReportedCost(model, output.usage, usage);
+	output.serviceTier = applyOpenAIResponsesServiceTierCost(
+		model,
+		output.usage,
+		(response as { service_tier?: unknown } | undefined)?.service_tier,
+		options?.requestServiceTier,
+	);
+	if (usage) options?.onReportedUsage?.();
+}
+
 /** Preserve one error/usage mapping for ordinary processing and pre-generation validation negotiation. */
 export function throwOpenAIResponsesEventError(
 	event: ResponseStreamEvent,
 	output: AssistantMessage,
-	provider: string,
+	model: Model,
+	options?: ProcessResponsesStreamOptions,
 ): never {
 	const envelope = event as unknown as Record<string, unknown>;
 	if (event.type === "error") {
@@ -4723,11 +4735,13 @@ export function throwOpenAIResponsesEventError(
 		if (inBand) throw inBand;
 		throw new AIError.ProviderResponseError(
 			`Error Code ${error.code ?? "unknown"}: ${error.message ?? "no message"}`,
-			{ provider, kind: "output" },
+			{ provider: model.provider, kind: "output" },
 		);
 	}
 	const response = isRecord(envelope.response) ? envelope.response : undefined;
-	if (event.type === "response.failed") populateResponsesUsageFromResponse(output, event.response?.usage);
+	if (event.type === "response.failed" && event.response?.usage) {
+		applyOpenAIResponsesTerminalUsage(output, model, event.response, options);
+	}
 	const statusDetails = isRecord(response?.status_details) ? response.status_details : undefined;
 	const error = isRecord(response?.error)
 		? response.error
@@ -4746,5 +4760,5 @@ export function throwOpenAIResponsesEventError(
 				  statusDetails.reason.length > 0
 				? `status_details: ${statusDetails.reason}`
 				: "Unknown error (no error details in response)";
-	throw new AIError.ProviderResponseError(message, { provider, kind: "output" });
+	throw new AIError.ProviderResponseError(message, { provider: model.provider, kind: "output" });
 }

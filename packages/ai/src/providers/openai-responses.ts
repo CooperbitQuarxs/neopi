@@ -1100,6 +1100,7 @@ const streamOpenAIResponsesOnce = (
 				});
 				return true;
 			};
+			const onReportedUsage = () => stream.reportProviderUsage(output, "estimated");
 			const openResponsesStreamWithFallbacks = async (): Promise<AsyncIterable<ResponseStreamEvent>> => {
 				let openaiStream: AsyncIterable<ResponseStreamEvent>;
 				try {
@@ -1226,7 +1227,10 @@ const streamOpenAIResponsesOnce = (
 					}
 				} catch (error) {
 					if (error instanceof OpenAIResponsesRequestRejection) {
-						throwOpenAIResponsesEventError(error.event, output, model.provider);
+						throwOpenAIResponsesEventError(error.event, output, model, {
+							onReportedUsage,
+							requestServiceTier: options?.serviceTier,
+						});
 					}
 					throw error;
 				}
@@ -1265,6 +1269,7 @@ const streamOpenAIResponsesOnce = (
 
 				try {
 					await processResponsesStream(observedOpenaiStream, output, attemptStream, model, {
+						onReportedUsage,
 						onFirstToken: () => {
 							if (!firstTokenTime) firstTokenTime = performance.now();
 						},
@@ -1386,6 +1391,7 @@ const streamOpenAIResponsesOnce = (
 									attemptStream,
 									model,
 									{
+										onReportedUsage,
 										onFirstToken: () => {
 											if (!firstTokenTime) firstTokenTime = performance.now();
 										},

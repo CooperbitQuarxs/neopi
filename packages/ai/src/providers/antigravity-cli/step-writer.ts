@@ -104,6 +104,7 @@ export class StepWriter {
 			if (turn.thoughtTokens != null) usage.reasoningTokens = turn.thoughtTokens;
 		}
 		usage.totalTokens = usage.input + usage.output + usage.cacheRead + usage.cacheWrite;
+		if (turn || contextTokens > 0) this.#stream.reportProviderUsage(this.output);
 	}
 
 	/** Finish once, retaining the conversation fingerprint needed by the next request. */

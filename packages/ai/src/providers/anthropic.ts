@@ -2945,6 +2945,7 @@ const streamAnthropicOnce = (
 								) {
 									calculateCost(sourceModel, output.usage, output.timestamp);
 								}
+								stream.reportProviderUsage(output, "estimated");
 							} else {
 								reportAnthropicEnvelopeAnomaly("message_start missing usage");
 							}
@@ -3317,6 +3318,7 @@ const streamAnthropicOnce = (
 								) {
 									calculateCost(sourceModel, output.usage, output.timestamp);
 								}
+								stream.reportProviderUsage(output, "estimated");
 							}
 						} else if (event.type === "message_stop") {
 							sawTerminalEnvelope = true;

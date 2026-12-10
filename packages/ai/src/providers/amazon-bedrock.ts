@@ -1042,7 +1042,7 @@ export const streamBedrock: StreamFunction<"bedrock-converse-stream"> = (
 						break;
 					}
 					case "metadata": {
-						handleMetadata(payload as MetadataEvent, model, output);
+						handleMetadata(payload as MetadataEvent, model, output, stream);
 						break;
 					}
 					default:
@@ -1247,7 +1247,12 @@ function handleContentBlockDelta(
 	}
 }
 
-function handleMetadata(event: MetadataEvent, model: Model<"bedrock-converse-stream">, output: AssistantMessage): void {
+function handleMetadata(
+	event: MetadataEvent,
+	model: Model<"bedrock-converse-stream">,
+	output: AssistantMessage,
+	stream: AssistantMessageEventStream,
+): void {
 	if (event.usage) {
 		output.usage.input = event.usage.inputTokens || 0;
 		output.usage.output = event.usage.outputTokens || 0;
@@ -1255,6 +1260,7 @@ function handleMetadata(event: MetadataEvent, model: Model<"bedrock-converse-str
 		output.usage.cacheWrite = event.usage.cacheWriteInputTokens || 0;
 		output.usage.totalTokens = event.usage.totalTokens || output.usage.input + output.usage.output;
 		calculateCost(model, output.usage, output.timestamp);
+		stream.reportProviderUsage(output);
 	}
 }
 
