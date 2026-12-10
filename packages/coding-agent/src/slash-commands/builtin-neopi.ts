@@ -63,6 +63,7 @@ import { lookupBuiltinSlashCommand } from "./builtin-registry";
 import { focusedCommandRoute } from "./focused-command-effects";
 import { clearSubmittedText, restoreDetachedDraft } from "./helpers/draft";
 import { commandConsumed, errorMessage, parseSlashCommand, parseSubcommand, usage } from "./helpers/parse";
+import { runProxySlash } from "./proxy";
 import type { SlashCommandSpec, SubcommandDef, TuiSlashCommandRuntime } from "./types";
 
 const deferCancelValues = argumentValues("cancel");
@@ -863,6 +864,28 @@ export const BUILTIN_NEOPI_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 				return;
 			}
 			ctx.showError(kernelUsage());
+		},
+	},
+	{
+		name: "proxy",
+		icon: "signIn",
+		description: "Start, stop, and manage NeoPi's local inference proxy",
+		subcommands: [
+			{ name: "start", description: "Start the proxy in the background" },
+			{ name: "stop", description: "Stop the running proxy" },
+			{ name: "status", description: "Show the listener and broker readiness" },
+			{ name: "admin", description: "Show the owner admin link" },
+			{ name: "key", description: "List, create, set, or revoke a scoped key" },
+		],
+		subcommandOptional: true,
+		allowArgs: true,
+		handleTui: async (command, runtime) => {
+			runtime.ctx.editor.setText("");
+			try {
+				runtime.ctx.showStatus(await runProxySlash(command.args));
+			} catch (error) {
+				runtime.ctx.showError(errorMessage(error));
+			}
 		},
 	},
 	{

@@ -1,0 +1,339 @@
+import { timingSafeEqual } from "node:crypto";
+import * as fs from "node:fs/promises";
+import * as http from "node:http";
+import * as path from "node:path";
+import * as stream from "node:stream";
+import { hashAuthGatewayToken, isWildcardHost } from "@oh-my-pi/pi-ai/auth-gateway";
+import { FileLock } from "@oh-my-pi/pi-natives";
+import { APP_NAME, getConfigRootDir, isEnoent, VERSION } from "@oh-my-pi/pi-utils";
+import { spawnDetached } from "../subprocess/detached";
+import { resolveCliEntryCmd, workerEnvFromParent } from "../subprocess/worker-client";
+import { generateToken } from "./token-file";
+
+/** Public portion of auth-gateway.runtime.json, also read by legacy pairing clients. */
+export interface AuthGatewayRuntime {
+	pid: number;
+	hostname: string;
+	port: number;
+	auth: "token" | "none";
+	startedAt: number;
+	version: string;
+}
+
+interface RuntimeRecord extends AuthGatewayRuntime {
+	control?: { port: number; nonce: string };
+}
+
+export interface GatewayBrokerHealth {
+	ready: boolean;
+	credentialCount?: number;
+}
+
+interface ListenerControl {
+	hostname: string;
+	port: number;
+	ownerToken: string | null;
+	brokerHealth(signal: AbortSignal): Promise<GatewayBrokerHealth>;
+}
+
+const CONTROL_HOST = "127.0.0.1";
+const CONTROL_TIMEOUT_MS = 4_000;
+const START_TIMEOUT_MS = 60_000;
+const STOP_TIMEOUT_MS = 30_000;
+export const GATEWAY_KEYS_PATH = "/admin/api/keys";
+
+function runtimeFile(): string {
+	return path.join(getConfigRootDir(), "auth-gateway.runtime.json");
+}
+
+export function gatewayLocalUrl({ hostname, port }: Pick<AuthGatewayRuntime, "hostname" | "port">): string {
+	let host = hostname.replace(/^\[(.*)\]$/, "$1");
+	if (isWildcardHost(host)) host = host.includes(":") ? "::1" : "127.0.0.1";
+	return `http://${host.includes(":") ? `[${host}]` : host}:${port}`;
+}
+
+function validPort(port: unknown): port is number {
+	return typeof port === "number" && Number.isInteger(port) && port > 0 && port <= 65_535;
+}
+
+async function readRuntimeRecord(): Promise<RuntimeRecord | null> {
+	try {
+		const record = (await Bun.file(runtimeFile()).json()) as Partial<RuntimeRecord> | null;
+		if (
+			!record ||
+			typeof record.hostname !== "string" ||
+			!validPort(record.port) ||
+			!Number.isSafeInteger(record.pid)
+		) {
+			return null;
+		}
+		return record as RuntimeRecord;
+	} catch (err) {
+		if (isEnoent(err) || err instanceof SyntaxError) return null;
+		throw err;
+	}
+}
+
+export async function readGatewayRuntime(): Promise<AuthGatewayRuntime | null> {
+	const record = await readRuntimeRecord();
+	if (!record) return null;
+	const { control: _control, ...runtime } = record;
+	return runtime;
+}
+
+async function controlAuthorization(nonce: string): Promise<string> {
+	// A stale runtime record copied into another profile cannot authorize that profile's client.
+	const root = await fs.realpath(getConfigRootDir());
+	return `Bearer ${hashAuthGatewayToken(`${root}\0${nonce}`)}`;
+}
+
+export interface GatewayControlRequest {
+	method?: string;
+	body?: string;
+}
+
+/** Do not send local control or owner bearer tokens through an ambient HTTP proxy. */
+function directRequest(
+	url: string,
+	authorization: string,
+	init: GatewayControlRequest | undefined,
+	signal: AbortSignal,
+): Promise<Response> {
+	const result = Promise.withResolvers<Response>();
+	const req = http.request(
+		url,
+		{
+			agent: false,
+			method: init?.method,
+			headers: {
+				Authorization: authorization,
+				...(init?.body !== undefined && {
+					"Content-Type": "application/json",
+					"Content-Length": Buffer.byteLength(init.body),
+				}),
+			},
+			signal,
+		},
+		res => {
+			const status = res.statusCode ?? 502;
+			const hasBody = status !== 204 && status !== 304 && init?.method !== "HEAD";
+			if (!hasBody) res.resume();
+			result.resolve(
+				new Response(hasBody ? stream.Readable.toWeb(res) : null, {
+					status,
+					headers: {
+						"Content-Type": res.headers["content-type"] ?? "application/json",
+						"Cache-Control": "no-store",
+					},
+				}),
+			);
+		},
+	);
+	req.on("error", result.reject);
+	req.end(init?.body);
+	return result.promise;
+}
+
+export interface LiveGateway {
+	runtime: AuthGatewayRuntime;
+	request(target: string, init?: GatewayControlRequest, timeoutMs?: number): Promise<Response>;
+}
+
+/** Verify the service over its private listener. A PID or a public /healthz reply is not proof of ownership. */
+export async function findLiveGateway(): Promise<LiveGateway | null> {
+	const record = await readRuntimeRecord();
+	if (!record) return null;
+	const { control, ...runtime } = record;
+	if (!validPort(control?.port) || typeof control.nonce !== "string" || control.nonce.length < 32) return null;
+	const authorization = await controlAuthorization(control.nonce);
+	const request: LiveGateway["request"] = (target, init, timeoutMs = CONTROL_TIMEOUT_MS) =>
+		directRequest(
+			`http://${CONTROL_HOST}:${control.port}${target}`,
+			authorization,
+			init,
+			AbortSignal.timeout(timeoutMs),
+		);
+	try {
+		const response = await request("/listener");
+		if (!response.ok) {
+			await response.body?.cancel();
+			return null;
+		}
+		const live = (await response.json()) as Partial<AuthGatewayRuntime>;
+		if (
+			live.pid !== runtime.pid ||
+			live.startedAt !== runtime.startedAt ||
+			live.port !== runtime.port ||
+			live.hostname !== runtime.hostname ||
+			live.auth !== runtime.auth ||
+			live.version !== runtime.version
+		)
+			return null;
+		return { runtime, request };
+	} catch {
+		return null;
+	}
+}
+
+export interface GatewayLifetime {
+	signal: AbortSignal;
+	publish(listener: ListenerControl): Promise<void>;
+}
+
+/** Own one gateway for this profile, with the same lifecycle for foreground and detached callers. */
+export async function withGatewayLifetime(run: (lifetime: GatewayLifetime) => Promise<void>): Promise<void> {
+	const file = runtimeFile();
+	await fs.mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
+	// The OS releases this lease on crashes too, and it covers state opening, bind and shutdown.
+	const lease = FileLock.tryAcquire(`${file}.lock`);
+	if (!lease.acquired) throw new Error("Proxy is already running or starting in this profile.");
+	const stopping = new AbortController();
+	const stopped = Promise.withResolvers<boolean>();
+	const stop = () => stopping.abort(new Error("Proxy shutdown requested"));
+	process.on("SIGINT", stop);
+	process.on("SIGTERM", stop);
+	let controlServer: Bun.Server<undefined> | undefined;
+	let clean = false;
+	try {
+		await fs.rm(file, { force: true });
+		await run({
+			signal: stopping.signal,
+			publish: async listener => {
+				const { hostname, port, ownerToken, brokerHealth } = listener;
+				const runtime: AuthGatewayRuntime = {
+					pid: process.pid,
+					hostname,
+					port,
+					auth: ownerToken ? "token" : "none",
+					startedAt: Date.now(),
+					version: VERSION,
+				};
+				const nonce = generateToken();
+				const authorization = Buffer.from(await controlAuthorization(nonce));
+				const localUrl = gatewayLocalUrl(runtime);
+				stopping.signal.throwIfAborted();
+				controlServer = Bun.serve({
+					hostname: CONTROL_HOST,
+					port: 0,
+					async fetch(req, server) {
+						const bearer = req.headers.get("authorization");
+						if (
+							bearer === null ||
+							bearer.length !== authorization.length ||
+							!timingSafeEqual(Buffer.from(bearer, "latin1"), authorization)
+						) {
+							return new Response(null, { status: 401 });
+						}
+						const target = new URL(req.url).pathname;
+						if (target === "/stop" && req.method === "POST") {
+							server.timeout(req, 0);
+							stop();
+							return new Response(null, { status: (await stopped.promise) ? 204 : 500 });
+						}
+						if (stopping.signal.aborted) return new Response(null, { status: 503 });
+						if (target === "/listener" && req.method === "GET") return Response.json(runtime);
+						if (target === "/broker" && req.method === "GET") {
+							return Response.json(
+								await brokerHealth(AbortSignal.any([req.signal, stopping.signal, AbortSignal.timeout(2_000)])),
+							);
+						}
+						if (ownerToken && (target === GATEWAY_KEYS_PATH || target.startsWith(`${GATEWAY_KEYS_PATH}/`))) {
+							// The public listener's existing owner API is the only implementation of live key edits.
+							return await directRequest(
+								`${localUrl}${target}`,
+								`Bearer ${ownerToken}`,
+								{ method: req.method, body: req.body === null ? undefined : await req.text() },
+								AbortSignal.any([req.signal, stopping.signal]),
+							).catch(() => Response.json({ error: "Proxy admin request failed" }, { status: 502 }));
+						}
+						return new Response(null, { status: 404 });
+					},
+				});
+				const record: RuntimeRecord = { ...runtime, control: { port: controlServer.port!, nonce } };
+				const staging = `${file}.${nonce}.tmp`;
+				try {
+					await fs.writeFile(staging, `${JSON.stringify(record, null, "\t")}\n`, { flag: "wx", mode: 0o600 });
+					await fs.rename(staging, file);
+				} finally {
+					await fs.rm(staging, { force: true });
+				}
+			},
+		});
+		clean = true;
+	} finally {
+		try {
+			await fs.rm(file, { force: true }).catch(error => {
+				clean = false;
+				throw error;
+			});
+		} finally {
+			lease.release();
+			stopped.resolve(clean);
+			try {
+				// Finish replying to the stop request, now that the listener and state are closed.
+				await controlServer?.stop();
+			} finally {
+				process.off("SIGINT", stop);
+				process.off("SIGTERM", stop);
+			}
+		}
+	}
+}
+
+export async function startDetachedGateway(bind?: string, clients?: string): Promise<AuthGatewayRuntime> {
+	if (await findLiveGateway()) throw new Error("Proxy is already running in this profile.");
+	const dir = getConfigRootDir();
+	await fs.mkdir(dir, { recursive: true, mode: 0o700 });
+	const logPath = path.join(dir, "auth-gateway.log");
+	const log = await fs.open(logPath, "a", 0o600);
+	await log.close();
+	const cmd = [...resolveCliEntryCmd(), "proxy", "start", "--foreground"];
+	if (bind !== undefined) cmd.push(`--bind=${bind}`);
+	if (clients !== undefined) cmd.push(`--clients=${path.resolve(clients)}`);
+	const { proc } = spawnDetached(cmd, undefined, workerEnvFromParent(), logPath, { append: true });
+	const deadline = Date.now() + START_TIMEOUT_MS;
+	try {
+		for (;;) {
+			const live = await findLiveGateway();
+			if (live?.runtime.pid === proc.pid) return live.runtime;
+			if (live) throw new Error("Proxy is already running in this profile.");
+			if (proc.exitCode !== null || proc.signalCode !== null) {
+				const lease = FileLock.tryAcquire(`${runtimeFile()}.lock`);
+				if (!lease.acquired) throw new Error("Proxy is already running or starting in this profile.");
+				lease.release();
+				throw new Error(`Proxy failed to start; see ${logPath}.`);
+			}
+			if (Date.now() >= deadline) throw new Error(`Proxy did not become ready; see ${logPath}.`);
+			// Keep the launcher alive until readiness even though the child was unref'd.
+			await Bun.sleep(100);
+		}
+	} catch (error) {
+		if (proc.exitCode === null && proc.signalCode === null) proc.kill();
+		throw error;
+	}
+}
+
+export async function stopLiveGateway(): Promise<boolean> {
+	const live = await findLiveGateway();
+	if (!live) {
+		// Detect startup/shutdown without trusting or signaling a PID from disk.
+		try {
+			await fs.access(path.dirname(runtimeFile()));
+		} catch (error) {
+			if (isEnoent(error)) return false;
+			throw error;
+		}
+		const lease = FileLock.tryAcquire(`${runtimeFile()}.lock`);
+		if (!lease.acquired) throw new Error("Proxy is starting or stopping in this profile; retry shortly.");
+		lease.release();
+		return false;
+	}
+	const response = await live.request("/stop", { method: "POST" }, STOP_TIMEOUT_MS);
+	if (!response.ok) throw new Error("Proxy cleanup failed; check the gateway log.");
+	return true;
+}
+
+export function requireLiveGateway(live: LiveGateway | null): LiveGateway {
+	if (!live) throw new Error(`Proxy is not running in this profile. Start it with ${APP_NAME} proxy start.`);
+	return live;
+}
