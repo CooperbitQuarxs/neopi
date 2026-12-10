@@ -164,7 +164,7 @@ test("native proxy login discovers scoped resolved models and streams beside Neo
 				onAuth: () => {
 					throw new Error("Expected assigned-key onboarding");
 				},
-				onPrompt: async prompt => (prompt.secret ? key : prompt.allowEmpty ? "" : endpoint),
+				onPrompt: async prompt => (prompt.secret ? ` \t${key}\n ` : prompt.allowEmpty ? "" : endpoint),
 				fetch: localFetch,
 			});
 		}
@@ -301,7 +301,11 @@ test("native proxy login discovers scoped resolved models and streams beside Neo
 		await registry.refreshProvider("proxy", "online");
 		expect(registry.find("proxy", "first/shared-model")).toBeDefined();
 		let scopedRefreshes = 0;
-		for (const row of storage.credentials.list("proxy")) {
+		for (const key of [secondKey, firstKey]) {
+			const row = storage.credentials
+				.list("proxy")
+				.find(({ credential }) => credential.type === "api_key" && credential.key === key);
+			if (!row) throw new Error("Expected the gateway key to be stored");
 			const result = await logoutCredential(
 				{
 					modelRegistry: registry,
@@ -314,6 +318,10 @@ test("native proxy login discovers scoped resolved models and streams beside Neo
 				row.id,
 			);
 			expect(result.removed).toBe(true);
+			if (key === secondKey) {
+				// The second key no longer grants anything; the first still does.
+				expect(registry.getProviderModels("proxy").map(model => model.id)).toEqual(["first/shared-model"]);
+			}
 		}
 		expect(scopedRefreshes).toBe(2);
 		expect(registry.getProviderModels("proxy")).toEqual([]);

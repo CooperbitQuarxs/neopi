@@ -203,6 +203,36 @@ describe("PI_REQ_DEBUG request/response recording", () => {
 		expect(await fs.readFile(path.join(tempDir!, requestFile!), "utf8")).not.toContain(key);
 	});
 
+	it("returns only the status for unrecognized authenticated gateway errors", async () => {
+		const key = "gateway-test\\escaped";
+		const model = {
+			...debugModel(),
+			provider: "proxy",
+			transport: "pi-native" as const,
+			gatewayModelId: "other/chat",
+		};
+		const sent: Array<string | null> = [];
+		const failure = await streamSimple(
+			model,
+			{ messages: [] },
+			{
+				apiKey: key,
+				fetch: async (_input, init) => {
+					sent.push(new Headers(init?.headers).get("authorization"));
+					return Response.json({ reverseProxy: { reflected: key } }, { status: 400 });
+				},
+			},
+		)
+			.result()
+			.catch((error: unknown) => error);
+		expect(sent).toEqual([`Bearer ${key}`]);
+		expect(failure).toBeInstanceOf(AuthGatewayError);
+		if (!(failure instanceof AuthGatewayError)) throw new Error("Expected an HTTP gateway refusal");
+		expect(failure.status).toBe(400);
+		expect(failure.message === "auth-gateway 400").toBe(true);
+		expect(failure.headers).toBeUndefined();
+	});
+
 	it("redacts authenticated native stream errors and response metadata", async () => {
 		const key = "gateway-test-secret";
 		const model = {

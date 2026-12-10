@@ -118,11 +118,10 @@ async function decodeGatewayError(
 			typeof type === "string" ? redactGatewayBearer(type, bearer) : undefined,
 		);
 	}
-	return new AIError.AuthGatewayError(
-		`auth-gateway ${status}: ${redactGatewayBearer(text || response.statusText, bearer)}`,
-		status,
-		headers,
-	);
+	// An intermediary's unstructured error can reflect the bearer in an
+	// encoded form that literal redaction cannot safely recognize.
+	if (bearer) return new AIError.AuthGatewayError(`auth-gateway ${status}`, status);
+	return new AIError.AuthGatewayError(`auth-gateway ${status}: ${text || response.statusText}`, status, headers);
 }
 
 /**

@@ -110,7 +110,7 @@ async function connect(
 			);
 		tlsTrust = certificate.trust;
 	}
-	const key = await callbacks.onPrompt({ message: `${name} administrator-assigned API key`, secret: true });
+	const key = (await callbacks.onPrompt({ message: `${name} administrator-assigned API key`, secret: true })).trim();
 	if (!key) throw new Error(`An existing administrator-assigned ${name} API key is required.`);
 	if (/\s/.test(key)) throw new Error(`${name} API keys must not contain whitespace.`);
 	const baseFetch = callbacks.fetch ?? fetch;
