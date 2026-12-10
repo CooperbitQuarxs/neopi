@@ -305,6 +305,9 @@ the binding; the gateway orders header readings by when it received them and
 uses a clock uncertainty bound for broker reports. Uncertain timing, unsettled
 work, or a sent attempt that ends before reporting usage leaves the interval
 incomplete. A missing usage report does not create a charge.
+Quota values carried forward or inferred by an adapter for routing and display
+are not meter observations; for example, Muse Code's idle response preserves the
+last reported weekly counter in ordinary usage without recording a new reading.
 
 The current view uses the gateway's visible credential snapshot. Replaced or
 removed credentials appear only in history without a current forecast, and no

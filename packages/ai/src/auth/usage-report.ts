@@ -1,5 +1,5 @@
 import { authPolicyFor } from "@oh-my-pi/pi-catalog/compat/auth";
-import { resolveUsedFraction } from "../usage";
+import { resolveUsedFraction, routingOnlyUsageLimit } from "../usage";
 import type {
 	CredentialRankingContext,
 	CredentialRankingStrategy,
@@ -14,8 +14,8 @@ const meterScopeId = /^[a-zA-Z0-9][a-zA-Z0-9._:/+ -]{0,127}$/;
 export function normalizeMeterReport(report: UsageReport, provider: UsageReport["provider"]): UsageReport | undefined {
 	if (report.provider !== provider || !Number.isFinite(report.fetchedAt)) return undefined;
 	const limits: UsageLimit[] = [];
-	for (const { id, amount, scope, window, status } of report.limits) {
-		if (scope.provider !== provider || !meterScopeId.test(id)) continue;
+	for (const { id, amount, scope, window, status, [routingOnlyUsageLimit]: routingOnly } of report.limits) {
+		if (routingOnly || scope.provider !== provider || !meterScopeId.test(id)) continue;
 		const counters = {
 			used: finiteMeterNumber(amount.used),
 			limit: finiteMeterNumber(amount.limit),
