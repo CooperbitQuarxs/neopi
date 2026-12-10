@@ -2805,7 +2805,11 @@ export function convertResponsesAssistantMessage<TApi extends Api>(
 			const messageItem: ResponsesReplayAssistantMessage = {
 				type: "message",
 				role: "assistant",
-				content: [{ type: "output_text", text: block.text.toWellFormed(), annotations: [] }],
+				content: block.refusalParts?.map(part =>
+					part.type === "refusal"
+						? { type: "refusal" as const, refusal: part.refusal.toWellFormed() }
+						: { type: "output_text" as const, text: part.text.toWellFormed(), annotations: [] },
+				) ?? [{ type: "output_text", text: block.text.toWellFormed(), annotations: [] }],
 				status: "completed",
 				...(msgId ? { id: msgId } : {}),
 				...(parsedSignature?.phase ? { phase: parsedSignature.phase } : {}),
@@ -3323,7 +3327,13 @@ export function appendMessageTextDelta(
 	} else {
 		lastPart.refusal = (optionalResponsesText(lastPart.refusal, "refusal") ?? "") + delta;
 	}
-	stream.push({ type: "text_delta", contentIndex, delta, partial: output });
+	stream.push({
+		type: "text_delta",
+		contentIndex,
+		delta,
+		partial: output,
+		refusal: partType === "refusal" ? true : undefined,
+	});
 }
 
 /** Recover text omitted from delta frames without replaying an already streamed prefix. */
@@ -3358,6 +3368,16 @@ function applyMessageTextDone(
 export function finalizeMessageText(item: ResponseOutputMessage, streamedText: string): string {
 	if (!item.content?.length) return streamedText || "";
 	return item.content.map(part => (part.type === "output_text" ? (part.text ?? "") : (part.refusal ?? ""))).join("");
+}
+
+/** Keep refusal identity without changing the text that existing transcript/UI consumers see. */
+export function captureMessageRefusalParts(item: ResponseOutputMessage, block: TextContent): void {
+	if (!item.content?.some(part => part.type === "refusal")) return;
+	block.refusalParts = item.content.map(part =>
+		part.type === "refusal"
+			? { type: "refusal", refusal: part.refusal ?? "" }
+			: { type: "output_text", text: part.text ?? "", annotations: [] },
+	);
 }
 export const JUICE_EFFORT_MAP: Record<string, number> = {
 	none: 0,
@@ -3985,6 +4005,12 @@ export async function processResponsesStream<TApi extends Api>(
 					pushContentBlock(synthesized);
 					contentIndex = output.content.length - 1;
 				}
+				const target = output.content[contentIndex];
+				if (target?.type === "text")
+					captureMessageRefusalParts(
+						item.content?.length ? item : ((entry?.item as ResponseOutputMessage | undefined) ?? item),
+						target,
+					);
 				stream.push({ type: "text_end", contentIndex, content: text, partial: output });
 				closeOpenItem(event.output_index, item.id, entry);
 			} else if (item.type === "function_call") {
@@ -4130,6 +4156,7 @@ export async function processResponsesStream<TApi extends Api>(
 				// A content-filtered turn is a failure, not a token-cap truncation —
 				// mapping it to "length" would route the agent loop into "shorten your
 				// output" recovery against a filtered prompt.
+				output.stopDetails = { type: "content_filter" };
 				throw new AIError.ProviderResponseError("incomplete: content_filter", {
 					provider: model.provider,
 					kind: "content-blocked",

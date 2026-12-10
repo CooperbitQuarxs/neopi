@@ -3243,6 +3243,9 @@ const streamAnthropicOnce = (
 							const rawStopReason = delta?.stop_reason;
 							if (rawStopReason) {
 								output.stopReason = mapStopReason(rawStopReason);
+								if (rawStopReason === "stop_sequence" && typeof delta.stop_sequence === "string") {
+									output.stopSequence = delta.stop_sequence;
+								}
 								sawTerminalEnvelope = true;
 								// On-demand compaction ends with no ordinary assistant content.
 								// A non-compaction stop (e.g. max_tokens) is not a usable summary.
@@ -3253,7 +3256,11 @@ const streamAnthropicOnce = (
 							}
 							if (output.stopReason === "error") {
 								const stopDetails = delta?.stop_details;
-								output.stopDetails = stopDetails ?? (rawStopReason ? { type: rawStopReason } : null);
+								output.stopDetails = stopDetails
+									? { ...stopDetails, type: rawStopReason === "sensitive" ? rawStopReason : stopDetails.type }
+									: rawStopReason
+										? { type: rawStopReason }
+										: null;
 								if (stopDetails?.type === "refusal") {
 									const explanation = stopDetails.explanation?.trim();
 									const category = stopDetails.category;
@@ -5680,6 +5687,12 @@ function buildParams(
 		) {
 			params.tool_choice = { type: "auto" };
 		}
+	}
+	if (options?.parallelToolCalls !== undefined && params.tools?.length && params.tool_choice?.type !== "none") {
+		params.tool_choice = {
+			...(params.tool_choice ?? { type: "auto" }),
+			disable_parallel_tool_use: !options.parallelToolCalls,
+		};
 	}
 
 	disableThinkingIfToolChoiceForced(params, model);

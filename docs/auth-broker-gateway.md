@@ -304,6 +304,21 @@ TypeSafe clients using the default base-URL resolver can set `TYPESAFE_BASE_URL=
 
 There is no raw provider passthrough path. All supported routes go through `pi-ai` provider logic so credential-specific request shaping, OAuth refresh-on-auth-error, and provider quirks stay centralized.
 
+#### Protocol fidelity and limits
+
+Send `Authorization: Bearer <gateway token>` on all four chat routes. For Anthropic SDKs, configure a bearer auth token (for example `authToken` in the TypeScript SDK) and a base URL without `/v1`; an SDK-supplied `x-api-key` alone does not authenticate to the gateway.
+
+| Ingress | Round trips and limits |
+|---|---|
+| Messages | Signed and redacted thinking can be replayed with its corresponding tool use/results. Reuse the same signing deployment and account; the request wire carries no authenticated account provenance. Server-side fallback markers are not bridged, so only the first reasoning segment is returned. Structured output (`output_config.format` / `output_format`) is rejected. `disable_parallel_tool_use` is forwarded for Anthropic upstreams when tools are available. |
+| Chat Completions | Text, compatible `reasoning_content`, and the Gemini tool signature extension can round-trip. That reasoning field cannot replay Claude's opaque signatures/redacted blocks or OpenAI encrypted reasoning items. Audio/file/refusal content parts outside the assistant output channel are not supported; non-data image URLs are rendered as text instead of fetched. Logprobs and request controls `seed`, `logit_bias`, `user`, and `response_format` are not applied. |
+| Responses | Send full context, including encrypted reasoning items and typed tool items when present. `store: true` and `previous_response_id` are rejected; this doesn't prevent the provider adapter's own internal chaining. Image file references in tool results require a Responses upstream. Output annotations, output images and Claude redacted thinking are not bridged; tool-result refusal parts replay as text. |
+| Pi-native | Canonical signed/replay data and safe terminal diagnostics are retained. Credential row IDs, internal error classification text, and fallback-credit handles are not returned. A recognized provider safety stop has an assistant message even in non-streaming mode; transport errors still return classified HTTP errors. A thrown stream without a terminal message gets a synthesized error. |
+
+Messages returns native `stop_reason`/`stop_sequence`/`stop_details`. Chat Completions returns `refusal` plus `finish_reason: content_filter` for refusals; Responses returns refusal items and distinguishes `incomplete_details.reason: content_filter` from `max_output_tokens`. Chat choices and Responses terminal envelopes include `stop_details` and the matched `stop_sequence` when known as NeoPi extensions. `stop_details` never includes fallback credit tokens or frozen requests. A provider that does not report the matched delimiter cannot supply it through the gateway.
+
+The resolved provider still owns its request capabilities. Parallel-tool controls are currently only applied by the Anthropic Messages adapter; the OpenAI ingress spelling maps to the same control when routing to that adapter. Effort is fitted to the target model, unsupported sampling parameters may be stripped, and Cursor uses the external tool executor. Scoped caller options cannot set provider headers, identity, billing tier, cache retention or WebSocket preference. Pi-native cannot enable server-owned callbacks, live steering, or fallback redemption; unknown fields are ignored. Gateway ingress is HTTP/SSE, not a WebSocket endpoint. Cross-model/provider and known cross-account signature protections still apply; a successful text turn alone does not demonstrate lossless signed replay after account rotation.
+
 ### Sharing individual accounts with NeoProxy
 
 Connect NeoProxy to the gateway URL and its **gateway bearer**, not the broker URL or broker bearer. The gateway performs inference on NeoProxy's behalf; no provider access token, API key, real refresh token, raw usage payload, or account email is included in this interface.

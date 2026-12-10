@@ -83,6 +83,7 @@ import { handleTranscriptions } from "./routes/transcriptions";
 import { handleVideoContent, handleVideoPoll, handleVideoSubmit } from "./routes/video";
 import { AuthGatewaySessionStateStore } from "./session-state";
 import { AuthGatewaySpendLedger, type AuthGatewaySpendReservation } from "./spend";
+import { safetyStop } from "../utils/provider-stop-details";
 import type {
 	AuthGatewayAccount,
 	AuthGatewayAccountWindow,
@@ -215,10 +216,13 @@ function buildStreamOptions(parsed: ParsedFormatRequest, model: Model<Api>, sign
 	if (options.topP !== undefined && sampling) opts.topP = options.topP;
 	if (options.topK !== undefined && sampling) opts.topK = options.topK;
 	if (options.minP !== undefined && sampling) opts.minP = options.minP;
-	if (options.stopSequences !== undefined && sampling) opts.stopSequences = options.stopSequences;
+	// Stop strings are independent of sampling; Anthropic still accepts them
+	// on models that reject temperature/top_p. The provider owns wire support.
+	if (options.stopSequences !== undefined) opts.stopSequences = options.stopSequences;
 	if (options.presencePenalty !== undefined && sampling) opts.presencePenalty = options.presencePenalty;
 	if (options.frequencyPenalty !== undefined && sampling) opts.frequencyPenalty = options.frequencyPenalty;
 	if (options.repetitionPenalty !== undefined && sampling) opts.repetitionPenalty = options.repetitionPenalty;
+	if (options.parallelToolCalls !== undefined) opts.parallelToolCalls = options.parallelToolCalls;
 	if (options.metadata !== undefined) opts.metadata = options.metadata;
 	if (options.userProfileId !== undefined) opts.userProfileId = options.userProfileId;
 	if (options.headers !== undefined) opts.headers = { ...opts.headers, ...options.headers };
@@ -273,8 +277,6 @@ function buildStreamOptions(parsed: ParsedFormatRequest, model: Model<Api>, sign
 	// re-implement the typed parse to read them back out.
 	// TODO(pi-ai): land first-class fields and replace these blocks.
 	if (
-		options.parallelToolCalls !== undefined ||
-		options.previousResponseId !== undefined ||
 		options.seed !== undefined ||
 		options.logitBias !== undefined ||
 		options.user !== undefined ||
@@ -282,8 +284,6 @@ function buildStreamOptions(parsed: ParsedFormatRequest, model: Model<Api>, sign
 	) {
 		logger.debug("auth-gateway dropped unsupported typed options", {
 			api: model.api,
-			parallelToolCalls: options.parallelToolCalls,
-			previousResponseId: options.previousResponseId,
 			seed: options.seed,
 			hasLogitBias: options.logitBias !== undefined,
 			user: options.user,
@@ -321,6 +321,10 @@ function chatRouteRejection(model: Model<Api>): string | undefined {
 }
 
 // (handlePassthrough removed — see note above.)
+
+function supportsResponsesWire(api: Api): boolean {
+	return api === "openai-responses" || api === "azure-openai-responses" || api === "openai-codex-responses";
+}
 
 async function handleFormatEndpoint(
 	route: FormatRoute,
@@ -372,6 +376,14 @@ async function handleFormatEndpoint(
 	try {
 		parsed = route.module.parseRequest(body, req.headers);
 		if (route.module === openaiChat) openaiChat.adoptReplayedGeminiSignatures(parsed.context, model);
+		if (route.module === openaiResponses && supportsResponsesWire(model.api)) {
+			for (const message of parsed.context.messages) {
+				if (message.role !== "assistant") continue;
+				message.api = model.api;
+				message.provider = model.provider;
+				message.model = model.id;
+			}
+		}
 	} catch (error) {
 		if (controller.signal.aborted) return clientClosedResponse(route);
 		const message = error instanceof Error ? error.message : String(error);
@@ -379,10 +391,7 @@ async function handleFormatEndpoint(
 	}
 	if (controller.signal.aborted) return clientClosedResponse(route);
 
-	const supportsOpenAIImageFileReferences =
-		model.api === "openai-responses" ||
-		model.api === "azure-openai-responses" ||
-		model.api === "openai-codex-responses";
+	const supportsOpenAIImageFileReferences = supportsResponsesWire(model.api);
 	if (
 		route.label === "openai-responses" &&
 		!supportsOpenAIImageFileReferences &&
@@ -473,7 +482,7 @@ async function handleFormatEndpoint(
 				at: message.timestamp || undefined,
 				credentialId: ranOn,
 			});
-			if (message.stopReason === "aborted" || message.stopReason === "error") {
+			if (message.stopReason === "aborted" || (message.stopReason === "error" && !safetyStop(message))) {
 				const errorMessage =
 					message.errorMessage ??
 					(message.stopReason === "aborted" ? "Request was aborted" : "Upstream request failed");
@@ -680,7 +689,6 @@ async function handlePiNative(
 		delete streamOpts.topP;
 		delete streamOpts.topK;
 		delete streamOpts.minP;
-		delete streamOpts.stopSequences;
 		delete streamOpts.presencePenalty;
 		delete streamOpts.frequencyPenalty;
 		delete streamOpts.repetitionPenalty;
@@ -712,7 +720,7 @@ async function handlePiNative(
 				at: message.timestamp || undefined,
 				credentialId: ranOn,
 			});
-			if (message.stopReason === "aborted" || message.stopReason === "error") {
+			if (message.stopReason === "aborted" || (message.stopReason === "error" && !safetyStop(message))) {
 				const errorMessage =
 					message.errorMessage ??
 					(message.stopReason === "aborted" ? "Request was aborted" : "Upstream request failed");
@@ -730,7 +738,7 @@ async function handlePiNative(
 			}
 			return json(
 				200,
-				{ message },
+				{ message: piNative.projectMessage(message) },
 				gatewayResponseHeaders(model, { requestId, costUsd: message.usage.cost.total, startedAt }),
 			);
 		} catch (error) {

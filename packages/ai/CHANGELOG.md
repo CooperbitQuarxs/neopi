@@ -13,6 +13,8 @@
 
 ### Fixed
 
+- The auth gateway preserves provider refusal details, matched stop strings, and Claude's signed and redacted thinking on Messages; Responses clients get an explicit error when asking to store or resume gateway responses ([#735](https://github.com/PsychedelicShayna/neopi/issues/735)).
+
 - Keep Codex prompt-cache reuse available across side requests and reconnects ([#946](https://github.com/PsychedelicShayna/neopi/issues/946), adapted from [@alphastorm](https://github.com/can1357/oh-my-pi/pull/21228)).
 
 - Model requests omit individual unsupported sampling options instead of letting one incompatible setting fail the request ([#759](https://github.com/PsychedelicShayna/neopi/issues/759)).

@@ -148,6 +148,7 @@ import {
 	escapeReplayedControlTokens,
 	finalizeCustomToolCallInputDone,
 	finalizeMessageText,
+	captureMessageRefusalParts,
 	finalizePendingResponsesToolCalls,
 	isOpenAIResponsesStalePreviousResponseError,
 	finalizeReasoningThinking,
@@ -2496,6 +2497,10 @@ class CodexStreamProcessor {
 
 		if (item.type === "message" && block?.type === "text") {
 			block.text = finalizeMessageText(item, block.text);
+			captureMessageRefusalParts(
+				item.content?.length ? item : entry?.item.type === "message" ? entry.item : item,
+				block,
+			);
 			const phase = parseAssistantMessagePhase(item.phase);
 			block.textSignature = encodeTextSignatureV1(item.id, phase);
 			stream.push({
@@ -2659,6 +2664,12 @@ class CodexStreamProcessor {
 			runtime.requestBodyForState.service_tier,
 		);
 		output.stopReason = mapOpenAIResponsesStopReason(steered ? "completed" : status);
+		if (status === "incomplete" && incompleteReason === "content_filter") {
+			output.stopReason = "error";
+			output.stopDetails = { type: "content_filter" };
+			output.errorMessage = "incomplete: content_filter";
+			return;
+		}
 		promoteResponsesToolUseStopReason(
 			output,
 			endTurn === true ? true : endTurn === false ? false : undefined,
