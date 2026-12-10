@@ -60,11 +60,13 @@ import { providerTransportResponseScope } from "../utils/transport-fetch";
 import { AuthGatewayActivity, AuthGatewayActivityRequest } from "./activity";
 import {
 	AUTH_GATEWAY_ACTIVITY_PATH,
+	AUTH_GATEWAY_SELECTION_PATH,
 	type AuthGatewayAdminContext,
 	type AuthGatewayDiagnosticsContext,
 	handleAuthGatewayDiagnostics,
 	handleAuthGatewayActivity,
 	handleAuthGatewayAdmin,
+	handleAuthGatewaySelection,
 	isAuthGatewayAdminPath,
 	isAuthGatewayDiagnosticsPath,
 } from "./admin";
@@ -113,6 +115,7 @@ import { handleSpeech } from "./routes/speech";
 import { handleSystemOne } from "./routes/systemone";
 import { handleTranscriptions } from "./routes/transcriptions";
 import { handleVideoContent, handleVideoPoll, handleVideoSubmit } from "./routes/video";
+import { AuthGatewaySelectionHistory } from "./selection";
 import { AuthGatewaySessionStateStore } from "./session-state";
 import { AuthGatewaySpendLedger, type AuthGatewaySpendReservation } from "./spend";
 import { AuthGatewayVideoTracker } from "./video-tracker";
@@ -1699,7 +1702,8 @@ export function startAuthGateway(opts: AuthGatewayBootOptions): AuthGatewayServe
 	const spendLedger = opts.spendLedger ?? new AuthGatewaySpendLedger();
 	const refusals = opts.refusals ?? new AuthGatewayRefusalLog();
 	const activity = opts.activity ?? new AuthGatewayActivity();
-	const routeOpts: AuthGatewayBootOptions = { ...opts, spendLedger, refusals, activity };
+	const selectionHistory = opts.selection ? new AuthGatewaySelectionHistory() : undefined;
+	const routeOpts: AuthGatewayBootOptions = { ...opts, spendLedger, refusals, activity, selectionHistory };
 	const active = new Set<Promise<unknown>>();
 	const track = <T>(task: Promise<T>): Promise<T> => {
 		active.add(task);
@@ -1856,6 +1860,13 @@ export function startAuthGateway(opts: AuthGatewayBootOptions): AuthGatewayServe
 			}
 			if (hasMisplacedBearer(req, url, misplaceable)) {
 				return withCors(json(400, { error: "gateway bearer token outside Authorization" }), req);
+			}
+			if (pathname === AUTH_GATEWAY_SELECTION_PATH) {
+				if (!selectionHistory) return withCors(privateJson(404, { error: "not found" }), req);
+				return withCors(
+					await track(handleAuthGatewaySelection(req, routeOpts, selectionHistory, owner, client)),
+					req,
+				);
 			}
 			const peer = resolvePeer(req, socketPeer, opts.trustProxyHeaders);
 			if (!client) {

@@ -52,6 +52,8 @@ import type {
 } from "./types";
 import {
 	dedupeUsageReports,
+	gatewayQuotaMatchesCredential,
+	isFreshGatewayQuota,
 	isUsageLimitExhausted,
 	normalizeMeterReport,
 	scopedUsageLimits,
@@ -1010,7 +1012,7 @@ export class UsageService implements UsageApi {
 	async report(
 		provider: Provider,
 		credential: AuthCredential,
-		options?: { baseUrl?: string; timeoutMs?: number; signal?: AbortSignal },
+		options?: { baseUrl?: string; timeoutMs?: number; signal?: AbortSignal; gatewayPool?: true },
 	): Promise<UsageReport | null> {
 		// A paused provider is never probed, not even through the broker's per-credential hook.
 		if (providerPauseReason(provider) !== undefined) return null;
@@ -1023,8 +1025,14 @@ export class UsageService implements UsageApi {
 		if (credential.type === "oauth") {
 			const storeHook = this.#deps.store.getUsageReport?.bind(this.#deps.store);
 			if (storeHook) {
-				const report = await storeHook(provider, credential, options?.signal);
-				if (report) {
+				const report = await storeHook(
+					provider,
+					credential,
+					options?.signal,
+					options?.gatewayPool ? { gatewayPool: true } : undefined,
+				);
+				if (options?.gatewayPool && report && !gatewayQuotaMatchesCredential(report, credential)) return null;
+				if (report && (!options?.gatewayPool || isFreshGatewayQuota(report, Date.now()))) {
 					this.#deps.blocks.reconcileRequest(oauthUsageRequest(provider, credential, options?.baseUrl), report);
 				}
 				return report;
@@ -1042,7 +1050,7 @@ export class UsageService implements UsageApi {
 		const { report } = await this.#fetchUsageCached(request, {
 			timeoutMs: options?.timeoutMs ?? this.requestTimeoutMs,
 		});
-		return report;
+		return options?.gatewayPool && report && !gatewayQuotaMatchesCredential(report, credential) ? null : report;
 	}
 
 	/**

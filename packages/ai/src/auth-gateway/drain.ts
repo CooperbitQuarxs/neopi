@@ -69,6 +69,11 @@ export interface AuthGatewayDrainRecorder {
 	trackTurn?(provider: string, kind?: "unbound", since?: number): () => void;
 	/** Redact a privately probed model before any response or polling sample is recorded. */
 	protectModelScope?(scopeKey: string): void;
+	/** Passive snapshot for one immutable account generation and one applicable meter. */
+	forecastFor?(
+		binding: CredentialBinding,
+		limitId: string,
+	): { observedAt: number | null; forecast: AuthGatewayDrainForecast };
 }
 
 export type AuthGatewayDrainCalibration = "uncalibrated" | "learning" | "calibrated";
@@ -706,6 +711,19 @@ export class AuthGatewayDrainMeter implements AuthGatewayDrainRecorder {
 					series.windows.delete(id);
 			}
 		}
+	}
+	forecastFor(
+		binding: CredentialBinding,
+		limitId: string,
+	): { observedAt: number | null; forecast: AuthGatewayDrainForecast } {
+		const series = this.#series.get(seriesId(binding));
+		const window = series?.windows.get(authGatewayDrainMatchKey(limitId));
+		if (!series || !window || window.limitKey !== undefined)
+			return { observedAt: null, forecast: { state: "unknown", reason: "no-evidence" } };
+		return {
+			observedAt: window.last?.at ?? null,
+			forecast: forecast(window, this.#now(), this.#intervalMs * 3, series.headerRejectedAt),
+		};
 	}
 
 	report(visibleBindings?: Iterable<CredentialBinding>): AuthGatewayDrainReport {

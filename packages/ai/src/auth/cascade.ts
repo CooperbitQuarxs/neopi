@@ -11,6 +11,7 @@ import type { SessionAffinity } from "./affinity";
 import { fingerprintCredential } from "./credential-binding";
 import type { CredentialPool } from "./pool";
 import type { CredentialSelector, OAuthResolutionResult } from "./select";
+import type { GatewayPoolOptions, GatewayPoolRanking } from "./rank";
 import type {
 	ApiKeyCredential,
 	AuthApiKeyOptions,
@@ -429,6 +430,10 @@ export class KeyCascade implements KeysApi {
 		return this.#deps.overrides.resolveStored(credential);
 	}
 
+	rankGatewayPool(options: GatewayPoolOptions): Promise<GatewayPoolRanking> {
+		return this.#deps.selector.rankGatewayPool(options);
+	}
+
 	async getPinned(
 		credentialId: number,
 		sessionId: string,
@@ -440,6 +445,7 @@ export class KeyCascade implements KeysApi {
 			forceRefresh?: boolean;
 			refreshReason?: AuthApiKeyOptions["refreshReason"];
 			rejectedAccessToken?: string;
+			gatewayPool?: true;
 		},
 	): Promise<string | undefined> {
 		if (options.signal?.aborted) return undefined;
@@ -467,12 +473,17 @@ export class KeyCascade implements KeysApi {
 			);
 			if (fingerprint !== options.expectedFingerprint || options.signal?.aborted) return undefined;
 			if (!(await this.#deps.selector.allowsPinnedApiKey(provider, credentialId, options.modelId))) return undefined;
-			const finalRow = this.#deps.pool.entries(provider).find(row => row.id === credentialId);
-			return finalRow?.credential.type === "api_key" &&
-				finalRow.credential.key === current.credential.key &&
-				!options.signal?.aborted
-				? apiKey
-				: undefined;
+			const finalEntries = this.#deps.pool.entries(provider);
+			const finalIndex = finalEntries.findIndex(row => row.id === credentialId);
+			const finalRow = finalEntries[finalIndex];
+			if (
+				finalRow?.credential.type !== "api_key" ||
+				finalRow.credential.key !== current.credential.key ||
+				options.signal?.aborted
+			)
+				return undefined;
+			if (options.gatewayPool) this.#deps.affinity.record(provider, sessionId, "api_key", finalIndex);
+			return apiKey;
 		}
 		const before = fingerprintCredential({
 			id: credentialId,
@@ -487,6 +498,7 @@ export class KeyCascade implements KeysApi {
 			forceRefresh: options.forceRefresh,
 			refreshReason: options.refreshReason,
 			rejectedAccessToken: options.rejectedAccessToken,
+			gatewayPool: options.gatewayPool,
 		});
 		if (!selected || selected.credentialId !== credentialId || options.signal?.aborted) return undefined;
 		await this.#deps.pool.adoptExternalChanges();

@@ -7,6 +7,7 @@ import type {
 	UsageLogger,
 	UsageReport,
 } from "../usage";
+import type { AuthCredential } from "./types";
 
 const meterScopeId = /^[a-zA-Z0-9][a-zA-Z0-9._:/+ -]{0,127}$/;
 
@@ -163,9 +164,11 @@ function mergeUsageReportGroup(reports: UsageReport[]): UsageReport {
 	const limitIds = new Set(mergedLimits.map(limit => limit.id));
 	const mergedMetadata: Record<string, unknown> = { ...base.metadata };
 	let fetchedAt = base.fetchedAt;
+	let oldestEvidence = usageReportOldestEvidence(base);
 
 	for (const report of sorted.slice(1)) {
 		fetchedAt = Math.max(fetchedAt, report.fetchedAt);
+		oldestEvidence = Math.min(oldestEvidence, usageReportOldestEvidence(report));
 		for (const limit of report.limits) {
 			if (!limitIds.has(limit.id)) {
 				limitIds.add(limit.id);
@@ -195,6 +198,7 @@ function mergeUsageReportGroup(reports: UsageReport[]): UsageReport {
 		}
 	}
 
+	mergedMetadata.oldestEvidenceAt = oldestEvidence;
 	return {
 		...base,
 		fetchedAt,
@@ -352,4 +356,59 @@ export function windowRequiredDrain(limit: UsageLimit | undefined, nowMs: number
 	// not produce an unbounded urgency score.
 	const remainingHours = Math.max(remainingMs, 60_000) / (60 * 60 * 1000);
 	return headroom / remainingHours;
+}
+
+/** Timestamp before partial reads were merged. Newer pieces cannot freshen untouched counters. */
+export function usageReportOldestEvidence(report: UsageReport): number {
+	const oldest = report.metadata?.oldestEvidenceAt;
+	return typeof oldest === "number" ? Math.min(report.fetchedAt, oldest) : report.fetchedAt;
+}
+
+/** The gateway never treats an old observation or clockless fallback as a current reset clock. */
+export function isFreshGatewayQuota(report: UsageReport, now: number): boolean {
+	const oldest = usageReportOldestEvidence(report);
+	return (
+		Number.isFinite(oldest) &&
+		report.fetchedAt <= now &&
+		now - oldest <= 10 * 60_000 &&
+		// The local legacy header merge has no per-window timestamps.
+		report.metadata?.headersUpdatedAt === undefined
+	);
+}
+
+/** An account-bound read may omit identity, but must not contradict its credential. */
+export function gatewayQuotaMatchesCredential(report: UsageReport, credential: AuthCredential): boolean {
+	if (credential.type !== "oauth") return true;
+	for (const field of ["accountId", "email", "orgId", "projectId"] as const) {
+		const expected = credential[field]?.trim().toLowerCase();
+		const received = usageReportMetadataValue(report, field)?.toLowerCase();
+		if (expected && received && expected !== received) return false;
+	}
+	const account = credential.accountId?.trim().toLowerCase();
+	return (
+		!account ||
+		!report.limits.some(limit => {
+			const scoped = limit.scope.accountId?.trim().toLowerCase();
+			return scoped !== undefined && scoped !== account;
+		})
+	);
+}
+
+export function hasCurrentUsageWindow(limit: UsageLimit, now: number): boolean {
+	const resetAt = windowResetAt(limit.window);
+	return resetAt === undefined || resetAt > now;
+}
+
+export function observedWindowRequiredDrain(limit: UsageLimit | undefined, now: number, duration: number): number {
+	if (!limit) return 0;
+	const resetAt = windowResetAt(limit.window);
+	const fraction = resolveUsedFraction(limit);
+	if (resetAt === undefined || resetAt <= now || fraction === undefined) return 0;
+	return windowRequiredDrain(
+		limit.amount.usedFraction === fraction
+			? limit
+			: { ...limit, amount: { ...limit.amount, usedFraction: fraction } },
+		now,
+		duration,
+	);
 }

@@ -1488,12 +1488,16 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 		provider: Provider,
 		credential: OAuthCredential,
 		signal?: AbortSignal,
+		options?: { gatewayPool: true },
 	): Promise<UsageReport | null> {
 		this.#noteActivity();
 		const reports = (await raceSignal(this.#loadUsageReports(provider), signal, "auth-broker request aborted"))
 			?.reports;
 		const visibleReports = reports ? this.#filterUsageReports(reports) : null;
 		const matched = visibleReports ? matchUsageReport(visibleReports, provider, credential) : null;
+		// A sole unattributed report or a locally overlaid clock is not evidence
+		// for a gateway seat. Preserve the looser display/native-session behavior.
+		if (options?.gatewayPool) return matched && usageReportMatchesCredential(matched, credential) ? matched : null;
 		const overlay = this.#getActiveUsageOverlay(provider, credential);
 		if (matched && overlay) return mergeUsageReports(matched, overlay);
 		return overlay ?? matched;

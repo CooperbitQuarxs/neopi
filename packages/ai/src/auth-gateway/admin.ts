@@ -26,6 +26,7 @@ import {
 	type AuthGatewaySpendCap,
 	isAuthGatewaySpendPeriod,
 } from "./clients";
+import { type AuthGatewayRouteOptions, previewGatewaySelection } from "./dispatch";
 import { isAuthorized, json, readBearerToken } from "./http";
 import {
 	type AuthGatewayProbe,
@@ -39,6 +40,7 @@ import {
 	readProbeName,
 } from "./probe";
 import type { AuthGatewayRefusalLog } from "./refusals";
+import type { AuthGatewaySelectionHistory } from "./selection";
 import type { AuthGatewaySpendLedger } from "./spend";
 
 /** What an admin edit sets on a key; an absent field is left as it is. */
@@ -453,6 +455,46 @@ export function handleAuthGatewayActivity(req: Request, auth: OwnerAuth, activit
 		});
 	} catch {
 		return apiJson(503, { error: "activity unavailable" });
+	}
+}
+
+export const AUTH_GATEWAY_SELECTION_PATH = "/v1/selection";
+
+/** Owner-only preview and full receipts; scoped keys can retrieve only their own redacted receipt. */
+export async function handleAuthGatewaySelection(
+	req: Request,
+	opts: AuthGatewayRouteOptions,
+	history: AuthGatewaySelectionHistory,
+	owner: boolean,
+	client: AuthGatewayClientScope | undefined,
+): Promise<Response> {
+	if (!owner && !client) return apiJson(401, { error: "unauthorized" });
+	if (req.method !== "GET") return apiJson(405, { error: "method not allowed" });
+	const query = new URL(req.url).searchParams;
+	const id = query.get("requestId");
+	const modelId = query.get("model");
+	if (query.size !== 1 || (!id && !modelId)) return apiJson(400, { error: "supply one requestId or model" });
+	if (id) {
+		if (owner) {
+			const body = history.forOwner(id);
+			return body === undefined
+				? apiJson(404, { error: "selection not found" })
+				: new Response(body, { headers: { ...API_HEADERS, "Content-Type": "application/json; charset=utf-8" } });
+		}
+		const summary = client && history.forMember(id, client.memberId);
+		return summary ? apiJson(200, { requestId: id, ...summary }) : apiJson(404, { error: "selection not found" });
+	}
+	if (!owner) return apiJson(403, { error: "selection preview requires the gateway bearer" });
+	const model = modelId && opts.resolveModel(modelId);
+	if (!model || opts.excludeProviders?.has(model.provider)) return apiJson(404, { error: "model not found" });
+	const listed =
+		opts.isListedModel?.(model) ??
+		Array.from(opts.listModels?.() ?? []).some(entry => entry.provider === model.provider && entry.id === model.id);
+	if (!listed) return apiJson(404, { error: "model not found" });
+	try {
+		return apiJson(200, { preview: true, ...(await previewGatewaySelection(opts, model, req.signal)) });
+	} catch {
+		return apiJson(503, { error: "selection preview unavailable" });
 	}
 }
 

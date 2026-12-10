@@ -73,6 +73,7 @@ import type { Settings } from "../config/settings";
 import {
 	type AuthBrokerClientConfig,
 	applyUnpausedProviders,
+	gatewaySelectionPolicy,
 	loadEffectiveAuthAccountPolicyConfig,
 	resolveAuthBrokerConfig,
 	resolveEffectiveSettings,
@@ -494,7 +495,10 @@ async function serveGateway(
 	const accountPool = await loadAuthBrokerAccountPool();
 	const settings = await resolveEffectiveSettings();
 	applyUnpausedProviders(settings);
-	const { accountPolicies, defaultReservePct } = await loadEffectiveAuthAccountPolicyConfig({ settings });
+	const { accountPolicies, defaultReservePct } = await loadEffectiveAuthAccountPolicyConfig({
+		settings,
+		operatorOnly: true,
+	});
 	const client = createBrokerClient(brokerConfig);
 	const initial = await client.fetchSnapshot({ signal });
 	if (initial.status !== 200) throw new Error(t("cli.commands.auth-gateway.noInitialSnapshot"));
@@ -647,6 +651,7 @@ async function serveGateway(
 		excludeProviders: excludedProviders,
 		clients,
 		spendLedger,
+		selection: gatewaySelectionPolicy(storage, settings),
 		activity,
 		probePresets,
 		probeBrokerBearer: brokerConfig.token,
