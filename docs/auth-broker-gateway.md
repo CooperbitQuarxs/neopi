@@ -355,7 +355,8 @@ rotation, or catalog change. A known pending debit blocks stale cap admission
 until the debit and receipt are saved together and synced to disk. The gateway
 can replay an interrupted debit after restart without charging again.
 A bill included in a completed submit response appears under the original
-POST request ID; worker settlement does not create another billed outcome.
+POST request ID. If writing the outcome fails, settlement replay restores
+that same outcome without creating another billed entry.
 
 The owner activity response includes `unreconciledVideo`: submissions whose
 acknowledgment was ambiguous and jobs whose original credential or transport
@@ -365,7 +366,8 @@ submission idempotency or a job-listing endpoint, so the gateway does not
 automatically resubmit an ambiguous POST. It waits a minute after an
 unsuccessful poll and retries acknowledged jobs for up to seven days from
 submission, even after their references expire. The worker makes one final
-poll at the cutoff, then archives unresolved submissions. The private archive
+poll at the cutoff. If staging a bill from that poll fails, the job remains
+eligible for settlement rather than moving to the archive. The private archive
 keeps up to 4,096 records and retains any known upstream job ID, original
 transport, and credential binding. Archived jobs do not consume admission
 slots; known debits awaiting persistence stay eligible for replay.

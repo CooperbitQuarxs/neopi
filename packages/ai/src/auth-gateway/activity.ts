@@ -8,7 +8,7 @@ import { safetyStop } from "../utils/provider-stop-details";
 import { type AuthGatewayPriceDisposition, authGatewayPriceDisposition } from "./clients";
 import { setGatewayActivityHeaders } from "./http";
 import type { AuthGatewaySpendCharge } from "./spend";
-import { AuthGatewayVideoStore } from "./video-store";
+import { AuthGatewayVideoStore, type GatewayTrackedVideo } from "./video-store";
 
 const RETAINED_OWNER_OUTCOMES = 4096;
 const RECENT_OUTCOMES = 50;
@@ -184,6 +184,20 @@ export class AuthGatewayActivity {
 		}
 	}
 
+	/** Replay a billed submit under its original request ID before acknowledging the debit. */
+	restoreVideoSubmit(job: GatewayTrackedVideo): void {
+		if (this.#closed || job.submitOutcome === null) throw new Error("Video submit activity is unavailable");
+		const outcome = StoredOutcome.assert(JSON.parse(job.submitOutcome));
+		if (
+			outcome.requestId !== job.requestId ||
+			outcome.billedUsd !== job.billedUsd ||
+			outcome.route !== "/v1/videos"
+		) {
+			throw new Error("Invalid staged video submit activity");
+		}
+		this.#write(outcome, job.memberId, job.keyName, job.listedModel);
+	}
+
 	forMember(memberId: string): AuthGatewayOutcome[] {
 		if (!this.#activeMembers.has(memberId)) return [];
 		return this.#member.all(memberId, RECENT_OUTCOMES).map(row => readOutcome(row.outcome));
@@ -300,30 +314,34 @@ export class AuthGatewayActivityRequest {
 	finish(httpStatus: number, reason = this.#reason): void {
 		if (this.#finished) return;
 		this.#finished = true;
+		this.journal.record(this.#outcome(httpStatus, reason), this.memberId, this.key, this.#ownerModel);
+	}
+
+	/** Preserve the exact sanitized outcome alongside an immediate video debit. */
+	videoSubmitOutcome(httpStatus: number, billedUsd: number): string {
+		return JSON.stringify(this.#outcome(httpStatus, this.#reason, billedUsd));
+	}
+
+	#outcome(httpStatus: number, reason: Reason | undefined, billedUsd = this.#billedUsd): StoredOutcome {
 		if (httpStatus === 499) reason = "aborted";
 		reason ??= defaultReason(httpStatus, this.#attempts > 0);
 		const status =
 			httpStatus === 499 ? "aborted" : reason === undefined ? "succeeded" : isRefusal(reason) ? "refused" : "error";
-		this.journal.record(
-			{
-				requestId: this.id,
-				at: this.#at,
-				route: this.route,
-				model: this.#model,
-				provider: this.#provider,
-				status,
-				httpStatus,
-				reason: reason ?? null,
-				priceDisposition: this.#price,
-				attempts: this.#attempts,
-				tokens: this.#tokens,
-				estimatedUsd: this.#estimatedUsd,
-				billedUsd: this.#billedUsd,
-			},
-			this.memberId,
-			this.key,
-			this.#ownerModel,
-		);
+		return {
+			requestId: this.id,
+			at: this.#at,
+			route: this.route,
+			model: this.#model,
+			provider: this.#provider,
+			status,
+			httpStatus,
+			reason: reason ?? null,
+			priceDisposition: this.#price,
+			attempts: this.#attempts,
+			tokens: this.#tokens,
+			estimatedUsd: this.#estimatedUsd,
+			billedUsd,
+		};
 	}
 }
 

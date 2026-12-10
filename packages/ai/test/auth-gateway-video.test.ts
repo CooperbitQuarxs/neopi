@@ -567,7 +567,7 @@ describe("auth-gateway asynchronous video generation", () => {
 		}
 	});
 
-	it.each(["completed with a bill", "completed without a bill"])(
+	it.each(["completed with a bill", "completed without a bill", "retry after staging fails"])(
 		"makes one final poll beyond the cutoff for a job %s",
 		async result => {
 			const activity = new AuthGatewayActivity();
@@ -595,7 +595,8 @@ describe("auth-gateway asynchronous video generation", () => {
 				.run(now - 8 * day, now - 7 * day, ref);
 			expect(activity.videoJobs.ready(now).map(job => job.id)).toEqual([ref]);
 			const ledger = new AuthGatewaySpendLedger();
-			const bill = result === "completed with a bill";
+			const bill = result !== "completed without a bill";
+			const failStage = result === "retry after staging fails";
 			const gateway = await boot({
 				activity,
 				clients: [client],
@@ -604,12 +605,38 @@ describe("auth-gateway asynchronous video generation", () => {
 				beforePoll: () => (bill ? undefined : Response.json({ id: "job-upstream-123", status: "completed" })),
 			});
 			const terminal = Promise.withResolvers<void>();
-			const archive = activity.videoJobs.archiveAfterLastPoll.bind(activity.videoJobs);
-			vi.spyOn(activity.videoJobs, "archiveAfterLastPoll").mockImplementation(id => {
-				archive(id);
-				terminal.resolve();
-			});
+			if (bill) {
+				vi.spyOn(gateway.storage.usage, "observe").mockImplementation(() => terminal.resolve());
+			} else {
+				const archive = activity.videoJobs.archiveAfterLastPoll.bind(activity.videoJobs);
+				vi.spyOn(activity.videoJobs, "archiveAfterLastPoll").mockImplementation(id => {
+					archive(id);
+					terminal.resolve();
+				});
+			}
+			const stagingFailed = Promise.withResolvers<void>();
+			if (failStage) {
+				activity.videoJobs.db
+					.run(`CREATE TEMP TRIGGER block_video_staging BEFORE UPDATE OF state ON gateway_video_jobs
+					WHEN NEW.state = 'debit' BEGIN SELECT RAISE(ABORT, 'fixture blocked debit staging'); END`);
+				const stage = activity.videoJobs.stage.bind(activity.videoJobs);
+				vi.spyOn(activity.videoJobs, "stage").mockImplementationOnce((...args) => {
+					try {
+						return stage(...args);
+					} finally {
+						activity.videoJobs.db.run("DROP TRIGGER block_video_staging");
+						stagingFailed.resolve();
+					}
+				});
+			}
 			try {
+				if (failStage) {
+					await stagingFailed.promise;
+					expect(activity.videoJobs.ready(Date.now())).toMatchObject([{ id: ref, state: "polling" }]);
+					expect(
+						activity.videoJobs.db.query("SELECT 1 FROM gateway_video_archive WHERE id = ?").get(ref),
+					).toBeNull();
+				}
 				await terminal.promise;
 				expect(gateway.upstream.map(request => request.method)).toEqual(["GET"]);
 				expect(activity.videoJobs.ready(Date.now())).toEqual([]);
@@ -648,75 +675,83 @@ describe("auth-gateway asynchronous video generation", () => {
 		},
 	);
 
-	it("reports an immediate video bill on the original POST outcome and settles it only once after restart", async () => {
-		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "gw-video-submit-bill-"));
-		const file = path.join(dir, "activity.sqlite");
-		const activity = await AuthGatewayActivity.open(file);
-		const client: AuthGatewayClient = {
-			name: "submitter",
-			tokenSha256: hashAuthGatewayToken("immediate-bill"),
-			spend: { period: "total", limitUsd: 1 },
-		};
-		const first = await boot({
-			activity,
-			clients: [client],
-			videoPollIntervalMs: 60_000,
-			submitResponse: async () =>
-				Response.json(
-					{
-						id: "job-upstream-123",
-						status: "completed",
-						usage: { cost: 0.4 },
-					},
-					{ status: 202 },
-				),
-		});
-		const report = async (gateway: Harness, requestId: string) =>
-			(
-				await fetch(`${gateway.url}/admin/api/activity?requestId=${requestId}`, { headers: gatewayHeaders() })
-			).json();
-		let ref: string;
-		let requestId: string;
-		try {
-			const { body, response } = await submit(first, "immediate-bill");
-			expect(response.status).toBe(202);
-			ref = String(body.id);
-			requestId = response.headers.get("x-request-id") ?? "";
-			expect(await report(first, requestId)).toMatchObject({
-				activity: [{ requestId, key: "submitter", billedUsd: 0.4, attempts: 1 }],
+	it.each([false, true])(
+		"reports an immediate POST bill exactly once after restart (interrupt activity: %s)",
+		async interrupt => {
+			const dir = await fs.mkdtemp(path.join(os.tmpdir(), "gw-video-submit-bill-"));
+			const file = path.join(dir, "activity.sqlite");
+			const activity = await AuthGatewayActivity.open(file);
+			const client: AuthGatewayClient = {
+				name: "submitter",
+				tokenSha256: hashAuthGatewayToken("immediate-bill"),
+				spend: { period: "total", limitUsd: 1 },
+			};
+			if (interrupt) {
+				// The journal insert fails independently of the staged evidence, and the fault ends with this connection.
+				activity.videoJobs.db.run(`CREATE TEMP TRIGGER block_submit_outcome BEFORE INSERT ON gateway_outcomes
+				BEGIN SELECT RAISE(ABORT, 'fixture blocked submit activity'); END`);
+			}
+			const first = await boot({
+				activity,
+				clients: [client],
+				videoPollIntervalMs: 60_000,
+				submitResponse: async () =>
+					Response.json(
+						{
+							id: "job-upstream-123",
+							status: "completed",
+							usage: { cost: 0.4 },
+						},
+						{ status: 202 },
+					),
 			});
-			expect(activity.videoJobs.pendingDebits().has(ref)).toBe(true);
-		} finally {
-			await close(first);
-			activity.close();
-		}
+			const report = async (gateway: Harness, requestId: string) =>
+				(
+					await fetch(`${gateway.url}/admin/api/activity?requestId=${requestId}`, { headers: gatewayHeaders() })
+				).json();
+			let ref: string;
+			let requestId: string;
+			try {
+				const { body, response } = await submit(first, "immediate-bill");
+				expect(response.status).toBe(202);
+				ref = String(body.id);
+				requestId = response.headers.get("x-request-id") ?? "";
+				expect(await report(first, requestId)).toMatchObject({
+					activity: interrupt ? [] : [{ requestId, key: "submitter", billedUsd: 0.4, attempts: 1 }],
+				});
+				expect(activity.videoJobs.pendingDebits().has(ref)).toBe(true);
+			} finally {
+				await close(first);
+				activity.close();
+			}
 
-		const reopened = await AuthGatewayActivity.open(file);
-		reopened.videoJobs.postpone(ref, Date.now());
-		const ledger = new AuthGatewaySpendLedger();
-		const second = await boot({
-			activity: reopened,
-			clients: [client],
-			spendLedger: ledger,
-			videoPollIntervalMs: 10,
-		});
-		const settled = Promise.withResolvers<void>();
-		vi.spyOn(second.storage.usage, "observe").mockImplementation(() => settled.resolve());
-		try {
-			await settled.promise;
-			expect(second.upstream).toEqual([]);
-			expect(ledger.status("submitter").windows.total.enforcedTotalUsd).toBe(0.4);
-			expect(await report(second, requestId)).toMatchObject({
-				activity: [{ requestId, key: "submitter", billedUsd: 0.4, attempts: 1 }],
+			const reopened = await AuthGatewayActivity.open(file);
+			reopened.videoJobs.postpone(ref, Date.now());
+			const ledger = new AuthGatewaySpendLedger();
+			const second = await boot({
+				activity: reopened,
+				clients: [client],
+				spendLedger: ledger,
+				videoPollIntervalMs: 10,
 			});
-			expect(reopened.query({ key: "submitter" }).filter(outcome => outcome.billedUsd !== null)).toHaveLength(1);
-		} finally {
-			await close(second);
-			await ledger.close();
-			reopened.close();
-			await fs.rm(dir, { recursive: true, force: true });
-		}
-	});
+			const settled = Promise.withResolvers<void>();
+			vi.spyOn(second.storage.usage, "observe").mockImplementation(() => settled.resolve());
+			try {
+				await settled.promise;
+				expect(second.upstream).toEqual([]);
+				expect(ledger.status("submitter").windows.total.enforcedTotalUsd).toBe(0.4);
+				expect(await report(second, requestId)).toMatchObject({
+					activity: [{ requestId, key: "submitter", billedUsd: 0.4, attempts: 1 }],
+				});
+				expect(reopened.query({ key: "submitter" }).filter(outcome => outcome.billedUsd !== null)).toHaveLength(1);
+			} finally {
+				await close(second);
+				await ledger.close();
+				reopened.close();
+				await fs.rm(dir, { recursive: true, force: true });
+			}
+		},
+	);
 
 	it("surfaces background credential loss to the owner without dispatching under another account", async () => {
 		const activity = new AuthGatewayActivity();

@@ -170,14 +170,16 @@ export async function handleVideoSubmit(opts: AuthGatewayRouteOptions, req: Requ
 		if (tracker.stopped) return aborted();
 		tracker.jobs.accept(ref, job.id, Date.now() + tracker.interval);
 		acknowledged = true;
+		const response = req.signal.aborted
+			? aborted()
+			: json(
+					202,
+					videoServer.encodeSubmitResponse(job, req, ref),
+					gatewayResponseHeaders(model, { requestId, startedAt }),
+				);
 		const tracked = tracker.jobs.lookup(ref, principal, Date.now());
-		if (tracked) tracker.stageOutcome(tracked, job, opts.activityRequest);
-		if (req.signal.aborted) return aborted();
-		return json(
-			202,
-			videoServer.encodeSubmitResponse(job, req, ref),
-			gatewayResponseHeaders(model, { requestId, startedAt }),
-		);
+		if (tracked) tracker.stageOutcome(tracked, job, opts.activityRequest, response.status);
+		return response;
 	} catch (error) {
 		// An explicit provider denial proves rejection; a timeout, reset or
 		// undecodable response after dispatch does not prove no job was created.

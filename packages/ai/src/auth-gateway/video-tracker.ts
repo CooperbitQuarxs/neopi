@@ -82,6 +82,12 @@ function recordedVideoModel(job: GatewayTrackedVideo): Model<Api> {
 	};
 }
 
+function isTerminalVideo(job: VideoJob): boolean {
+	return (
+		job.status === "completed" || job.status === "failed" || job.status === "cancelled" || job.status === "expired"
+	);
+}
+
 export class AuthGatewayVideoTracker {
 	readonly #controller = new AbortController();
 	readonly #submissions = new Set<Promise<VideoJob>>();
@@ -89,6 +95,10 @@ export class AuthGatewayVideoTracker {
 	readonly #settling = new Map<string, Promise<void>>();
 	#activeMembers: ReadonlySet<string> | undefined;
 	#timer: NodeJS.Timeout | undefined;
+	readonly #unstagedFinalBills = new Map<
+		string,
+		{ billedUsd: number; observedAt: number; trace: AuthGatewayActivityRequest }
+	>();
 	#sweep: Promise<void> | undefined;
 
 	constructor(
@@ -207,26 +217,24 @@ export class AuthGatewayVideoTracker {
 		job: GatewayTrackedVideo,
 		result: VideoJob,
 		submitTrace?: AuthGatewayActivityRequest,
+		httpStatus = 202,
 	): GatewayTrackedVideo | undefined {
-		if (this.#controller.signal.aborted || job.state !== "polling") return;
-		if (
-			result.status === "pending" ||
-			result.status === "queued" ||
-			result.status === "in_progress" ||
-			result.status === "processing"
-		)
-			return;
+		if (this.stopped || job.state !== "polling" || !isTerminalVideo(result)) return;
 		const billedUsd = result.usage?.billedUsd;
 		if (billedUsd !== undefined) {
 			const observedAt = Date.now();
-			const billedOnSubmit = submitTrace ? 1 : 0;
-			if (this.jobs.stage(job.id, billedUsd, observedAt, billedOnSubmit)) {
-				submitTrace?.bill(billedUsd);
-				return { ...job, state: "debit", billedUsd, observedAt, billedOnSubmit };
-			}
+			const outcome = submitTrace?.videoSubmitOutcome(httpStatus, billedUsd) ?? null;
+			const debit = this.#stageBill(job, billedUsd, observedAt, outcome);
+			if (debit) submitTrace?.bill(billedUsd);
+			return debit;
 		} else if (this.jobs.finish(job.id, "polling")) {
 			this.#pruneMemberSpend();
 		}
+	}
+
+	#stageBill(job: GatewayTrackedVideo, billedUsd: number, observedAt: number, submitOutcome: string | null) {
+		if (!this.jobs.stage(job.id, billedUsd, observedAt, submitOutcome)) return;
+		return { ...job, state: "debit" as const, billedUsd, observedAt, submitOutcome };
 	}
 
 	async observe(
@@ -246,38 +254,50 @@ export class AuthGatewayVideoTracker {
 		for (const job of this.jobs.ready(now)) {
 			if (this.#controller.signal.aborted) return;
 			const lastPoll = this.jobs.pollingExpired(job, now);
+			let finalBill = this.#unstagedFinalBills.get(job.id);
 			this.jobs.postpone(job.id, Date.now() + this.interval);
 			try {
 				const model = recordedVideoModel(job);
 				if (job.state === "debit") {
+					this.#unstagedFinalBills.delete(job.id);
 					await this.#reconcile(job, model);
 					continue;
 				}
-				const signal = this.requestSignal();
-				const key = this.host.excludeProviders?.has(job.provider)
-					? undefined
-					: await raceWithSignal(this.credential(job, model, signal), signal);
-				if (this.#controller.signal.aborted) break;
-				if (!key) {
-					this.jobs.pollIssue(job, "credential_unavailable", Date.now());
-					continue;
+				if (!finalBill) {
+					const signal = this.requestSignal();
+					const key = this.host.excludeProviders?.has(job.provider)
+						? undefined
+						: await raceWithSignal(this.credential(job, model, signal), signal);
+					if (this.stopped) break;
+					if (!key) {
+						this.jobs.pollIssue(job, "credential_unavailable", Date.now());
+						continue;
+					}
+					const trace = this.#trace(job);
+					const options = videoCallOptions(this.host, model, key, signal, "video-reconciliation");
+					options.fetch = trace.wrapFetch(options.fetch ?? fetch);
+					const result = await raceWithSignal(pollVideo(model, job.upstreamId, options), signal);
+					signal.throwIfAborted();
+					const billedUsd = result.usage?.billedUsd;
+					if (!lastPoll || !isTerminalVideo(result) || billedUsd === undefined) {
+						this.jobs.pollIssue(job, null, Date.now());
+						if (!lastPoll) await this.observe(job, result, model, trace);
+						continue;
+					}
+					finalBill = { billedUsd, observedAt: Date.now(), trace };
+					this.#unstagedFinalBills.set(job.id, finalBill);
 				}
-				const trace = this.#trace(job);
-				const options = videoCallOptions(this.host, model, key, signal, "video-reconciliation");
-				options.fetch = trace.wrapFetch(options.fetch ?? fetch);
-				const result = await raceWithSignal(pollVideo(model, job.upstreamId, options), signal);
-				signal.throwIfAborted();
-				this.jobs.pollIssue(job, null, Date.now());
-				// A terminal status without a bill still needs its reconciliation data at the cutoff.
-				if (!lastPoll || result.usage?.billedUsd !== undefined) await this.observe(job, result, model, trace);
+				const debit = this.#stageBill(job, finalBill.billedUsd, finalBill.observedAt, null);
+				this.#unstagedFinalBills.delete(job.id);
+				if (debit) await this.#reconcile(debit, model, finalBill.trace);
 			} catch {
 				if (!this.#controller.signal.aborted) {
 					this.jobs.pollIssue(job, "poll_failed", Date.now());
 					logger.warn("auth-gateway video settlement remains pending");
 				}
 			} finally {
-				// Staged bills and confirmed terminal results are no longer in the polling state.
-				if (lastPoll && !this.stopped) this.jobs.archiveAfterLastPoll(job.id);
+				// Never archive a bill that could not be staged. Retry the exact evidence on the next sweep.
+				if (lastPoll && !finalBill && !this.stopped) this.jobs.archiveAfterLastPoll(job.id);
 			}
 		}
 		if (!this.#controller.signal.aborted) this.#pruneMemberSpend();
@@ -306,6 +326,7 @@ export class AuthGatewayVideoTracker {
 				this.#controller.signal,
 			);
 			if (this.#controller.signal.aborted) return;
+			if (job.submitOutcome !== null) this.activity.restoreVideoSubmit(job);
 			if (!this.jobs.finish(job.id, "debit")) return;
 			const usage: Usage = {
 				input: 0,
@@ -316,7 +337,7 @@ export class AuthGatewayVideoTracker {
 				billedUsd,
 				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: billedUsd },
 			};
-			if (!job.billedOnSubmit) {
+			if (job.submitOutcome === null) {
 				const trace = requestTrace ?? this.#trace(job);
 				trace.bill(billedUsd);
 				if (trace.route === BACKGROUND_ROUTE) trace.finish(200);

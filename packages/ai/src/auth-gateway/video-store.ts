@@ -36,7 +36,7 @@ export interface GatewayTrackedVideo extends GatewayVideoSubmission {
 	state: "polling" | "debit" | "done";
 	billedUsd: number | null;
 	observedAt: number | null;
-	billedOnSubmit: 0 | 1;
+	submitOutcome: string | null;
 }
 
 type VideoIssue = "acknowledgment_unknown" | "credential_unavailable" | "poll_failed" | "polling_deadline";
@@ -53,7 +53,7 @@ export class AuthGatewayVideoStore {
 			baseUrl TEXT NOT NULL, credentialId INTEGER, fingerprint TEXT NOT NULL,
 			upstreamId TEXT, expiresAt INTEGER NOT NULL, dueAt INTEGER NOT NULL, at INTEGER NOT NULL,
 			state TEXT NOT NULL CHECK(state IN ('reserved','dispatched','polling','debit','done')),
-			issue TEXT, billedUsd REAL, observedAt INTEGER, billedOnSubmit INTEGER NOT NULL DEFAULT 0
+			issue TEXT, billedUsd REAL, observedAt INTEGER, submitOutcome TEXT
 		) STRICT`);
 		db.run("CREATE INDEX IF NOT EXISTS gateway_video_due ON gateway_video_jobs (state, dueAt)");
 		db.run("CREATE INDEX IF NOT EXISTS gateway_video_principal ON gateway_video_jobs (principal)");
@@ -162,12 +162,12 @@ export class AuthGatewayVideoStore {
 			.all(now, now - POLLING_LIFETIME_MS, BATCH_SIZE);
 	}
 
-	stage(id: string, billedUsd: number, observedAt: number, billedOnSubmit: 0 | 1): boolean {
+	stage(id: string, billedUsd: number, observedAt: number, submitOutcome: string | null): boolean {
 		return (
 			this.db
-				.query(`UPDATE gateway_video_jobs SET billedUsd = ?, observedAt = ?, billedOnSubmit = ?, state = 'debit', issue = NULL
+				.query(`UPDATE gateway_video_jobs SET billedUsd = ?, observedAt = ?, submitOutcome = ?, state = 'debit', issue = NULL
 			WHERE id = ? AND state = 'polling'`)
-				.run(billedUsd, observedAt, billedOnSubmit, id).changes > 0
+				.run(billedUsd, observedAt, submitOutcome, id).changes > 0
 		);
 	}
 
