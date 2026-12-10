@@ -14,7 +14,7 @@
  *   - `stdio` — serves the same routes as JSON lines on stdin/stdout with this omp's own credentials
  *     and model roles (`auth-gateway-stdio.ts`).
  *   - `token` / `token --regenerate` — manages the gateway bearer token file.
- *   - `status` — prints the locally-stored gateway token and bind hint.
+ *   - `status` — checks the configured broker and owner token, even when HTTP is not running.
  *   - `link [--host=…] [--name=…] [--bind=…]` — prints one connection link for the running gateway.
  *   - `key <create|list|set|revoke> [name] [--clients=<file>]` — manages scoped client keys in the clients file
  *     (`auth-gateway-keys.ts`).
@@ -39,6 +39,7 @@ import {
 	type SnapshotResponse,
 } from "@oh-my-pi/pi-ai/auth-broker";
 import {
+	AUTH_GATEWAY_HEALTH_SERVICE,
 	type AuthGatewayClient,
 	AuthGatewayDrainMeter,
 	AuthGatewaySpendFileStore,
@@ -49,17 +50,17 @@ import {
 	defaultAuthGatewayLinkHost,
 	formatAuthGatewayLink,
 	isLoopbackHost,
-	isWildcardHost,
 	type ModelResolveOptions,
 	parseAuthGatewayClients,
 	startAuthGateway,
 } from "@oh-my-pi/pi-ai/auth-gateway";
+import { raceWithSignal } from "@oh-my-pi/pi-ai/utils/abort";
 import { parseBind } from "@oh-my-pi/pi-ai/utils/parse-bind";
 import { authPolicyFor } from "@oh-my-pi/pi-catalog/compat/auth";
 import { buildModelProviderPriorityRank } from "@oh-my-pi/pi-catalog/identity";
 import { type GeneratedProvider, getBundledModels, getEffectiveTokenCost } from "@oh-my-pi/pi-catalog/models";
 import { apiServesKind, type ModelKind, modelKind } from "@oh-my-pi/pi-catalog/types";
-import { APP_NAME, getConfigRootDir, logger, VERSION } from "@oh-my-pi/pi-utils";
+import { APP_NAME, getConfigRootDir, logger, VERSION, withTimeout, wrapFetchForExtraCa } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
 import { getLocale, t } from "@oh-my-pi/pi-utils/i18n";
 import { buildUnlistedModel, ModelRegistry } from "../config/model-registry";
@@ -81,6 +82,7 @@ import {
 	loadAuthGatewayServeClients,
 	runAuthGatewayKeyCommand,
 } from "./auth-gateway-keys";
+import { gatewayLocalUrl, type GatewayLifetime, readGatewayRuntime, withGatewayLifetime } from "./auth-gateway-runtime";
 import { generateToken, readTokenFile, writeTokenFile } from "./token-file";
 
 export type AuthGatewayAction = "serve" | "stdio" | "token" | "status" | "check" | "link" | "key";
@@ -125,52 +127,6 @@ const ACTIONS: readonly AuthGatewayAction[] = ["serve", "stdio", "token", "statu
 
 function getTokenFilePath(): string {
 	return path.join(getConfigRootDir(), "auth-gateway.token");
-}
-
-/**
- * Where a running `serve` records its listener, next to the token file, so
- * `link` and same-host consumers (NeoProxy's local NeoPi detection) find the
- * bind without being told. Removed on clean shutdown; a crash leaves it stale,
- * so readers confirm with `/healthz`.
- */
-function getRuntimeFilePath(): string {
-	return path.join(getConfigRootDir(), "auth-gateway.runtime.json");
-}
-
-/** Contents of `<config-dir>/auth-gateway.runtime.json`. */
-export interface AuthGatewayRuntime {
-	pid: number;
-	/** Host the listener is bound to (`0.0.0.0` for all interfaces). */
-	hostname: string;
-	port: number;
-	/** `none` under `--no-auth`. */
-	auth: "token" | "none";
-	startedAt: number;
-	version: string;
-}
-
-async function writeRuntimeFile(runtime: AuthGatewayRuntime): Promise<void> {
-	const file = getRuntimeFilePath();
-	await fs.mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
-	await fs.writeFile(file, `${JSON.stringify(runtime, null, "\t")}\n`, { mode: 0o600 });
-}
-
-async function readRuntimeFile(): Promise<AuthGatewayRuntime | null> {
-	try {
-		const parsed = JSON.parse(await fs.readFile(getRuntimeFilePath(), "utf8")) as Partial<AuthGatewayRuntime>;
-		if (typeof parsed.hostname !== "string" || typeof parsed.port !== "number" || typeof parsed.pid !== "number") {
-			return null;
-		}
-		return parsed as AuthGatewayRuntime;
-	} catch {
-		return null;
-	}
-}
-
-/** Remove the runtime file only while it still describes this process. */
-async function removeRuntimeFile(pid: number): Promise<void> {
-	if ((await readRuntimeFile())?.pid !== pid) return;
-	await fs.rm(getRuntimeFilePath(), { force: true });
 }
 
 /**
@@ -509,7 +465,11 @@ export function createGatewayModelRefresher(
 	};
 }
 
-async function runServe(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
+async function serveGateway(
+	flags: AuthGatewayCommandArgs["flags"],
+	{ signal, publish }: GatewayLifetime,
+): Promise<void> {
+	await using resources = new AsyncDisposableStack();
 	const brokerConfig = await resolveAuthBrokerConfig();
 	if (!brokerConfig) {
 		throw new Error(t("cli.commands.auth-gateway.serveRequiresBroker", { app: APP_NAME }));
@@ -533,7 +493,9 @@ async function runServe(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
 	applyUnpausedProviders(settings);
 	const { accountPolicies, defaultReservePct } = await loadEffectiveAuthAccountPolicyConfig({ settings });
 	const client = createBrokerClient(brokerConfig);
-	const initialSnapshot = await fetchBrokerSnapshot(client);
+	const initial = await client.fetchSnapshot({ signal });
+	if (initial.status !== 200) throw new Error(t("cli.commands.auth-gateway.noInitialSnapshot"));
+	const initialSnapshot = initial.snapshot;
 	const store = new RemoteAuthCredentialStore({
 		client,
 		initialSnapshot,
@@ -548,6 +510,7 @@ async function runServe(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
 		accountPolicies,
 		defaultReservePct,
 	});
+	resources.defer(() => storage.close());
 	await storage.credentials.reload();
 
 	// Build the model resolver + catalog from the ModelRegistry — the same
@@ -562,7 +525,36 @@ async function runServe(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
 	// a client-requested `model` field into a pi-ai `Model<Api>` before dispatch;
 	// `listModels` powers `/v1/models`. `settings` carries `disabledProviders`, so
 	// discovery skips disabled providers too.
-	const registry = new ModelRegistry(storage, undefined, { ignoreLocalModelConfig: true, settings });
+	const discovery = new AbortController();
+	const discoverySignal = AbortSignal.any([signal, discovery.signal]);
+	const discoveryFetch = wrapFetchForExtraCa(fetch);
+	const registry = new ModelRegistry(storage, undefined, {
+		ignoreLocalModelConfig: true,
+		settings,
+		fetch: async (input, init) => {
+			const requestSignal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
+			return await discoveryFetch(input, {
+				...init,
+				signal: requestSignal ? AbortSignal.any([discoverySignal, requestSignal]) : discoverySignal,
+			});
+		},
+	});
+	const jobs = new Set<Promise<void>>();
+	const track = (job: Promise<void>): Promise<void> => {
+		jobs.add(job);
+		const remove = () => jobs.delete(job);
+		void job.then(remove, remove);
+		return job;
+	};
+	resources.defer(async () => {
+		discovery.abort();
+		if (jobs.size === 0) return;
+		try {
+			await withTimeout(Promise.allSettled(jobs), 2_000, "Proxy catalog and maintenance cleanup timed out");
+		} catch (error) {
+			logger.warn("auth-gateway stopped waiting for maintenance", { error: String(error) });
+		}
+	});
 	let index = indexModelsByRequestId([], new Set());
 	// Rebuild the served catalog (a `registry.refresh()` pass, then re-index
 	// against the current credential set). Credential-triggered rebuilds force
@@ -573,19 +565,25 @@ async function runServe(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
 	// for up to a cache TTL. Periodic rebuilds stay cached. `POST
 	// /v1/models/refresh` forces `online` discovery of one provider
 	// (`refreshProvider`; the others restore from cache) or of all of them.
-	const rebuildCatalog = createSerializedRebuilder(async (force, providers) => {
+	const rebuild = async (force: boolean, providers?: ReadonlySet<string>): Promise<void> => {
+		discoverySignal.throwIfAborted();
 		if (providers) {
-			for (const provider of providers) await registry.refreshProvider(provider, "online");
+			for (const provider of providers) {
+				discoverySignal.throwIfAborted();
+				await registry.refreshProvider(provider, "online");
+			}
 		} else {
 			await registry.refresh(force ? "online" : "online-if-uncached");
 		}
+		discoverySignal.throwIfAborted();
 		index = indexModelsByRequestId(
 			gatewayRoutableModels(registry),
 			gatewayRoutableProviders(storage, settings),
 			cfgModelProviderOrder.get(settings),
 		);
-	});
-	await rebuildCatalog();
+	};
+	const rebuildCatalog = createSerializedRebuilder((force, providers) => track(rebuild(force, providers)));
+	await raceWithSignal(rebuildCatalog(), discoverySignal);
 	const refreshModels = createGatewayModelRefresher(rebuildCatalog, () => ({
 		models: index.models,
 		providers: index.templates,
@@ -596,11 +594,17 @@ async function runServe(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
 	const spendLedger = new AuthGatewaySpendLedger({
 		store: await AuthGatewaySpendFileStore.open(path.join(getConfigRootDir(), "auth-gateway.spend.json")),
 	});
+	resources.defer(() => spendLedger.close());
 	// Measure-only account drain attribution; a bad state file restarts measurement, never blocks requests.
 	const drain = await AuthGatewayDrainMeter.open({
 		path: path.join(getConfigRootDir(), "auth-gateway.drain.json"),
 		sample: () => storage.usage.reports(),
 	});
+	resources.defer(() => drain.close());
+	const schedule = (work: () => Promise<void>): void => {
+		if (!signal.aborted) track(work());
+	};
+	signal.throwIfAborted();
 	const handle = startAuthGateway({
 		storage,
 		bind,
@@ -619,22 +623,76 @@ async function runServe(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
 			: undefined,
 		drain,
 	});
-	process.stdout.write(`${t("cli.commands.auth-gateway.listening", { url: handle.url })}\n`);
+	resources.defer(() => handle.close());
 	drain.start();
-	try {
-		await writeRuntimeFile({
-			pid: process.pid,
-			hostname: handle.hostname,
-			port: handle.port,
-			auth: gatewayToken ? "token" : "none",
-			startedAt: Date.now(),
-			version: VERSION,
+
+	// `serve` is long-lived: rebuild the catalog periodically so models
+	// discovered after boot (for providers we already hold credentials for)
+	// become routable without a restart. A failed rebuild keeps serving the
+	// previous catalog. `unref()` so the timer never keeps the process alive on
+	// its own.
+	const catalogRefresh = setInterval(() => {
+		if (!signal.aborted)
+			void rebuildCatalog().catch(error => {
+				if (!signal.aborted) logger.warn("auth-gateway catalog refresh failed", { error: String(error) });
+			});
+	}, CATALOG_REFRESH_INTERVAL_MS);
+	catalogRefresh.unref();
+
+	// Poll the broker-backed store for credential changes made by another
+	// process (host `login`/`logout`). `pollExternalChanges()` reloads the
+	// storage's credential view so selection stops 401ing (or stops using a
+	// removed credential); the forced rebuild then refetches account-scoped
+	// catalogs and updates `/v1/models` and `resolveModel`. `unref()` for the
+	// same reason as above.
+	const credentialSync = setInterval(
+		() =>
+			schedule(async () => {
+				try {
+					if ((await storage.credentials.poll()) && !signal.aborted) await rebuildCatalog(true);
+				} catch (error) {
+					logger.warn("auth-gateway credential sync failed", {
+						error: error instanceof Error ? error.message : String(error),
+					});
+				}
+			}),
+		CREDENTIAL_SYNC_INTERVAL_MS,
+	);
+	resources.defer(() => {
+		clearInterval(catalogRefresh);
+		clearInterval(credentialSync);
+	});
+	credentialSync.unref();
+
+	// Re-read the clients file so adding, changing or revoking a client needs
+	// no restart. Without a served file, the owner's default file is watched
+	// once it appears, so keys made later by `auth-gateway key` or `/admin` are
+	// served too. `unref()` for the same reason as above.
+	const watchedClientsPath = clientsPath ?? (gatewayToken ? getAuthGatewayClientsPath() : undefined);
+	if (watchedClientsPath !== undefined) {
+		const reloadClients = createAuthGatewayClientsReloader(watchedClientsPath, clientsText, list => {
+			if (!signal.aborted) handle.setClients(list);
 		});
-	} catch (error) {
-		logger.warn("auth-gateway runtime file write failed", {
-			error: error instanceof Error ? error.message : String(error),
-		});
+		const clientsReload = setInterval(() => schedule(reloadClients), CLIENTS_RELOAD_INTERVAL_MS);
+		clientsReload.unref();
+		resources.defer(() => clearInterval(clientsReload));
 	}
+
+	await publish({
+		hostname: handle.hostname,
+		port: handle.port,
+		ownerToken: gatewayToken,
+		brokerHealth: async signal => {
+			try {
+				const result = await client.fetchSnapshot({ signal });
+				if (result.status === 200) return { ready: true, credentialCount: result.snapshot.credentials.length };
+			} catch {
+				// Reachability alone is not readiness; the configured bearer must still work.
+			}
+			return { ready: false };
+		},
+	});
+	process.stdout.write(`${t("cli.commands.auth-gateway.listening", { url: handle.url })}\n`);
 	if (gatewayToken) {
 		process.stdout.write(`${t("cli.commands.auth-gateway.bearerPath", { path: getTokenFilePath() })}\n`);
 		process.stdout.write(`${t("cli.commands.auth-gateway.connectionLink", { app: APP_NAME })}\n`);
@@ -648,91 +706,10 @@ async function runServe(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
 	}
 	process.stdout.write(`${t("cli.commands.auth-gateway.upstreamBroker", { url: brokerConfig.url })}\n`);
 
-	// `serve` is long-lived: rebuild the catalog periodically so models
-	// discovered after boot (for providers we already hold credentials for)
-	// become routable without a restart. A failed rebuild keeps serving the
-	// previous catalog. `unref()` so the timer never keeps the process alive on
-	// its own.
-	const catalogRefresh = setInterval(() => {
-		void rebuildCatalog().catch(error => {
-			logger.warn("auth-gateway catalog refresh failed", {
-				error: error instanceof Error ? error.message : String(error),
-			});
-		});
-	}, CATALOG_REFRESH_INTERVAL_MS);
-	catalogRefresh.unref();
-
-	// Poll the broker-backed store for credential changes made by another
-	// process (host `login`/`logout`). `pollExternalChanges()` reloads the
-	// storage's credential view so selection stops 401ing (or stops using a
-	// removed credential); the forced rebuild then refetches account-scoped
-	// catalogs and updates `/v1/models` and `resolveModel`. `unref()` for the
-	// same reason as above.
-	const credentialSync = setInterval(() => {
-		void (async () => {
-			try {
-				if (await storage.credentials.poll()) await rebuildCatalog(true);
-			} catch (error) {
-				logger.warn("auth-gateway credential sync failed", {
-					error: error instanceof Error ? error.message : String(error),
-				});
-			}
-		})();
-	}, CREDENTIAL_SYNC_INTERVAL_MS);
-	credentialSync.unref();
-
-	// Re-read the clients file so adding, changing or revoking a client needs
-	// no restart. Without a served file, the owner's default file is watched
-	// once it appears, so keys made later by `auth-gateway key` or `/admin` are
-	// served too. `unref()` for the same reason as above.
-	let clientsReload: NodeJS.Timeout | undefined;
-	const watchedClientsPath = clientsPath ?? (gatewayToken ? getAuthGatewayClientsPath() : undefined);
-	if (watchedClientsPath !== undefined) {
-		const reloadClients = createAuthGatewayClientsReloader(watchedClientsPath, clientsText, handle.setClients);
-		clientsReload = setInterval(() => void reloadClients(), CLIENTS_RELOAD_INTERVAL_MS);
-		clientsReload.unref();
-	}
-
-	const stopped = Promise.withResolvers<void>();
-	let shutdownStarted = false;
-	const stop = async (signal: NodeJS.Signals): Promise<void> => {
-		if (shutdownStarted) return;
-		shutdownStarted = true;
-		process.stdout.write(`\n${t("cli.commands.auth-gateway.shuttingDown", { signal })}\n`);
-		clearInterval(catalogRefresh);
-		clearInterval(credentialSync);
-		clearInterval(clientsReload);
-		let closeError: unknown;
-		try {
-			await handle.close();
-		} catch (error) {
-			closeError = error;
-		} finally {
-			await drain.close();
-			storage.close();
-			await spendLedger.close();
-			await removeRuntimeFile(process.pid).catch(() => {});
-		}
-		if (closeError) {
-			stopped.reject(closeError);
-		} else {
-			stopped.resolve();
-		}
-	};
-	const onSigint = (): void => {
-		void stop("SIGINT");
-	};
-	const onSigterm = (): void => {
-		void stop("SIGTERM");
-	};
-	process.once("SIGINT", onSigint);
-	process.once("SIGTERM", onSigterm);
-
-	try {
+	if (!signal.aborted) {
+		const stopped = Promise.withResolvers<void>();
+		signal.addEventListener("abort", () => stopped.resolve(), { once: true });
 		await stopped.promise;
-	} finally {
-		process.off("SIGINT", onSigint);
-		process.off("SIGTERM", onSigterm);
 	}
 }
 
@@ -843,16 +820,22 @@ async function runStatus(flags: AuthGatewayCommandArgs["flags"]): Promise<void> 
 	}
 }
 
-/** `/healthz` answers unauthenticated; a short deadline keeps `link` snappy when nothing listens. */
-async function probeGatewayHealth(baseUrl: string): Promise<boolean> {
+/** Probe the live listener without ever sending the stored owner token. */
+async function probeGatewayPairing(baseUrl: string): Promise<"unavailable" | "auth-required" | "no-auth"> {
 	try {
 		const res = await fetch(`${baseUrl}/healthz`, { signal: AbortSignal.timeout(2000), redirect: "manual" });
-		if (!res.ok) return false;
-		const body = (await res.json()) as { ok?: unknown };
-		return body.ok === true;
+		if (!res.ok) {
+			await res.body?.cancel();
+			return "unavailable";
+		}
+		const body = (await res.json()) as { ok?: unknown; service?: unknown; auth?: unknown };
+		if (body.ok !== true || body.service !== AUTH_GATEWAY_HEALTH_SERVICE) return "unavailable";
+		if (body.auth === "owner-bearer") return "auth-required";
+		if (body.auth === "none") return "no-auth";
 	} catch {
-		return false;
+		// A failed probe must never produce a link with the stored token.
 	}
+	return "unavailable";
 }
 
 /**
@@ -861,20 +844,17 @@ async function probeGatewayHealth(baseUrl: string): Promise<boolean> {
  * other client) pairs from that single paste.
  */
 async function runLink(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
-	const runtime = await readRuntimeFile();
-	const bind = flags.bind
-		? parseBind(flags.bind)
-		: runtime
-			? { hostname: runtime.hostname, port: runtime.port }
-			: parseBind(DEFAULT_AUTH_GATEWAY_BIND);
-	const probeHost = isWildcardHost(bind.hostname)
-		? bind.hostname.includes(":")
-			? "::1"
-			: "127.0.0.1"
-		: bind.hostname.replace(/^\[(.*)\]$/, "$1");
-	const localUrl = `http://${probeHost.includes(":") ? `[${probeHost}]` : probeHost}:${bind.port}`;
+	const runtime = flags.bind === undefined ? await readGatewayRuntime() : null;
+	const bind =
+		flags.bind !== undefined
+			? parseBind(flags.bind)
+			: runtime
+				? { hostname: runtime.hostname, port: runtime.port }
+				: parseBind(DEFAULT_AUTH_GATEWAY_BIND);
+	const localUrl = gatewayLocalUrl(bind);
 
-	if (!(await probeGatewayHealth(localUrl))) {
+	const pairing = await probeGatewayPairing(localUrl);
+	if (pairing === "unavailable") {
 		const serveCommand = flags.bind
 			? `${APP_NAME} auth-gateway serve --bind=${flags.bind}`
 			: `${APP_NAME} auth-gateway serve`;
@@ -902,11 +882,10 @@ async function runLink(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
 		return;
 	}
 
-	const sameListener = runtime !== null && runtime.hostname === bind.hostname && runtime.port === bind.port;
-	const token = await readTokenFile(getTokenFilePath());
+	const token = pairing === "auth-required" ? await readTokenFile(getTokenFilePath()) : null;
 	const outputLocale = flags.json ? "en" : getLocale();
 	const failure =
-		sameListener && runtime.auth === "none"
+		pairing === "no-auth"
 			? t(outputLocale, "cli.commands.auth-gateway.linkNoAuth", { url: localUrl })
 			: token === null
 				? t(outputLocale, "cli.commands.auth-gateway.linkNoToken", { path: getTokenFilePath(), app: APP_NAME })
@@ -943,10 +922,17 @@ async function runLink(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
 	if (warning) process.stderr.write(`${chalk.yellow(warning)}\n`);
 }
 
+export async function serveAuthGateway(
+	flags: AuthGatewayCommandArgs["flags"],
+	publication: "required" | "best-effort",
+): Promise<void> {
+	await withGatewayLifetime(lifetime => serveGateway(flags, lifetime), publication);
+}
+
 export async function runAuthGatewayCommand(cmd: AuthGatewayCommandArgs): Promise<void> {
 	switch (cmd.action) {
 		case "serve":
-			await runServe(cmd.flags);
+			await serveAuthGateway(cmd.flags, "best-effort");
 			return;
 		case "stdio":
 			await runAuthGatewayStdio();

@@ -5,10 +5,12 @@ import {
 	AuthGatewayClientTable,
 	createAuthGatewayRouter,
 	hashAuthGatewayToken,
+	startAuthGateway,
 } from "@oh-my-pi/pi-ai/auth-gateway";
 import { AuthStorage } from "@oh-my-pi/pi-ai/auth-storage";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import type { Api, Model } from "@oh-my-pi/pi-ai/types";
+import { raceWithSignal } from "@oh-my-pi/pi-ai/utils/abort";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import type { ModelSpec } from "@oh-my-pi/pi-catalog/types";
 
@@ -176,6 +178,36 @@ describe("POST /v1/models/refresh", () => {
 			expect((await router.route(refreshRequest(), "test")).status).toBe(404);
 		} finally {
 			router.close();
+		}
+	});
+
+	test("closing the HTTP gateway does not wait on a stalled catalog refresh", async () => {
+		const entered = Promise.withResolvers<void>();
+		const stalled = Promise.withResolvers<AuthGatewayModelRefresh>();
+		const gateway = startAuthGateway({
+			...(await routeOptions({
+				refreshModels: () => {
+					entered.resolve();
+					return stalled.promise;
+				},
+			})),
+			bind: "127.0.0.1:0",
+			bearerTokens: ["owner-test"],
+		});
+		const response = fetch(`${gateway.url}/v1/models/refresh`, {
+			method: "POST",
+			headers: { Authorization: "Bearer owner-test" },
+		}).then(
+			() => {},
+			() => {},
+		);
+		try {
+			await raceWithSignal(entered.promise, AbortSignal.timeout(2_000));
+			await raceWithSignal(gateway.close(), AbortSignal.timeout(2_000));
+			await response;
+		} finally {
+			stalled.resolve({ scope: "all", models: 0 });
+			await gateway.close();
 		}
 	});
 });

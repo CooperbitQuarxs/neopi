@@ -9,7 +9,7 @@
  * NeoPi events → foreign wire.
  *
  * Endpoints:
- *   GET  /healthz                          → unauth; ok + version
+ *   GET  /healthz                          → unauth; identity, auth mode, ok + version
  *   GET  /v1/usage                         → aggregated provider usage (5-min per-credential cache via AuthStorage)
  *   GET  /v1/credentials/check             → per-credential auth probe (diagnose 401s in a multi-account pool)
  *   GET  /v1/models                        → list known models from the registry
@@ -44,6 +44,7 @@ import * as piNative from "../providers/pi-native-server";
 import { completeSimple, streamSimple } from "../stream";
 import type { Api, AssistantMessageEventStream, Context, Model, SimpleStreamOptions } from "../types";
 import { resolveUsedFraction } from "../usage";
+import { raceWithSignal } from "../utils/abort";
 import { deterministicUuid } from "../utils/deterministic-id";
 import { parseBind } from "../utils/parse-bind";
 import { resolvePeer } from "../utils/resolve-peer";
@@ -94,7 +95,7 @@ import type {
 	AuthGatewayFormatModule as FormatModule,
 	AuthGatewayParsedRequest as ParsedFormatRequest,
 } from "./types";
-import { DEFAULT_AUTH_GATEWAY_BIND, NEOPROXY_CREDENTIAL_HEADER } from "./types";
+import { AUTH_GATEWAY_HEALTH_SERVICE, DEFAULT_AUTH_GATEWAY_BIND, NEOPROXY_CREDENTIAL_HEADER } from "./types";
 
 // `parseBind` lives in ../utils/parse-bind so the gateway and broker can't
 // drift on accepted inputs (e.g. empty hostname, IPv6 brackets).
@@ -337,6 +338,7 @@ async function handleFormatEndpoint(
 	peer: string,
 	sessionStates: AuthGatewaySessionStateStore,
 	replayProvenance: GatewayReplayProvenance,
+	trackSettlement?: (task: Promise<void>) => void,
 ): Promise<Response> {
 	const startedAt = performance.now();
 	const requestId = crypto.randomUUID();
@@ -534,7 +536,7 @@ async function handleFormatEndpoint(
 			return route.module.formatError(classified.status, classified.type, classified.message);
 		}
 		if (controller.signal.aborted) return clientClosedResponse(route);
-		void events
+		const settlement = events
 			.result()
 			.then(message => {
 				replay.record(message);
@@ -545,6 +547,7 @@ async function handleFormatEndpoint(
 			})
 			.catch(() => {})
 			.finally(settle);
+		trackSettlement?.(settlement);
 		streamOwnsLease = true;
 
 		const sseStream = route.module.encodeStream(events, parsed.modelId, parsed.options, {
@@ -593,6 +596,7 @@ async function handlePiNative(
 	peer: string,
 	sessionStates: AuthGatewaySessionStateStore,
 	replayProvenance: GatewayReplayProvenance,
+	trackSettlement?: (task: Promise<void>) => void,
 ): Promise<Response> {
 	const startedAt = performance.now();
 	const requestId = crypto.randomUUID();
@@ -766,7 +770,7 @@ async function handlePiNative(
 			return noStoreErrorResponse(classified.status, classified.type, classified.message);
 		}
 		if (controller.signal.aborted) return aborted();
-		void events
+		const settlement = events
 			.result()
 			.then(message => {
 				replay.record(message);
@@ -777,6 +781,7 @@ async function handlePiNative(
 			})
 			.catch(() => {})
 			.finally(settle);
+		trackSettlement?.(settlement);
 		streamOwnsLease = true;
 
 		const sseStream = piNative.encodeStream(events, parsed.modelId, parsed.options, {
@@ -860,7 +865,11 @@ const GATEWAY_REFRESH_ROUTE = "client tokens cannot force gateway-wide model dis
  * named in an optional `{ "provider": "<id>" }` body, or for every served
  * provider, and answer what it rediscovered.
  */
-async function handleModelsRefresh(opts: AuthGatewayRouteOptions, req: Request): Promise<Response> {
+async function handleModelsRefresh(
+	opts: AuthGatewayRouteOptions,
+	req: Request,
+	shutdownSignal?: AbortSignal,
+): Promise<Response> {
 	const { refreshModels } = opts;
 	if (!refreshModels) return json(404, { error: "This gateway does not support model refresh" });
 	const text = await req.text();
@@ -879,9 +888,15 @@ async function handleModelsRefresh(opts: AuthGatewayRouteOptions, req: Request):
 		}
 		provider = value;
 	}
-	const refreshed = await refreshModels(provider);
-	if (!refreshed) return json(404, { error: `Unknown provider: ${provider}` });
-	return json(200, refreshed, { "Cache-Control": "no-store" });
+	try {
+		shutdownSignal?.throwIfAborted();
+		const refreshed = await raceWithSignal(refreshModels(provider), shutdownSignal);
+		if (!refreshed) return json(404, { error: `Unknown provider: ${provider}` });
+		return json(200, refreshed, { "Cache-Control": "no-store" });
+	} catch (error) {
+		if (shutdownSignal?.aborted) return json(503, { error: "Gateway is shutting down" });
+		throw error;
+	}
 }
 
 /** A secret-free, per-row account catalogue for authenticated NeoProxy sources. */
@@ -1081,7 +1096,11 @@ function spendingRouteErrorEncoder(method: string, pathname: string): RouteError
  * a `spendLedger` the router keeps an in-memory one, so a capped client is
  * capped on every transport.
  */
-export function createAuthGatewayRouter(hostOpts: AuthGatewayRouteOptions): AuthGatewayRouter {
+export function createAuthGatewayRouter(
+	hostOpts: AuthGatewayRouteOptions,
+	trackSettlement?: (task: Promise<void>) => void,
+	shutdownSignal?: AbortSignal,
+): AuthGatewayRouter {
 	const sessionStates = new AuthGatewaySessionStateStore();
 	const replayProvenance = new GatewayReplayProvenance();
 	const spendLedger = hostOpts.spendLedger ?? new AuthGatewaySpendLedger();
@@ -1177,13 +1196,21 @@ export function createAuthGatewayRouter(hostOpts: AuthGatewayRouteOptions): Auth
 			// Provider-format dispatch.
 			const formatRoute = FORMAT_ROUTES[pathname];
 			if (formatRoute && req.method === "POST") {
-				return await handleFormatEndpoint(formatRoute, opts, req, peer, sessionStates, replayProvenance);
+				return await handleFormatEndpoint(
+					formatRoute,
+					opts,
+					req,
+					peer,
+					sessionStates,
+					replayProvenance,
+					trackSettlement,
+				);
 			}
 
 			// Pi-native fast path. Same auth + provider plumbing as the
 			// foreign-wire routes, just without the wire-format translation.
 			if (req.method === "POST" && pathname === "/v1/pi/stream") {
-				return await handlePiNative(opts, req, peer, sessionStates, replayProvenance);
+				return await handlePiNative(opts, req, peer, sessionStates, replayProvenance, trackSettlement);
 			}
 
 			// TypeSafe System One judgments (jev). TypeSafe SDKs and NeoPi's own
@@ -1244,7 +1271,7 @@ export function createAuthGatewayRouter(hostOpts: AuthGatewayRouteOptions): Auth
 					refuse(403, "permission_error", GATEWAY_REFRESH_ROUTE);
 					return json(403, { error: GATEWAY_REFRESH_ROUTE });
 				}
-				return await handleModelsRefresh(opts, req);
+				return await handleModelsRefresh(opts, req, shutdownSignal);
 			}
 
 			// Route-table miss: no format module to defer to, so we emit a
@@ -1277,7 +1304,15 @@ export function startAuthGateway(opts: AuthGatewayBootOptions): AuthGatewayServe
 	const spendLedger = opts.spendLedger ?? new AuthGatewaySpendLedger();
 	const refusals = opts.refusals ?? new AuthGatewayRefusalLog();
 	const routeOpts: AuthGatewayBootOptions = { ...opts, spendLedger, refusals };
-	const router = createAuthGatewayRouter(routeOpts);
+	const active = new Set<Promise<unknown>>();
+	const track = <T>(task: Promise<T>): Promise<T> => {
+		active.add(task);
+		const remove = () => active.delete(task);
+		void task.then(remove, remove);
+		return task;
+	};
+	const shutdown = new AbortController();
+	const router = createAuthGatewayRouter(routeOpts, track, shutdown.signal);
 	const setClients = (list: readonly AuthGatewayClient[]): void => {
 		clients.set(list);
 		requireBearer = true;
@@ -1313,13 +1348,21 @@ export function startAuthGateway(opts: AuthGatewayBootOptions): AuthGatewayServe
 				return new Response(null, { status: 204, headers: corsHeaders(req) });
 			}
 			if (req.method === "GET" && pathname === "/healthz") {
-				return withCors(json(200, { ok: true, version }), req);
+				const auth = tokens.size > 0 ? "owner-bearer" : requireBearer ? "scoped-bearer" : "none";
+				return withCors(
+					json(
+						200,
+						{ ok: true, service: AUTH_GATEWAY_HEALTH_SERVICE, auth, version },
+						{ "Cache-Control": "no-store" },
+					),
+					req,
+				);
 			}
 			if (admin && isAuthGatewayAdminPath(pathname)) {
 				if (hasMisplacedBearer(req, url, tokens)) {
 					return json(400, { error: "gateway bearer token outside Authorization" });
 				}
-				return await handleAuthGatewayAdmin(req, pathname, admin);
+				return await track(handleAuthGatewayAdmin(req, pathname, admin));
 			}
 			const requiresAccountAuth =
 				pathname === "/v1/neoproxy/accounts" || req.headers.has(NEOPROXY_CREDENTIAL_HEADER);
@@ -1346,11 +1389,11 @@ export function startAuthGateway(opts: AuthGatewayBootOptions): AuthGatewayServe
 				return withCors(json(400, { error: "gateway bearer token outside Authorization" }), req);
 			}
 			const peer = resolvePeer(req, socketPeer, opts.trustProxyHeaders);
-			if (!client) return withCors(await router.route(req, peer), req);
+			if (!client) return withCors(await track(router.route(req, peer)), req);
 			// Taken in the tick `authenticate` ran, so a reload cannot lift the restriction first.
 			const release = client.retain();
 			try {
-				return withCors(await router.route(req, peer, client), req);
+				return withCors(await track(router.route(req, peer, client)), req);
 			} finally {
 				release();
 			}
@@ -1362,18 +1405,23 @@ export function startAuthGateway(opts: AuthGatewayBootOptions): AuthGatewayServe
 
 	const boundHost = server.hostname ?? bind.hostname;
 	const boundPort = server.port ?? bind.port;
+	let closing: Promise<void> | undefined;
 	return {
-		url: `http://${boundHost}:${boundPort}`,
+		url: server.url.origin,
 		port: boundPort,
 		hostname: boundHost,
-		close: async () => {
-			server.stop(true);
-			// Drain after the listener is down: the retained provider states own
-			// sockets and timers (Codex WebSockets, GitLab Duo workflows), so the
-			// process can't settle until each one is closed.
-			router.close();
-			clients.close();
-		},
+		close: () =>
+			(closing ??= (async () => {
+				shutdown.abort();
+				const connectionsClosed = server.stop(true);
+				// Close retained provider sockets as the listener cancels inbound requests.
+				router.close();
+				await connectionsClosed;
+				// A disconnected SSE reader can finish before the provider settles usage.
+				// Wait for both the handlers and settlements before the host flushes its state.
+				while (active.size > 0) await Promise.allSettled(active);
+				clients.close();
+			})()),
 		setClients,
 	};
 }
