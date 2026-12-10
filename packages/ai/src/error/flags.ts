@@ -525,11 +525,12 @@ function statusFromId(id: number | undefined): number | undefined {
 	return id && !isClassified(id) ? id : undefined;
 }
 
-export function status(error: unknown): number | undefined {
-	return statusInternal(error, 0);
+/** Use structuredOnly when untrusted message text must not supply an HTTP status. */
+export function status(error: unknown, options?: { structuredOnly?: boolean }): number | undefined {
+	return statusInternal(error, 0, options?.structuredOnly === true);
 }
 
-function statusInternal(error: unknown, depth: number): number | undefined {
+function statusInternal(error: unknown, depth: number, structuredOnly: boolean): number | undefined {
 	if (depth > 2 || error === undefined || error === null) return undefined;
 	if (typeof error === "object") {
 		const errObj = error as Record<string, unknown>;
@@ -551,12 +552,15 @@ function statusInternal(error: unknown, depth: number): number | undefined {
 		}
 
 		if ("cause" in errObj) {
-			const nested = statusInternal(errObj.cause, depth + 1);
+			const nested = statusInternal(errObj.cause, depth + 1, structuredOnly);
 			if (nested !== undefined) return nested;
 		}
 	}
 
-	if (error instanceof Error || (typeof error === "object" && error !== null && "message" in error)) {
+	if (
+		!structuredOnly &&
+		(error instanceof Error || (typeof error === "object" && error !== null && "message" in error))
+	) {
 		const message = (error as { message: string }).message;
 		if (typeof message === "string") {
 			for (const pattern of STATUS_MESSAGE_PATTERNS) {

@@ -117,8 +117,10 @@ export class AuthBrokerRefresher {
 				// (unless a peer/login rotated it first, in which case the live
 				// credential is intentionally kept). Nothing to do here but record it.
 				logger.warn("auth-broker refresh failed definitively", { id, ...failure });
+			} else if (failure.reason === "configuration_error" || failure.reason === "lease_lost") {
+				logger.warn("auth-broker refresh failed", { id, ...failure });
 			} else {
-				logger.debug("auth-broker refresh failed (transient)", { id, ...failure });
+				logger.debug("auth-broker refresh did not complete", { id, ...failure });
 			}
 		}
 	}

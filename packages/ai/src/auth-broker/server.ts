@@ -951,13 +951,11 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 					const parsed = await parseBody(req, credentialRefreshRequestSchema, { allowEmpty: true });
 					if (!parsed.ok) return parsed.response;
 					try {
-						const entry = await logger.withoutDiagnostics(() =>
-							opts.storage.oauth.refresh(id, req.signal, {
-								reuseRecentMint: refreshReason === "auth-recovery" || refreshReason === "expiry",
-								reason: refreshReason,
-								rejectedAccess: parsed.data.rejectedAccess,
-							}),
-						);
+						const entry = await opts.storage.oauth.refresh(id, req.signal, {
+							reuseRecentMint: refreshReason === "auth-recovery" || refreshReason === "expiry",
+							reason: refreshReason,
+							rejectedAccess: parsed.data.rejectedAccess,
+						});
 						const body: CredentialRefreshResponse = { entry };
 						logger.info("auth-broker credential refreshed", {
 							id,
