@@ -1,3 +1,4 @@
+import type { AuthStorage } from "../auth-storage";
 import { getProviderDefinition } from "../registry";
 import { providerPauseReason } from "../registry/oauth";
 import type { Provider } from "../types";
@@ -12,7 +13,13 @@ import type {
 import type { RankingStrategyResolver } from "../usage/registry";
 import { raceSignal } from "./abort";
 import type { SessionAffinity } from "./affinity";
-import { credentialBlockScopesForRequest, providerTypeKey } from "./blocks";
+import {
+	ACCOUNT_POLICY_BLOCK_SCOPE,
+	AUTH_BLOCK_SCOPE,
+	credentialBlockScopesForRequest,
+	isModelAccountPolicyBlockScope,
+	providerTypeKey,
+} from "./blocks";
 import type { CredentialBlocks } from "./blocks";
 import type { KeyCascade, KeyOverrides } from "./cascade";
 import type { AccountPolicies } from "./policy";
@@ -437,4 +444,114 @@ export class CredentialHealth implements HealthApi {
 
 		return results;
 	}
+}
+
+/** A passive, secret-free view of the rows and persisted blocks currently known to this host. */
+export async function readStoredCredentialHealth(
+	storage: AuthStorage,
+	excludeProviders: ReadonlySet<string> | undefined,
+	signal: AbortSignal,
+) {
+	const disabled = await storage.credentials.listDisabled(undefined, signal).catch(error => {
+		if (signal.aborted) throw error;
+		return null;
+	});
+	const pausedRows = await storage.credentials.listPaused?.(undefined, signal).catch(error => {
+		if (signal.aborted) throw error;
+		return null;
+	});
+	const stored = storage.credentials.list();
+	const pausedIds = new Set(pausedRows?.map(row => row.id));
+	const now = Date.now();
+	const blocks = new Map<
+		number,
+		{
+			scope: "account" | "model" | "scoped";
+			reason: "auth" | "account_policy" | "model_policy" | "quota";
+			until: number;
+			updatedAt: number | null;
+		}[]
+	>();
+	for (const block of storage.blocks.list(stored.map(row => row.id))) {
+		if (!Number.isFinite(block.blockedUntilMs) || block.blockedUntilMs <= now) continue;
+		const reason =
+			block.blockScope === AUTH_BLOCK_SCOPE
+				? ("auth" as const)
+				: block.blockScope === ACCOUNT_POLICY_BLOCK_SCOPE
+					? ("account_policy" as const)
+					: isModelAccountPolicyBlockScope(block.blockScope)
+						? ("model_policy" as const)
+						: ("quota" as const);
+		const entry = {
+			scope:
+				reason === "model_policy"
+					? ("model" as const)
+					: reason === "quota" && block.blockScope
+						? ("scoped" as const)
+						: ("account" as const),
+			reason,
+			until: block.blockedUntilMs,
+			updatedAt: block.updatedAtMs ?? null,
+		};
+		const existing = blocks.get(block.credentialId);
+		if (existing) existing.push(entry);
+		else blocks.set(block.credentialId, [entry]);
+	}
+	const activeIds = new Set(stored.map(row => row.id));
+	const accounts = stored.map(row => {
+		const expiresAt =
+			row.credential.type === "oauth" && Number.isFinite(row.credential.expires) ? row.credential.expires : null;
+		const blocked = blocks.get(row.id) ?? [];
+		const disabled = row.disabledCause !== null;
+		const paused =
+			pausedIds.has(row.id) ||
+			excludeProviders?.has(row.provider) ||
+			providerPauseReason(row.provider) !== undefined;
+		return {
+			id: row.id,
+			provider: row.provider,
+			type: row.credential.type,
+			expiresAt,
+			disabledAt: null as number | null,
+			disabled,
+			paused: !!paused,
+			expired: expiresAt !== null && expiresAt <= now,
+			blocks: blocked,
+		};
+	});
+	for (const row of pausedRows ?? []) {
+		if (activeIds.has(row.id)) continue;
+		activeIds.add(row.id);
+		accounts.push({
+			id: row.id,
+			provider: row.provider,
+			type: row.type,
+			expiresAt: row.expiresAt,
+			disabledAt: null,
+			disabled: false,
+			paused: true,
+			expired: row.expiresAt !== null && row.expiresAt <= now,
+			blocks: [],
+		});
+	}
+	for (const row of disabled ?? []) {
+		if (activeIds.has(row.id)) continue;
+		accounts.push({
+			id: row.id,
+			provider: row.provider,
+			type: row.type,
+			expiresAt: null,
+			disabledAt: row.disabledAtMs ?? null,
+			disabled: true,
+			paused: false,
+			expired: false,
+			blocks: [],
+		});
+	}
+	return {
+		at: now,
+		accounts,
+		disabledRows: disabled === null ? "unavailable" : "reported",
+		pausedRows: pausedRows == null ? "unavailable" : "reported",
+	};
 }

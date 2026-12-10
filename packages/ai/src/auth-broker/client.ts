@@ -15,6 +15,7 @@ import type {
 	CredentialUpsertOptions,
 	DisabledCredentialSummary,
 	OAuthRefreshReason,
+	PausedCredentialSummary,
 } from "../auth-storage";
 import type {
 	ClientUsageReportRequest,
@@ -453,17 +454,29 @@ export class AuthBrokerClient {
 	 * /v1/credentials/disabled` (404).
 	 */
 	async listDisabledCredentials(provider?: string, signal?: AbortSignal): Promise<DisabledCredentialSummary[]> {
+		return (await this.#credentialInventory(provider, false, signal)).disabled;
+	}
+
+	async listPausedCredentials(provider?: string, signal?: AbortSignal): Promise<PausedCredentialSummary[]> {
+		return (await this.#credentialInventory(provider, true, signal)).paused ?? [];
+	}
+
+	async #credentialInventory(
+		provider: string | undefined,
+		includePaused: boolean,
+		signal?: AbortSignal,
+	): Promise<DisabledCredentialsResponse> {
 		const params = new URLSearchParams();
 		if (provider) params.set("provider", provider);
+		if (includePaused) params.set("includePaused", "1");
 		const path = `/v1/credentials/disabled${params.size > 0 ? `?${params.toString()}` : ""}`;
 		try {
-			const response = await this.#request<DisabledCredentialsResponse>("GET", path, {
+			return await this.#request<DisabledCredentialsResponse>("GET", path, {
 				schema: "disabledCredentialsResponseSchema",
 				signal,
 			});
-			return response.disabled;
 		} catch (error) {
-			if (error instanceof AuthBrokerError && error.status === 404) return [];
+			if (error instanceof AuthBrokerError && error.status === 404) return { generatedAt: Date.now(), disabled: [] };
 			throw error;
 		}
 	}

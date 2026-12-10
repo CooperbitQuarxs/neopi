@@ -10,6 +10,7 @@
 import * as os from "node:os";
 import { getAppName, getInstallId, logger, postmortem } from "@oh-my-pi/pi-utils";
 import { bindMeterCredential, type MeterObservation } from "../auth/meter-observation";
+import { resolveCredentialIdentityKey } from "../auth/sqlite-credential-store";
 import type { AuthCredentialStore } from "../auth/store";
 import {
 	type AuthCredential,
@@ -19,6 +20,7 @@ import {
 	type DisabledCredentialSummary,
 	type OAuthCredential,
 	type OAuthRefreshReason,
+	type PausedCredentialSummary,
 	REMOTE_REFRESH_SENTINEL,
 	type RemoteOAuthCredential,
 	type StoredAuthCredential,
@@ -92,7 +94,7 @@ function providerPoolRule(
 }
 
 function isCredentialInAccountPool(
-	entry: Pick<SnapshotEntry, "provider" | "credential" | "identityKey">,
+	entry: Pick<SnapshotEntry, "provider" | "identityKey"> & { credential: { type: AuthCredential["type"] } },
 	accountPool: ReadonlyMap<string, ResolvedProviderPool> | undefined,
 ): boolean {
 	const rule = providerPoolRule(accountPool, entry.provider);
@@ -759,9 +761,45 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 	}
 
 	/** Broker-backed disabled tombstones; empty against brokers predating the endpoint. */
-	listDisabledCredentials(provider?: string, signal?: AbortSignal): Promise<DisabledCredentialSummary[]> {
+	async listDisabledCredentials(provider?: string, signal?: AbortSignal): Promise<DisabledCredentialSummary[]> {
 		this.#noteActivity();
-		return this.#client.listDisabledCredentials(provider, signal);
+		const rows = await this.#client.listDisabledCredentials(provider, signal);
+		if (!this.#accountPool) return rows;
+		return rows.filter(row =>
+			isCredentialInAccountPool(
+				{
+					provider: row.provider,
+					identityKey:
+						row.identityKey !== undefined
+							? row.identityKey
+							: resolveCredentialIdentityKey(row.provider, {
+									type: "oauth",
+									access: "",
+									refresh: "",
+									expires: 0,
+									accountId: row.accountId,
+									email: row.email,
+									orgId: row.orgId,
+								}),
+					credential: { type: row.type },
+				},
+				this.#accountPool,
+			),
+		);
+	}
+
+	async listPausedCredentials(provider?: string, signal?: AbortSignal): Promise<PausedCredentialSummary[]> {
+		const rows = await this.#client.listPausedCredentials(provider, signal);
+		return rows.filter(row =>
+			isCredentialInAccountPool(
+				{
+					provider: row.provider,
+					identityKey: row.identityKey,
+					credential: { type: row.type },
+				},
+				this.#accountPool,
+			),
+		);
 	}
 
 	getCredentialBlock(credentialId: number, providerKey: string, blockScope: string): number | undefined {

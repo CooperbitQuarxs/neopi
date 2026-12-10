@@ -143,6 +143,8 @@ export interface DisabledCredentialSummary {
 	id: number;
 	provider: string;
 	type: AuthCredential["type"];
+	/** Canonical broker pool identity; internal, never part of owner health or CLI output. */
+	identityKey?: string | null;
 	email?: string;
 	accountId?: string;
 	/** Organization/workspace the credential was scoped to (Anthropic/ChatGPT multi-subscription). */
@@ -152,6 +154,15 @@ export interface DisabledCredentialSummary {
 	cause: string;
 	/** Epoch ms the row was disabled (SQLite `updated_at`), when known. */
 	disabledAtMs?: number;
+}
+
+/** Non-selectable, policy-paused rows; identity is only for broker pool filtering. */
+export interface PausedCredentialSummary {
+	id: number;
+	provider: string;
+	type: AuthCredential["type"];
+	expiresAt: number | null;
+	identityKey: string | null;
 }
 
 /**
@@ -990,6 +1001,7 @@ export interface CredentialsApi {
 	 * keeps no tombstones or the remote broker predates the endpoint.
 	 */
 	listDisabled(provider?: string, signal?: AbortSignal): Promise<DisabledCredentialSummary[]>;
+	listPaused?(provider?: string, signal?: AbortSignal): Promise<PausedCredentialSummary[]>;
 	/**
 	 * Build a redacted snapshot of all loaded credentials for the auth-broker
 	 * wire. OAuth refresh tokens are replaced with {@link REMOTE_REFRESH_SENTINEL}
@@ -1039,6 +1051,8 @@ export interface KeysApi {
 	): Promise<ResolvedApiKey | undefined>;
 	/** Fingerprint one active stored row without consulting ambient runtime/config/env overrides. */
 	fingerprintPinned(credentialId: number, expectedProvider: string): Promise<string | undefined>;
+	/** Resolve a stored key reference for local secret checks; never refresh or select another row. */
+	resolveStoredSecret?(credential: ApiKeyCredential): string | Promise<string | undefined>;
 	/** Resolve only the specified stored row; never rotate to a sibling or ambient credential source. */
 	getPinned(
 		credentialId: number,

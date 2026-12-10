@@ -27,6 +27,14 @@ export const providerSendScope = new AsyncLocalStorage<ProviderSendReceipt>();
 export const providerObservationScope = new AsyncLocalStorage<ProviderObservation>();
 /** Counts real inference transport attempts without retaining account or wire metadata. */
 export const providerTransportAttemptScope = new AsyncLocalStorage<() => void>();
+/** Optional HTTP evidence for owner diagnostics. Never carries headers or the response body. */
+export const providerProbeResponseScope = new AsyncLocalStorage<(status: number) => void>();
+
+/** For an owner probe, pin the final HTTP credential, not just the provisioned model input. */
+export const providerWirePinScope = new AsyncLocalStorage<{
+	bearer?: string;
+	refuse(reason?: "unsupported_adapter"): never;
+}>();
 let order = 0;
 
 export function stampProviderSettlement(): { order: number; at: number } {

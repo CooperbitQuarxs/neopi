@@ -8,12 +8,15 @@
 - Auth-gateway serves an owner-only `/admin` page for keys, grants, budgets, usage, refusal reasons, a would-allow check, and a measure-only account-drain report. ([#735](https://github.com/PsychedelicShayna/neopi/issues/735))
 - The owner-only proxy drain API uses existing quota polls, distinguishes scheduled, partial, and model-family resets, and forecasts usage for current credentials. Carried or inferred quota values do not count as new readings. Interrupted requests and recovered video jobs are not mistaken for outside usage. Forecasts do not enforce quotas. ([#735](https://github.com/PsychedelicShayna/neopi/issues/735))
 - Scoped proxy keys can read their granted models, spend and recent outcomes at `/v1/me`; owners can query activity and see unreconciled video jobs. Unknown pricing is explicit and cannot bypass a dollar cap ([#735](https://github.com/PsychedelicShayna/neopi/issues/735)).
+- Proxy owners can inspect account and key health, run redacted probes on a pinned account, save and replay probes per model, and preview key policy without touching upstream ([#735](https://github.com/PsychedelicShayna/neopi/issues/735)).
 - Auth-gateway passes through unlisted `provider/id` slugs of served providers and forces live discovery with `POST /v1/models/refresh` (gateway token only). ([#735](https://github.com/PsychedelicShayna/neopi/issues/735))
 - `formatAuthGatewayLink` / `parseAuthGatewayLink` define the `neopi-gateway://` connection-link format, with LAN-address selection for gateways bound to every interface.
 - Share individual broker-backed accounts with NeoProxy through an authenticated, secret-free account catalogue and credential-pinned inference that refreshes the selected account without rotating to siblings.
 - NanoGPT subscription usage shows daily and weekly input-token quotas, daily image quotas, and token trials ([#968](https://github.com/PsychedelicShayna/neopi/issues/968)).
 
 ### Fixed
+
+- Unlisted owner probes count toward the correct model-scoped quota window without exposing the probe selector in drain reports.
 
 - The auth gateway preserves provider refusal details and matched stop strings. Claude thinking on Messages and encrypted Responses reasoning can replay on the same verified upstream route and account; opaque history is dropped when the route cannot be verified. Known native Gemini routes retain thought signatures on same-model continuations without permitting opaque Claude replay through Antigravity. Responses clients get an explicit error when asking to store or resume gateway responses ([#735](https://github.com/PsychedelicShayna/neopi/issues/735)).
 

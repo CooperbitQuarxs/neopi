@@ -32,10 +32,13 @@
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { clampThinkingLevelForModel, getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
 import { type ModelKind, modelKind } from "@oh-my-pi/pi-catalog/types";
-import { isRecord, logger } from "@oh-my-pi/pi-utils";
+import { CredentialScopeError, isRecord, logger } from "@oh-my-pi/pi-utils";
+import { getCustomApi } from "../api-registry";
+import { readStoredCredentialHealth } from "../auth/health";
 import { USAGE_REPORT_TTL_MS } from "../auth/sqlite-credential-store";
 import type { StoredAuthCredential } from "../auth/types";
 import { isUsageLimitExhausted } from "../auth/usage-report";
+import { hasAnthropicProbeAmbientAuth } from "../providers/anthropic";
 import { classifyGatewayError } from "../error/gateway";
 import * as anthropicMessages from "../providers/anthropic-messages-server";
 import * as openaiChat from "../providers/openai-chat-server";
@@ -47,16 +50,23 @@ import { type ClientUsageIdentity, resolveUsedFraction } from "../usage";
 import { raceWithSignal } from "../utils/abort";
 import { deterministicUuid } from "../utils/deterministic-id";
 import { parseBind } from "../utils/parse-bind";
-import { providerTransportAttemptScope } from "../utils/request-receipt";
+import {
+	providerProbeResponseScope,
+	providerTransportAttemptScope,
+	providerWirePinScope,
+} from "../utils/request-receipt";
 import { resolvePeer } from "../utils/resolve-peer";
 import { providerTransportResponseScope } from "../utils/transport-fetch";
 import { AuthGatewayActivity, AuthGatewayActivityRequest } from "./activity";
 import {
 	AUTH_GATEWAY_ACTIVITY_PATH,
 	type AuthGatewayAdminContext,
+	type AuthGatewayDiagnosticsContext,
+	handleAuthGatewayDiagnostics,
 	handleAuthGatewayActivity,
 	handleAuthGatewayAdmin,
 	isAuthGatewayAdminPath,
+	isAuthGatewayDiagnosticsPath,
 } from "./admin";
 import { applyCallerTrust } from "./caller-options";
 import { AUTH_GATEWAY_CATALOG_VERSION, type AuthGatewayCatalogRow, authGatewayCatalogRow } from "./catalog";
@@ -93,6 +103,7 @@ import {
 	resolveClientIdentity,
 	withCors,
 } from "./http";
+import { type AuthGatewayProbe, AuthGatewayProbeObservations, AuthGatewayProbeTrace } from "./probe";
 import { AuthGatewayRefusalLog, recordModelRefusals } from "./refusals";
 import { GatewayReplayProvenance } from "./replay-provenance";
 import { handleEmbeddings } from "./routes/embeddings";
@@ -343,6 +354,40 @@ function chatRouteRejection(model: Model<Api>): string | undefined {
 	return route && `Model ${model.provider}/${model.id} is a ${kind} model; use ${route}`;
 }
 
+/** Audited pairs only: these adapters send the resolved token without a provider-side mint. */
+const PROBE_ADAPTERS: ReadonlyMap<string, readonly Api[]> = new Map([
+	["anthropic", ["anthropic-messages", "openai-completions"]],
+	["azure", ["azure-openai-responses"]],
+	["openai", ["openai-completions", "openai-responses"]],
+	["openai-codex", ["openai-codex-responses"]],
+]);
+
+function rejectsProbeModel(model: Model<Api>, probe: AuthGatewayProbeTrace | undefined): boolean {
+	if (!probe) return false;
+	const compat = model.compat;
+	if (
+		PROBE_ADAPTERS.get(model.provider)?.includes(model.api) &&
+		!model.transport &&
+		!getCustomApi(model.api) &&
+		!model.resolveHeaders &&
+		!Object.keys(model.headers ?? {}).length &&
+		!(model.api === "anthropic-messages" && hasAnthropicProbeAmbientAuth(model as Model<"anthropic-messages">)) &&
+		!(compat && "sessionHeader" in compat && compat.sessionHeader) &&
+		!(compat && "promptCacheSessionHeader" in compat && compat.promptCacheSessionHeader)
+	) {
+		return false;
+	}
+	probe.fail("model_resolution", "unsupported_adapter", 400);
+	return true;
+}
+
+function applyProbeOptions(options: SimpleStreamOptions, probe: AuthGatewayProbeTrace | undefined): void {
+	if (!probe) return;
+	options.preferWebsockets = false;
+	options.sessionId = probe.id;
+	options.promptCacheKey = probe.id;
+}
+
 // (handlePassthrough removed — see note above.)
 
 function supportsResponsesWire(api: Api): boolean {
@@ -443,10 +488,14 @@ async function handleFormatEndpoint(
 
 	const model = bootOpts.resolveModel(modelId, { api: route.api });
 	if (!model) {
+		bootOpts.probe?.fail("model_resolution", "model_not_found", 404);
 		return route.module.formatError(404, "invalid_request_error", `Unknown model: ${modelId}`);
 	}
 	const kindRejection = chatRouteRejection(model);
-	if (kindRejection) return route.module.formatError(400, "invalid_request_error", kindRejection);
+	if (kindRejection || rejectsProbeModel(model, bootOpts.probe)) {
+		bootOpts.probe?.fail("model_resolution", "unsupported_model", 400);
+		return route.module.formatError(400, "invalid_request_error", kindRejection ?? "Unsupported probe model");
+	}
 	const client = resolveClientIdentity(req.headers);
 
 	// Parse the wire-format request BEFORE resolving the credential so we
@@ -465,6 +514,7 @@ async function handleFormatEndpoint(
 		return route.module.formatError(400, "invalid_request_error", message);
 	}
 	if (controller.signal.aborted) return clientClosedResponse(route);
+	bootOpts.probe?.ok("ingress");
 
 	const supportsOpenAIImageFileReferences = supportsResponsesWire(model.api);
 	if (
@@ -489,7 +539,7 @@ async function handleFormatEndpoint(
 	// supplied (so external session ids align), otherwise derive from
 	// modelId + system + tools + first message. Mirrored into
 	// streamOpts.sessionId / promptCacheKey by `buildStreamOptions`.
-	const clientKey = normalizeClientSessionKey(parsed.options.promptCacheKey);
+	const clientKey = bootOpts.probe?.id ?? normalizeClientSessionKey(parsed.options.promptCacheKey);
 	const toolsJson = clientKey === undefined ? serializeTools(parsed.context) : undefined;
 	const sessionId = clientKey ?? deriveSessionId(parsed.modelId, parsed.context, toolsJson);
 	parsed.options.promptCacheKey = sessionId;
@@ -505,7 +555,8 @@ async function handleFormatEndpoint(
 	const streamOpts = buildStreamOptions(parsed, model, controller.signal);
 	// Only the upstream-bound options: `encodeStream` reads the caller's parsed
 	// request, and the Anthropic encoder answers its `anthropic-beta`.
-	applyCallerTrust(streamOpts, req, bootOpts.client !== undefined);
+	applyCallerTrust(streamOpts, req, bootOpts.client !== undefined || bootOpts.probe !== undefined);
+	applyProbeOptions(streamOpts, bootOpts.probe);
 	if (bootOpts.fetch) streamOpts.fetch = bootOpts.fetch;
 	const replay = replayProvenance.bind(streamOpts, bootOpts, route.module === openaiResponses);
 	// Per-session provider learning (sticky strict-tools / fast-mode / thinking
@@ -533,16 +584,17 @@ async function handleFormatEndpoint(
 	);
 	streamOpts.onRetriedUsage = usage.retry;
 
-	logger.info("auth-gateway request", {
-		requestId,
-		format: route.label,
-		model: parsed.modelId,
-		resolvedProvider: model.provider,
-		resolvedModel: model.id,
-		stream: parsed.stream,
-		peer,
-		...gatewayRequestLogFields(bootOpts, apiKey),
-	});
+	if (!bootOpts.probe)
+		logger.info("auth-gateway request", {
+			requestId,
+			format: route.label,
+			model: parsed.modelId,
+			resolvedProvider: model.provider,
+			resolvedModel: model.id,
+			stream: parsed.stream,
+			peer,
+			...gatewayRequestLogFields(bootOpts, apiKey),
+		});
 
 	const releaseMeter = bootOpts.drain?.trackTurn?.(model.provider);
 	if (!parsed.stream) {
@@ -561,12 +613,13 @@ async function handleFormatEndpoint(
 				const errorMessage =
 					message.errorMessage ??
 					(message.stopReason === "aborted" ? "Request was aborted" : "Upstream request failed");
-				logger.warn("auth-gateway non-streaming failed", {
-					format: route.label,
-					reason: message.stopReason,
-					error: errorMessage,
-					peer,
-				});
+				if (!bootOpts.probe)
+					logger.warn("auth-gateway non-streaming failed", {
+						format: route.label,
+						reason: message.stopReason,
+						error: errorMessage,
+						peer,
+					});
 				if (message.stopReason === "aborted") {
 					return route.module.formatError(499, "request_aborted", errorMessage);
 				}
@@ -581,11 +634,12 @@ async function handleFormatEndpoint(
 		} catch (error) {
 			if (controller.signal.aborted) return clientClosedResponse(route);
 			const classified = classifyGatewayError(error);
-			logger.warn("auth-gateway non-streaming aborted", {
-				format: route.label,
-				error: classified.message,
-				peer,
-			});
+			if (!bootOpts.probe)
+				logger.warn("auth-gateway non-streaming aborted", {
+					format: route.label,
+					error: classified.message,
+					peer,
+				});
 			return route.module.formatError(classified.status, classified.type, classified.message);
 		} finally {
 			// Every non-streaming outcome — answered, upstream error, thrown,
@@ -617,7 +671,8 @@ async function handleFormatEndpoint(
 			events = usage.run(() => streamSimple(model, parsed.context, streamOpts));
 		} catch (error) {
 			const classified = classifyGatewayError(error);
-			logger.warn("auth-gateway streamSimple threw", { format: route.label, error: classified.message, peer });
+			if (!bootOpts.probe)
+				logger.warn("auth-gateway streamSimple threw", { format: route.label, error: classified.message, peer });
 			return route.module.formatError(classified.status, classified.type, classified.message);
 		}
 		bootOpts.activityRequest?.defer();
@@ -707,20 +762,25 @@ async function handlePiNative(
 		const message = error instanceof Error ? error.message : String(error);
 		return noStoreErrorResponse(400, "invalid_request_error", message);
 	}
+	bootOpts.probe?.ok("ingress");
 
 	const model = bootOpts.resolveModel(parsed.modelId);
 	if (!model) {
+		bootOpts.probe?.fail("model_resolution", "model_not_found", 404);
 		return noStoreErrorResponse(404, "invalid_request_error", `Unknown model: ${parsed.modelId}`);
 	}
 	const kindRejection = chatRouteRejection(model);
-	if (kindRejection) return noStoreErrorResponse(400, "invalid_request_error", kindRejection);
+	if (kindRejection || rejectsProbeModel(model, bootOpts.probe)) {
+		bootOpts.probe?.fail("model_resolution", "unsupported_model", 400);
+		return noStoreErrorResponse(400, "invalid_request_error", kindRejection ?? "Unsupported probe model");
+	}
 	const client = resolveClientIdentity(req.headers);
 	// Pi-native already parsed `streamOpts.sessionId` (when set by the
 	// client); fall back to the derived key so credential-stickiness lines
 	// up with cache-prefix stickiness — same identity used for both means
 	// the next turn of this conversation reuses the same credential until
 	// it hits a usage cap, then markUsageLimitReached can hand off.
-	const clientKey = normalizeClientSessionKey(parsed.options.sessionId);
+	const clientKey = bootOpts.probe?.id ?? normalizeClientSessionKey(parsed.options.sessionId);
 	const toolsJson = clientKey === undefined ? serializeTools(parsed.context) : undefined;
 	const sessionId = clientKey ?? deriveSessionId(parsed.modelId, parsed.context, toolsJson);
 	parsed.options.sessionId = sessionId;
@@ -764,7 +824,8 @@ async function handlePiNative(
 		delete streamOpts.frequencyPenalty;
 		delete streamOpts.repetitionPenalty;
 	}
-	applyCallerTrust(streamOpts, req, bootOpts.client !== undefined);
+	applyCallerTrust(streamOpts, req, bootOpts.client !== undefined || bootOpts.probe !== undefined);
+	applyProbeOptions(streamOpts, bootOpts.probe);
 	if (streamOpts.headers) {
 		for (const name of Object.keys(streamOpts.headers)) {
 			if (name.toLowerCase() === NEOPROXY_CREDENTIAL_HEADER) delete streamOpts.headers[name];
@@ -781,16 +842,17 @@ async function handlePiNative(
 	streamOpts.sessionId = sessionId;
 	streamOpts.onRetriedUsage = usage.retry;
 
-	logger.info("auth-gateway request", {
-		requestId,
-		format: "pi-native",
-		model: parsed.modelId,
-		resolvedProvider: model.provider,
-		resolvedModel: model.id,
-		stream: parsed.stream,
-		peer,
-		...gatewayRequestLogFields(bootOpts, apiKey),
-	});
+	if (!bootOpts.probe)
+		logger.info("auth-gateway request", {
+			requestId,
+			format: "pi-native",
+			model: parsed.modelId,
+			resolvedProvider: model.provider,
+			resolvedModel: model.id,
+			stream: parsed.stream,
+			peer,
+			...gatewayRequestLogFields(bootOpts, apiKey),
+		});
 
 	const releaseMeter = bootOpts.drain?.trackTurn?.(model.provider);
 	if (!parsed.stream) {
@@ -809,12 +871,13 @@ async function handlePiNative(
 				const errorMessage =
 					message.errorMessage ??
 					(message.stopReason === "aborted" ? "Request was aborted" : "Upstream request failed");
-				logger.warn("auth-gateway non-streaming failed", {
-					format: "pi-native",
-					reason: message.stopReason,
-					error: errorMessage,
-					peer,
-				});
+				if (!bootOpts.probe)
+					logger.warn("auth-gateway non-streaming failed", {
+						format: "pi-native",
+						reason: message.stopReason,
+						error: errorMessage,
+						peer,
+					});
 				if (message.stopReason === "aborted") {
 					return noStoreErrorResponse(499, "request_aborted", errorMessage);
 				}
@@ -829,7 +892,8 @@ async function handlePiNative(
 		} catch (error) {
 			if (controller.signal.aborted) return aborted();
 			const classified = classifyGatewayError(error);
-			logger.warn("auth-gateway non-streaming aborted", { format: "pi-native", error: classified.message, peer });
+			if (!bootOpts.probe)
+				logger.warn("auth-gateway non-streaming aborted", { format: "pi-native", error: classified.message, peer });
 			return noStoreErrorResponse(classified.status, classified.type, classified.message);
 		} finally {
 			// Every non-streaming outcome — answered, upstream error, thrown,
@@ -861,7 +925,8 @@ async function handlePiNative(
 			events = usage.run(() => streamSimple(model, parsed.context, streamOpts));
 		} catch (error) {
 			const classified = classifyGatewayError(error);
-			logger.warn("auth-gateway streamSimple threw", { format: "pi-native", error: classified.message, peer });
+			if (!bootOpts.probe)
+				logger.warn("auth-gateway streamSimple threw", { format: "pi-native", error: classified.message, peer });
 			return noStoreErrorResponse(classified.status, classified.type, classified.message);
 		}
 		bootOpts.activityRequest?.defer();
@@ -1106,6 +1171,7 @@ export interface AuthGatewayRouter {
 	 * route answers 500.
 	 */
 	route(req: Request, peer: string, client?: AuthGatewayClientScope, ownerVideoPrincipal?: string): Promise<Response>;
+	runProbe(probe: AuthGatewayProbe, signal: AbortSignal, fingerprint?: string): Promise<AuthGatewayProbeTrace>;
 	/** Replace active members; retired generations no longer retain private histories or idle spend rows. */
 	setActiveMembers(members: ReadonlySet<string>): void;
 	/** Stop accepting video submissions and wait for dispatched acknowledgments to be tracked. */
@@ -1271,6 +1337,7 @@ export function createAuthGatewayRouter(
 		client: AuthGatewayClientScope | undefined,
 		trace: AuthGatewayActivityRequest | undefined,
 		ownerVideoPrincipal?: string,
+		probe?: AuthGatewayProbeTrace,
 	): Promise<Response> => {
 		const credentialId = req.headers.get(NEOPROXY_CREDENTIAL_HEADER);
 		const refuse = (status: number, type: string, message: string, model?: string): void => {
@@ -1343,6 +1410,7 @@ export function createAuthGatewayRouter(
 			? {
 					...resolvedOpts,
 					activityRequest: trace,
+					probe,
 					ownerVideoPrincipal,
 					fetch:
 						Object.hasOwn(FORMAT_ROUTES, pathname) || pathname === "/v1/pi/stream"
@@ -1350,8 +1418,15 @@ export function createAuthGatewayRouter(
 							: trace.wrapFetch(resolvedOpts.fetch ?? fetch),
 					resolveModel: (id, options) => {
 						const model = resolvedOpts.resolveModel(id, options);
-						if (model) trace.selectModel(model, isListedModel(model));
-						return model;
+						if (model) {
+							const listed = isListedModel(model);
+							trace.selectModel(model, listed);
+							probe?.selectModel(model, listed);
+						}
+						// A probe must observe the response to its own send, not a shared or ambient WebSocket session.
+						return probe && model && model.preferWebsockets !== false
+							? { ...model, preferWebsockets: false }
+							: model;
 					},
 				}
 			: resolvedOpts;
@@ -1470,12 +1545,13 @@ export function createAuthGatewayRouter(
 			return json(404, { error: `No route: ${req.method} ${pathname}` });
 		} catch (error) {
 			trace?.refuse("internal_error");
-			logger.error("auth-gateway handler crashed", {
-				method: req.method,
-				path: loggablePath(pathname),
-				peer,
-				error: String(error),
-			});
+			if (!probe)
+				logger.error("auth-gateway handler crashed", {
+					method: req.method,
+					path: loggablePath(pathname),
+					peer,
+					error: String(error),
+				});
 			return json(500, { error: "internal error" });
 		} finally {
 			spendReservation?.release();
@@ -1507,8 +1583,94 @@ export function createAuthGatewayRouter(
 				: await dispatch(req, peer, pathname, encodeError, client, trace, ownerVideoPrincipal);
 		return trace ? trace.respond(response) : response;
 	};
+	const runProbe = async (
+		probe: AuthGatewayProbe,
+		signal: AbortSignal,
+		fingerprint?: string,
+	): Promise<AuthGatewayProbeTrace> => {
+		const done = Promise.withResolvers<{ status: number; refused: boolean }>();
+		const journal = new AuthGatewayActivityRequest(
+			activity,
+			probe.endpoint,
+			null,
+			null,
+			(status, refused) => {
+				done.resolve({ status, refused });
+			},
+			"owner_probe",
+		);
+		const diagnostics = new AuthGatewayProbeTrace(journal.id, probe, fingerprint);
+		diagnostics.ok("auth");
+		const deadline = AbortSignal.any([
+			signal,
+			AbortSignal.timeout(60_000),
+			...(shutdownSignal ? [shutdownSignal] : []),
+		]);
+		const modelField = probe.endpoint === "/v1/pi/stream" ? "modelId" : "model";
+		const req = new Request(`http://proxy.invalid${probe.endpoint}`, {
+			method: "POST",
+			headers: { "content-type": "application/json", [NEOPROXY_CREDENTIAL_HEADER]: String(probe.credentialId) },
+			body: JSON.stringify({ ...probe.payload, [modelField]: probe.model }),
+			signal: deadline,
+		});
+		const response = await logger.withoutDiagnostics(() =>
+			providerWirePinScope.run(
+				{
+					refuse: reason => {
+						diagnostics.fail("upstream_request", reason ?? "credential_override", reason ? 400 : 403);
+						throw new CredentialScopeError(
+							reason
+								? "The probe adapter or credential does not have a verifiable wire authentication shape."
+								: "The outbound credential or account selectors do not match the pinned row.",
+						);
+					},
+				},
+				() =>
+					providerProbeResponseScope.run(
+						status => diagnostics.receive(status),
+						() =>
+							providerTransportAttemptScope.run(
+								() => {
+									journal.attempt();
+									diagnostics.attempt();
+								},
+								() =>
+									dispatch(
+										req,
+										"owner-probe",
+										probe.endpoint,
+										undefined,
+										undefined,
+										journal,
+										undefined,
+										diagnostics,
+									),
+							),
+					),
+			),
+		);
+		journal.respond(response);
+		try {
+			// Flush the actual wire encoder for streamed requests without keeping or returning its bytes.
+			if (response.body?.locked === false) {
+				if (response.headers.get("content-type")?.startsWith("text/event-stream")) {
+					for await (const _chunk of response.body) {
+						/* discard */
+					}
+				} else {
+					await response.body.cancel();
+				}
+			}
+			const { status, refused } = await raceWithSignal(done.promise, deadline);
+			diagnostics.finish(status, refused);
+		} catch {
+			diagnostics.finish(deadline.aborted ? 499 : 502, false);
+		}
+		return diagnostics;
+	};
 	return {
 		route,
+		runProbe,
 		setActiveMembers: members => {
 			activity.setActiveMembers(members);
 			videoTracker.setActiveMembers(members);
@@ -1562,6 +1724,52 @@ export function startAuthGateway(opts: AuthGatewayBootOptions): AuthGatewayServe
 	};
 	const authenticateClient = (token: string) => (scopedAdmission ? clients.authenticate(token) : undefined);
 	const ownerAuth = { ownerTokens: tokens, authenticateClient };
+	const observations = new AuthGatewayProbeObservations();
+	let activeProbes = 0;
+	const diagnostics: AuthGatewayDiagnosticsContext = {
+		isKnownMemberToken: token => clients.authenticate(token) !== undefined,
+		...ownerAuth,
+		presets: opts.probePresets,
+		brokerBearer: opts.probeBrokerBearer,
+		storage: opts.storage,
+		health: async signal => {
+			const health = await readStoredCredentialHealth(opts.storage, opts.excludeProviders, signal);
+			return {
+				...health,
+				accounts: health.accounts.map(row => {
+					const observation = observations.forRow(opts.storage, row.provider, row.id, row.expiresAt);
+					const status =
+						row.disabled || row.blocks.some(block => block.scope === "account" && block.reason !== "quota")
+							? "blocked"
+							: row.paused
+								? "paused"
+								: row.expired
+									? "expired"
+									: row.blocks.some(block => block.scope === "account")
+										? "rate_limited"
+										: (observation?.status ?? "unknown");
+					return { ...row, status, observation };
+				}),
+				keys: Array.from(scopedAdmission ? clients.scopes() : [], key => ({
+					name: key.name,
+					status: "active",
+					lastOutcome: activity.lastForMember(key.memberId),
+				})),
+				keyAdmission: scopedAdmission ? "active" : "suspended",
+			};
+		},
+		run: async (probe, signal, fingerprint) => {
+			if (activeProbes >= 4) return undefined;
+			activeProbes++;
+			try {
+				const trace = await router.runProbe(probe, signal, fingerprint);
+				observations.record(trace);
+				return trace;
+			} finally {
+				activeProbes--;
+			}
+		},
+	};
 	// Admin needs an owner token: with `--no-auth` there is none, so `/admin` is just an unknown route.
 	const admin: AuthGatewayAdminContext | undefined =
 		opts.admin && tokens.size > 0
@@ -1574,7 +1782,10 @@ export function startAuthGateway(opts: AuthGatewayBootOptions): AuthGatewayServe
 					spendLedger,
 					refusals,
 					resolveForClient: (client, modelId) =>
-						scopeRouteOptions(routeOpts, client, undefined).resolveModel(modelId),
+						scopeRouteOptions(routeOpts, client, undefined).resolveModel(modelId, {
+							api: FORMAT_ROUTES["/v1/chat/completions"].api,
+						}),
+					rejectModelKind: chatRouteRejection,
 					listModels: opts.listModels,
 				}
 			: undefined;
@@ -1608,6 +1819,12 @@ export function startAuthGateway(opts: AuthGatewayBootOptions): AuthGatewayServe
 					return privateJson(400, { error: "gateway bearer token outside Authorization" });
 				}
 				return handleAuthGatewayActivity(req, ownerAuth, activity);
+			}
+			if (isAuthGatewayDiagnosticsPath(pathname)) {
+				if (hasMisplacedBearer(req, url, tokens)) {
+					return privateJson(400, { error: "gateway bearer token outside Authorization" });
+				}
+				return await track(handleAuthGatewayDiagnostics(req, pathname, diagnostics));
 			}
 			if (admin && isAuthGatewayAdminPath(pathname)) {
 				if (hasMisplacedBearer(req, url, tokens)) {

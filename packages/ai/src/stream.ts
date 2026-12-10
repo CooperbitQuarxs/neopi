@@ -103,6 +103,8 @@ import { AssistantMessageEventStream } from "./utils/event-stream";
 import { applyGlyphCodec } from "./utils/glyph-codec";
 import { wrapLeakedThinkingStream } from "./utils/leaked-thinking-stream";
 import { withResolvedHeaders } from "./utils/model-headers";
+import { hasSensitiveHttpHeaders } from "./utils/http-inspector";
+import { hasAccountSelectingHeader } from "./auth/account-headers";
 import { withThinkingLoopGuard } from "./utils/thinking-loop";
 import { withTransportFetch } from "./utils/transport-fetch";
 import {
@@ -110,6 +112,7 @@ import {
 	providerObservationScope,
 	type ProviderSendReceipt,
 	providerSendScope,
+	providerWirePinScope,
 	stampProviderSettlement,
 } from "./utils/request-receipt";
 import { apiKeyAccountKey } from "./auth/types";
@@ -1470,7 +1473,7 @@ function forwardBedrockUserAgent(
 
 const CREDENTIAL_HEADER = /^(?:authorization|proxy-authorization|api-key|x-api-key|x-goog-api-key|cookie)$/i;
 
-function hasCredentialHeader(headers: Record<string, string> | undefined): boolean {
+export function hasCredentialHeader(headers: Record<string, string> | undefined): boolean {
 	return headers !== undefined && Object.keys(headers).some(name => CREDENTIAL_HEADER.test(name));
 }
 
@@ -1535,10 +1538,23 @@ function streamSimpleRequest<TApi extends Api>(
 						? (usage: Usage, timestamp: number) => onRetriedUsage(usage, timestamp, credentialId)
 						: undefined,
 				};
-				const inner =
+				const start = () =>
 					observation && canObserve
 						? providerSendScope.run(send, () => streamSimpleRequest(model, context, attemptOptions))
 						: streamSimpleRequest(model, context, attemptOptions);
+				const pin = providerWirePinScope.getStore();
+				// Plain bearer/token grammar excludes JSON envelopes and any auth
+				// shape the adapter could reinterpret before the final fetch.
+				if (
+					pin &&
+					(!apiKey ||
+						apiKey === NO_AUTH_SENTINEL ||
+						apiKey === AUTHENTICATED_SENTINEL ||
+						!/^[\w.~+/-]+=*$/.test(apiKey))
+				) {
+					pin.refuse("unsupported_adapter");
+				}
+				const inner = pin ? providerWirePinScope.run({ ...pin, bearer: apiKey }, start) : start();
 				for await (const event of inner) {
 					if (credentialId !== undefined) {
 						if ("partial" in event) event.partial.credentialId = credentialId;
@@ -1725,6 +1741,16 @@ function streamSimpleRequest<TApi extends Api>(
 	// (e.g. `x-goog-api-key`, `Authorization`), so the selected key is no longer
 	// evidence about who the provider answered.
 	const callerAuthOverride = hasCredentialHeader(model.headers) || hasCredentialHeader(requestOptions.headers);
+	const wirePin = providerWirePinScope.getStore();
+	if (
+		wirePin &&
+		(hasAccountSelectingHeader(model.headers) ||
+			hasAccountSelectingHeader(requestOptions.headers) ||
+			hasSensitiveHttpHeaders(model.headers) ||
+			hasSensitiveHttpHeaders(requestOptions.headers))
+	) {
+		wirePin.refuse();
+	}
 	const outerSend = providerSendScope.getStore();
 	if (outerSend && callerAuthOverride) outerSend.unattributable = true;
 	const observation = providerObservationScope.getStore();

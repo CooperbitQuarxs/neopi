@@ -373,8 +373,15 @@ describe("auth-gateway admin", () => {
 		const token = await createKey("ci", { models: ["mock/alpha"], spend: { limitUsd: 0.5, period: "day" } });
 
 		const allowed = await wouldAllow("ci", "mock/alpha");
-		expect(allowed).toMatchObject({ allowed: true, model: "mock/alpha" });
-		// The check reserves nothing.
+		expect(allowed).toMatchObject({
+			allowed: true,
+			model: "mock/alpha",
+			endpoint: "/v1/chat/completions",
+			credential: "not_checked",
+			upstream: "not_checked",
+		});
+		// The preview neither starts a request nor reserves a budget.
+		expect(alpha.calls).toHaveLength(0);
 		expect(ledger.status("ci")).toMatchObject({ reservations: 0, reservedUsd: 0 });
 		expect((await chat(token, "mock/alpha")).status).toBe(200);
 

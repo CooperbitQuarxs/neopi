@@ -493,6 +493,11 @@ export class AuthGatewayClientTable {
 		return new Set(Array.from(this.#byDigest.values(), scope => scope.memberId));
 	}
 
+	/** The admitted scopes, for safe owner projections of the current roster. */
+	scopes(): Iterable<AuthGatewayClientScope> {
+		return this.#byDigest.values();
+	}
+
 	/** The admitted client named `name`, if any. */
 	byName(name: string): AuthGatewayClientScope | undefined {
 		for (const scope of this.#byDigest.values()) {

@@ -39,6 +39,7 @@ const StoredOutcome = type({
 	route: "string",
 	model: "string | null",
 	provider: "string | null",
+	"source?": "'owner_probe'",
 	status: "'succeeded' | 'refused' | 'error' | 'aborted'",
 	httpStatus: "number.integer",
 	reason: type.enumerated(...(Object.keys(REASONS) as Reason[])).or("null"),
@@ -203,6 +204,12 @@ export class AuthGatewayActivity {
 		return this.#member.all(memberId, RECENT_OUTCOMES).map(row => readOutcome(row.outcome));
 	}
 
+	lastForMember(memberId: string): AuthGatewayOutcome | null {
+		if (!this.#activeMembers.has(memberId)) return null;
+		const row = this.#member.get(memberId, 1);
+		return row ? readOutcome(row.outcome) : null;
+	}
+
 	query({ requestId, model, key }: OutcomeFilter): OwnerOutcome[] {
 		return this.#owner.all(requestId ?? null, model ?? null, key ?? null, RECENT_OUTCOMES).map(row => ({
 			...readOutcome(row.outcome),
@@ -233,6 +240,8 @@ export class AuthGatewayActivityRequest {
 		readonly route: string,
 		readonly memberId: string | null,
 		readonly key: string | null,
+		readonly onFinish?: (status: number, refused: boolean) => void,
+		readonly source?: StoredOutcome["source"],
 	) {}
 
 	selectModel(model: Model<Api>, listed: boolean): void {
@@ -314,6 +323,7 @@ export class AuthGatewayActivityRequest {
 	finish(httpStatus: number, reason = this.#reason): void {
 		if (this.#finished) return;
 		this.#finished = true;
+		this.onFinish?.(httpStatus, reason === "upstream_refusal");
 		this.journal.record(this.#outcome(httpStatus, reason), this.memberId, this.key, this.#ownerModel);
 	}
 
@@ -333,6 +343,7 @@ export class AuthGatewayActivityRequest {
 			route: this.route,
 			model: this.#model,
 			provider: this.#provider,
+			...(this.source ? { source: this.source } : {}),
 			status,
 			httpStatus,
 			reason: reason ?? null,

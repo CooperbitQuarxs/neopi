@@ -19,6 +19,7 @@ import { createMockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock
 import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
 import type { UsageLimit, UsageReport } from "@oh-my-pi/pi-ai/usage";
 import { openaiCodexUsageProvider } from "@oh-my-pi/pi-ai/usage/openai-codex";
+import { authGatewayDrainMatchKey } from "../src/auth-gateway/drain";
 
 const T0 = Date.UTC(2026, 11, 8, 12);
 const STEP_MS = 5 * 60_000;
@@ -797,6 +798,78 @@ describe("auth-gateway drain persistence", () => {
 		expect(second.share("alice")?.attributedPct).toBeCloseTo(10 + 2.5 * rate, 9);
 		expect(second.window().externalPct).toBeCloseTo(8 - 2.5 * rate, 9);
 		await second.meter.close();
+	});
+
+	it("attributes unlisted owner probes to the exact model-scoped window after restart", async () => {
+		const file = await tempPath();
+		const first = new Simulation({ path: file });
+		const selectors = ["private-probe-alpha", "private-probe/beta"] as const;
+		const providerIds = [
+			`quota-${Buffer.from(selectors[0]).toString("base64url")}`,
+			`quota-${encodeURIComponent(selectors[1])}`,
+		];
+		const opaqueId = (id: string) => `private:${authGatewayDrainMatchKey(id)}`;
+		const limits = (alpha: number, beta: number, unrelated: number): LimitSpec[] => [
+			...selectors.map((modelId, index) => ({
+				id: providerIds[index],
+				usedPct: index === 0 ? alpha : beta,
+				modelId,
+			})),
+			{ id: "unrelated", usedPct: unrelated, modelId: "<unlisted-probe>" },
+		];
+		await first.read(limits(10, 20, 30));
+		for (const [index, selector] of selectors.entries()) {
+			first.meter.record({
+				client: undefined,
+				source: "owner_probe",
+				provider: "anthropic",
+				binding: bindingFor(),
+				model: "<unlisted-probe>",
+				modelScopeKey: authGatewayDrainMatchKey(selector),
+				startedAt: first.clock.now + 500,
+				at: first.clock.now + 1000,
+				tokens: { input: 10, output: 5, cacheRead: 0, cacheWrite: 0 },
+				costUsd: index + 1,
+			});
+		}
+		first.clock.now += 1000;
+		await first.meter.close();
+		const persisted = await Bun.file(file).text();
+		const second = new Simulation({ path: file, persisted }, first.clock);
+		expect(second.meter.report()).toEqual(first.meter.report());
+		await second.read(limits(13, 25, 34));
+		for (const [index, expectedDrain] of [3, 5].entries()) {
+			const window = second.window(opaqueId(providerIds[index]));
+			expect(window.clients).toEqual([
+				expect.objectContaining({ client: null, source: "owner_probe", requests: 1, estimatedUsd: index + 1 }),
+			]);
+			expect(window.clients[0]?.attributedPct).toBeCloseTo(expectedDrain, 9);
+			expect(window.externalPct).toBeCloseTo(0, 9);
+			expect(window.models.map(entry => entry.model)).toEqual(["<unlisted-probe>"]);
+		}
+		expect(second.window("unrelated").clients).toHaveLength(0);
+		expect(second.window("unrelated").externalPct).toBeCloseTo(4, 9);
+		// After consumption and another restart, the provider can introduce a new window for the same model.
+		await second.meter.close();
+		const saved = await Bun.file(file).text();
+		const third = new Simulation({ path: file, persisted: saved }, second.clock);
+		const lateId = `late-${Buffer.from(selectors[0]).toString("hex")}`;
+		await third.read([...limits(13, 25, 34), { id: lateId, usedPct: 8, modelId: selectors[0] }]);
+		expect(third.window(opaqueId(lateId))).toMatchObject({
+			modelId: "<unlisted-probe>",
+			usedPct: 8,
+			clients: [],
+		});
+		await third.meter.close();
+		const later = await Bun.file(file).text();
+		for (const selector of [...selectors, ...providerIds, lateId]) {
+			expect(persisted).not.toContain(selector);
+			expect(saved).not.toContain(selector);
+			expect(JSON.stringify(first.meter.report())).not.toContain(selector);
+			expect(JSON.stringify(second.meter.report())).not.toContain(selector);
+			expect(later).not.toContain(selector);
+			expect(JSON.stringify(third.meter.report())).not.toContain(selector);
+		}
 	});
 
 	it("restarts measurement on a corrupt or malformed file and overwrites it on the next sample", async () => {

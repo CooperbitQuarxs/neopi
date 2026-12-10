@@ -17,6 +17,7 @@ const SERIES_LIMIT = 256;
 const WINDOWS_PER_SERIES = 32;
 const UNBOUND_LIMIT = 1024;
 const LEDGER_LIMIT = 4096;
+const PRIVATE_SCOPE_LIMIT = 4096;
 const LEDGER_AGE_MS = 24 * HOUR_MS;
 const SERIES_AGE_MS = 30 * LEDGER_AGE_MS;
 const MAX_FILE_BYTES = 16 * 1024 * 1024;
@@ -24,6 +25,14 @@ const CALIBRATED_STEPS = 10;
 const CALIBRATION_AGE_MS = 6 * HOUR_MS;
 const EPSILON = 1e-9;
 const GATEWAY_CLIENT = "";
+const OWNER_PROBE_CLIENT = "\0owner-probe";
+export const UNLISTED_PROBE_MODEL_LABEL = "<unlisted-probe>";
+
+/** Internal match key for identities that must not be used as usage labels. */
+export function authGatewayDrainMatchKey(value: string): string {
+	// JSON encoding preserves exact string identity, including lone surrogates.
+	return new Bun.CryptoHasher("sha256").update(JSON.stringify(value)).digest("hex");
+}
 
 const Tokens = type({
 	input: "number >= 0",
@@ -38,8 +47,11 @@ type CostDisposition = typeof CostDisposition.infer;
 /** One settled request. A request without a verified generation does not enter the ledger. */
 export interface AuthGatewayDrainUsage {
 	client: string | undefined;
+	source?: "owner_probe";
 	provider: string;
 	model: string;
+	/** Exact scope match for an unlisted model; its reported model label is fixed. */
+	modelScopeKey?: string;
 	readonly binding: CredentialBinding | undefined;
 	at?: number;
 	/** Earliest dispatch/attempt time at which the usage could have reached the meter. */
@@ -55,12 +67,15 @@ export interface AuthGatewayDrainRecorder {
 	observe(observation: MeterObservation): void;
 	/** Suppress attribution while work is unsettled. Unbound work may restore a known dispatch lower bound. */
 	trackTurn?(provider: string, kind?: "unbound", since?: number): () => void;
+	/** Redact a privately probed model before any response or polling sample is recorded. */
+	protectModelScope?(scopeKey: string): void;
 }
 
 export type AuthGatewayDrainCalibration = "uncalibrated" | "learning" | "calibrated";
 
 export interface AuthGatewayDrainClientShare {
 	client: string | null;
+	source?: "owner_probe";
 	attributedPct: number;
 	uncertaintyPct: number;
 	estimatedUsd: number;
@@ -169,6 +184,7 @@ export interface AuthGatewayDrainMeterOptions {
 const LedgerEntry = type({
 	client: "string",
 	model: "string",
+	"modelScopeKey?": "string",
 	at: "number",
 	"startedAt?": "number",
 	tokens: Tokens,
@@ -201,6 +217,7 @@ const ModelCalibration = type({
 type ModelCalibration = typeof ModelCalibration.infer;
 const WindowFile = type({
 	limitId: "string",
+	"limitKey?": "string",
 	label: "string",
 	"modelId?": "string",
 	"last?": Reading,
@@ -255,6 +272,7 @@ const DrainFile = type({
 	series: SeriesFile.array().atMostLength(SERIES_LIMIT),
 	unbound: UnboundTraffic.array().atMostLength(SERIES_LIMIT),
 	"unboundOverflowAt?": "number",
+	"privateScopes?": type("string").array().atMostLength(PRIVATE_SCOPE_LIMIT).or("null"),
 });
 
 function seriesId(binding: CredentialBinding): string {
@@ -280,6 +298,8 @@ export class AuthGatewayDrainMeter implements AuthGatewayDrainRecorder {
 	readonly #inFlight = new Map<string, { turns: number; unbound: number }>();
 	readonly #inFlightOverflow = { turns: 0, unbound: 0 };
 	#unboundOverflowAt: number | undefined;
+	// On overflow, redact every model scope instead of forgetting which were private.
+	#privateScopes: Set<string> | null = new Set();
 	#timer: NodeJS.Timeout | undefined;
 	#sampling: Promise<void> | undefined;
 	#writeText: string | undefined;
@@ -302,10 +322,11 @@ export class AuthGatewayDrainMeter implements AuthGatewayDrainRecorder {
 					});
 				}
 				this.#unboundOverflowAt = state.unboundOverflowAt;
+				this.#privateScopes = state.privateScopes === null ? null : new Set(state.privateScopes);
 				for (const entry of state.series) {
 					const windows = new Map<string, WindowState>();
 					for (const win of entry.windows) {
-						windows.set(win.limitId, {
+						windows.set(win.limitKey ?? authGatewayDrainMatchKey(win.limitId), {
 							...win,
 							credits: new Map(win.credits.map(credit => [clientModelKey(credit), credit])),
 							pool: new Map(win.pool.map(share => [clientModelKey(share), share])),
@@ -417,9 +438,11 @@ export class AuthGatewayDrainMeter implements AuthGatewayDrainRecorder {
 		const costUsd = known && Number.isFinite(usage.costUsd) && usage.costUsd >= 0 ? usage.costUsd : null;
 		if (tokenCount(tokens) === 0 && !costUsd) return;
 		const series = this.#getSeries(binding, at);
+		if (usage.modelScopeKey !== undefined) this.protectModelScope(usage.modelScopeKey);
 		series.ledger.push({
-			client: usage.client ?? GATEWAY_CLIENT,
+			client: usage.source === "owner_probe" ? OWNER_PROBE_CLIENT : (usage.client ?? GATEWAY_CLIENT),
 			model: usage.model,
+			modelScopeKey: usage.modelScopeKey,
 			at,
 			startedAt,
 			tokens: { ...tokens },
@@ -428,6 +451,23 @@ export class AuthGatewayDrainMeter implements AuthGatewayDrainRecorder {
 		if (series.ledger.length > LEDGER_LIMIT) {
 			const [lost] = series.ledger.splice(0, 1);
 			series.ledgerTruncatedAt = Math.max(series.ledgerTruncatedAt ?? 0, lost.at);
+		}
+	}
+
+	protectModelScope(scopeKey: string): void {
+		if (!this.#privateScopes || this.#privateScopes.has(scopeKey)) return;
+		if (this.#privateScopes.size < PRIVATE_SCOPE_LIMIT) this.#privateScopes.add(scopeKey);
+		else this.#privateScopes = null;
+		for (const { windows } of this.#series.values()) {
+			for (const [key, win] of windows) {
+				if (
+					win.modelId !== undefined &&
+					win.limitKey === undefined &&
+					(this.#privateScopes === null || authGatewayDrainMatchKey(win.modelId) === scopeKey)
+				) {
+					redactWindow(win, key);
+				}
+			}
 		}
 	}
 
@@ -463,10 +503,21 @@ export class AuthGatewayDrainMeter implements AuthGatewayDrainRecorder {
 		}
 		const readings = new Map<UsageLimit, { win: WindowState; cur: Reading }>();
 		const byId = new Map<string, { win: WindowState; cur: Reading }>();
+		const privateMatch = new Map<UsageLimit, string>();
 		for (const limit of report.limits) {
 			const fraction = resolveUsedFraction(limit);
 			if (fraction === undefined || !Number.isFinite(fraction * 100) || fraction < 0) continue;
-			const win = getWindow(series, limit);
+			const modelId = limit.scope.modelId;
+			const scopeKey =
+				modelId !== undefined && (this.#privateScopes === null || this.#privateScopes.size > 0)
+					? authGatewayDrainMatchKey(modelId)
+					: undefined;
+			if (scopeKey !== undefined) privateMatch.set(limit, scopeKey);
+			const win = getWindow(
+				series,
+				limit,
+				scopeKey !== undefined && (this.#privateScopes === null || this.#privateScopes.has(scopeKey)),
+			);
 			if (!win) continue;
 			const cur: Reading = { at: readingAt, usedPct: fraction * 100 };
 			const reset = limit.window?.resetsAt;
@@ -567,7 +618,10 @@ export class AuthGatewayDrainMeter implements AuthGatewayDrainRecorder {
 				}
 				for (const request of series.ledger) {
 					const start = request.startedAt ?? request.at;
-					if (request.at < earliestStart || start > latestEnd || !applies(request.model, limit)) continue;
+					if (request.at < earliestStart || start > latestEnd) continue;
+					if (request.modelScopeKey !== undefined && limit.scope.modelId !== undefined) {
+						if (request.modelScopeKey !== privateMatch.get(limit)) continue;
+					} else if (!applies(request.model, limit)) continue;
 					// Totals use the nominal completion interval, so an ambiguous turn
 					// is not counted twice. Attribution requires its whole span to fit.
 					if (request.at > prev.at && request.at <= cur.at) requests.push(request);
@@ -703,8 +757,9 @@ export class AuthGatewayDrainMeter implements AuthGatewayDrainRecorder {
 		if (this.#path === undefined) return;
 		// Keep newest generations when the disk budget is reached; never save a partial series.
 		const unbound = JSON.stringify([...this.#unbound.values()]);
+		const scopes = JSON.stringify(this.#privateScopes === null ? null : [...this.#privateScopes]);
 		const entries: string[] = [];
-		let bytes = Buffer.byteLength(unbound) + 128;
+		let bytes = Buffer.byteLength(unbound) + Buffer.byteLength(scopes) + 128;
 		for (const series of [...this.#series.values()].sort((a, b) => b.touchedAt - a.touchedAt)) {
 			const text = JSON.stringify({
 				...series,
@@ -720,7 +775,7 @@ export class AuthGatewayDrainMeter implements AuthGatewayDrainRecorder {
 			entries.push(text);
 		}
 		const overflow = this.#unboundOverflowAt === undefined ? "" : `,"unboundOverflowAt":${this.#unboundOverflowAt}`;
-		this.#writeText = `{"version":2,"series":[${entries.join(",")}],"unbound":${unbound}${overflow}}`;
+		this.#writeText = `{"version":2,"series":[${entries.join(",")}],"unbound":${unbound},"privateScopes":${scopes}${overflow}}`;
 		this.#writing ??= this.#writeLoop(this.#path);
 	}
 
@@ -767,8 +822,17 @@ function measurementLimits(report: UsageReport, modelId: string): UsageLimit[] {
 	return report.limits.filter(limit => limit.scope.tier === undefined && limit.scope.shared !== false);
 }
 
-function getWindow(series: Series, limit: UsageLimit): WindowState | undefined {
-	let win = series.windows.get(limit.id);
+function redactWindow(win: WindowState, key: string): void {
+	win.limitKey = key;
+	win.limitId = `private:${key}`;
+	win.label = UNLISTED_PROBE_MODEL_LABEL;
+	win.modelId = UNLISTED_PROBE_MODEL_LABEL;
+}
+
+function getWindow(series: Series, limit: UsageLimit, privateModel: boolean): WindowState | undefined {
+	const modelId = limit.scope.modelId;
+	const key = authGatewayDrainMatchKey(limit.id);
+	let win = series.windows.get(key);
 	if (!win) {
 		if (series.windows.size >= WINDOWS_PER_SERIES) return undefined;
 		win = {
@@ -785,9 +849,10 @@ function getWindow(series: Series, limit: UsageLimit): WindowState | undefined {
 			calibration: new Map(),
 			observations: [],
 		};
-		series.windows.set(limit.id, win);
+		series.windows.set(key, win);
 	}
-	win.label = limit.label;
+	if (privateModel && modelId !== undefined && win.limitKey === undefined) redactWindow(win, key);
+	else if (win.limitKey === undefined) win.label = limit.label;
 	return win;
 }
 
@@ -1233,7 +1298,8 @@ function windowReport(win: WindowState, now: number): Omit<AuthGatewayDrainWindo
 		let entry = clients.get(credit.client);
 		if (!entry) {
 			entry = {
-				client: credit.client === GATEWAY_CLIENT ? null : credit.client,
+				client: credit.client === GATEWAY_CLIENT || credit.client === OWNER_PROBE_CLIENT ? null : credit.client,
+				...(credit.client === OWNER_PROBE_CLIENT && { source: "owner_probe" as const }),
 				attributedPct: 0,
 				uncertaintyPct: carriedBy.get(credit.client) ?? 0,
 				estimatedUsd: 0,

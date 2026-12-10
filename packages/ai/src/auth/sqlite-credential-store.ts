@@ -1350,6 +1350,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 				id: row.id,
 				provider: row.provider,
 				type: row.credential_type === "api_key" ? "api_key" : "oauth",
+				identityKey: resolveRowCredentialIdentityKey(row.provider, row),
 				cause: row.disabled_cause ?? "disabled",
 			};
 			if (credential?.type === "oauth") {

@@ -3,6 +3,7 @@ import { isOfficialAnthropicApiUrl } from "@oh-my-pi/pi-catalog/compat/anthropic
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { isRecord, stableStringifyJson } from "@oh-my-pi/pi-utils";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
+import { hasAccountSelectingHeader } from "../auth/account-headers";
 import { fingerprintCredential } from "../auth/credential-binding";
 import { type ApiKeyResolver, NO_AUTH_SENTINEL, type ResolvedApiKey } from "../auth-retry";
 import { servedModelFromAnthropicSignature } from "../providers/anthropic-signature";
@@ -19,9 +20,6 @@ import { isReasoningSourceSignature } from "../utils/reasoning-source";
 import type { AuthGatewayRouteOptions } from "./dispatch";
 
 const MAX_REPLAY_ARTIFACTS = 8192;
-// Anything that can replace the selected credential or delegate to another account.
-const ACCOUNT_HEADER =
-	/^(?:authorization|proxy-authorization|api-key|x-api-key|x-goog-api-key|cookie|chatgpt-account-id|anthropic-user-profile-id|openai-project|openai-organization)$/i;
 
 type Artifact = { kind: "responses" | "anthropic"; value: unknown };
 
@@ -101,8 +99,8 @@ function replayScope(
 		model.transport ||
 		options.onPayload ||
 		key.apiKey === NO_AUTH_SENTINEL ||
-		Object.keys(model.headers ?? {}).some(name => ACCOUNT_HEADER.test(name)) ||
-		Object.keys(options.headers ?? {}).some(name => ACCOUNT_HEADER.test(name))
+		hasAccountSelectingHeader(model.headers) ||
+		hasAccountSelectingHeader(options.headers)
 	)
 		return undefined;
 	if (!target.endpoint) return undefined;

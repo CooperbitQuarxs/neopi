@@ -1,11 +1,18 @@
+import { getCodexAccountId, OPENAI_HEADERS } from "@oh-my-pi/pi-catalog/wire/codex";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { hasProviderTlsTrust, resolveExtraCa, withExtraCaInit } from "@oh-my-pi/pi-utils";
+import { ACCOUNT_SELECTING_HEADER } from "../auth/account-headers";
 import { coworkFetch } from "../providers/cowork-fetch";
 import { withInferenceUserAgent } from "../providers/inference-headers";
 import type { Api, FetchImpl, Model } from "../types";
 import { getProxyForProvider, withProxyInit } from "./proxy";
 import { createFetchRequestDebugSession, isRequestDebugEnabled } from "./request-debug";
-import { providerSendScope, providerTransportAttemptScope } from "./request-receipt";
+import {
+	providerSendScope,
+	providerTransportAttemptScope,
+	providerProbeResponseScope,
+	providerWirePinScope,
+} from "./request-receipt";
 
 /** Stamped on a fetch already built by {@link transportFetch}. */
 const TRANSPORT_FETCH = Symbol("omp.transportFetch");
@@ -58,6 +65,28 @@ export function transportFetch(
 			if (extraCa) init = withExtraCaInit(init, extraCa);
 		}
 		if (proxyUrl) init = withProxyInit(input, init, proxyUrl);
+		const pin = providerWirePinScope.getStore();
+		if (pin) {
+			const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined));
+			const bearer = pin.bearer;
+			if (!bearer) return pin.refuse();
+			const account = model.api === "openai-codex-responses" ? getCodexAccountId(bearer) : undefined;
+			if (headers.get(OPENAI_HEADERS.ACCOUNT_ID) !== (account ?? null)) pin.refuse();
+			let credentials = 0;
+			for (const [name, value] of headers) {
+				if (!ACCOUNT_SELECTING_HEADER.test(name) || name === OPENAI_HEADERS.ACCOUNT_ID) continue;
+				const expected =
+					name === "authorization"
+						? `Bearer ${bearer}`
+						: name === "api-key" || name === "x-api-key"
+							? bearer
+							: null;
+				if (value !== expected) pin.refuse();
+				credentials++;
+			}
+			if (credentials !== 1) pin.refuse();
+			init = { ...init, credentials: "omit", redirect: "manual" };
+		}
 		const dispatch = () => {
 			const receipt = providerSendScope.getStore();
 			const post = (init?.method ?? (input instanceof Request ? input.method : "GET")) === "POST";
@@ -80,25 +109,27 @@ export function transportFetch(
 					receipt.unattributable = true;
 				}
 			}
-			const observe = providerTransportResponseScope.getStore();
-			if (!observe) return base(input, init);
-			let onResponse: OnTransportResponse | undefined;
+			const observeMeter = providerTransportResponseScope.getStore();
+			const observeProbe = post ? providerProbeResponseScope.getStore() : undefined;
+			let onMeterResponse: OnTransportResponse | undefined;
 			try {
-				onResponse = observe(input, init);
+				onMeterResponse = observeMeter?.(input, init);
 			} catch {
 				// Collecting a measurement must not interfere with the dispatch.
 			}
-			if (!onResponse) return base(input, init);
-			return providerTransportResponseScope
-				.exit(() => base(input, init))
-				.then(response => {
-					try {
-						onResponse(response, Date.now());
-					} catch {
-						// Deliver the original response even if the observer fails.
-					}
-					return response;
-				});
+			const response = onMeterResponse
+				? providerTransportResponseScope.exit(() => base(input, init))
+				: base(input, init);
+			if (!onMeterResponse && !observeProbe) return response;
+			return response.then(result => {
+				observeProbe?.(result.status);
+				try {
+					onMeterResponse?.(result, Date.now());
+				} catch {
+					// Deliver the original response even if the meter fails.
+				}
+				return result;
+			});
 		};
 		if (!isRequestDebugEnabled()) return dispatch();
 		const session = await createFetchRequestDebugSession(input, init);

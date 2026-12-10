@@ -28,7 +28,7 @@ import {
 	type RankedOAuthCandidate,
 	type UsageRankingResult,
 } from "./rank";
-import { mergeRefreshedCredential, OAUTH_REFRESH_SKEW_MS, type OAuthRefresher } from "./refresh";
+import { mergeRefreshedCredential, oauthRefreshFailure, OAUTH_REFRESH_SKEW_MS, type OAuthRefresher } from "./refresh";
 import type { AuthCredentialStore } from "./store";
 import {
 	type ApiKeyCredential,
@@ -882,13 +882,12 @@ export class CredentialSelector {
 				} catch (error) {
 					// A failed preflight already exercised the provider refresh path.
 					// Do not replay the same refresh token in the final candidate pass.
-					const errorMsg = String(error);
-					const isDefinitiveFailure = AIError.isDefinitiveOAuthFailure(error);
+					const failure = oauthRefreshFailure(error);
+					const isDefinitiveFailure = failure.reason === "invalid_grant";
 					logger.debug("OAuth preflight refresh failed", {
 						provider,
 						index: candidate.selection.index,
-						error: errorMsg,
-						isDefinitiveFailure,
+						...failure,
 					});
 					if (isDefinitiveFailure) {
 						// A dead grant discovered during preflight must be disabled here too —
@@ -901,7 +900,6 @@ export class CredentialSelector {
 							credentialId,
 							candidate.selection.credential,
 							candidate.selection.index,
-							errorMsg,
 						);
 						if (
 							outcome !== "disabled" &&
@@ -1208,16 +1206,13 @@ export class CredentialSelector {
 			}
 			return { apiKey: result.apiKey, credential: updated, credentialId };
 		} catch (error) {
-			const errorMsg = String(error);
-			// Only remove credentials for definitive auth failures
-			// Keep credentials for transient errors (network, 5xx) and block temporarily
-			const isDefinitiveFailure = AIError.isDefinitiveOAuthFailure(error);
+			const failure = oauthRefreshFailure(error);
+			const isDefinitiveFailure = failure.reason === "invalid_grant";
 
 			logger.warn("OAuth token refresh failed", {
 				provider,
 				index: selection.index,
-				error: errorMsg,
-				isDefinitiveFailure,
+				...failure,
 			});
 
 			if (isDefinitiveFailure) {
@@ -1226,7 +1221,6 @@ export class CredentialSelector {
 					credentialId,
 					selection.credential,
 					selection.index,
-					errorMsg,
 				);
 				if (outcome === "peer-rotated") {
 					if (allowFallback) return this.resolveOAuth(provider, sessionId, options);

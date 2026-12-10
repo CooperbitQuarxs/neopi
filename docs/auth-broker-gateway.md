@@ -406,6 +406,72 @@ keeps up to 4,096 records and retains any known upstream job ID, original
 transport, and credential binding. Archived jobs do not consume admission
 slots; known debits awaiting persistence stay eligible for replay.
 
+#### Owner diagnostics
+
+These APIs require the gateway bearer in `Authorization`; scoped keys and
+anonymous callers cannot use them. The existing admin page is unchanged.
+
+- `GET /admin/api/health` shows admitted keys and each key's latest safe outcome
+  from its current bearer generation. It shows stored account row IDs, OAuth
+  expiry, disabled/paused state, and known account-wide or scoped rate-limit
+  blocks with deadlines. `auth` and `account-policy` blocks apply to the whole
+  account; a model-scoped quota block does not. Provider-paused rows are
+  listed but never selected. Health does not refresh OAuth or send inference.
+  Probe evidence is retained in memory for five minutes; `unknown` means no
+  current evidence, not a broken credential. Revoked keys are no longer listed.
+- `POST /admin/api/would-allow` with `{ "key": "ci", "model": "openai/gpt-5" }`
+  previews Chat Completions admission (spend, grants, route kind and price).
+  `allowed: true` means policy permits the model now, not that a credential
+  or the upstream is usable. Both are marked `not_checked`. Nothing is reserved
+  or sent.
+- `POST /admin/api/probe` runs the real chat route and can consume upstream
+  quota. For example:
+
+  ```json
+  {
+    "endpoint": "/v1/chat/completions",
+    "credentialId": 42,
+    "model": "openai/gpt-5",
+    "payload": { "messages": [{ "role": "user", "content": "Say hello." }] }
+  }
+  ```
+
+  Choose `/v1/chat/completions`, `/v1/responses`, `/v1/messages`, or
+  `/v1/pi/stream`; provide that route's JSON body without its model field.
+  A qualified `provider/id` may refer to an unlisted model. The upstream
+  adapter allowlist is `openai` (Chat Completions and Responses),
+  `openai-codex` (Codex Responses over HTTP), `azure` (Azure Responses),
+  and `anthropic` (Messages or OpenAI Chat Completions).
+  Only a plain token from the pinned row is accepted. Custom headers and
+  header resolvers, ambient Anthropic relay authentication and Foundry,
+  credential envelopes, delegated/derived bearers (including Copilot and
+  GitLab Duo) and non-HTTP transports return `unsupported_adapter`.
+  The gateway may refresh the selected row but never tries a sibling.
+  Probes replace caller session/cache IDs, verify the final outbound token
+  and account selectors, and omit raw requests and responses from logs.
+  The result contains the gateway request ID, row ID, stages, attempt count
+  and last observed upstream HTTP status, even when a later retry never
+  receives a response. It never contains bodies or headers. Completed runs
+  use HTTP `200` for the diagnostic envelope, even when the trace reports a
+  failure. Unlisted selectors are not copied into diagnostics or telemetry.
+  Usage reaches owner activity and bound account drain as `owner_probe`,
+  never a scoped key's cap. Unlisted models use a fixed label and match quota
+  scopes by digest. Their private window IDs are opaque, not provider strings.
+- `PUT /admin/api/probe-presets` takes the same probe object plus a `name`
+  and saves it without doing inference. `GET /admin/api/probe-presets?model=…`
+  lists its metadata; `POST /admin/api/probe-presets/replay` with
+  `{ "model": "openai/gpt-5", "name": "hello" }` runs the saved recipe.
+  `DELETE /admin/api/probe-presets?model=…&name=…` removes it. A preset binds
+  to the saved credential generation: replacing it with another account or
+  API key does not silently retarget the recipe. The owner-only
+  `auth-gateway.probes.sqlite` database stores up to 64 recipes of at most
+  64 KiB each after serialization. Presets accept self-contained text,
+  local function definitions and tool choices, and ordinary inference
+  options. They reject headers, credentials, and session and replay fields.
+  Known bearer material is rejected in literal, base64,
+  base64url, URL-encoded, and hex forms. Arbitrary free text cannot be
+  guaranteed secret-free: use test prompts, not private transcripts.
+
 #### Protocol fidelity and limits
 
 Send `Authorization: Bearer <gateway token>` on all four chat routes. For Anthropic SDKs, configure a bearer auth token (for example `authToken` in the TypeScript SDK) and a base URL without `/v1`; an SDK-supplied `x-api-key` alone does not authenticate to the gateway.
