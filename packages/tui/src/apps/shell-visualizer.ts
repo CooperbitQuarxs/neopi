@@ -1,10 +1,10 @@
 import { t } from "@oh-my-pi/pi-utils/i18n";
 import type { ShellVizPresentation } from "@oh-my-pi/pi-wire";
 import { matchesKey } from "../keys";
-import { node } from "../native/describe";
+import { col, node, span, text } from "../native/describe";
 import type { DescribeContext, NativeNode, NativeUiEvent } from "../native/node";
 import { formatDuration } from "../render/render-utils";
-import { uiProvenanceSuffix } from "../theme/provenance";
+import { provenanceColor, uiProvenance, uiProvenanceSuffix } from "../theme/provenance";
 import { theme } from "../theme/theme";
 import type { Component } from "../tui";
 import { truncateToWidth, wrapTextWithAnsi } from "../utils";
@@ -102,14 +102,25 @@ export class ShellVisualizer implements Component {
 	}
 	describe(cx: DescribeContext): NativeNode {
 		const presentation = this.host.presentation();
-		if (presentation && cx.supports("shell"))
-			return node("shell", {
-				presentation,
-				lang: "bash",
-				inspector: true,
-				replayEpoch: this.host.replayEpoch(),
-				liveOrigin: this.host.liveOrigin(),
-			});
+		if (presentation && cx.supports("shell")) {
+			const close = t("cli.commands.shell_visualizer.close");
+			return col([
+				text([
+					span(t("cli.commands.shell_visualizer.title", { close }), "strong"),
+					span(
+						uiProvenanceSuffix("features", "shell-visualizer"),
+						provenanceColor(uiProvenance("features", "shell-visualizer")),
+					),
+				]),
+				node("shell", {
+					presentation,
+					lang: "bash",
+					inspector: true,
+					replayEpoch: this.host.replayEpoch(),
+					liveOrigin: this.host.liveOrigin(),
+				}),
+			]);
+		}
 		return node("rows", { cols: cx.cols, lines: this.render(cx.cols) });
 	}
 	render(width: number): string[] {

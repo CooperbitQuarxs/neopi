@@ -96,7 +96,7 @@ function studioPage(locale: Locale): Response {
 	// Leave the English browser table as the per-key fallback. Escape the inert data block's HTML delimiter.
 	const substitutions: Record<string, string> = {
 		locale,
-		pageTitle: Bun.escapeHTML(serverText(locale, "pageTitle") + (marker ? ` ${marker}` : "")),
+		pageTitle: Bun.escapeHTML(serverText(locale, "pageTitle")),
 		provenanceMarker: Bun.escapeHTML(marker),
 		provenanceColor: markerColor ? Bun.escapeHTML(theme.getColorHex(markerColor)) : "",
 		editorMessages: JSON.stringify(messages).replaceAll("<", "\\u003c"),

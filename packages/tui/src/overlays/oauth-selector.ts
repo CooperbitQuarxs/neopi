@@ -3,6 +3,7 @@ import { getOAuthProviders } from "@oh-my-pi/pi-ai/oauth";
 import type { OAuthProviderInfo } from "@oh-my-pi/pi-ai/oauth/types";
 import { getLocale, t } from "@oh-my-pi/pi-utils/i18n";
 import { Container, ScrollView, type SgrMouseEvent, Spacer, TruncatedText } from "../index";
+import { provenanceColor, provenanceGlyph, provenanceSuffix, uiProvenance } from "../theme/provenance";
 import { theme } from "../theme/theme";
 import { OverlayPanel } from "../chrome/overlay-box";
 import { MenuSelection } from "../components/menu-selection";
@@ -424,15 +425,16 @@ export class OAuthSelectorComponent extends OverlayPanel {
 			const isSelected = i === this.#menu.selectedIndex;
 			const isAvailable = provider.available;
 			const statusIndicator = this.#getStatusIndicator(provider.id);
+			const suffix = provenanceSuffix(this.#providerProvenance(provider));
 
 			let line = "";
 			if (isSelected) {
 				const prefix = theme.fg("accent", `${theme.nav.cursor} `);
 				const text = isAvailable ? theme.fg("accent", provider.name) : theme.fg("dim", provider.name);
-				line = prefix + text + statusIndicator;
+				line = prefix + text + suffix + statusIndicator;
 			} else {
 				const text = isAvailable ? `  ${provider.name}` : theme.fg("dim", `  ${provider.name}`);
-				line = text + statusIndicator;
+				line = text + suffix + statusIndicator;
 			}
 			if (!isSelected && i === this.#hoveredIndex) {
 				line = theme.bg("selectedBg", line);
@@ -534,6 +536,19 @@ export class OAuthSelectorComponent extends OverlayPanel {
 		return { detail };
 	}
 
+	#providerProvenance(provider: OAuthProviderInfo) {
+		return this.#mode === "login" && provider.loginFeatureId
+			? uiProvenance("features", provider.loginFeatureId)
+			: undefined;
+	}
+
+	#nativeProviderLabel(provider: OAuthProviderInfo): TspText {
+		const provenance = this.#providerProvenance(provider);
+		return provenance
+			? [span(provider.name), span(` ${provenanceGlyph(provenance)}`, provenanceColor(provenance))]
+			: provider.name;
+	}
+
 	/** One provider card: initials mark, origin detail, auth-state dot, disabled reason. */
 	#pickerItem(provider: OAuthProviderInfo): TspPickerItem {
 		const origin = this.#authStorage.keys.source(provider.id);
@@ -559,7 +574,7 @@ export class OAuthSelectorComponent extends OverlayPanel {
 			.join("");
 		return {
 			id: provider.id,
-			label: provider.name,
+			label: this.#nativeProviderLabel(provider),
 			detail,
 			mark: { text: initials, seed: provider.id },
 			dot,
@@ -630,7 +645,7 @@ export class OAuthSelectorComponent extends OverlayPanel {
 				node(
 					"item",
 					{
-						label: provider.name,
+						label: this.#nativeProviderLabel(provider),
 						tone: provider.available ? undefined : "muted",
 						...this.#describeStatus(provider.id),
 					},

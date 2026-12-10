@@ -33,6 +33,8 @@ test("amethyst Nerd Settings and builtin completions retain upstream stars and d
 			["tui.renderEmbeds", "provenanceGold", "provenance.star"],
 			["tui.motion", "provenanceSilver", "provenance.star"],
 			["computer.backgroundFallback", "provenanceBronze", "provenance.star"],
+			["update.channel", "provenanceBronze", "provenance.star"],
+			["update.auto", "provenanceSilver", "provenance.star"],
 			["symbolBrandGlyph", "success", "provenance.moon"],
 			["irc.operator.directMessages", "provenancePurple", "provenance.moon"],
 			["settings.defaultScope", "provenancePurple", "provenance.moon"],
@@ -64,6 +66,7 @@ test("amethyst Nerd Settings and builtin completions retain upstream stars and d
 			["unpin", "provenanceSilver", "provenance.star"],
 			["local", "provenanceBronze", "provenance.star"],
 			["subagents", "provenanceBronze", "provenance.star"],
+			["hub", "provenanceBronze", "provenance.star"],
 			["persona", "success", "provenance.moon"],
 			["proxy", "provenancePurple", "provenance.moon"],
 			["idioma", "provenancePurple", "provenance.moon"],
@@ -75,10 +78,8 @@ test("amethyst Nerd Settings and builtin completions retain upstream stars and d
 				`/${name} `,
 			]);
 		}
-		for (const name of ["hub", "models"]) {
-			const item = provider.trySyncSlashCompletion(`/${name}`)!.items.find(candidate => candidate.value === name);
-			expect(item?.label).toBe(name);
-		}
+		const models = provider.trySyncSlashCompletion("/models")!.items.find(candidate => candidate.value === "models");
+		expect(models?.label).toBe("models");
 	} finally {
 		setThemeInstance(previousTheme);
 	}

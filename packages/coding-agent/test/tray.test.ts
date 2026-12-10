@@ -15,6 +15,7 @@ import type { NativeNode, NativeUiEvent } from "@oh-my-pi/pi-tui/native/node";
 import type { AgentRecordLike } from "@oh-my-pi/pi-tui/overlays/agent-hub-types";
 import type { ObservableSession } from "@oh-my-pi/pi-tui/overlays/session-observer-registry";
 import { initTheme } from "@oh-my-pi/pi-tui/theme";
+import { provenanceGlyph } from "@oh-my-pi/pi-tui/theme/provenance";
 import type { JobWidgetView } from "@oh-my-pi/pi-tui/tools/job-widget";
 import type { AgentProgress } from "@oh-my-pi/pi-tui/tools/task";
 
@@ -587,16 +588,17 @@ describe("Tray", () => {
 		const f = fixture();
 		f.jobs.push(job("bg_1"), job("bg_2", { status: "failed", endTime: 2_000, errorText: "boom" }));
 		const { tray } = setup(f);
+		const star = { t: ` ${provenanceGlyph("gold")}`, s: "provenanceGold" };
 		expect(tray.caption(true)?.p).toEqual({
 			role: "omp.tray.caption",
-			text: "1 job in the background",
+			spans: [{ t: "1 job in the background" }, star],
 			wrap: "none",
 			truncate: "end",
 		});
 		expect(tray.caption(false)).toBeUndefined();
 		// A failure alone is still worth the row.
 		f.jobs.splice(0, 1);
-		expect(tray.caption(true)?.p).toMatchObject({ text: "1 job finished" });
+		expect(tray.caption(true)?.p).toMatchObject({ spans: [{ t: "1 job finished" }, star] });
 		// Only finished work: the tray is quiet, and a caption over it would announce nothing.
 		f.jobs[0] = job("bg_2", { status: "completed", endTime: 2_000, resultText: "ok" });
 		expect(tray.caption(true)).toBeUndefined();

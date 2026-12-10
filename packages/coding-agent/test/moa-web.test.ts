@@ -11,6 +11,8 @@ import * as tern from "@oh-my-pi/pi-coding-agent/tools/browser/tern/user-page";
 import * as openUtils from "@oh-my-pi/pi-coding-agent/utils/open";
 import type { Message } from "@oh-my-pi/pi-ai";
 import type { MixturesConfigDoc } from "@oh-my-pi/pi-tui/overlays/mixture-types";
+import { theme } from "@oh-my-pi/pi-tui/theme";
+import { provenanceGlyph } from "@oh-my-pi/pi-tui/theme/provenance";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { getLocale, setLocale } from "@oh-my-pi/pi-utils/i18n";
 import { createInteractiveModeContext } from "./helpers/interactive-mode-context";
@@ -168,20 +170,26 @@ describe("Mixture web editor", () => {
 		}
 	});
 
-	it("serves the configured language to Studio without changing its script assets", async () => {
+	it("serves the configured language to Studio with the provenance header and script assets intact", async () => {
 		const locale = getLocale();
 		try {
 			setLocale("es");
 			const url = open();
 			const spanish = await (await request(url, "")).text();
 			expect(spanish).toContain('<html lang="es">');
-			expect(spanish).toContain("<title>Estudio de mezclas · NeoPi ☾</title>");
+			expect(spanish).toContain("<title>Estudio de mezclas · NeoPi</title>");
 			const payload = /<script type="application\/json" id="editor-i18n">([^<]*)<\/script>/.exec(spanish);
 			expect(JSON.parse(payload![1]!)).toMatchObject({ "app.title": "Estudio de mezclas" });
 
 			const english = await (await request(url, "?lang=en")).text();
 			expect(english).toContain('<html lang="en">');
-			expect(english).toContain("<title>Mixture Studio · NeoPi ☾</title>");
+			expect(english).toContain("<title>Mixture Studio · NeoPi</title>");
+			const glyph = provenanceGlyph("nightly", "unicode");
+			const color = theme.getColorHex("provenancePurple");
+			for (const page of [spanish, english]) {
+				const header = /<header class="bar">[\s\S]*?<\/header>/.exec(page)?.[0];
+				expect(header).toContain(`<span aria-hidden="true" style="color:${color}">${glyph}</span>`);
+			}
 			const scripts = (page: string) => page.match(/<script src="[^"]+"><\/script>/g);
 			expect(scripts(spanish)).toEqual(scripts(english));
 		} finally {

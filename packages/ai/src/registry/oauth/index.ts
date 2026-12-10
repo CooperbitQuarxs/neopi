@@ -239,6 +239,7 @@ export function getOAuthProviders(): OAuthProviderInfo[] {
 		available: true,
 		loginKind: provider.loginKind ?? ("custom" as const),
 		deviceCode: provider.deviceCode ?? provider.loginKind === "device-code",
+		...(provider.loginFeatureId ? { loginFeatureId: provider.loginFeatureId } : {}),
 		storeCredentialsAs: provider.storeCredentialsAs,
 	}));
 	// A built-in entry an extension took over is listed once, as the extension's; a paused one not at all.
