@@ -5,6 +5,7 @@ export * from "./dispatch";
 export * from "./drain";
 export * from "./http";
 export * from "./link";
+export * from "./probe";
 export * from "./refusals";
 export * from "./session-state";
 export * from "./spend";

@@ -27,6 +27,7 @@ import type { ClientUsageIdentity } from "../usage";
 import { deterministicUuid } from "../utils/deterministic-id";
 import type { AuthGatewayActivity, AuthGatewayActivityRequest } from "./activity";
 import type { AuthGatewayClientScope } from "./clients";
+import type { AuthGatewayProbePresets, AuthGatewayProbeTrace } from "./probe";
 import type { AuthGatewayRefusalLog } from "./refusals";
 import type { AuthGatewayDrainRecorder } from "./drain";
 import type { AuthGatewaySpendCharge, AuthGatewaySpendLedger, AuthGatewaySpendReservation } from "./spend";
@@ -84,6 +85,8 @@ export interface AuthGatewayRouteOptions {
 	fetch?: FetchImpl;
 	/** Private per-request selector, populated by the admitted router, never sent upstream. */
 	credentialId?: string;
+	/** Owner diagnostic only; populated by the admitted in-process probe runner. */
+	probe?: AuthGatewayProbeTrace;
 	/**
 	 * The scoped client that sent this request, set per request by the HTTP
 	 * server: it narrows `resolveModel` / `listModels`, and every credential
@@ -132,11 +135,13 @@ export type AuthGatewayUsageOptions = Pick<
 /** The route options a request's credential lookups read. */
 export type AuthGatewayCredentialOptions = Pick<
 	AuthGatewayRouteOptions,
-	"storage" | "client" | "credentialId" | "spendReservation" | "refusals" | "activityRequest"
+	"storage" | "client" | "credentialId" | "spendReservation" | "refusals" | "activityRequest" | "probe"
 >;
 
 /** The HTTP server's options: the routes' plus its listener and inbound auth. */
-export interface AuthGatewayBootOptions extends AuthGatewayServerOptions, AuthGatewayRouteOptions {}
+export interface AuthGatewayBootOptions extends AuthGatewayServerOptions, AuthGatewayRouteOptions {
+	probePresets?: AuthGatewayProbePresets;
+}
 
 /** Server-owned binding retained across provider retries; never accepted from a request body. */
 export interface GatewayResolvedApiKey extends ResolvedApiKey {
@@ -290,11 +295,28 @@ export async function resolveGatewayApiKey(
 			}
 			await storage.credentials.revalidate();
 			const id = Number(credentialId);
+			const row = opts.probe && storage.credentials.list(model.provider).find(candidate => candidate.id === id);
+			const expires = row && row.credential.type === "oauth" ? row.credential.expires : undefined;
+			const expired = expires !== undefined && expires <= Date.now();
+			if (row && row.disabledCause === null && !gatewayCredentialAllowsModel(row, model)) {
+				opts.probe?.fail("credential_selection", "not_entitled", 403);
+			}
 			const fingerprint = await storage.keys.fingerprintPinned(id, model.provider);
-			if (fingerprint !== undefined) {
+			const expected = opts.probe?.expectedFingerprint;
+			if (expected !== undefined && fingerprint !== expected) {
+				opts.probe?.fail("credential_selection", "binding_changed", 403);
+			} else if (fingerprint !== undefined && (!row || gatewayCredentialAllowsModel(row, model))) {
 				apiKey = await resolvePinnedGatewayApiKey(storage, model, sessionId, signal, { id, fingerprint });
+				if (apiKey && opts.probe) {
+					const latest = storage.credentials.list(model.provider).find(candidate => candidate.id === id);
+					const expiresAt = latest?.credential.type === "oauth" ? latest.credential.expires : null;
+					opts.probe.binding = { fingerprint, expiresAt };
+					opts.probe.refreshed = expired && expiresAt !== null && expiresAt > Date.now();
+					opts.probe.ok("credential_selection");
+				}
 			}
 			if (!apiKey) {
+				opts.probe?.fail("credential_selection", "credential_unavailable", 403);
 				return {
 					status: 403,
 					type: "permission_error",
@@ -310,7 +332,8 @@ export async function resolveGatewayApiKey(
 		}
 	} catch (error) {
 		const classified = classifyGatewayError(error);
-		logger.warn("auth-gateway getApiKey threw", { provider: model.provider, peer, error: classified.message });
+		if (opts.probe) opts.probe.fail("credential_selection", "credential_unavailable", classified.status);
+		else logger.warn("auth-gateway getApiKey threw", { provider: model.provider, peer, error: classified.message });
 		return classified;
 	}
 	if (apiKey) return apiKey;
@@ -425,6 +448,13 @@ export function buildGatewayApiKeyResolver(
 			);
 			if (!pinned && error === undefined) {
 				throw new AIError.MissingApiKeyError(model.provider, "Selected credential became unavailable");
+			}
+			if (pinned && opts.probe && error !== undefined && pinned.apiKey !== previousKey) {
+				opts.probe.refreshed = true;
+				const latest = storage.credentials.list(model.provider).find(row => row.id === pinned.credentialId);
+				if (opts.probe.binding && latest?.credential.type === "oauth") {
+					opts.probe.binding.expiresAt = latest.credential.expires;
+				}
 			}
 			provenance.record(pinned);
 			if (pinned) onResolvedKey?.(pinned);

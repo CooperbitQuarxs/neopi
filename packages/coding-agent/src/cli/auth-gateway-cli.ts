@@ -42,6 +42,7 @@ import {
 	AUTH_GATEWAY_HEALTH_SERVICE,
 	AuthGatewayActivity,
 	AuthGatewayDrainMeter,
+	AuthGatewayProbePresets,
 	AuthGatewaySpendFileStore,
 	AuthGatewaySpendLedger,
 	type AuthGatewayModelRefresh,
@@ -598,6 +599,13 @@ async function serveGateway(
 	resources.defer(() => spendLedger.close());
 	const activity = await AuthGatewayActivity.open(path.join(getConfigRootDir(), "auth-gateway.activity.sqlite"));
 	resources.defer(() => activity.close());
+	const probePresets = gatewayToken
+		? await AuthGatewayProbePresets.open(path.join(getConfigRootDir(), "auth-gateway.probes.sqlite")).catch(() => {
+				logger.warn("auth-gateway probe presets unavailable");
+				return undefined;
+			})
+		: undefined;
+	if (probePresets) resources.defer(() => probePresets.close());
 	// Measure-only account drain attribution; a bad state file restarts measurement, never blocks requests.
 	const drain = await AuthGatewayDrainMeter.open({
 		path: path.join(getConfigRootDir(), "auth-gateway.drain.json"),
@@ -622,6 +630,7 @@ async function serveGateway(
 		clients,
 		spendLedger,
 		activity,
+		probePresets,
 		// The owner's `/admin` page edits the served clients file (or the default one it would create).
 		admin: gatewayToken
 			? createAuthGatewayAdminHook(clientsPath ?? getAuthGatewayClientsPath(), { drainReport: () => drain.report() })

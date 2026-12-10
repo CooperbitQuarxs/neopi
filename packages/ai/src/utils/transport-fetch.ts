@@ -4,7 +4,7 @@ import { withInferenceUserAgent } from "../providers/inference-headers";
 import type { Api, FetchImpl, Model } from "../types";
 import { getProxyForProvider, withProxyInit } from "./proxy";
 import { createFetchRequestDebugSession, isRequestDebugEnabled } from "./request-debug";
-import { providerSendScope, providerTransportAttemptScope } from "./request-receipt";
+import { providerSendScope, providerTransportAttemptScope, providerTransportResponseScope } from "./request-receipt";
 
 /** Stamped on a fetch already built by {@link transportFetch}. */
 const TRANSPORT_FETCH = Symbol("omp.transportFetch");
@@ -69,7 +69,14 @@ export function transportFetch(
 					receipt.unattributable = true;
 				}
 			}
-			return base(input, init);
+			const response = base(input, init);
+			const observe = post ? providerTransportResponseScope.getStore() : undefined;
+			return observe
+				? response.then(result => {
+						observe(result.status);
+						return result;
+					})
+				: response;
 		};
 		if (!isRequestDebugEnabled()) return dispatch();
 		const session = await createFetchRequestDebugSession(input, init);

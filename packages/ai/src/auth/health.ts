@@ -1,3 +1,4 @@
+import type { AuthStorage } from "../auth-storage";
 import { getProviderDefinition } from "../registry";
 import { providerPauseReason } from "../registry/oauth";
 import type { Provider } from "../types";
@@ -437,4 +438,64 @@ export class CredentialHealth implements HealthApi {
 
 		return results;
 	}
+}
+
+/** A passive, secret-free view of the rows and persisted blocks currently known to this host. */
+export async function readStoredCredentialHealth(
+	storage: AuthStorage,
+	excludeProviders: ReadonlySet<string> | undefined,
+	signal: AbortSignal,
+) {
+	const disabled = await storage.credentials.listDisabled(undefined, signal).catch(error => {
+		if (signal.aborted) throw error;
+		return null;
+	});
+	const stored = storage.credentials.list();
+	const now = Date.now();
+	const blocks = new Map<number, { scope: "account" | "scoped"; until: number; updatedAt: number | null }[]>();
+	for (const block of storage.blocks.list(stored.map(row => row.id))) {
+		if (!Number.isFinite(block.blockedUntilMs) || block.blockedUntilMs <= now) continue;
+		const entry = {
+			scope: block.blockScope ? ("scoped" as const) : ("account" as const),
+			until: block.blockedUntilMs,
+			updatedAt: block.updatedAtMs ?? null,
+		};
+		const existing = blocks.get(block.credentialId);
+		if (existing) existing.push(entry);
+		else blocks.set(block.credentialId, [entry]);
+	}
+	const activeIds = new Set(stored.map(row => row.id));
+	const accounts = stored.map(row => {
+		const expiresAt =
+			row.credential.type === "oauth" && Number.isFinite(row.credential.expires) ? row.credential.expires : null;
+		const blocked = blocks.get(row.id) ?? [];
+		const disabled = row.disabledCause !== null;
+		const paused = excludeProviders?.has(row.provider) || providerPauseReason(row.provider) !== undefined;
+		return {
+			id: row.id,
+			provider: row.provider,
+			type: row.credential.type,
+			expiresAt,
+			disabledAt: null as number | null,
+			disabled,
+			paused: !!paused,
+			expired: expiresAt !== null && expiresAt <= now,
+			blocks: blocked,
+		};
+	});
+	for (const row of disabled ?? []) {
+		if (activeIds.has(row.id)) continue;
+		accounts.push({
+			id: row.id,
+			provider: row.provider,
+			type: row.type,
+			expiresAt: null,
+			disabledAt: row.disabledAtMs ?? null,
+			disabled: true,
+			paused: false,
+			expired: false,
+			blocks: [],
+		});
+	}
+	return { at: now, accounts, disabledRows: disabled === null ? "unavailable" : "reported" };
 }

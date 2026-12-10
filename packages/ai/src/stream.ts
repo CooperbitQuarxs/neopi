@@ -1469,7 +1469,7 @@ function forwardBedrockUserAgent(
 
 const CREDENTIAL_HEADER = /^(?:authorization|proxy-authorization|api-key|x-api-key|x-goog-api-key|cookie)$/i;
 
-function hasCredentialHeader(headers: Record<string, string> | undefined): boolean {
+export function hasCredentialHeader(headers: Record<string, string> | undefined): boolean {
 	return headers !== undefined && Object.keys(headers).some(name => CREDENTIAL_HEADER.test(name));
 }
 
