@@ -128,7 +128,10 @@ export function createSettingsHost(scope: Settings = settings, initialScope: Set
 				descriptionSuffix: envSuffix,
 				enumValues: setting.enumValues,
 				credential: setting.isCredential,
-				condition: condition ? () => condition(scope) : undefined,
+				condition:
+					setting.definition.globalOnly || condition
+						? () => (!setting.definition.globalOnly || editingScope === "global") && (condition?.(scope) ?? true)
+						: undefined,
 			});
 		}
 	}

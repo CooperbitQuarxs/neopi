@@ -1035,6 +1035,8 @@ export class Settings {
 	#projectSourcePaths: string[] = [];
 	/** Capability warnings already surfaced for the current project scope; reloads stay quiet. */
 	#projectSettingsWarningsSeen = new Set<string>();
+	/** Projects already warned about attempting to set global-only keys. */
+	#ignoredProjectGlobalOnly = new Set<string>();
 	/** Explicit config overlay that most recently supplied shellPath. */
 	#overlayShellPathSource: string | undefined;
 	/** Runtime overrides (not persisted) */
@@ -1542,6 +1544,8 @@ export class Settings {
 	 * which can itself be null for an optional selection such as advisor.activationSet.
 	 */
 	rawValue(setting: AnySetting): unknown {
+		if (setting.definition.globalOnly)
+			return configuredValue(this.#fileScopeView("global").merged, setting, this.#cwd);
 		const merged = this.#mergedView();
 		if (
 			setting.roleScoped &&
@@ -1570,6 +1574,7 @@ export class Settings {
 	 */
 	getProvenance(setting: AnySetting): SettingProvenance {
 		if (!this.isConfigured(setting)) return "default";
+		if (setting.definition.globalOnly) return "global";
 		const segments = setting.segments;
 		if (getByPath(this.#overrides, segments) !== undefined) return "runtime";
 		if (getByPath(this.#session, segments) !== undefined) return "session";
@@ -1599,6 +1604,7 @@ export class Settings {
 
 	/** Resolve a setting at a file scope without using the non-file layers. */
 	resolveFileScopeValue(setting: AnySetting, scope: SettingsFileScope): SettingsResolution {
+		if (setting.definition.globalOnly) scope = "global";
 		const { layers, merged } = this.#fileScopeView(scope);
 
 		let source: SettingsFileScope | undefined;
@@ -4346,6 +4352,7 @@ export class Settings {
 				result.settings,
 				this.#rejectedProjectSettings,
 				setting => {
+					if (setting.definition.globalOnly) return undefined;
 					if (Object.hasOwn(read.toml, setting.segments[0])) return read.tomlPath;
 					const source = read.items.findLast(item => getByPath(item.data, setting.segments) !== undefined);
 					return source?.path === nativePath ? nativePath : undefined;
@@ -4366,6 +4373,17 @@ export class Settings {
 		this.#projectSourcePaths = result.sourcePaths;
 		this.#projectSettingsWarningsSeen = result.warningsSeen;
 		this.#projectSettingsFiles = result.files;
+		if (this.#ignoredProjectGlobalOnly.has(this.#cwd)) return;
+		const ignored = allSettings().filter(
+			setting => setting.definition.globalOnly && getByPath(result.settings, setting.segments) !== undefined,
+		);
+		if (ignored.length > 0) {
+			this.#ignoredProjectGlobalOnly.add(this.#cwd);
+			logger.warn("Settings: ignoring global-only keys in project settings", {
+				cwd: this.#cwd,
+				settings: ignored.map(setting => setting.id),
+			});
+		}
 	}
 
 	async #readConfigOverlays(captureLegacyChangelogVersion = true): Promise<ConfigOverlayReadResult> {

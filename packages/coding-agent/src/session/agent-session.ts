@@ -18077,7 +18077,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				coordinator.notifiedKeys.add(actions[0].attemptKey);
 				this.emitNotice(
 					"warning",
-					`Saved ${providerLabel} resets are eligible to spend, but auto-redeem is unset and no prompt UI is available. Run \`/usage reset\` or set ${keyList}.`,
+					`Saved ${providerLabel} resets are eligible to spend, but auto-redeem is unset and no prompt UI is available. Run \`/usage reset\` or set ${keyList} in your user settings.`,
 					source,
 				);
 			}
@@ -18106,8 +18106,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				: `Spend ${actions.length} saved ${providerLabel} rate-limit resets?\n${lines.join("\n")}`;
 		try {
 			const choice = await runner.getUIContext().select(question, [
-				{ label: "Yes", description: `Redeem now and set ${keyList} to yes.` },
-				{ label: "No", description: `Do not redeem, and set ${keyList} to no.` },
+				{ label: "Yes", description: `Redeem now and set ${keyList} to yes in your user settings.` },
+				{ label: "No", description: `Do not redeem, and set ${keyList} to no in your user settings.` },
 			]);
 			if (choice === "Yes" || choice === "No") {
 				for (const key of keys) {

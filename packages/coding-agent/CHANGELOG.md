@@ -228,6 +228,7 @@
 - Eval `completion()` accepts `provider/model[:effort]` and `@role[:effort]` selectors in addition to the `smol`, `default` and `slow` tiers; bad selectors fail before any request ([#230](https://github.com/PsychedelicShayna/neopi/issues/230)).
 ### Fixed
 
+- Projects can no longer authorize automatic spending of saved Codex or Claude resets. Set consent in user settings or answer the spend prompt.
 - In Tern, long IRC conversation names are shortened and unread counts stay in the sidebar instead of spilling into the message pane.
 - A failed `/statusline` save no longer clears the unread IRC count or its new-message highlight ([#932](https://github.com/PsychedelicShayna/neopi/issues/932)).
 - Model selection suggests the correct provider-qualified ID when a typo prevents an exact match.
