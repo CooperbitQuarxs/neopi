@@ -3,6 +3,8 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { raceWithSignal } from "@oh-my-pi/pi-ai/utils/abort";
+import { getBundledProviders } from "@oh-my-pi/pi-catalog/models";
+import { PROVIDER_DESCRIPTORS } from "@oh-my-pi/pi-catalog/provider-models";
 import { readLines } from "@oh-my-pi/pi-utils";
 
 const CLI = path.resolve(import.meta.dir, "../../src/cli.ts");
@@ -101,9 +103,20 @@ function profile(
 	return { root, cmd, spawn };
 }
 
+async function restrictDiscovery(root: string, ...providers: string[]): Promise<void> {
+	const disabled = new Set([
+		...getBundledProviders(),
+		...PROVIDER_DESCRIPTORS.map(descriptor => descriptor.providerId),
+	]);
+	for (const provider of providers) disabled.delete(provider);
+	await Bun.write(path.join(root, "agent", "config.toml"), `disabledProviders = ${JSON.stringify([...disabled])}\n`);
+}
+
 interface Status {
 	running: boolean;
 	ready: boolean;
+	profilePath: string;
+	catalogSize: number | null;
 	listener: { url: string; hostname: string; port: number; pid: number };
 	broker: { ready: boolean; credentialCount: number };
 }
@@ -125,7 +138,7 @@ function api(url: string, route: string, token?: string, init: RequestInit = {})
 }
 
 /** Read the data listener even when the optional legacy runtime record is unavailable. */
-function waitForListener(stdout: ReadableStream<Uint8Array>): Promise<string> {
+function waitForListener(stdout: ReadableStream<Uint8Array>, stderr?: Promise<string>): Promise<string> {
 	const listener = Promise.withResolvers<string>();
 	const decoder = new TextDecoder();
 	void (async () => {
@@ -139,7 +152,7 @@ function waitForListener(stdout: ReadableStream<Uint8Array>): Promise<string> {
 				listener.resolve(url);
 			}
 		}
-		if (!announced) listener.reject(new Error("Gateway exited without opening a listener."));
+		if (!announced) listener.reject(new Error(`Gateway exited without opening a listener. ${(await stderr) ?? ""}`));
 	})().catch(listener.reject);
 	return raceWithSignal(listener.promise, AbortSignal.timeout(20_000));
 }
@@ -167,11 +180,12 @@ test(
 			},
 			NETWORK_GUARD,
 		);
+		await restrictDiscovery(client.root, "openrouter");
 		const start = () => client.spawn(["proxy", "start", "--foreground", "--bind=127.0.0.1:0"]);
 		const first = start();
 		let replacement: Bun.Subprocess | undefined;
 		try {
-			const url = await waitForListener(first.stdout);
+			const url = await waitForListener(first.stdout, first.stderr.text());
 			// An older broker ignores the opt-in and still serves ordinary usage;
 			// the startup poll must not need a second route or an inference request.
 			await raceWithSignal(broker.routingUsage, AbortSignal.timeout(10_000));
@@ -198,7 +212,7 @@ test(
 
 			const next = start();
 			replacement = next;
-			const nextUrl = await waitForListener(next.stdout);
+			const nextUrl = await waitForListener(next.stdout, next.stderr.text());
 			const ownerActivity = await api(nextUrl, "/admin/api/activity", token);
 			expect(await ownerActivity.json()).toMatchObject({
 				unreconciledVideo: [{ model: "openrouter/google/veo-3.1", reason: "acknowledgment_unknown" }],
@@ -522,6 +536,8 @@ test(
 			expect(firstLive).toMatchObject({
 				running: true,
 				ready: true,
+				profilePath: first.root,
+				catalogSize: 0,
 				listener: { hostname: "127.0.0.1" },
 				broker: { credentialCount: 0 },
 			});
@@ -536,7 +552,11 @@ test(
 			const secondRuntime = path.join(second.root, "auth-gateway.runtime.json");
 			await fs.mkdir(second.root, { recursive: true });
 			await fs.copyFile(firstRuntime, secondRuntime);
-			expect((await status(second)).running).toBe(false);
+			expect(await status(second)).toMatchObject({
+				running: false,
+				profilePath: second.root,
+				catalogSize: null,
+			});
 			expect((await second.cmd("proxy", "stop", "--json")).stdout.trim()).toBe('{"stopped":false}');
 			expect((await status(first)).running).toBe(true);
 			const started = await second.cmd("proxy", "start", "--bind=127.0.0.1:0");
@@ -579,6 +599,189 @@ test(
 		} finally {
 			await Promise.all([first.cmd("proxy", "stop"), second.cmd("proxy", "stop")]);
 			await Promise.all([firstBroker.server.stop(true), secondBroker.server.stop(true), ambientProxy.stop(true)]);
+			await fs.rm(home, { recursive: true, force: true });
+		}
+	},
+	DEADLINE,
+);
+
+test(
+	"independent gateway profiles isolate catalogs, member keys, broker accounts and settled spend",
+	async () => {
+		const home = await fs.mkdtemp(path.join(os.tmpdir(), "npi-proxy-cutover-"));
+		const brokerHome = mockBroker("personal", ["anthropic"]);
+		const brokerOffice = mockBroker("office", ["openai"]);
+		const calls: string[] = [];
+		using upstream = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			async fetch(req) {
+				const route = new URL(req.url).pathname;
+				if (route === "/v1/models") return Response.json({ data: [] });
+				const body = (await req.json()) as { model: string };
+				const token = req.headers.get("x-api-key") ?? req.headers.get("authorization");
+				const events =
+					route === "/v1/messages" && body.model === MODEL && token === "personal-provider-secret"
+						? [
+								{
+									type: "message_start",
+									message: {
+										id: "msg_home",
+										type: "message",
+										role: "assistant",
+										model: body.model,
+										content: [],
+										usage: { input_tokens: 120, output_tokens: 0 },
+									},
+								},
+								{ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+								{
+									type: "content_block_delta",
+									index: 0,
+									delta: { type: "text_delta", text: "personal reply" },
+								},
+								{ type: "content_block_stop", index: 0 },
+								{ type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 16 } },
+								{ type: "message_stop" },
+							]
+						: route === "/v1/responses" &&
+							  body.model === "gpt-4.1-mini" &&
+							  token === "Bearer office-provider-secret"
+							? [
+									{
+										type: "response.output_item.added",
+										output_index: 0,
+										item: { type: "message", id: "msg_office", role: "assistant", content: [] },
+									},
+									{
+										type: "response.output_text.delta",
+										item_id: "msg_office",
+										output_index: 0,
+										content_index: 0,
+										delta: "office reply",
+									},
+									{
+										type: "response.completed",
+										response: {
+											id: "resp_office",
+											status: "completed",
+											usage: { input_tokens: 240, output_tokens: 30, total_tokens: 270 },
+										},
+									},
+								]
+							: null;
+				if (!events) return new Response(null, { status: 401 });
+				calls.push(body.model);
+				return new Response(
+					events.map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""),
+					{
+						headers: { "Content-Type": "text/event-stream" },
+					},
+				);
+			},
+		});
+		const personal = profile(home, "home", brokerHome, { ANTHROPIC_BASE_URL: upstream.url.origin }, NETWORK_GUARD);
+		const office = profile(
+			home,
+			"office",
+			brokerOffice,
+			{ NPI_TEST_OPENAI_ORIGIN: upstream.url.origin },
+			NETWORK_GUARD,
+		);
+		await Promise.all([
+			restrictDiscovery(personal.root, "anthropic", "openai"),
+			restrictDiscovery(office.root, "anthropic", "openai"),
+		]);
+		const start = ["proxy", "start", "--foreground", "--bind=127.0.0.1:0"];
+		const homeProc = personal.spawn(start);
+		const officeProc = office.spawn(start);
+		const homeError = homeProc.stderr.text();
+		const officeError = officeProc.stderr.text();
+		try {
+			const [homeUrl, officeUrl] = await Promise.all([
+				waitForListener(homeProc.stdout, homeError),
+				waitForListener(officeProc.stdout, officeError),
+			]);
+			expect(homeUrl).not.toBe(officeUrl);
+			async function connect(client: typeof personal, url: string, model: string, provider: string) {
+				const owner = (await Bun.file(path.join(client.root, "auth-gateway.token")).text()).trim();
+				const minted = await client.cmd("proxy", "key", "create", "pilot", `--models=${model}`, "--cap-usd=10");
+				expect(minted.exit, minted.stderr).toBe(0);
+				const member = minted.stdout.trim();
+				const catalog = (await (await api(url, "/v1/models", owner)).json()) as { data: { id: string }[] };
+				expect(catalog.data.map(row => row.id)).toContain(model);
+				expect(catalog.data.every(row => row.id.startsWith(`${provider}/`))).toBe(true);
+				expect(await status(client)).toMatchObject({
+					profilePath: client.root,
+					ready: true,
+					catalogSize: catalog.data.length,
+				});
+				const health = await (await api(url, "/admin/api/health", owner)).json();
+				expect(health).toMatchObject({ accounts: [{ id: 1, provider }], keys: [{ name: "pilot" }] });
+				const scopedCatalog = await (await api(url, "/v1/models", member)).text();
+				expect(scopedCatalog).not.toContain(client.root);
+				expect(JSON.parse(scopedCatalog)).toMatchObject({ data: [{ id: model }] });
+				return { url, owner, member, model };
+			}
+			const first = await connect(personal, homeUrl, `anthropic/${MODEL}`, "anthropic");
+			const second = await connect(office, officeUrl, "openai/gpt-4.1-mini", "openai");
+			for (const [a, b] of [
+				[first, second],
+				[second, first],
+			]) {
+				expect((await api(a.url, "/v1/me", b.member)).status).toBe(401);
+				expect((await api(a.url, "/admin/api/health", b.owner)).status).toBe(401);
+			}
+			const me = async ({ url, member }: typeof first) => {
+				const response = await api(url, "/v1/me", member);
+				expect(response.status).toBe(200);
+				return (await response.json()) as {
+					spend: { caps: { spentUsd: number }[] };
+					activity: { requestId: string; model: string; status: string }[];
+				};
+			};
+			async function turn({ url, member, model }: typeof first, answer: string) {
+				const response = await api(url, "/v1/chat/completions", member, {
+					method: "POST",
+					headers: { "Content-Type": "application/json" },
+					body: JSON.stringify({ model, max_tokens: 32, messages: [{ role: "user", content: "hello" }] }),
+				});
+				const text = await response.text();
+				expect(response.status, text).toBe(200);
+				expect(text).toContain(answer);
+				return response.headers.get("x-request-id");
+			}
+			const homeRequest = await turn(first, "personal reply");
+			const homeAfter = await me(first);
+			expect(homeAfter.spend.caps[0]?.spentUsd ?? 0).toBeGreaterThan(0);
+			expect(homeAfter.activity).toMatchObject([
+				{ requestId: homeRequest, model: first.model, status: "succeeded" },
+			]);
+			expect(await me(second)).toMatchObject({ spend: { caps: [{ spentUsd: 0 }] }, activity: [] });
+			const officeRequest = await turn(second, "office reply");
+			const officeAfter = await me(second);
+			expect(officeAfter.spend.caps[0]?.spentUsd ?? 0).toBeGreaterThan(0);
+			expect(officeAfter.activity).toMatchObject([
+				{ requestId: officeRequest, model: second.model, status: "succeeded" },
+			]);
+			const homeAfterOffice = await me(first);
+			expect(homeAfterOffice.spend.caps).toEqual(homeAfter.spend.caps);
+			expect(homeAfterOffice.activity).toEqual(homeAfter.activity);
+			expect(calls).toEqual([MODEL, "gpt-4.1-mini"]);
+			expect((await personal.cmd("proxy", "stop")).exit).toBe(0);
+			expect((await office.cmd("proxy", "stop")).exit).toBe(0);
+			expect(
+				await Promise.all([homeProc.exited, officeProc.exited]),
+				`${await homeError}\n${await officeError}`,
+			).toEqual([0, 0]);
+		} finally {
+			for (const proc of [homeProc, officeProc]) if (proc.exitCode === null && proc.signalCode === null) proc.kill();
+			await Promise.all([
+				homeProc.exited,
+				officeProc.exited,
+				brokerHome.server.stop(true),
+				brokerOffice.server.stop(true),
+			]);
 			await fs.rm(home, { recursive: true, force: true });
 		}
 	},
@@ -651,7 +854,7 @@ test(
 			},
 		});
 		const client = profile(home, "stream", broker, { ANTHROPIC_BASE_URL: upstream.url.origin }, NETWORK_GUARD);
-		await fs.mkdir(client.root, { recursive: true });
+		await restrictDiscovery(client.root, "anthropic");
 		const runtime = Bun.file(path.join(client.root, "auth-gateway.runtime.json"));
 		const published = (async () => {
 			for await (const _ of fs.watch(client.root, { signal: AbortSignal.timeout(12_000) })) {

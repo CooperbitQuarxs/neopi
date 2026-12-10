@@ -34,6 +34,7 @@ interface ListenerControl {
 	hostname: string;
 	port: number;
 	ownerToken: string | null;
+	catalogSize(): number;
 	brokerHealth(signal: AbortSignal): Promise<GatewayBrokerHealth>;
 }
 
@@ -163,6 +164,7 @@ function directRequest(
 
 export interface LiveGateway {
 	runtime: AuthGatewayRuntime;
+	catalogSize: number | null;
 	request(target: string, init?: GatewayControlRequest, timeoutMs?: number): Promise<Response>;
 }
 
@@ -186,7 +188,7 @@ export async function findLiveGateway(): Promise<LiveGateway | null> {
 			await response.body?.cancel();
 			return null;
 		}
-		const live = (await response.json()) as Partial<AuthGatewayRuntime>;
+		const live = (await response.json()) as Partial<AuthGatewayRuntime> & { catalogSize?: number };
 		if (
 			live.pid !== runtime.pid ||
 			live.startedAt !== runtime.startedAt ||
@@ -196,7 +198,7 @@ export async function findLiveGateway(): Promise<LiveGateway | null> {
 			live.version !== runtime.version
 		)
 			return null;
-		return { runtime, request };
+		return { runtime, catalogSize: live.catalogSize ?? null, request };
 	} catch {
 		return null;
 	}
@@ -249,7 +251,7 @@ export async function withGatewayLifetime(
 			signal: stopping.signal,
 			publish: async listener => {
 				try {
-					const { hostname, port, ownerToken, brokerHealth } = listener;
+					const { hostname, port, ownerToken, brokerHealth, catalogSize } = listener;
 					const runtime: AuthGatewayRuntime = {
 						pid: process.pid,
 						hostname,
@@ -281,7 +283,9 @@ export async function withGatewayLifetime(
 								return new Response(null, { status: (await stopped.promise) ? 204 : 500 });
 							}
 							if (stopping.signal.aborted) return new Response(null, { status: 503 });
-							if (target === "/listener" && req.method === "GET") return Response.json(runtime);
+							if (target === "/listener" && req.method === "GET") {
+								return Response.json({ ...runtime, catalogSize: catalogSize() });
+							}
 							if (target === "/broker" && req.method === "GET") {
 								return Response.json(
 									await brokerHealth(

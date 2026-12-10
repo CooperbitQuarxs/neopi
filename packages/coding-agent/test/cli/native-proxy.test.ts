@@ -155,11 +155,7 @@ test("native proxy login discovers scoped resolved models and streams beside Neo
 					cost: { input: 88, output: 99, cacheRead: 0, cacheWrite: 0 },
 				})),
 		});
-		for (const [provider, endpoint, key] of [
-			["neoproxy", legacy.url.origin, "legacy-key"],
-			["proxy", origin, firstKey],
-			["proxy", origin, secondKey],
-		]) {
+		const login = async (provider: string, endpoint: string, key: string) => {
 			await storage.oauth.login(provider, {
 				onAuth: () => {
 					throw new Error("Expected assigned-key onboarding");
@@ -167,11 +163,16 @@ test("native proxy login discovers scoped resolved models and streams beside Neo
 				onPrompt: async prompt => (prompt.secret ? ` \t${key}\n ` : prompt.allowEmpty ? "" : endpoint),
 				fetch: localFetch,
 			});
-		}
+		};
+		await login("neoproxy", legacy.url.origin, "legacy-key");
+		const legacyConfig = ModelsConfigFile.relocate(configPath).load()!.providers?.neoproxy;
+		await login("proxy", origin, firstKey);
+		await login("proxy", origin, secondKey);
 		const file = ModelsConfigFile.relocate(configPath);
 		const config = file.load()!;
 		expect(config.providers?.proxy?.baseUrl).toBe(`${origin}/v1`);
 		expect(config.providers?.neoproxy?.baseUrl).toBe(`${legacy.url.origin}/v1`);
+		expect(config.providers?.neoproxy).toEqual(legacyConfig);
 		expect(await Bun.file(file.path()).text()).not.toContain(firstKey);
 		for (const [key, selector] of [
 			[firstKey, "first/shared-model"],
