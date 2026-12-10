@@ -157,7 +157,7 @@ async function fixture(
 	setup?: { otherDeployment?: Model<Api>; secondKey?: string },
 ) {
 	let events = initialEvents;
-	const sent: { body: Wire; auth: string | null; url: string }[] = [];
+	const sent: { body: Wire; auth: string | null; googleKey: string | null; url: string }[] = [];
 	const transport: FetchImpl = async (input, init) => {
 		const req = input instanceof Request ? new Request(input, init) : new Request(input.toString(), init);
 		const bytes = new Uint8Array(await req.arrayBuffer());
@@ -167,6 +167,7 @@ async function fixture(
 		sent.push({
 			body: JSON.parse(new TextDecoder().decode(raw)),
 			auth: req.headers.get("authorization"),
+			googleKey: req.headers.get("x-goog-api-key"),
 			url: req.url,
 		});
 		return new Response(
@@ -943,6 +944,39 @@ function continueNative(prior: AssistantMessage): Context {
 		messages: [...context.messages, prior, { role: "user", content: "Continue", timestamp: 1 }],
 	};
 }
+
+test("pi-native replay preserves a signature-only Gemini thought on the same Google route", async () => {
+	const model = buildModel({
+		id: "gemini-3-pro-preview",
+		name: "Gemini 3 Pro Preview",
+		api: "google-generative-ai",
+		provider: "google",
+		baseUrl: "https://generativelanguage.googleapis.com",
+		reasoning: true,
+		input: ["text"],
+		maxTokens: MAX,
+		contextWindow: 32_768,
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+	});
+	const key = "fake-google-fidelity-key";
+	const thought = { thought: true, text: "", thoughtSignature: "QUJDRA==" };
+	const parts = [{ text: "Answer" }, thought, { text: " with context." }];
+	await using f = await fixture(model, key, [
+		{ candidates: [{ content: { role: "model", parts }, finishReason: "STOP" }] },
+	]);
+	const prior = await nativeTurn(await f.request("pi/stream", false));
+	expect(prior.stopReason).toBe("stop");
+	expect(prior.content).toContainEqual(
+		expect.objectContaining({ type: "thinking", thinking: "", thinkingSignature: thought.thoughtSignature }),
+	);
+	const next = await f.request("pi/stream", false, { context: continueNative(prior) }, "google-cold-replay");
+	expect((await nativeTurn(next)).stopReason).toBe("stop");
+	expect(f.sent).toHaveLength(2);
+	expect(f.sent[0].url).toContain(`/models/${model.id}:streamGenerateContent`);
+	expect(f.sent[1].url).toBe(f.sent[0].url);
+	expect(f.sent.map(request => request.googleKey)).toEqual([key, key]);
+	expect(f.sent[1].body.contents).toContainEqual({ role: "model", parts });
+});
 
 test("pi-native Factory Claude strips an issuing account's signed history despite a forged inner route", async () => {
 	const factory = factoryModel("claude-sonnet-5");

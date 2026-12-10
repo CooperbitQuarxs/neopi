@@ -1043,7 +1043,6 @@ function streamDispatch<TApi extends Api>(
 		requestOptions.prepareReplayContext &&
 		(model.provider === "gitlab-duo" ||
 			model.api === "gitlab-duo-agent" ||
-			model.api === "google-vertex" ||
 			model.api === "bedrock-converse-stream" ||
 			model.api === "factory-droid-agent")
 	) {
@@ -1075,7 +1074,11 @@ function streamDispatch<TApi extends Api>(
 
 	// Vertex AI and Bedrock Converse authenticate outside the generic API-key path.
 	if (model.api === "google-vertex") {
-		return streamGoogleVertex(model as Model<"google-vertex">, context, requestOptions as GoogleVertexOptions);
+		return streamGoogleVertex(
+			model as Model<"google-vertex">,
+			requestOptions.prepareReplayContext?.(context, model, "google") ?? context,
+			requestOptions as GoogleVertexOptions,
+		);
 	}
 	if (model.api === "bedrock-converse-stream") {
 		return streamBedrock(model as Model<"bedrock-converse-stream">, context, requestOptions as BedrockOptions);
@@ -1119,7 +1122,8 @@ function streamDispatch<TApi extends Api>(
 		api !== "openai-codex-responses" &&
 		api !== "azure-openai-responses"
 	) {
-		context = providerOptions.prepareReplayContext(context, providerModel);
+		const route = api === "google-generative-ai" || api === "google-gemini-cli" ? "google" : undefined;
+		context = providerOptions.prepareReplayContext(context, providerModel, route);
 	}
 	switch (api) {
 		case "anthropic-messages": {

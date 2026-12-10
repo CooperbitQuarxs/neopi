@@ -525,8 +525,8 @@ export interface ReplayTarget {
 	routing?: unknown;
 }
 
-/** @internal Undefined target means dispatch cannot prove where the history will go. */
-export type PrepareReplayContext = (context: Context, model: Model<Api>, target?: ReplayTarget) => Context;
+/** @internal Use "google" for native Google thought replay, or omit the route for unproven dispatch. */
+export type PrepareReplayContext = (context: Context, model: Model<Api>, route?: ReplayTarget | "google") => Context;
 
 export interface StreamOptions {
 	/** @internal Gateway-only credential attempt hook, never a wire option. */

@@ -5,7 +5,7 @@ import * as AIError from "./error";
 import { isAuthRetryableError, isInvalidatedOAuthTokenError } from "./error/auth-classify";
 import { isAccountPolicyError, isUsageLimit } from "./error/flags";
 import { isConcurrencyCapExclusion, isUsageLimitOutcome } from "./error/rate-limit";
-import type { Api, Context, Model, PrepareReplayContext } from "./types";
+import type { PrepareReplayContext } from "./types";
 
 /**
  * Context passed to an {@link ApiKeyResolver} on each resolution attempt.

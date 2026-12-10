@@ -35,7 +35,10 @@ function artifactKey(scope: string, kind: string, value: unknown): string {
 		.digest("hex");
 }
 
-function opaqueArtifact(block: AssistantMessage["content"][number], kind?: ReplayTarget["kind"]): Artifact | undefined {
+function opaqueArtifact(
+	block: AssistantMessage["content"][number],
+	kind?: ReplayTarget["kind"] | "google",
+): Artifact | undefined {
 	if (block.type === "thinking" && block.thinkingSignature) {
 		try {
 			const value: unknown = JSON.parse(block.thinkingSignature);
@@ -48,7 +51,8 @@ function opaqueArtifact(block: AssistantMessage["content"][number], kind?: Repla
 		} catch {
 			// Claude signatures aren't serialized Responses reasoning items.
 		}
-		if (kind === "anthropic" || !isReasoningSourceSignature(block.thinkingSignature)) {
+		// Native Google encodes its own thought signatures, not Anthropic signatures.
+		if (kind !== "google" && (kind === "anthropic" || !isReasoningSourceSignature(block.thinkingSignature))) {
 			return { kind: "anthropic", value: ["thinking", block.thinking, block.thinkingSignature] };
 		}
 	}
@@ -139,10 +143,12 @@ export class GatewayReplayProvenance {
 				let unprovenRoute = false;
 				return {
 					...key,
-					prepareReplayContext: (context, model, target) => {
+					prepareReplayContext: (context, model, route) => {
 						// An unproven wrapper cannot opt into receipts by invoking a
 						// known inner adapter later in the same credential attempt.
-						unprovenRoute ||= target === undefined;
+						unprovenRoute ||= route === undefined;
+						const target = route === "google" ? undefined : route;
+						const kind = route === "google" && !unprovenRoute ? route : target?.kind;
 						const scope = target && !unprovenRoute ? replayScope(model, target, key, options, boot) : undefined;
 						issuance = scope !== undefined && target ? { scope, model, target } : undefined;
 						const responses = target?.kind === "responses" && !unprovenRoute;
@@ -154,7 +160,7 @@ export class GatewayReplayProvenance {
 								let verified = false;
 								let content: AssistantMessage["content"] | undefined;
 								for (const [blockIndex, block] of message.content.entries()) {
-									const artifact = opaqueArtifact(block, target?.kind);
+									const artifact = opaqueArtifact(block, kind);
 									if (
 										!artifact ||
 										(artifact.kind === target?.kind && matches(artifact.kind, artifact.value))
@@ -174,9 +180,9 @@ export class GatewayReplayProvenance {
 									!matches("payload", message.providerPayload)
 										? undefined
 										: message.providerPayload;
-								// Caller-supplied row IDs are never proof. At this point only
-								// verified opaque blocks remain, so ordinary Responses text and
-								// tool history can also be adopted without blessing ciphertext.
+								// Caller-supplied row IDs are never proof. On Responses
+								// only verified opaque items remain, so ordinary text and
+								// tool history can be adopted without blessing ciphertext.
 								const credentialId = verified ? key.credentialId : undefined;
 								const adopt = verified || (responsesIngress && responses);
 								if (
