@@ -136,6 +136,8 @@ profile has its own owner token, scoped keys, spend/drain state, and runtime
 record. Configure each broker's credentials on its own host. The proxy and
 NeoProxy can run side by side. See the [operator cutover guide](docs/auth-broker-gateway.md#operate-two-proxies-and-cut-over)
 for separate credential stores, tailnet verification, a live pilot, and rollback.
+On a host with any public ingress, run the [listener preflight](docs/auth-broker-gateway.md#live-acceptance-checklist)
+before starting either the broker or the gateway.
 
 ```sh
 npi --profile office proxy start                 # 127.0.0.1:4000 by default
@@ -188,6 +190,9 @@ listener):
 tailscale serve --bg http://127.0.0.1:4000
 tailscale serve status
 ```
+
+Recheck both backend ports after publishing: the gateway is reachable only
+via your private Serve mapping, and the broker is not mapped at all.
 
 Share the reported `https://…ts.net` origin and the recipient's scoped NeoPi
 key separately. Tailscale restricts who can reach the listener; NeoPi's bearer

@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { AuthStorage } from "@oh-my-pi/pi-ai/auth-storage";
 import { raceWithSignal } from "@oh-my-pi/pi-ai/utils/abort";
 import { getBundledProviders } from "@oh-my-pi/pi-catalog/models";
 import { PROVIDER_DESCRIPTORS } from "@oh-my-pi/pi-catalog/provider-models";
@@ -67,7 +68,7 @@ function mockBroker(label: string, providers: readonly string[], bootstrapOnly =
 function profile(
 	home: string,
 	name: string,
-	broker: { token: string; server: Bun.Server<undefined> },
+	broker: { token: string; server: Bun.Server<undefined> } | undefined,
 	environment: Record<string, string> = {},
 	preload?: string,
 ) {
@@ -82,9 +83,11 @@ function profile(
 					USERPROFILE: home,
 					PATH: process.env.PATH,
 					PI_CONFIG_DIR: ".omp-proxy-test",
-					PI_CODING_AGENT_DIR: path.join(root, "agent"),
-					OMP_AUTH_BROKER_URL: broker.server.url.origin,
-					OMP_AUTH_BROKER_TOKEN: broker.token,
+					...(broker && {
+						PI_CODING_AGENT_DIR: path.join(root, "agent"),
+						OMP_AUTH_BROKER_URL: broker.server.url.origin,
+						OMP_AUTH_BROKER_TOKEN: broker.token,
+					}),
 					NO_COLOR: "1",
 					...environment,
 				},
@@ -156,6 +159,45 @@ function waitForListener(stdout: ReadableStream<Uint8Array>, stderr?: Promise<st
 	})().catch(listener.reject);
 	return raceWithSignal(listener.promise, AbortSignal.timeout(20_000));
 }
+
+test("proxy network guard refuses redirects, non-loopback preconnect and an off-host Anthropic rewrite", async () => {
+	let redirected = false;
+	using listener = Bun.serve({
+		hostname: "127.0.0.1",
+		port: 0,
+		fetch(req) {
+			if (new URL(req.url).pathname === "/target") {
+				redirected = true;
+				return new Response(null, { status: 204 });
+			}
+			return Response.redirect(new URL("/target", req.url).href);
+		},
+	});
+	async function run(script: string, env: Record<string, string> = {}) {
+		const proc = Bun.spawn([process.execPath, "--preload", NETWORK_GUARD, "--eval", script], {
+			env,
+			stdout: "ignore",
+			stderr: "pipe",
+			signal: AbortSignal.timeout(5_000),
+		});
+		return { exit: await proc.exited, stderr: await proc.stderr.text() };
+	}
+	const [redirect, preconnect, rewrite] = await Promise.all([
+		run('try { await fetch(process.env.TEST_URL, { redirect: "follow" }); } catch { process.exit(7); }', {
+			TEST_URL: listener.url.origin,
+		}),
+		run('fetch.preconnect("https://non-loopback.invalid")'),
+		run('await fetch("https://api.anthropic.com/v1/models")', {
+			ANTHROPIC_BASE_URL: "https://non-loopback.invalid",
+		}),
+	]);
+	expect(redirect.exit).toBe(7);
+	expect(redirected).toBe(false);
+	for (const attempt of [preconnect, rewrite]) {
+		expect(attempt.exit).toBe(1);
+		expect(attempt.stderr).toContain("Non-loopback request refused in proxy test: https://non-loopback.invalid");
+	}
+});
 
 test(
 	"managed stop releases the profile lease while a sent video POST never acknowledges",
@@ -609,8 +651,7 @@ test(
 	"independent gateway profiles isolate catalogs, member keys, broker accounts and settled spend",
 	async () => {
 		const home = await fs.mkdtemp(path.join(os.tmpdir(), "npi-proxy-cutover-"));
-		const brokerHome = mockBroker("personal", ["anthropic"]);
-		const brokerOffice = mockBroker("office", ["openai"]);
+		const running: Bun.Subprocess[] = [];
 		const calls: string[] = [];
 		using upstream = Bun.serve({
 			hostname: "127.0.0.1",
@@ -680,28 +721,55 @@ test(
 				);
 			},
 		});
-		const personal = profile(home, "home", brokerHome, { ANTHROPIC_BASE_URL: upstream.url.origin }, NETWORK_GUARD);
-		const office = profile(
-			home,
-			"office",
-			brokerOffice,
-			{ NPI_TEST_OPENAI_ORIGIN: upstream.url.origin },
-			NETWORK_GUARD,
-		);
-		await Promise.all([
-			restrictDiscovery(personal.root, "anthropic", "openai"),
-			restrictDiscovery(office.root, "anthropic", "openai"),
-		]);
-		const start = ["proxy", "start", "--foreground", "--bind=127.0.0.1:0"];
-		const homeProc = personal.spawn(start);
-		const officeProc = office.spawn(start);
-		const homeError = homeProc.stderr.text();
-		const officeError = officeProc.stderr.text();
+		const personalEnv = { ANTHROPIC_BASE_URL: upstream.url.origin };
+		const officeEnv = { NPI_TEST_OPENAI_ORIGIN: upstream.url.origin };
+		const brokerHome = profile(home, "home", undefined, personalEnv, NETWORK_GUARD);
+		const brokerOffice = profile(home, "office", undefined, officeEnv, NETWORK_GUARD);
+		function launch(client: typeof brokerHome, ...args: string[]) {
+			const proc = client.spawn([...args, "--bind=127.0.0.1:0"]);
+			running.push(proc);
+			const stderr = proc.stderr.text();
+			return { proc, stderr, url: waitForListener(proc.stdout, stderr) };
+		}
+		async function seed(client: typeof brokerHome, provider: string, key: string) {
+			await restrictDiscovery(client.root, "anthropic", "openai");
+			const storage = await AuthStorage.create(path.join(client.root, "agent", "agent.db"));
+			try {
+				await storage.credentials.set(provider, { type: "api_key", key });
+			} finally {
+				storage.close();
+			}
+		}
 		try {
-			const [homeUrl, officeUrl] = await Promise.all([
-				waitForListener(homeProc.stdout, homeError),
-				waitForListener(officeProc.stdout, officeError),
+			await Promise.all([
+				seed(brokerHome, "anthropic", "personal-provider-secret"),
+				seed(brokerOffice, "openai", "office-provider-secret"),
 			]);
+			const homeBroker = launch(brokerHome, "auth-broker", "serve");
+			const officeBroker = launch(brokerOffice, "auth-broker", "serve");
+			const [homeBrokerUrl, officeBrokerUrl] = await Promise.all([homeBroker.url, officeBroker.url]);
+			expect(homeBrokerUrl).not.toBe(officeBrokerUrl);
+			const personal = profile(
+				home,
+				"home",
+				undefined,
+				{ ...personalEnv, OMP_AUTH_BROKER_URL: homeBrokerUrl },
+				NETWORK_GUARD,
+			);
+			const office = profile(
+				home,
+				"office",
+				undefined,
+				{ ...officeEnv, OMP_AUTH_BROKER_URL: officeBrokerUrl },
+				NETWORK_GUARD,
+			);
+			const startGateways = () => [personal, office].map(client => launch(client, "proxy", "start", "--foreground"));
+			async function stopGateways(gateways: { proc: Bun.Subprocess; stderr: Promise<string> }[]) {
+				for (const client of [personal, office]) expect((await client.cmd("proxy", "stop")).exit).toBe(0);
+				for (const { proc, stderr } of gateways) expect(await proc.exited, await stderr).toBe(0);
+			}
+			const gateways = startGateways();
+			const [homeUrl, officeUrl] = await Promise.all(gateways.map(gateway => gateway.url));
 			expect(homeUrl).not.toBe(officeUrl);
 			async function connect(client: typeof personal, url: string, model: string, provider: string) {
 				const owner = (await Bun.file(path.join(client.root, "auth-gateway.token")).text()).trim();
@@ -714,6 +782,7 @@ test(
 				expect(await status(client)).toMatchObject({
 					profilePath: client.root,
 					ready: true,
+					broker: { ready: true, credentialCount: 1 },
 					catalogSize: catalog.data.length,
 				});
 				const health = await (await api(url, "/admin/api/health", owner)).json();
@@ -768,20 +837,23 @@ test(
 			expect(homeAfterOffice.spend.caps).toEqual(homeAfter.spend.caps);
 			expect(homeAfterOffice.activity).toEqual(homeAfter.activity);
 			expect(calls).toEqual([MODEL, "gpt-4.1-mini"]);
-			expect((await personal.cmd("proxy", "stop")).exit).toBe(0);
-			expect((await office.cmd("proxy", "stop")).exit).toBe(0);
-			expect(
-				await Promise.all([homeProc.exited, officeProc.exited]),
-				`${await homeError}\n${await officeError}`,
-			).toEqual([0, 0]);
+			expect(homeAfter.spend.caps[0]?.spentUsd).not.toBe(officeAfter.spend.caps[0]?.spentUsd);
+
+			await stopGateways(gateways);
+			const restarted = startGateways();
+			const [newHomeUrl, newOfficeUrl] = await Promise.all(restarted.map(gateway => gateway.url));
+			for (const [member, url, prior] of [
+				[first, newHomeUrl, homeAfter],
+				[second, newOfficeUrl, officeAfter],
+			] as const) {
+				const recovered = await me({ ...member, url });
+				expect(recovered.spend.caps).toEqual(prior.spend.caps);
+				expect(recovered.activity).toEqual(prior.activity);
+			}
+			await stopGateways(restarted);
 		} finally {
-			for (const proc of [homeProc, officeProc]) if (proc.exitCode === null && proc.signalCode === null) proc.kill();
-			await Promise.all([
-				homeProc.exited,
-				officeProc.exited,
-				brokerHome.server.stop(true),
-				brokerOffice.server.stop(true),
-			]);
+			for (const proc of running) if (proc.exitCode === null && proc.signalCode === null) proc.kill();
+			await Promise.all(running.map(proc => proc.exited));
 			await fs.rm(home, { recursive: true, force: true });
 		}
 	},

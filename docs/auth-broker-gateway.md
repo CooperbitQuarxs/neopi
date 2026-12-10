@@ -78,10 +78,11 @@ without resetting the cap, and `proxy key revoke NAME` removes access.
 For account pools, [declare comparable capacity classes](#account-selection)
 only where the plan sizes are known. Classes affect ordering, not per-person
 quota. Leave `auth.proxy.redeemCodexResetCredits` off during the pilot. Only
-the operator's user/profile settings can authorize redemption; a project's
-`.omp/config.toml` or `.omp/config.yml` cannot opt in. Meter collection and
-forecasting do not spend credits or enforce per-person drain shares. Configured
-dollar caps are enforced separately.
+the operator's user/profile settings can authorize redemption; project
+settings, `PI_CONFIG_FILES` and `--config` overlays, and session or runtime
+overrides cannot opt in. Meter collection and forecasting do not spend
+credits or enforce per-person drain shares. Configured dollar caps are
+enforced separately.
 
 ### Migrate or roll back one caller at a time
 
@@ -136,11 +137,66 @@ in order; stop on a failure rather than moving a caller. Turn off shell tracing
 before handling keys (`set +x`). Use new pilot names or an unused port if the
 examples collide. No command below changes NeoProxy.
 
+**Before cutover, on the workstation:** from the original NeoProxy client's
+launch directory and environment, record its effective profile, settings path,
+qualified model selector and nonsecret origin. If a wrapper exports profile
+variables, use its effective environment for this check. An explicit
+`--profile` wins, then `OMP_PROFILE` (including an explicitly empty value),
+then `PI_PROFILE`; do not assume that omitting the flag means `default`.
+
+```bash
+read -rp 'Original explicit --profile (blank if not supplied): ' LEGACY_EXPLICIT
+LEGACY_ARGS=()
+[[ -z "$LEGACY_EXPLICIT" ]] || LEGACY_ARGS=(--profile "$LEGACY_EXPLICIT")
+LEGACY_PROFILE=${LEGACY_EXPLICIT:-${OMP_PROFILE-${PI_PROFILE-}}}
+LEGACY_PROFILE=${LEGACY_PROFILE:-default}
+LEGACY_DIR=$(npi "${LEGACY_ARGS[@]}" config path)
+printf 'Legacy profile: %s\nLegacy settings directory: %s\n' "$LEGACY_PROFILE" "$LEGACY_DIR"
+npi --profile "$LEGACY_PROFILE" config path
+read -rp 'Original NeoProxy model selector (neoproxy/…): ' LEGACY_MODEL
+read -rp 'Original NeoProxy origin (URL only, no credentials): ' LEGACY_ORIGIN
+```
+
+**Pass:** both paths agree and you recognize the profile, model and origin as
+the original connection. Keep these values in the workstation shell for
+rollback. **Stop:** unresolved profile, mismatched paths or uncertain origin.
+
+**Before starting either listener, on Utopia and Home:** pick the gateway and
+broker ports on that host. Run the preflight and the following server steps in
+the same shell. For browser callbacks from the workstation, open that shell
+on Utopia with `ssh -t -o ExitOnForwardFailure=yes -L 1455:127.0.0.1:1455 -L 54545:127.0.0.1:54545 USER@UTOPIA`,
+substituting your SSH destination. Inspect all public ingress, not just the
+proposed Serve listener. On Linux, review existing listeners, Tailscale
+mappings and forwarding rules using the commands below. If you use legacy
+iptables rather than nftables, inspect `sudo iptables-save` and
+`sudo ip6tables-save` instead.
+Also inspect the active configuration of any public reverse proxy (including
+indirect upstream groups), public tunnels, and router/cloud port forwards or
+load balancers. Host socket output cannot rule out those mappings.
+
+```bash
+BROKER_PORT=8765
+GATEWAY_PORT=4000
+SERVE_PORT=8443
+inspect_ingress() {
+  tailscale funnel status
+  tailscale serve status
+  ss -ltnp "( sport = :$BROKER_PORT or sport = :$GATEWAY_PORT or sport = :$SERVE_PORT )"
+}
+inspect_ingress
+sudo nft list ruleset
+```
+
+**Pass:** the backend ports are unused and no Funnel, public reverse proxy,
+tunnel or forwarding rule targets either port, directly or indirectly. The
+proposed Serve HTTPS port is also unused. If a mapping exists, choose different
+unused backend ports and rerun the checks; do not disturb NeoProxy's mappings.
+**Stop:** you cannot inspect a public ingress layer or rule out its route to
+either backend. Do not start the listeners until this check passes.
+
 1. **Utopia: start and verify the isolated server.** On a fresh `office` profile,
    run the two sign-ins with the **company** accounts only; skip sign-in for
-   already provisioned rows you have verified. For browser callbacks from a
-   workstation, open a shell with `ssh -t -o ExitOnForwardFailure=yes -L 1455:127.0.0.1:1455 -L 54545:127.0.0.1:54545 USER@UTOPIA`,
-   substituting the operator's SSH destination.
+   already provisioned rows you have verified.
 
    ```bash
    set +x
@@ -149,19 +205,19 @@ examples collide. No command below changes NeoProxy.
    unset OMP_AUTH_BROKER_TOKEN OMP_AUTH_BROKER_URL
    npi --profile office auth-broker login openai-codex
    npi --profile office auth-broker login anthropic
-   npi --profile office auth-broker serve --bind=127.0.0.1:8765 &
+   npi --profile office auth-broker serve --bind="127.0.0.1:$BROKER_PORT" &
    BROKER_PID=$!
    # Keep this shell open for the pilot. Check readiness before starting the gateway.
-   export OMP_AUTH_BROKER_URL=http://127.0.0.1:8765
-   curl --noproxy '*' -fsS --retry 8 --retry-connrefused --retry-delay 1 \
+   export OMP_AUTH_BROKER_URL="http://127.0.0.1:$BROKER_PORT"
+   curl -q --noproxy '*' -fsS --retry 8 --retry-connrefused --retry-delay 1 \
      "$OMP_AUTH_BROKER_URL/v1/healthz" &&
      kill -0 "$BROKER_PID" &&
-     npi --profile office proxy start --bind=127.0.0.1:4000
+     npi --profile office proxy start --bind="127.0.0.1:$GATEWAY_PORT"
    STATUS=$(npi --profile office proxy status --json)
-   printf '%s\n' "$STATUS" | jq -e '
+   printf '%s\n' "$STATUS" | jq -e --argjson port "$GATEWAY_PORT" '
      .running and .ready and .broker.ready and (.broker.credentialCount >= 2) and
      (.catalogSize > 0) and (.listener.hostname == "127.0.0.1") and
-     (.listener.port == 4000) and (.listener.auth == "token")'
+     (.listener.port == $port) and (.listener.auth == "token")'
    ROOT=$(jq -er '.profilePath' <<<"$STATUS")
    LOCAL=$(jq -er '.listener.url' <<<"$STATUS")
    GATEWAY_PID=$(jq -er '.listener.pid' <<<"$STATUS")
@@ -170,7 +226,7 @@ examples collide. No command below changes NeoProxy.
    ss -ltnp | grep -E "pid=($BROKER_PID|$GATEWAY_PID),"
    owner_api() {
      printf 'Authorization: Bearer %s\n' "$(<"$ROOT/auth-gateway.token")" |
-       curl --noproxy '*' --fail-with-body -sS -H @- "$@"
+       curl -q --noproxy '*' --fail-with-body -sS -H @- "$@"
    }
    owner_api "$LOCAL/admin/api/health" | jq '.accounts'
    owner_api "$LOCAL/v1/models" |
@@ -188,48 +244,61 @@ examples collide. No command below changes NeoProxy.
    If a login or required provider is
    paused or blocked, resolve that policy before the pilot; do not copy a token.
 
-2. **Utopia: publish privately without replacing NeoProxy.** Inspect existing
-   mappings first and confirm `8443` is unused; authorize the pilot identity
-   in the tailnet policy for that host and TCP port.
+2. **Utopia: publish privately without replacing NeoProxy.** Authorize the pilot
+   identity to reach this host on `$SERVE_PORT` in the tailnet policy.
 
    ```bash
-   tailscale serve status
-   tailscale funnel status
-   tailscale serve --bg --https=8443 http://127.0.0.1:4000
-   tailscale serve status
-   tailscale funnel status
+   tailscale serve --bg --https="$SERVE_PORT" "http://127.0.0.1:$GATEWAY_PORT"
+   inspect_ingress
+   ss -ltnp | grep -E "pid=($BROKER_PID|$GATEWAY_PID),"
+   sudo nft list ruleset
    ```
 
-   **Pass:** Serve reports a tailnet-only `https://…ts.net:8443` proxying
-   `127.0.0.1:4000`; there is no Funnel mapping for this endpoint. On the
-   approved workstation, the following prints `401` with normal TLS
-   verification. Repeat the curl from a disallowed tailnet client and an
-   off-tailnet client: both must fail to connect (`000` or a curl error, not an
-   HTTP reply). Apply the same reachability checks to Home with its approved
-   personal identity. **Stop:** a public mapping, wrong backend, certificate
-   error on the approved client, unauthenticated 200, or any HTTP reply from a
-   disallowed client. Never use `-k` to make this check pass.
+   **Pass:** Serve reports a tailnet-only `https://…ts.net` origin on
+   `$SERVE_PORT` forwarding only to `127.0.0.1:$GATEWAY_PORT`. Repeat the
+   external proxy, tunnel, firewall and forwarding review for **both** backend
+   ports: no public mapping, and no mapping at all to the broker. Recheck that
+   both processes' sockets are on loopback. On the approved workstation, the
+   following prints `401` with normal TLS verification. Repeat the curl from a
+   disallowed tailnet client and an off-tailnet client: both must fail to connect
+   (`000` or a curl error, not an HTTP reply). Apply the same reachability checks
+   to Home with its approved personal identity. **Stop:** a public mapping,
+   wrong backend, certificate error on the approved client, unauthenticated
+   200, or any HTTP reply from a disallowed client. Withdraw the pilot mapping;
+   if a public route reached either backend, stop that listener until the route
+   is gone. Never use `-k` to make this check pass.
 
    ```bash
-   read -rp 'Utopia HTTPS origin from Serve (including :8443): ' OFFICE_ORIGIN
-   curl --noproxy '*' --max-time 8 -sS -o /dev/null -w '%{http_code}\n' "$OFFICE_ORIGIN/v1/models"
+   read -rp 'Utopia HTTPS origin from Serve, including its port: ' OFFICE_ORIGIN
+   curl -q --noproxy '*' --max-time 8 -sS -o /dev/null -w '%{http_code}\n' "$OFFICE_ORIGIN/v1/models"
    ```
 
 3. **Utopia: mint Shayna's pilot key.** Use the exact Claude and Codex IDs
-   verified in step 1. The command displays the scoped key once; copy it
-   privately, not into a log or shell history.
+   verified in step 1. Redirect the bearer to an owner-only temporary file.
+   Never display the file in the terminal. Import it through the approved secret
+   handoff, confirm receipt, then delete it with `rm -f -- "$KEY_FILE"` before
+   proceeding. Delete the file even if the handoff is cancelled.
 
    ```bash
    CLAUDE_ID=anthropic/claude-opus-5-5
    CODEX_ID=openai-codex/gpt-6.1-sol
-   npi --profile office proxy key create shayna-company \
-     --models="$CLAUDE_ID,$CODEX_ID" --cap-usd=10
+   set +x
+   umask 077
+   if KEY_FILE=$(mktemp) &&
+       npi --profile office proxy key create shayna-company \
+         --models="$CLAUDE_ID,$CODEX_ID" --cap-usd=10 >"$KEY_FILE" &&
+       test -s "$KEY_FILE"; then
+     printf 'Private transfer file: %s\n' "$KEY_FILE"
+   else
+     [[ -z "${KEY_FILE:-}" ]] || rm -f -- "$KEY_FILE"
+     printf 'Key mint failed; stop and check the pilot key roster.\n' >&2
+   fi
    npi --profile office proxy key list
    ```
 
    **Pass:** one `shayna-company` bearer with just the two intended grants.
    **Stop:** duplicate name, missing model on the owner catalog, extra grant,
-   or missing key output. Don't hand over the broker or owner bearer instead.
+   or missing key file. Don't hand over the broker or owner bearer instead.
 
 4. **Workstation: log in and prove both turns.** Use the `OFFICE_ORIGIN` set
    in step 2. If you selected different IDs, set the same values below.
@@ -272,7 +341,7 @@ examples collide. No command below changes NeoProxy.
    read -rsp 'Office member key: ' MEMBER_KEY; printf '\n'
    member_api() {
      printf 'Authorization: Bearer %s\n' "$MEMBER_KEY" |
-       curl --noproxy '*' --max-time 15 -sS -H @- "$@"
+       curl -q --noproxy '*' --max-time 15 -sS -H @- "$@"
    }
    member_api --fail-with-body "$OFFICE_ORIGIN/v1/models" | jq -r '.data[].id'
    member_api --fail-with-body "$OFFICE_ORIGIN/v1/me" |
@@ -311,26 +380,40 @@ examples collide. No command below changes NeoProxy.
    unexpected attempt or missing diagnosis. Inspect `failedStage` and
    `stages` on failure even if the HTTP envelope is 200.
 
-7. **Workstation: roll back to the untouched NeoProxy connection.** Select the
-   previous profile and model reference from your existing invocation (enter
-   `default` if it was not named). If a project role or external client was
-   changed, restore that client's recorded endpoint/model and key reference too.
+7. **Workstation: roll back to the untouched NeoProxy connection.** From the
+   original launch directory and environment, use the exact profile and model
+   recorded before cutover. If a project role or external client was changed,
+   restore its recorded endpoint/model and key reference too. The rehearsal's
+   temporary overlay disables retry model fallback without modifying the profile.
 
    ```bash
-   read -rp 'Original NeoProxy profile [default]: ' LEGACY_PROFILE
-   read -rp 'Original NeoProxy model reference (neoproxy/…): ' LEGACY_MODEL
-   npi --profile "${LEGACY_PROFILE:-default}" -p --no-session --no-extensions \
-     --model "$LEGACY_MODEL" 'Reply exactly: LEGACY_ROLLBACK_OK'
+   (
+     set -e
+     test "$(npi --profile "$LEGACY_PROFILE" config path)" = "$LEGACY_DIR"
+     ROLLBACK_DIR=$(mktemp -d)
+     trap 'rm -f -- "$ROLLBACK_DIR/no-fallback.yml" "$ROLLBACK_DIR/turn.jsonl"; rmdir -- "$ROLLBACK_DIR"' EXIT
+     printf 'retry:\n  modelFallback: false\n' > "$ROLLBACK_DIR/no-fallback.yml"
+     npi --profile "$LEGACY_PROFILE" --config "$ROLLBACK_DIR/no-fallback.yml" \
+       -p --mode json --no-session --no-extensions --no-tools --model "$LEGACY_MODEL" \
+       'Reply exactly: LEGACY_ROLLBACK_OK' > "$ROLLBACK_DIR/turn.jsonl"
+     jq -es --arg model "${LEGACY_MODEL#neoproxy/}" '
+       map(select(.type == "message_end" and .message.role == "assistant"))
+       | last | .message
+       | select(.provider == "neoproxy" and .model == $model and .stopReason == "stop")
+       | select([.content[] | select(.type == "text") | .text] | join("") | test("^\\s*LEGACY_ROLLBACK_OK\\s*$"))
+       | {provider, model, stopReason}' "$ROLLBACK_DIR/turn.jsonl"
+   )
    ```
 
-   **Pass:** `LEGACY_ROLLBACK_OK` arrives on the old model with the original
-   login and no change to NeoProxy or any upstream credential. The office
-   proxy's member activity must not gain a receipt for that legacy request.
+   **Pass:** the command confirms a successful terminal turn on the recorded
+   NeoProxy model. Where available, corroborate it in NeoProxy activity at
+   `$LEGACY_ORIGIN` using the original key's identity, model and timestamp. The
+   office proxy's member activity must not gain a receipt for that legacy request.
    **Stop:** the old provider is unavailable, the app still uses the native
    origin, or rollback requires copying credentials. Don't retire NeoProxy
    until rollback works. To end a failed or completed pilot, optionally run
    `npi --profile office proxy key revoke shayna-company`. To withdraw the
-   whole dedicated pilot endpoint, use `tailscale serve --https=8443 off`
+   whole dedicated pilot endpoint, use `tailscale serve --https="$SERVE_PORT" off`
    followed by `npi --profile office proxy stop` only if nobody else depends on it.
    Leave all NeoProxy and other Serve mappings untouched.
 
@@ -780,7 +863,8 @@ Owner and member receipts have separate in-memory retention limits.
 By default an eligible, expiring Codex credit is explained but not spent.
 To authorize salvage (a useful credit that expires before the observed natural
 reset), set `redeemCodexResetCredits = true` under `[auth.proxy]` in the
-operator's profile `config.toml`. Project settings cannot authorize spending.
+operator's profile `config.toml`. Project, explicit config overlay, session,
+and runtime settings cannot authorize spending.
 The proxy revalidates the exact account and live offer under the same
 cross-process account fence as `npi usage reset`. It spends once per request
 and keeps the redeemed account if it can still serve. It never schedules or
