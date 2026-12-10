@@ -567,24 +567,154 @@ describe("auth-gateway asynchronous video generation", () => {
 		}
 	});
 
-	it("archives a still-running job at the hard polling ceiling without keeping its admission slot", async () => {
-		const activity = new AuthGatewayActivity();
-		const gateway = await boot({ activity, videoPollIntervalMs: 60_000 });
-		try {
-			const { body, response } = await submit(gateway);
-			expect(response.status).toBe(202);
+	it.each(["completed with a bill", "completed without a bill"])(
+		"makes one final poll beyond the cutoff for a job %s",
+		async result => {
+			const activity = new AuthGatewayActivity();
+			const client: AuthGatewayClient = {
+				name: "ceiling",
+				tokenSha256: hashAuthGatewayToken("ceiling-token"),
+				spend: { period: "total", limitUsd: 1 },
+			};
+			const first = await boot({ activity, clients: [client], videoPollIntervalMs: 60_000 });
+			let ref: string;
+			let requestId: string;
+			try {
+				const { body, response } = await submit(first, "ceiling-token");
+				expect(response.status).toBe(202);
+				ref = String(body.id);
+				requestId = response.headers.get("x-request-id") ?? "";
+			} finally {
+				await close(first);
+			}
+
+			const now = Date.now();
 			const day = 86_400_000;
-			activity.videoJobs.expirePolling(Date.now() + 8 * day);
-			const requestId = response.headers.get("x-request-id") ?? "";
-			expect(activity.videoJobs.unreconciled({ requestId })).toMatchObject([
-				{ requestId, reason: "polling_deadline" },
-			]);
-			expect(activity.videoJobs.ready(Date.now() + 8 * day)).toEqual([]);
-			expect((await fetch(`${gateway.url}/v1/videos/${body.id}`, { headers: gatewayHeaders() })).status).toBe(404);
-			expect(gateway.upstream).toHaveLength(1);
+			activity.videoJobs.db
+				.query("UPDATE gateway_video_jobs SET at = ?, expiresAt = ? WHERE id = ?")
+				.run(now - 8 * day, now - 7 * day, ref);
+			expect(activity.videoJobs.ready(now).map(job => job.id)).toEqual([ref]);
+			const ledger = new AuthGatewaySpendLedger();
+			const bill = result === "completed with a bill";
+			const gateway = await boot({
+				activity,
+				clients: [client],
+				spendLedger: ledger,
+				videoPollIntervalMs: 10,
+				beforePoll: () => (bill ? undefined : Response.json({ id: "job-upstream-123", status: "completed" })),
+			});
+			const terminal = Promise.withResolvers<void>();
+			const archive = activity.videoJobs.archiveAfterLastPoll.bind(activity.videoJobs);
+			vi.spyOn(activity.videoJobs, "archiveAfterLastPoll").mockImplementation(id => {
+				archive(id);
+				terminal.resolve();
+			});
+			try {
+				await terminal.promise;
+				expect(gateway.upstream.map(request => request.method)).toEqual(["GET"]);
+				expect(activity.videoJobs.ready(Date.now())).toEqual([]);
+				const archived = activity.videoJobs.db
+					.query(
+						"SELECT upstreamId, provider, modelId, baseUrl, credentialId, capName FROM gateway_video_archive WHERE requestId = ?",
+					)
+					.get(requestId);
+				const owner = await fetch(`${gateway.url}/admin/api/activity?requestId=${requestId}`, {
+					headers: gatewayHeaders(),
+				});
+				const payload = await owner.json();
+				if (bill) {
+					expect(archived).toBeNull();
+					expect(ledger.status("ceiling").windows.total.enforcedTotalUsd).toBe(0.4);
+					expect(activity.query({ key: "ceiling" }).filter(outcome => outcome.billedUsd !== null)).toHaveLength(1);
+					expect(payload).toMatchObject({ unreconciledVideo: [] });
+				} else {
+					expect(archived).toEqual({
+						upstreamId: "job-upstream-123",
+						provider: "openrouter",
+						modelId: "google/veo-3.1",
+						baseUrl: "https://openrouter.ai/api/v1",
+						credentialId: 1,
+						capName: "ceiling",
+					});
+					expect(payload).toMatchObject({ unreconciledVideo: [{ requestId, reason: "polling_deadline" }] });
+					expect(JSON.stringify(payload)).not.toContain("job-upstream-123");
+					expect(JSON.stringify(payload)).not.toContain("https://openrouter.ai/api/v1");
+				}
+			} finally {
+				await close(gateway);
+				await ledger.close();
+				activity.close();
+			}
+		},
+	);
+
+	it("reports an immediate video bill on the original POST outcome and settles it only once after restart", async () => {
+		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "gw-video-submit-bill-"));
+		const file = path.join(dir, "activity.sqlite");
+		const activity = await AuthGatewayActivity.open(file);
+		const client: AuthGatewayClient = {
+			name: "submitter",
+			tokenSha256: hashAuthGatewayToken("immediate-bill"),
+			spend: { period: "total", limitUsd: 1 },
+		};
+		const first = await boot({
+			activity,
+			clients: [client],
+			videoPollIntervalMs: 60_000,
+			submitResponse: async () =>
+				Response.json(
+					{
+						id: "job-upstream-123",
+						status: "completed",
+						usage: { cost: 0.4 },
+					},
+					{ status: 202 },
+				),
+		});
+		const report = async (gateway: Harness, requestId: string) =>
+			(
+				await fetch(`${gateway.url}/admin/api/activity?requestId=${requestId}`, { headers: gatewayHeaders() })
+			).json();
+		let ref: string;
+		let requestId: string;
+		try {
+			const { body, response } = await submit(first, "immediate-bill");
+			expect(response.status).toBe(202);
+			ref = String(body.id);
+			requestId = response.headers.get("x-request-id") ?? "";
+			expect(await report(first, requestId)).toMatchObject({
+				activity: [{ requestId, key: "submitter", billedUsd: 0.4, attempts: 1 }],
+			});
+			expect(activity.videoJobs.pendingDebits().has(ref)).toBe(true);
 		} finally {
-			await close(gateway);
+			await close(first);
 			activity.close();
+		}
+
+		const reopened = await AuthGatewayActivity.open(file);
+		reopened.videoJobs.postpone(ref, Date.now());
+		const ledger = new AuthGatewaySpendLedger();
+		const second = await boot({
+			activity: reopened,
+			clients: [client],
+			spendLedger: ledger,
+			videoPollIntervalMs: 10,
+		});
+		const settled = Promise.withResolvers<void>();
+		vi.spyOn(second.storage.usage, "observe").mockImplementation(() => settled.resolve());
+		try {
+			await settled.promise;
+			expect(second.upstream).toEqual([]);
+			expect(ledger.status("submitter").windows.total.enforcedTotalUsd).toBe(0.4);
+			expect(await report(second, requestId)).toMatchObject({
+				activity: [{ requestId, key: "submitter", billedUsd: 0.4, attempts: 1 }],
+			});
+			expect(reopened.query({ key: "submitter" }).filter(outcome => outcome.billedUsd !== null)).toHaveLength(1);
+		} finally {
+			await close(second);
+			await ledger.close();
+			reopened.close();
+			await fs.rm(dir, { recursive: true, force: true });
 		}
 	});
 

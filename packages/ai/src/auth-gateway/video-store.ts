@@ -31,10 +31,12 @@ export interface GatewayVideoSubmission extends GatewayVideoBinding {
 export interface GatewayTrackedVideo extends GatewayVideoSubmission {
 	id: string;
 	upstreamId: string;
+	at: number;
 	expiresAt: number;
 	state: "polling" | "debit" | "done";
 	billedUsd: number | null;
 	observedAt: number | null;
+	billedOnSubmit: 0 | 1;
 }
 
 type VideoIssue = "acknowledgment_unknown" | "credential_unavailable" | "poll_failed" | "polling_deadline";
@@ -42,12 +44,7 @@ type PollIssue = "credential_unavailable" | "poll_failed";
 
 /** Server-held ownership and the recoverable outbox of deferred debits. Contains no bearer tokens. */
 export class AuthGatewayVideoStore {
-	readonly #archive: (
-		state: "dispatched" | "polling" | "unreconciled",
-		cutoff: number | null,
-		id: string | null,
-		reason: VideoIssue,
-	) => void;
+	readonly #archive: (state: "dispatched" | "polling" | "unreconciled", id: string | null, reason: VideoIssue) => void;
 
 	constructor(readonly db: Database) {
 		db.run(`CREATE TABLE IF NOT EXISTS gateway_video_jobs (
@@ -56,7 +53,7 @@ export class AuthGatewayVideoStore {
 			baseUrl TEXT NOT NULL, credentialId INTEGER, fingerprint TEXT NOT NULL,
 			upstreamId TEXT, expiresAt INTEGER NOT NULL, dueAt INTEGER NOT NULL, at INTEGER NOT NULL,
 			state TEXT NOT NULL CHECK(state IN ('reserved','dispatched','polling','debit','done')),
-			issue TEXT, billedUsd REAL, observedAt INTEGER
+			issue TEXT, billedUsd REAL, observedAt INTEGER, billedOnSubmit INTEGER NOT NULL DEFAULT 0
 		) STRICT`);
 		db.run("CREATE INDEX IF NOT EXISTS gateway_video_due ON gateway_video_jobs (state, dueAt)");
 		db.run("CREATE INDEX IF NOT EXISTS gateway_video_principal ON gateway_video_jobs (principal)");
@@ -66,26 +63,31 @@ export class AuthGatewayVideoStore {
 		db.run("CREATE INDEX IF NOT EXISTS gateway_video_cap ON gateway_video_jobs (capName, state)");
 		db.run(`CREATE TABLE IF NOT EXISTS gateway_video_archive (
 			id TEXT NOT NULL UNIQUE, requestId TEXT NOT NULL, at INTEGER NOT NULL,
-			keyName TEXT, listedModel TEXT, issue TEXT NOT NULL
+			keyName TEXT, listedModel TEXT, issue TEXT NOT NULL,
+			upstreamId TEXT, provider TEXT NOT NULL, modelId TEXT NOT NULL, baseUrl TEXT NOT NULL,
+			credentialId INTEGER, fingerprint TEXT NOT NULL, principal TEXT NOT NULL, memberId TEXT, capName TEXT
 		) STRICT`);
-		const selected = "WHERE state = ?1 AND (?2 IS NULL OR at <= ?2) AND (?3 IS NULL OR id = ?3)";
-		const archive = db.query(`INSERT INTO gateway_video_archive (id, requestId, at, keyName, listedModel, issue)
-			SELECT id, requestId, at, keyName, listedModel, COALESCE(issue, ?4) FROM gateway_video_jobs ${selected}`);
+		const selected = "WHERE state = ?1 AND (?2 IS NULL OR id = ?2)";
+		const archive = db.query(`INSERT INTO gateway_video_archive
+			(id, requestId, at, keyName, listedModel, issue, upstreamId, provider, modelId, baseUrl, credentialId, fingerprint,
+			principal, memberId, capName)
+			SELECT id, requestId, at, keyName, listedModel, COALESCE(issue, ?3), upstreamId, provider, modelId, baseUrl,
+			credentialId, fingerprint, principal, memberId, capName FROM gateway_video_jobs ${selected}`);
 		const remove = db.query(`DELETE FROM gateway_video_jobs ${selected}`);
 		const trim = db.query(`DELETE FROM gateway_video_archive WHERE rowid <= (
 			SELECT rowid FROM gateway_video_archive ORDER BY rowid DESC LIMIT 1 OFFSET ?
 		)`);
-		this.#archive = db.transaction((state, cutoff, id, reason) => {
-			if (archive.run(state, cutoff, id, reason).changes === 0) return;
-			remove.run(state, cutoff, id);
+		this.#archive = db.transaction((state, id, reason) => {
+			if (archive.run(state, id, reason).changes === 0) return;
+			remove.run(state, id);
 			trim.run(MAX_ARCHIVED_JOBS);
 		});
 	}
 
 	/** A process that died during submission cannot prove the POST was rejected. */
 	recoverSubmissions(): void {
-		this.#archive("dispatched", null, null, "acknowledgment_unknown");
-		this.#archive("unreconciled", null, null, "acknowledgment_unknown");
+		this.#archive("dispatched", null, "acknowledgment_unknown");
+		this.#archive("unreconciled", null, "acknowledgment_unknown");
 		this.db.run("DELETE FROM gateway_video_jobs WHERE state = 'reserved'");
 	}
 
@@ -140,7 +142,7 @@ export class AuthGatewayVideoStore {
 			return;
 		}
 		this.db.query("DELETE FROM gateway_video_jobs WHERE id = ? AND state = 'reserved'").run(id);
-		this.#archive("dispatched", null, id, "acknowledgment_unknown");
+		this.#archive("dispatched", id, "acknowledgment_unknown");
 	}
 
 	lookup(id: string, principal: string, now: number): GatewayTrackedVideo | undefined {
@@ -154,17 +156,18 @@ export class AuthGatewayVideoStore {
 
 	ready(now: number): GatewayTrackedVideo[] {
 		return this.db
-			.query<GatewayTrackedVideo, [number, number]>(`SELECT * FROM gateway_video_jobs
-			WHERE state IN ('polling', 'debit') AND dueAt <= ? ORDER BY dueAt LIMIT ?`)
-			.all(now, BATCH_SIZE);
+			.query<GatewayTrackedVideo, [number, number, number]>(`SELECT * FROM gateway_video_jobs
+			WHERE (state IN ('polling', 'debit') AND dueAt <= ?) OR (state = 'polling' AND at <= ?)
+			ORDER BY dueAt LIMIT ?`)
+			.all(now, now - POLLING_LIFETIME_MS, BATCH_SIZE);
 	}
 
-	stage(id: string, billedUsd: number, observedAt: number): boolean {
+	stage(id: string, billedUsd: number, observedAt: number, billedOnSubmit: 0 | 1): boolean {
 		return (
 			this.db
-				.query(`UPDATE gateway_video_jobs SET billedUsd = ?, observedAt = ?, state = 'debit', issue = NULL
+				.query(`UPDATE gateway_video_jobs SET billedUsd = ?, observedAt = ?, billedOnSubmit = ?, state = 'debit', issue = NULL
 			WHERE id = ? AND state = 'polling'`)
-				.run(billedUsd, observedAt, id).changes > 0
+				.run(billedUsd, observedAt, billedOnSubmit, id).changes > 0
 		);
 	}
 
@@ -194,8 +197,12 @@ export class AuthGatewayVideoStore {
 		}
 	}
 
-	expirePolling(now: number): void {
-		this.#archive("polling", now - POLLING_LIFETIME_MS, null, "polling_deadline");
+	pollingExpired(job: GatewayTrackedVideo, now: number): boolean {
+		return job.state === "polling" && job.at <= now - POLLING_LIFETIME_MS;
+	}
+
+	archiveAfterLastPoll(id: string): void {
+		this.#archive("polling", id, "polling_deadline");
 	}
 
 	unreconciled({ requestId, model, key }: { requestId?: string; model?: string; key?: string }) {

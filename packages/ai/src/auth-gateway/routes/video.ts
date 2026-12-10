@@ -171,7 +171,7 @@ export async function handleVideoSubmit(opts: AuthGatewayRouteOptions, req: Requ
 		tracker.jobs.accept(ref, job.id, Date.now() + tracker.interval);
 		acknowledged = true;
 		const tracked = tracker.jobs.lookup(ref, principal, Date.now());
-		if (tracked) tracker.stageOutcome(tracked, job);
+		if (tracked) tracker.stageOutcome(tracked, job, opts.activityRequest);
 		if (req.signal.aborted) return aborted();
 		return json(
 			202,

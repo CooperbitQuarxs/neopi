@@ -203,7 +203,11 @@ export class AuthGatewayVideoTracker {
 	}
 
 	/** Persist billing evidence without waiting for the spend snapshot; the worker can replay it. */
-	stageOutcome(job: GatewayTrackedVideo, result: VideoJob): GatewayTrackedVideo | undefined {
+	stageOutcome(
+		job: GatewayTrackedVideo,
+		result: VideoJob,
+		submitTrace?: AuthGatewayActivityRequest,
+	): GatewayTrackedVideo | undefined {
 		if (this.#controller.signal.aborted || job.state !== "polling") return;
 		if (
 			result.status === "pending" ||
@@ -215,8 +219,10 @@ export class AuthGatewayVideoTracker {
 		const billedUsd = result.usage?.billedUsd;
 		if (billedUsd !== undefined) {
 			const observedAt = Date.now();
-			if (this.jobs.stage(job.id, billedUsd, observedAt)) {
-				return { ...job, state: "debit", billedUsd, observedAt };
+			const billedOnSubmit = submitTrace ? 1 : 0;
+			if (this.jobs.stage(job.id, billedUsd, observedAt, billedOnSubmit)) {
+				submitTrace?.bill(billedUsd);
+				return { ...job, state: "debit", billedUsd, observedAt, billedOnSubmit };
 			}
 		} else if (this.jobs.finish(job.id, "polling")) {
 			this.#pruneMemberSpend();
@@ -236,10 +242,10 @@ export class AuthGatewayVideoTracker {
 	async #run(): Promise<void> {
 		const now = Date.now();
 		this.jobs.expire(now);
-		this.jobs.expirePolling(now);
 		this.ledger.expireDelayed(now, this.jobs.pendingDebits());
 		for (const job of this.jobs.ready(now)) {
 			if (this.#controller.signal.aborted) return;
+			const lastPoll = this.jobs.pollingExpired(job, now);
 			this.jobs.postpone(job.id, Date.now() + this.interval);
 			try {
 				const model = recordedVideoModel(job);
@@ -262,12 +268,16 @@ export class AuthGatewayVideoTracker {
 				const result = await raceWithSignal(pollVideo(model, job.upstreamId, options), signal);
 				signal.throwIfAborted();
 				this.jobs.pollIssue(job, null, Date.now());
-				await this.observe(job, result, model, trace);
+				// A terminal status without a bill still needs its reconciliation data at the cutoff.
+				if (!lastPoll || result.usage?.billedUsd !== undefined) await this.observe(job, result, model, trace);
 			} catch {
 				if (!this.#controller.signal.aborted) {
 					this.jobs.pollIssue(job, "poll_failed", Date.now());
 					logger.warn("auth-gateway video settlement remains pending");
 				}
+			} finally {
+				// Staged bills and confirmed terminal results are no longer in the polling state.
+				if (lastPoll && !this.stopped) this.jobs.archiveAfterLastPoll(job.id);
 			}
 		}
 		if (!this.#controller.signal.aborted) this.#pruneMemberSpend();
@@ -297,7 +307,6 @@ export class AuthGatewayVideoTracker {
 			);
 			if (this.#controller.signal.aborted) return;
 			if (!this.jobs.finish(job.id, "debit")) return;
-			const trace = requestTrace ?? this.#trace(job);
 			const usage: Usage = {
 				input: 0,
 				output: 0,
@@ -307,8 +316,11 @@ export class AuthGatewayVideoTracker {
 				billedUsd,
 				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: billedUsd },
 			};
-			trace.bill(billedUsd);
-			if (trace.route === BACKGROUND_ROUTE) trace.finish(200);
+			if (!job.billedOnSubmit) {
+				const trace = requestTrace ?? this.#trace(job);
+				trace.bill(billedUsd);
+				if (trace.route === BACKGROUND_ROUTE) trace.finish(200);
+			}
 			recordGatewayUsage(
 				{ storage: this.host.storage, drain: this.host.drain },
 				model,
