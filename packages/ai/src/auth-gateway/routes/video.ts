@@ -1,3 +1,4 @@
+import { createHmac } from "node:crypto";
 import type { Api, Model } from "@oh-my-pi/pi-catalog/types";
 import { logger } from "@oh-my-pi/pi-utils";
 import type { ResolvedApiKey } from "../../auth-retry";
@@ -14,7 +15,7 @@ import {
 	recordGatewayUsage,
 	resolveGatewayApiKey,
 } from "../dispatch";
-import { gatewayResponseHeaders, json, resolveClientIdentity, codedErrorResponse } from "../http";
+import { gatewayResponseHeaders, json, resolveClientIdentity, codedErrorResponse, timingSafeEqual } from "../http";
 
 interface ResolvedVideoRequest {
 	model: Model<Api>;
@@ -22,6 +23,11 @@ interface ResolvedVideoRequest {
 	sessionId: string;
 	apiKey: ResolvedApiKey;
 	controller: AbortController;
+}
+
+/** A scoped job reference is valid only for the bearer generation that submitted it. */
+function scopedVideoSignature(gatewayId: string, memberId: string): string {
+	return createHmac("sha256", memberId).update("neopi-proxy-video\0").update(gatewayId).digest("hex");
 }
 
 function aborted(): Response {
@@ -36,6 +42,20 @@ async function resolveVideoJob(
 ): Promise<ResolvedVideoRequest | Response> {
 	const controller = mirrorRequestAbort(req);
 	if (controller.signal.aborted) return aborted();
+	const memberId = bootOpts.client?.memberId;
+	if (memberId !== undefined) {
+		const split = gatewayId.lastIndexOf(".");
+		const id = gatewayId.slice(0, split);
+		const signature = gatewayId.slice(split + 1);
+		if (
+			split < 0 ||
+			signature.length !== 64 ||
+			!timingSafeEqual(Buffer.from(signature), Buffer.from(scopedVideoSignature(id, memberId)))
+		) {
+			return codedErrorResponse(404, "invalid_request_error", "Video job is not available to this key");
+		}
+		gatewayId = id;
+	}
 	let identity: videoServer.GatewayJobIdentity;
 	try {
 		identity = videoServer.decodeGatewayJobId(gatewayId);
@@ -111,7 +131,7 @@ function recordCompletedUsage(
 ): void {
 	if (job.status !== "completed" || job.usage === undefined) return;
 	recordGatewayUsage(bootOpts, resolved.model, resolveClientIdentity(req.headers), job.usage, {
-		onceKey: `video\u0000${bootOpts.client?.name}\u0000${gatewayId}`,
+		onceKey: `video\0${gatewayId}`,
 		credentialId: resolved.apiKey.credentialId,
 	});
 }
@@ -123,7 +143,7 @@ export async function handleVideoSubmit(
 	peer: string,
 ): Promise<Response> {
 	const startedAt = performance.now();
-	const requestId = crypto.randomUUID();
+	const requestId = bootOpts.activityRequest?.id ?? crypto.randomUUID();
 	const controller = mirrorRequestAbort(req);
 	if (controller.signal.aborted) return aborted();
 	let parsed: videoServer.VideoParsedRequest;
@@ -163,11 +183,13 @@ export async function handleVideoSubmit(
 			fetch: bootOpts.fetch,
 			signal: controller.signal,
 		});
-		const gatewayId = videoServer.encodeGatewayJobId({
+		let gatewayId = videoServer.encodeGatewayJobId({
 			provider: model.provider,
 			modelId: model.id,
 			upstreamId: job.id,
 		});
+		if (bootOpts.client) gatewayId += `.${scopedVideoSignature(gatewayId, bootOpts.client.memberId)}`;
+		recordCompletedUsage(bootOpts, { model, upstreamId: job.id, sessionId, apiKey, controller }, req, job, gatewayId);
 		return json(
 			202,
 			videoServer.encodeSubmitResponse(job, req, gatewayId),
@@ -189,7 +211,7 @@ export async function handleVideoPoll(
 	gatewayId: string,
 ): Promise<Response> {
 	const startedAt = performance.now();
-	const requestId = crypto.randomUUID();
+	const requestId = bootOpts.activityRequest?.id ?? crypto.randomUUID();
 	const resolved = await resolveVideoJob(bootOpts, req, peer, gatewayId);
 	if (resolved instanceof Response) return resolved;
 	logVideoRequest(bootOpts, requestId, "poll", resolved, peer);
@@ -221,7 +243,7 @@ export async function handleVideoContent(
 	gatewayId: string,
 ): Promise<Response> {
 	const startedAt = performance.now();
-	const requestId = crypto.randomUUID();
+	const requestId = bootOpts.activityRequest?.id ?? crypto.randomUUID();
 	const resolved = await resolveVideoJob(bootOpts, req, peer, gatewayId);
 	if (resolved instanceof Response) return resolved;
 	logVideoRequest(bootOpts, requestId, "content", resolved, peer);

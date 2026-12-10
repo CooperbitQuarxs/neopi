@@ -2,7 +2,15 @@ import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { startAuthGateway } from "@oh-my-pi/pi-ai/auth-gateway";
+import {
+	AuthGatewayActivity,
+	type AuthGatewayBootOptions,
+	type AuthGatewayOutcome,
+	AuthGatewaySpendFileStore,
+	AuthGatewaySpendLedger,
+	hashAuthGatewayToken,
+	startAuthGateway,
+} from "@oh-my-pi/pi-ai/auth-gateway";
 import type { AuthGatewayServerHandle } from "@oh-my-pi/pi-ai/auth-gateway/types";
 import { AuthStorage } from "@oh-my-pi/pi-ai/auth-storage";
 import { decodeGatewayJobId, encodeGatewayJobId } from "@oh-my-pi/pi-ai/providers/video-server";
@@ -42,7 +50,9 @@ function model(id: string, api: Api = "openrouter-video", kind: "video" | undefi
 	} satisfies ModelSpec<Api>);
 }
 
-async function boot(): Promise<Harness> {
+async function boot(
+	options: Pick<AuthGatewayBootOptions, "activity" | "clients" | "spendLedger"> = {},
+): Promise<Harness> {
 	const dir = await fs.mkdtemp(path.join(os.tmpdir(), "gw-video-"));
 	const storage = await AuthStorage.create(path.join(dir, "auth.db"));
 	storage.keys.setRuntime("openrouter", "openrouter-secret");
@@ -87,9 +97,11 @@ async function boot(): Promise<Harness> {
 		return Response.json({ error: { message: "unexpected upstream request" } }, { status: 500 });
 	};
 	const handle = startAuthGateway({
+		...options,
 		bind: "127.0.0.1:0",
 		bearerTokens: ["gw-token"],
 		storage,
+		listModels: () => [video, wrongApi],
 		resolveModel: id => {
 			if (id === video.id || id === `openrouter/${video.id}`) return video;
 			if (id === wrongApi.id || id === `openrouter/${wrongApi.id}`) return wrongApi;
@@ -112,10 +124,13 @@ function gatewayHeaders(): Record<string, string> {
 	return { Authorization: "Bearer gw-token", "Content-Type": "application/json" };
 }
 
-async function submit(harness: Harness): Promise<{ response: Response; body: Record<string, unknown> }> {
+async function submit(
+	harness: Harness,
+	token = "gw-token",
+): Promise<{ response: Response; body: Record<string, unknown> }> {
 	const response = await fetch(`${harness.url}/v1/videos`, {
 		method: "POST",
-		headers: gatewayHeaders(),
+		headers: { ...gatewayHeaders(), Authorization: `Bearer ${token}` },
 		body: JSON.stringify({
 			model: "openrouter/google/veo-3.1",
 			prompt: "A lighthouse in a storm",
@@ -226,6 +241,68 @@ describe("auth-gateway asynchronous video generation", () => {
 			url: "https://openrouter.ai/api/v1/videos/job-upstream-123/content",
 			authorization: "Bearer openrouter-secret",
 		});
+	});
+
+	it("binds scoped video polls to their issuing bearer and settles reported cost only once across restart", async () => {
+		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "gw-video-accounting-"));
+		const activityPath = path.join(dir, "activity.sqlite");
+		const spendPath = path.join(dir, "spend.json");
+		const clients = [
+			{ name: "submitter", tokenSha256: hashAuthGatewayToken("video-submitter") },
+			{ name: "other", tokenSha256: hashAuthGatewayToken("video-other") },
+		];
+		const start = async () => {
+			const activity = await AuthGatewayActivity.open(activityPath);
+			const spendLedger = new AuthGatewaySpendLedger({ store: await AuthGatewaySpendFileStore.open(spendPath) });
+			const gateway = await boot({ activity, clients, spendLedger });
+			return {
+				gateway,
+				async close() {
+					await close(gateway);
+					await spendLedger.close();
+					activity.close();
+				},
+			};
+		};
+		const first = await start();
+		let jobId: unknown;
+		try {
+			const submitted = await submit(first.gateway, "video-submitter");
+			expect(submitted.response.status).toBe(202);
+			jobId = submitted.body.id;
+			const blocked = await fetch(`${first.gateway.url}/v1/videos/${jobId}`, {
+				headers: { Authorization: "Bearer video-other" },
+			});
+			expect(blocked.status).toBe(404);
+			expect(first.gateway.upstream).toHaveLength(1);
+			const polled = await fetch(`${first.gateway.url}/v1/videos/${jobId}`, {
+				headers: { Authorization: "Bearer video-submitter" },
+			});
+			expect(polled.status).toBe(200);
+			await polled.text();
+		} finally {
+			await first.close();
+		}
+		const second = await start();
+		try {
+			const polledAgain = await fetch(`${second.gateway.url}/v1/videos/${jobId}`, {
+				headers: { Authorization: "Bearer video-submitter" },
+			});
+			expect(polledAgain.status).toBe(200);
+			await polledAgain.text();
+			const me = await fetch(`${second.gateway.url}/v1/me`, {
+				headers: { Authorization: "Bearer video-submitter" },
+			});
+			const body = (await me.json()) as { activity: AuthGatewayOutcome[] };
+			expect(body.activity.map(result => [result.attempts, result.billedUsd])).toEqual([
+				[1, null],
+				[1, 0.4],
+				[1, null],
+			]);
+		} finally {
+			await second.close();
+			await fs.rm(dir, { recursive: true, force: true });
+		}
 	});
 
 	it("rejects garbage ids and unknown encoded models before upstream dispatch", async () => {

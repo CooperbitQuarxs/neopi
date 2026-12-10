@@ -1620,6 +1620,10 @@ function streamSimpleRequest<TApi extends Api>(
 			}
 			return undefined;
 		};
+		const settleDiscarded = (failure: AuthRetryFailure): void => {
+			const message = failure.terminalEvent?.error;
+			if (message) requestOptions.onRetriedUsage?.(message.usage, message.timestamp, message.credentialId);
+		};
 		const emitFailure = (failure: AuthRetryFailure, observed = failure.attempt): void => {
 			if (observed && !signal?.aborted) providerObservationScope.getStore()?.settled(observed);
 			emitBufferedEvents(outer, failure.bufferedEvents);
@@ -1690,6 +1694,7 @@ function streamSimpleRequest<TApi extends Api>(
 				) {
 					providerObservationScope.getStore()?.abandoned(failure.attempt);
 				}
+				settleDiscarded(failure);
 				const next = await runAttempt(nextKey, nextCredentialId, nextOAuthIdentity, nextScope);
 				if (!next) return;
 				reportedFailure =
@@ -1698,6 +1703,7 @@ function streamSimpleRequest<TApi extends Api>(
 						: next;
 				failure = next;
 			}
+			if (failure !== reportedFailure) settleDiscarded(failure);
 			emitFailure(reportedFailure, failure.attempt);
 		})();
 		return outer;
@@ -2239,6 +2245,7 @@ function mapOptionsForApi<TApi extends Api>(
 		liveSteering: options?.liveSteering,
 		maxInFlightRequests: options?.maxInFlightRequests,
 		beforeDispatch: options?.beforeDispatch,
+		onRetriedUsage: options?.onRetriedUsage,
 		onPayload: options?.onPayload,
 		onResponse: options?.onResponse,
 		onSseEvent: options?.onSseEvent,

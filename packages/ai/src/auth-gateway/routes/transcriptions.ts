@@ -20,7 +20,7 @@ export async function handleTranscriptions(
 	peer: string,
 ): Promise<Response> {
 	const startedAt = performance.now();
-	const requestId = crypto.randomUUID();
+	const requestId = bootOpts.activityRequest?.id ?? crypto.randomUUID();
 	const controller = mirrorRequestAbort(req);
 	const aborted = (): Response => codedErrorResponse(499, "request_aborted", "client closed request");
 	if (controller.signal.aborted) return aborted();

@@ -82,6 +82,7 @@ const OPTION_TIERS = {
 	providerSessionState: "server",
 	thinkingCapabilityDbPath: "server",
 	providerRetryWait: "server",
+	onRetriedUsage: "server",
 	parentSessionId: "server",
 	minimizeEffort: "server",
 	liveSteering: "server",

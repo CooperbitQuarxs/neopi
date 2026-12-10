@@ -76,6 +76,9 @@ import { AUTH_GATEWAY_SPEND_PERIODS, type AuthGatewaySpendCap } from "./clients"
 /** Once-keys {@link AuthGatewaySpendLedger.charge} remembers. */
 const ONCE_KEYS_RETAINED = 4096;
 
+/** Scope ids cannot collide with legacy cap names, which cannot contain a control character. */
+const MEMBER_PREFIX = "\0member:";
+
 /** A spend window: UTC calendar `day`, `week` (from Monday), `month`, or `total`. */
 export type AuthGatewaySpendPeriod = AuthGatewaySpendCap["period"];
 
@@ -513,16 +516,20 @@ export class AuthGatewaySpendLedger {
 	 * refusal to answer with — 429 `insufficient_quota` once any side the cap
 	 * limits is spent in its window, 503 `api_error` while the store is unreadable.
 	 */
-	admit(client: string, cap: AuthGatewaySpendCap): AuthGatewaySpendReservation | GatewayErrorClassification {
+	admit(
+		client: string,
+		cap: AuthGatewaySpendCap,
+		memberId?: string,
+	): AuthGatewaySpendReservation | GatewayErrorClassification {
 		if (this.#failure) return this.#unavailable();
 		const entry = this.#entry(client);
 		this.#roll(entry);
-		const refusal = this.#refusal(entry, cap);
+		const refusal = this.#refusal(entry, cap, memberId !== undefined);
 		if (refusal) return refusal;
 		const estimate = Math.max(this.#floorUsd, ...entry.history);
 		for (const side of SPEND_SIDES) entry.reserved[side] += estimate;
 		entry.reservations++;
-		return this.#reservation(client, entry, estimate);
+		return this.#reservation(client, entry, estimate, memberId);
 	}
 
 	/** The refusal {@link admit} would answer for `client` under `cap` now, or `undefined`; reserves nothing. */
@@ -532,26 +539,30 @@ export class AuthGatewaySpendLedger {
 		return entry ? this.#refusal(entry, cap) : undefined;
 	}
 
-	/**
-	 * Settle `cost` for `client` without a reservation: a cost reported after
-	 * its request was answered (a polled video job). A repeated `onceKey` is
-	 * ignored, so polling a finished job again never charges twice; the most
-	 * recent {@link ONCE_KEYS_RETAINED} keys are remembered, in memory only.
-	 */
-	charge(client: string, cost: AuthGatewaySpendCharge, onceKey?: string): void {
-		const amounts = chargeAmounts(cost);
-		if (isZero(amounts)) return;
-		if (onceKey !== undefined) {
-			if (this.#onceKeys.has(onceKey)) return;
-			this.#onceKeys.add(onceKey);
-			if (this.#onceKeys.size > ONCE_KEYS_RETAINED) {
-				for (const oldest of this.#onceKeys) {
-					this.#onceKeys.delete(oldest);
-					break;
-				}
+	/** Accept a delayed settlement (for example a video poll) at most once per retained job id. */
+	acceptUsage(onceKey: string): boolean {
+		if (this.#onceKeys.has(onceKey)) return false;
+		this.#onceKeys.add(onceKey);
+		if (this.#onceKeys.size > ONCE_KEYS_RETAINED) {
+			for (const oldest of this.#onceKeys) {
+				this.#onceKeys.delete(oldest);
+				break;
 			}
 		}
-		this.#settle(this.#entry(client), amounts);
+		return true;
+	}
+
+	/** Settle without a reservation. Only capped keys settle against a cap name. */
+	charge(client: string | undefined, cost: AuthGatewaySpendCharge, onceKey?: string, memberId?: string): void {
+		if (onceKey !== undefined && !this.acceptUsage(onceKey)) return;
+		const amounts = chargeAmounts(cost);
+		if (isZero(amounts)) return;
+		this.#settle(client === undefined ? undefined : this.#entry(client), amounts, memberId);
+	}
+
+	/** Settled billing facts for just this bearer generation, independent of named cap totals. */
+	memberWindows(memberId: string): AuthGatewaySpendStatus["windows"] {
+		return this.status(`${MEMBER_PREFIX}${memberId}`).windows;
 	}
 
 	/** `client`'s spend in its current windows and its outstanding reservations. */
@@ -574,7 +585,9 @@ export class AuthGatewaySpendLedger {
 
 	/** {@link status} of every client the ledger holds spend or reservations for. */
 	statuses(): AuthGatewaySpendStatus[] {
-		return Array.from(this.#clients.keys(), client => this.status(client));
+		return Array.from(this.#clients.keys())
+			.filter(client => !client.startsWith(MEMBER_PREFIX))
+			.map(client => this.status(client));
 	}
 
 	/** Wait for persisted state to catch up with every charge so far. */
@@ -592,7 +605,7 @@ export class AuthGatewaySpendLedger {
 	}
 
 	/** The first side of `cap` whose window is spent, as a 429; `undefined` while every limited side has headroom. */
-	#refusal(entry: ClientSpend, cap: AuthGatewaySpendCap): GatewayErrorClassification | undefined {
+	#refusal(entry: ClientSpend, cap: AuthGatewaySpendCap, memberView = false): GatewayErrorClassification | undefined {
 		const spent = this.#current(entry, cap.period, this.#now());
 		for (const side of SPEND_SIDES) {
 			const limit = cap[LIMIT_FIELD[side]];
@@ -605,7 +618,9 @@ export class AuthGatewaySpendLedger {
 			return {
 				status: 429,
 				type: "insufficient_quota",
-				message: `Spend cap reached: ${formatUsd(settled)} spent of the ${formatUsd(limit)} ${side} limit ${window}${inFlight}`,
+				message: memberView
+					? `Spend cap reached: ${formatUsd(limit)} ${side} limit ${window}`
+					: `Spend cap reached: ${formatUsd(settled)} spent of the ${formatUsd(limit)} ${side} limit ${window}${inFlight}`,
 			};
 		}
 		return undefined;
@@ -644,13 +659,18 @@ export class AuthGatewaySpendLedger {
 		}
 	}
 
-	#settle(entry: ClientSpend, amounts: AuthGatewaySpendAmounts): void {
+	#settle(entry: ClientSpend | undefined, amounts: AuthGatewaySpendAmounts, memberId?: string): void {
+		if (entry) this.#addSpend(entry, amounts);
+		if (memberId !== undefined) this.#addSpend(this.#entry(`${MEMBER_PREFIX}${memberId}`), amounts);
+		if (!this.#failure) this.#store.save(this.#records());
+	}
+
+	#addSpend(entry: ClientSpend, amounts: AuthGatewaySpendAmounts): void {
 		this.#roll(entry);
 		for (const period of AUTH_GATEWAY_SPEND_PERIODS) {
 			const bucket = entry.windows[period].amounts;
 			for (const field of AMOUNT_FIELDS) bucket[field] += amounts[field];
 		}
-		if (!this.#failure) this.#store.save(this.#records());
 	}
 
 	#records(): AuthGatewaySpendRecord[] {
@@ -666,7 +686,12 @@ export class AuthGatewaySpendLedger {
 		return records;
 	}
 
-	#reservation(client: string, entry: ClientSpend, estimateUsd: number): AuthGatewaySpendReservation {
+	#reservation(
+		client: string,
+		entry: ClientSpend,
+		estimateUsd: number,
+		memberId?: string,
+	): AuthGatewaySpendReservation {
 		let holds = 1;
 		let open = true;
 		const charged: SideAmounts = { total: 0, input: 0, output: 0 };
@@ -697,7 +722,7 @@ export class AuthGatewaySpendLedger {
 						entry.reserved[side] -= before - held(side);
 					}
 				}
-				this.#settle(entry, amounts);
+				this.#settle(entry, amounts, memberId);
 			},
 			retain: () => {
 				if (!open) return () => {};

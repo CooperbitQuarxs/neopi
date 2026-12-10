@@ -1,0 +1,306 @@
+import { Database, type Statement } from "bun:sqlite";
+import * as fs from "node:fs/promises";
+import { type } from "@oh-my-pi/omptype";
+import { logger, openSqliteDatabase } from "@oh-my-pi/pi-utils";
+import { classifyGatewayError } from "../error/gateway";
+import type { Api, AssistantMessage, FetchImpl, Model, Usage } from "../types";
+import { safetyStop } from "../utils/provider-stop-details";
+import { type AuthGatewayPriceDisposition, authGatewayPriceDisposition, hashAuthGatewayToken } from "./clients";
+import { setGatewayActivityHeaders } from "./http";
+import type { AuthGatewaySpendCharge } from "./spend";
+
+const RETAINED_OUTCOMES = 4096;
+const RECENT_OUTCOMES = 50;
+
+const REASONS = {
+	invalid_request: "The request is invalid or incompatible with this endpoint.",
+	model_not_available: "The requested model is unknown or is not granted to this key.",
+	forbidden: "This key cannot use the requested operation.",
+	spend_cap: "A spend cap has been reached, including in-flight reservations.",
+	spend_unavailable: "The spend ledger is unavailable.",
+	price_unknown: "The gateway has no enforceable USD price for this model; capped keys cannot use it.",
+	credential_unavailable: "No usable upstream credential was available.",
+	upstream_auth: "The upstream rejected authentication or authorization.",
+	upstream_rate_limit: "The upstream limited the request.",
+	upstream_error: "The upstream request failed.",
+	upstream_refusal: "The upstream refused the request on safety grounds.",
+	aborted: "The request was cancelled or the caller disconnected.",
+	internal_error: "The gateway encountered an internal error.",
+} as const;
+
+type Reason = keyof typeof REASONS;
+type Tokens = Pick<Usage, "input" | "output" | "cacheRead" | "cacheWrite" | "totalTokens">;
+
+const StoredOutcome = type({
+	"+": "reject",
+	requestId: "string",
+	at: "number",
+	route: "string",
+	model: "string | null",
+	provider: "string | null",
+	status: "'succeeded' | 'refused' | 'error' | 'aborted'",
+	httpStatus: "number.integer",
+	reason: type.enumerated(...(Object.keys(REASONS) as Reason[])).or("null"),
+	priceDisposition: "'priced' | 'free' | 'unknown'",
+	attempts: "number.integer >= 0",
+	tokens: type({
+		"+": "reject",
+		input: "number >= 0",
+		output: "number >= 0",
+		cacheRead: "number >= 0",
+		cacheWrite: "number >= 0",
+		totalTokens: "number >= 0",
+	}).or("null"),
+	estimatedUsd: "number >= 0 | null",
+	billedUsd: "number >= 0 | null",
+});
+
+type StoredOutcome = typeof StoredOutcome.infer;
+
+/** Safe terminal activity: a missing estimate or upstream bill is null, not a known zero. */
+export type AuthGatewayOutcome = Omit<StoredOutcome, "reason"> & {
+	reason: { code: Reason; message: string } | null;
+	priceReason: string | null;
+};
+
+function readOutcome(json: string): AuthGatewayOutcome {
+	const { reason, ...outcome } = StoredOutcome.assert(JSON.parse(json));
+	return {
+		...outcome,
+		reason: reason === null ? null : { code: reason, message: REASONS[reason] },
+		priceReason:
+			outcome.priceDisposition !== "unknown"
+				? null
+				: outcome.provider === null
+					? "No model was resolved for this request."
+					: "The catalog has no enforceable USD rate for this model.",
+	};
+}
+
+interface OwnerOutcome extends AuthGatewayOutcome {
+	key: string | null;
+}
+
+interface OutcomeFilter {
+	requestId?: string;
+	model?: string;
+	key?: string;
+}
+
+/** A bounded journal of sanitized terminal outcomes, independent of spend enforcement. */
+export class AuthGatewayActivity {
+	readonly #db: Database;
+	readonly #insert: Statement<unknown, [string, string | null, string | null, string | null, string]>;
+	readonly #trim: Statement<unknown, [number]>;
+	readonly #claimSettlement: Statement<unknown, [string]>;
+	readonly #member: Statement<{ outcome: string }, [string, number]>;
+	readonly #owner: Statement<
+		{ outcome: string; key_name: string | null; model: string | null },
+		[string | null, string | null, string | null, number]
+	>;
+
+	constructor(db = new Database(":memory:")) {
+		this.#db = db;
+		db.run(`CREATE TABLE IF NOT EXISTS gateway_outcomes (
+			request_id TEXT NOT NULL UNIQUE, member_id TEXT, key_name TEXT, model TEXT, outcome TEXT NOT NULL
+		) STRICT`);
+		db.run("CREATE INDEX IF NOT EXISTS gateway_outcomes_member ON gateway_outcomes (member_id)");
+		db.run("CREATE TABLE IF NOT EXISTS gateway_settlements (id TEXT PRIMARY KEY) STRICT");
+		this.#claimSettlement = db.query("INSERT OR IGNORE INTO gateway_settlements VALUES (?)");
+		this.#insert = db.query("INSERT OR IGNORE INTO gateway_outcomes VALUES (?, ?, ?, ?, ?)");
+		this.#trim = db.query("DELETE FROM gateway_outcomes WHERE rowid <= ?");
+		this.#member = db.query("SELECT outcome FROM gateway_outcomes WHERE member_id = ? ORDER BY rowid DESC LIMIT ?");
+		this.#owner = db.query(`SELECT outcome, key_name, model FROM gateway_outcomes
+			WHERE (?1 IS NULL OR request_id = ?1) AND (?2 IS NULL OR model = ?2) AND (?3 IS NULL OR key_name = ?3)
+			ORDER BY rowid DESC LIMIT ?4`);
+	}
+
+	static open(filePath: string): Promise<AuthGatewayActivity> {
+		return openSqliteDatabase(filePath, async db => {
+			await fs.chmod(filePath, 0o600);
+			return new AuthGatewayActivity(db);
+		});
+	}
+
+	close(): void {
+		this.#db.close();
+	}
+
+	record(outcome: StoredOutcome, memberId: string | null, key: string | null, ownerModel: string | null): void {
+		try {
+			const result = this.#insert.run(outcome.requestId, memberId, key, ownerModel, JSON.stringify(outcome));
+			if (result.changes > 0 && Number(result.lastInsertRowid) > RETAINED_OUTCOMES) {
+				this.#trim.run(Number(result.lastInsertRowid) - RETAINED_OUTCOMES);
+			}
+		} catch {
+			// A reporting failure must never change the inference response or the spend settlement.
+			logger.warn("auth-gateway activity write failed");
+		}
+	}
+
+	/** Delayed billing (video polls) retains its once-key even after the outcome journal rotates. */
+	claimSettlement(onceKey: string): boolean {
+		try {
+			return this.#claimSettlement.run(hashAuthGatewayToken(onceKey)).changes > 0;
+		} catch {
+			throw new Error("Delayed settlement is unavailable");
+		}
+	}
+
+	forMember(memberId: string): AuthGatewayOutcome[] {
+		return this.#member.all(memberId, RECENT_OUTCOMES).map(row => readOutcome(row.outcome));
+	}
+
+	query({ requestId, model, key }: OutcomeFilter): OwnerOutcome[] {
+		return this.#owner.all(requestId ?? null, model ?? null, key ?? null, RECENT_OUTCOMES).map(row => ({
+			...readOutcome(row.outcome),
+			key: row.key_name,
+			model: row.model,
+		}));
+	}
+}
+
+/** Route-scoped accounting. Exactly one terminal record, even when the body outlives its HTTP handler. */
+export class AuthGatewayActivityRequest {
+	readonly id = crypto.randomUUID();
+	readonly #at = Date.now();
+	#model: string | null = null;
+	#ownerModel: string | null = null;
+	#provider: string | null = null;
+	#price: AuthGatewayPriceDisposition = "unknown";
+	#attempts = 0;
+	#tokens: Tokens | null = null;
+	#estimatedUsd: number | null = null;
+	#billedUsd: number | null = null;
+	#reason: Reason | undefined;
+	#deferred = false;
+	#finished = false;
+
+	constructor(
+		readonly journal: AuthGatewayActivity,
+		readonly route: string,
+		readonly memberId: string | null,
+		readonly key: string | null,
+	) {}
+
+	selectModel(model: Model<Api>, listed: boolean): void {
+		this.#model = listed ? `${model.provider}/${model.id}` : null;
+		this.#ownerModel = this.#model;
+		this.#provider = model.provider;
+		this.#price = authGatewayPriceDisposition(model);
+	}
+
+	get listedModel(): string | undefined {
+		return this.#model ?? undefined;
+	}
+
+	modelRefused(model: string | undefined): void {
+		this.#ownerModel = model ?? null;
+		this.#reason = "model_not_available";
+	}
+
+	refuse(reason: Reason): void {
+		this.#reason = reason;
+	}
+
+	attempt(): void {
+		this.#attempts++;
+	}
+
+	wrapFetch(fetchImpl: FetchImpl): FetchImpl {
+		const wrapped: FetchImpl = (input, init) => {
+			if (!(init?.signal ?? (input instanceof Request ? input.signal : undefined))?.aborted) this.attempt();
+			return fetchImpl(input, init);
+		};
+		wrapped.preconnect = fetchImpl.preconnect;
+		return wrapped;
+	}
+
+	usage(usage: Usage, charge: AuthGatewaySpendCharge): void {
+		const tokens = (this.#tokens ??= { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0 });
+		for (const key of ["input", "output", "cacheRead", "cacheWrite", "totalTokens"] as const) {
+			if (Number.isFinite(usage[key]) && usage[key] >= 0) tokens[key] += usage[key];
+		}
+		if (this.#price !== "unknown") {
+			this.#estimatedUsd = (this.#estimatedUsd ?? 0) + charge.estimatedInputUsd + charge.estimatedOutputUsd;
+		}
+		if (charge.billedUsd !== undefined) this.#billedUsd = (this.#billedUsd ?? 0) + charge.billedUsd;
+	}
+
+	defer(): void {
+		this.#deferred = true;
+	}
+
+	respond(response: Response): Response {
+		if (!this.#deferred) this.finish(response.status);
+		setGatewayActivityHeaders(response.headers, this.id, this.#price, this.#billedUsd);
+		return response;
+	}
+
+	complete(message: AssistantMessage, disconnected: boolean): void {
+		if (disconnected || message.stopReason === "aborted") this.finish(499);
+		else if (safetyStop(message)) this.finish(200, "upstream_refusal");
+		else if (message.stopReason === "error") {
+			const { status } = classifyGatewayError(message.errorClassificationMessage ?? message.errorMessage);
+			this.finish(status, upstreamReason(status));
+		} else this.finish(200);
+	}
+
+	finish(httpStatus: number, reason = this.#reason): void {
+		if (this.#finished) return;
+		this.#finished = true;
+		if (httpStatus === 499) reason = "aborted";
+		reason ??= defaultReason(httpStatus, this.#attempts > 0);
+		const status =
+			httpStatus === 499 ? "aborted" : reason === undefined ? "succeeded" : isRefusal(reason) ? "refused" : "error";
+		this.journal.record(
+			{
+				requestId: this.id,
+				at: this.#at,
+				route: this.route,
+				model: this.#model,
+				provider: this.#provider,
+				status,
+				httpStatus,
+				reason: reason ?? null,
+				priceDisposition: this.#price,
+				attempts: this.#attempts,
+				tokens: this.#tokens,
+				estimatedUsd: this.#estimatedUsd,
+				billedUsd: this.#billedUsd,
+			},
+			this.memberId,
+			this.key,
+			this.#ownerModel,
+		);
+	}
+}
+
+function isRefusal(reason: Reason): boolean {
+	return (
+		reason === "invalid_request" ||
+		reason === "model_not_available" ||
+		reason === "forbidden" ||
+		reason === "spend_cap" ||
+		reason === "spend_unavailable" ||
+		reason === "price_unknown" ||
+		reason === "upstream_refusal"
+	);
+}
+
+function upstreamReason(status: number): Reason {
+	if (status === 401 || status === 403) return "upstream_auth";
+	if (status === 429) return "upstream_rate_limit";
+	return "upstream_error";
+}
+
+function defaultReason(status: number, attempted: boolean): Reason | undefined {
+	if (status < 400) return undefined;
+	if (status === 499) return "aborted";
+	if (attempted) return upstreamReason(status);
+	if (status === 404) return "model_not_available";
+	if (status === 401) return "credential_unavailable";
+	if (status === 403) return "forbidden";
+	if (status < 500) return "invalid_request";
+	return "internal_error";
+}

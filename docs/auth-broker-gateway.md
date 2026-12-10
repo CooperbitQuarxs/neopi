@@ -268,6 +268,8 @@ neopi-gateway://192.168.1.31:4000?token=Zq3…x8&name=blackswan
 | ------ | -------------------------- | ------ | ------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `GET`  | `/healthz`                 | none   | Liveness + version                                                                                                                               |
 | `GET`  | `/v1/usage`                | bearer | Aggregate `UsageReport[]` (proxied through `AuthStorage`)                                                                                        |
+| `GET`  | `/v1/me`                   | scoped bearer | This key's granted models, cap and spend details, and recent outcomes                                                                       |
+| `GET`  | `/admin/api/activity`      | gateway bearer | Recent sanitized outcomes, optionally filtered by `requestId`, `model` or `key`                                                             |
 | `GET`  | `/v1/models`               | bearer | Registry catalog filtered to providers with credentials                                                                                          |
 | `GET`  | `/v1/credentials/check`    | bearer | Per-credential auth health probe                                                                                                                 |
 | `GET`  | `/v1/neoproxy/accounts`    | gateway bearer | Secret-free per-credential NeoProxy account catalogue and native usage windows |
@@ -303,6 +305,46 @@ Inference routes record observed usage against `x-omp-install-id`, `x-omp-hostna
 TypeSafe clients using the default base-URL resolver can set `TYPESAFE_BASE_URL=http://gateway:4000` with `TYPESAFE_API_KEY=<gateway token>`. omp's catalog-backed `judge` role passes the model's explicit `baseUrl`, which takes precedence over that environment fallback; configure the TypeSafe provider's `baseUrl` and `apiKey` in `models.yml` to use the gateway. OpenAI-SDK-style clients use `http://gateway:4000/v1`.
 
 There is no raw provider passthrough path. All supported routes go through `pi-ai` provider logic so credential-specific request shaping, OAuth refresh-on-auth-error, and provider quirks stay centralized.
+
+#### Member spend and owner activity
+
+Send a scoped key as `Authorization: Bearer …` to `GET /v1/me`. `modelGrants`
+contains its configured selectors (`null` means no explicit model allow-list);
+`models` is the granted, account-filtered catalog. `spend.caps` lists each
+configured limit and the settled spend from this bearer against that side.
+`spend.windows` reports known dollar amounts by calendar window for capped
+and uncapped keys. Reservations affect admission, not settled spend.
+Combined and side caps use billed dollars where available, otherwise the
+catalog estimate; the amount reported as billed is never the estimate.
+
+The gateway bearer can query `GET /admin/api/activity?requestId=…&model=…&key=…`.
+Filters are optional exact matches, combined with AND. `model` is a qualified
+catalog ID; `key` is the name authenticated at admission, not a token or an
+install header. Both APIs return up to 50 newest completed outcomes from a
+profile-local journal of the last 4,096. Each outcome carries the gateway
+request ID, start time, resolved model and provider where known, terminal
+status, safe reason, observed transport attempts, and any reported tokens,
+estimated dollars, or billed dollars. Unverified model selectors are not
+stored verbatim. An SSE outcome can be an error or abort even when its
+initial HTTP response was `200`. `null` means no evidence, not zero.
+
+The catalog's `price_disposition` and inference header
+`x-neopi-price-disposition` distinguish `priced`, explicitly `free`, and
+`unknown`. Capped keys cannot use `unknown` models: a missing dollar rate
+cannot be used to enforce a cap. Uncapped requests can proceed with a visible
+`unknown` disposition, and the outcome explains why no estimate exists. An
+upstream-reported charge, including zero, is shown separately where available.
+
+Rotation starts a new member-visible usage history; it does not reset the
+existing named key's cap. The owner can still query earlier outcomes by key
+name. Install attribution headers never select a member's data. The
+`auth-gateway.activity.sqlite` journal and the spend file live beside each
+profile's key configuration and should remain owner-only.
+
+Scoped video job references are bound to the submitting bearer generation.
+Only that bearer can poll or download the job; an unsigned reference from a
+version before this binding cannot prove scoped ownership. Cost reported on
+completion is settled once even if the same job is polled after a restart.
 
 #### Protocol fidelity and limits
 

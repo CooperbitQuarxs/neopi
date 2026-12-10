@@ -12,6 +12,7 @@ import {
 	modelKind,
 	type ThinkingConfig,
 } from "@oh-my-pi/pi-catalog/types";
+import { type AuthGatewayPriceDisposition, authGatewayPriceDisposition } from "./clients";
 
 export const NATIVE_PROXY_PROVIDER_ID = "proxy";
 export const AUTH_GATEWAY_CATALOG_VERSION = 1;
@@ -38,6 +39,8 @@ export interface AuthGatewayCatalogRow {
 	/** USD per million tokens, using the same rate card as the server. */
 	cost: ModelCost;
 	pricing_status: ModelPricingStatus;
+	/** Whether this rate card can enforce a USD cap; additive to `pricing_status`. */
+	price_disposition?: AuthGatewayPriceDisposition;
 }
 
 /** Project what the host will resolve today; inferred unlisted ids do not enter this catalog. */
@@ -68,6 +71,7 @@ export function authGatewayCatalogRow(model: Model): AuthGatewayCatalogRow {
 			canDisable: getSupportedThinkingLevels(model).includes("off"),
 		},
 		cost: model.cost,
+		price_disposition: authGatewayPriceDisposition(model),
 		pricing_status: getModelPricingStatus(model),
 	};
 }
@@ -106,6 +110,7 @@ const CatalogShape = type({
 			"timeBased?": TimeBasedCostShape,
 		}),
 		pricing_status: "'fixed' | 'free' | 'included' | 'variable' | 'unknown'",
+		"price_disposition?": "'priced' | 'free' | 'unknown'",
 	}).array(),
 });
 

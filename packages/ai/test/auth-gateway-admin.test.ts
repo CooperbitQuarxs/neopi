@@ -107,7 +107,7 @@ describe("auth-gateway admin", () => {
 		hook = new MemoryAdminHook();
 		ledger = new AuthGatewaySpendLedger();
 		refusals = new AuthGatewayRefusalLog();
-		const turn = { content: ["ok"], usage: { input: 10, output: 5, cost: { total: 0.6 } } };
+		const turn = { content: ["ok"], usage: { input: 10, output: 5, billedUsd: 0.6, cost: { total: 0.6 } } };
 		const cost = { input: 1, output: 2, cacheRead: 0, cacheWrite: 0 };
 		alpha = createMockModel({ provider: "mock", id: "alpha", handler: turn, cost });
 		beta = createMockModel({ provider: "mock", id: "beta", handler: turn, cost });
@@ -354,9 +354,8 @@ describe("auth-gateway admin", () => {
 		});
 		expect(logged[1]).toMatchObject({
 			client: "ci",
-			model: "mock/missing",
 			status: 404,
-			message: "Unknown model: mock/missing",
+			message: "Unknown model",
 		});
 		expect(logged[2]).toMatchObject({
 			client: "ci",

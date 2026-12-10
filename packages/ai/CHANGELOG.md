@@ -6,6 +6,7 @@
 
 - Auth-gateway scoped clients can carry money caps per day, week, month or all time, combined or split into input and output dollars, enforced before any upstream call with 429 `insufficient_quota`; capped clients are refused models without price data. ([#735](https://github.com/PsychedelicShayna/neopi/issues/735))
 - Auth-gateway serves an owner-only `/admin` page for keys, grants, budgets, usage, refusal reasons, a would-allow check, and a measure-only account-drain report. ([#735](https://github.com/PsychedelicShayna/neopi/issues/735))
+- Scoped proxy keys can read their granted models, spend and recent outcomes at `/v1/me`; owners can query activity by request, model or key. Unknown pricing is explicit and cannot bypass a dollar cap ([#735](https://github.com/PsychedelicShayna/neopi/issues/735)).
 - Auth-gateway passes through unlisted `provider/id` slugs of served providers and forces live discovery with `POST /v1/models/refresh` (gateway token only). ([#735](https://github.com/PsychedelicShayna/neopi/issues/735))
 - `formatAuthGatewayLink` / `parseAuthGatewayLink` define the `neopi-gateway://` connection-link format, with LAN-address selection for gateways bound to every interface.
 - Share individual broker-backed accounts with NeoProxy through an authenticated, secret-free account catalogue and credential-pinned inference that refreshes the selected account without rotating to siblings.

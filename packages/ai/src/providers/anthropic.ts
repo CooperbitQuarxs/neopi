@@ -2562,6 +2562,14 @@ const streamAnthropicOnce = (
 			const idleTimeoutAbortError = new AIError.StreamTimeoutError(
 				"Anthropic stream stalled while waiting for the next event",
 			);
+			const resetAttemptUsage = (): void => {
+				if (options?.onRetriedUsage) {
+					const report = stream.providerReportedUsage;
+					stream.clearProviderUsage();
+					if (report) options.onRetriedUsage(report.usage, report.timestamp);
+				}
+				output.usage = createEmptyUsage(copilotDynamicHeaders?.premiumRequests);
+			};
 			const resetStreamOutputState = (): void => {
 				providerRetryAttempt = 0;
 				output.content.length = 0;
@@ -2572,7 +2580,7 @@ const streamAnthropicOnce = (
 				output.stopDetails = undefined;
 				output.inputTransformations = undefined;
 				output.providerPayload = undefined;
-				output.usage = createEmptyUsage(copilotDynamicHeaders?.premiumRequests);
+				resetAttemptUsage();
 				output.stopReason = "stop";
 				firstTokenTime = undefined;
 			};
@@ -3511,7 +3519,7 @@ const streamAnthropicOnce = (
 						output.upstreamModel = undefined;
 						output.errorMessage = undefined;
 						output.providerPayload = undefined;
-						output.usage = createEmptyUsage(copilotDynamicHeaders?.premiumRequests);
+						resetAttemptUsage();
 						output.stopReason = "stop";
 						firstTokenTime = undefined;
 						continue;
@@ -3540,7 +3548,7 @@ const streamAnthropicOnce = (
 						output.errorMessage = undefined;
 						output.inputTransformations = undefined;
 						output.providerPayload = undefined;
-						output.usage = createEmptyUsage(copilotDynamicHeaders?.premiumRequests);
+						resetAttemptUsage();
 						output.stopReason = "stop";
 						firstTokenTime = undefined;
 						continue;
@@ -3583,7 +3591,7 @@ const streamAnthropicOnce = (
 							output.errorMessage = undefined;
 							output.inputTransformations = undefined;
 							output.providerPayload = undefined;
-							output.usage = createEmptyUsage(copilotDynamicHeaders?.premiumRequests);
+							resetAttemptUsage();
 							output.stopReason = "stop";
 							firstTokenTime = undefined;
 							continue;
@@ -3617,7 +3625,7 @@ const streamAnthropicOnce = (
 						output.upstreamModel = undefined;
 						output.errorMessage = undefined;
 						output.providerPayload = undefined;
-						output.usage = createEmptyUsage(copilotDynamicHeaders?.premiumRequests);
+						resetAttemptUsage();
 						output.stopReason = "stop";
 						firstTokenTime = undefined;
 						continue;
@@ -3659,7 +3667,7 @@ const streamAnthropicOnce = (
 						output.errorMessage = undefined;
 						output.inputTransformations = undefined;
 						output.providerPayload = undefined;
-						output.usage = createEmptyUsage(copilotDynamicHeaders?.premiumRequests);
+						resetAttemptUsage();
 						output.stopReason = "stop";
 						firstTokenTime = undefined;
 						continue;
@@ -3686,7 +3694,7 @@ const streamAnthropicOnce = (
 						output.upstreamModel = undefined;
 						output.errorMessage = undefined;
 						output.providerPayload = undefined;
-						output.usage = createEmptyUsage(copilotDynamicHeaders?.premiumRequests);
+						resetAttemptUsage();
 						output.stopReason = "stop";
 						firstTokenTime = undefined;
 						continue;
@@ -3726,7 +3734,7 @@ const streamAnthropicOnce = (
 						output.responseId = undefined;
 						output.errorMessage = undefined;
 						output.providerPayload = undefined;
-						output.usage = createEmptyUsage(copilotDynamicHeaders?.premiumRequests);
+						resetAttemptUsage();
 						output.stopReason = "stop";
 						firstTokenTime = undefined;
 						continue;
@@ -3790,7 +3798,7 @@ const streamAnthropicOnce = (
 						output.responseId = undefined;
 						output.errorMessage = undefined;
 						output.providerPayload = undefined;
-						output.usage = createEmptyUsage(copilotDynamicHeaders?.premiumRequests);
+						resetAttemptUsage();
 						output.stopReason = "stop";
 						firstTokenTime = undefined;
 						continue;
@@ -3844,7 +3852,7 @@ const streamAnthropicOnce = (
 					output.errorMessage = undefined;
 					output.stopDetails = undefined;
 					output.providerPayload = undefined;
-					output.usage = createEmptyUsage(copilotDynamicHeaders?.premiumRequests);
+					resetAttemptUsage();
 					output.stopReason = "stop";
 					firstTokenTime = undefined;
 				}

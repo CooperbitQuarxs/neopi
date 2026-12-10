@@ -784,6 +784,8 @@ export interface StreamOptions {
 	 * Optional retry delay hook for tests and transports that need custom scheduling.
 	 */
 	providerRetryWait?: (delayMs: number, signal?: AbortSignal) => Promise<void>;
+	/** Internal metering of a discarded provider result before a replay-safe retry. */
+	onRetriedUsage?: (usage: Usage, timestamp: number, credentialId?: number) => void;
 	/**
 	 * Accept a normal provider stop with no visible text or tool call as a
 	 * successful completion. Passive callers and zero-output cache refreshes use

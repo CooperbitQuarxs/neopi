@@ -40,6 +40,7 @@ import {
 } from "@oh-my-pi/pi-ai/auth-broker";
 import {
 	AUTH_GATEWAY_HEALTH_SERVICE,
+	AuthGatewayActivity,
 	type AuthGatewayClient,
 	AuthGatewayDrainMeter,
 	AuthGatewaySpendFileStore,
@@ -595,6 +596,8 @@ async function serveGateway(
 		store: await AuthGatewaySpendFileStore.open(path.join(getConfigRootDir(), "auth-gateway.spend.json")),
 	});
 	resources.defer(() => spendLedger.close());
+	const activity = await AuthGatewayActivity.open(path.join(getConfigRootDir(), "auth-gateway.activity.sqlite"));
+	resources.defer(() => activity.close());
 	// Measure-only account drain attribution; a bad state file restarts measurement, never blocks requests.
 	const drain = await AuthGatewayDrainMeter.open({
 		path: path.join(getConfigRootDir(), "auth-gateway.drain.json"),
@@ -613,10 +616,12 @@ async function serveGateway(
 		version: VERSION,
 		resolveModel: (id, options) => resolveGatewayModel(id, index, options),
 		listModels: () => index.qualified.values(),
+		isListedModel: model => index.qualified.has(`${model.provider}/${model.id}`),
 		refreshModels,
 		excludeProviders: new Set(cfgDisabledProviders.get(settings)),
 		clients,
 		spendLedger,
+		activity,
 		// The owner's `/admin` page edits the served clients file (or the default one it would create).
 		admin: gatewayToken
 			? createAuthGatewayAdminHook(clientsPath ?? getAuthGatewayClientsPath(), { drainReport: () => drain.report() })

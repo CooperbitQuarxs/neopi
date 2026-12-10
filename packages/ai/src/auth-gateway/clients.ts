@@ -33,6 +33,7 @@
  * the old restriction until they finish, and only then is it lifted. A
  * version's requests share that session's account pin.
  */
+import { getEffectiveTokenCost, getModelPricingStatus } from "@oh-my-pi/pi-catalog/models";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { resolveCredentialIdentityKey } from "../auth/sqlite-credential-store";
 import {
@@ -76,6 +77,10 @@ export interface AuthGatewayClient {
 /** An admitted scoped client, as the gateway's routes see it. */
 export interface AuthGatewayClientScope {
 	readonly name: string;
+	/** Private accounting identity, bound to the verified bearer generation and key name. */
+	readonly memberId: string;
+	/** Configured selectors; account restrictions can narrow the resulting catalog further. */
+	readonly modelGrants: readonly string[] | null;
 	/** False when the client may call every served model. */
 	readonly limitsModels: boolean;
 	/** The client's money cap, if any; enforced by the spend ledger keyed on `name`. */
@@ -83,9 +88,8 @@ export interface AuthGatewayClientScope {
 	/** Whether the client may call `model`. */
 	allows(model: Model<Api>, listCredentials?: (provider: string) => readonly StoredAuthCredential[]): boolean;
 	/**
-	 * The 403 a capped client gets for `model` when the catalog prices neither
-	 * its input nor its output, so its spend could not be counted against the
-	 * cap; `undefined` for a priced model or an uncapped client.
+	 * The 403 a capped client gets for a model without an enforceable USD rate;
+	 * `undefined` for a priced or explicitly free model, or an uncapped key.
 	 */
 	unpricedRefusal(model: Model<Api>): GatewayErrorClassification | undefined;
 	/**
@@ -160,9 +164,20 @@ function validateSpendCap(name: string, spend: unknown): AuthGatewaySpendCap {
 	return cap;
 }
 
-/** Whether the catalog prices `model`: false when both its input and output price are zero. */
+export type AuthGatewayPriceDisposition = "priced" | "free" | "unknown";
+
+/** Dollar-cap semantics, not subscription entitlements or a provider bill. */
+export function authGatewayPriceDisposition(model: Model<Api>): AuthGatewayPriceDisposition {
+	const { input, output, cacheRead, cacheWrite } = getEffectiveTokenCost(model.cost);
+	const rates = [input, output, cacheRead, cacheWrite];
+	if (rates.some(rate => !Number.isFinite(rate) || rate < 0)) return "unknown";
+	if (rates.some(rate => rate > 0)) return "priced";
+	return getModelPricingStatus(model) === "free" ? "free" : "unknown";
+}
+
+/** Whether the catalog gives this model a positive dollar rate. */
 export function isAuthGatewayPricedModel(model: Model<Api>): boolean {
-	return model.cost.input > 0 || model.cost.output > 0;
+	return authGatewayPriceDisposition(model) === "priced";
 }
 
 /**
@@ -248,6 +263,8 @@ type RestrictionSessions = Pick<SessionsApi, "restrict" | "unrestrict">;
 class ClientScope implements AuthGatewayClientScope {
 	readonly name: string;
 	readonly tokenSha256: string;
+	readonly memberId: string;
+	readonly modelGrants: readonly string[] | null;
 	readonly limitsModels: boolean;
 	readonly spend: AuthGatewaySpendCap | undefined;
 	/** Equal for the same entry read again, so a reload that leaves it unchanged keeps the scope and its pin. */
@@ -276,6 +293,8 @@ class ClientScope implements AuthGatewayClientScope {
 		if (!SHA256_HEX.test(client.tokenSha256)) throw invalid(`${name}.tokenSha256`, "expected 64 hex digits");
 		this.name = name;
 		this.tokenSha256 = client.tokenSha256.toLowerCase();
+		this.memberId = hashAuthGatewayToken(`neopi-proxy-member\0${name}\0${this.tokenSha256}`);
+		this.modelGrants = client.models === undefined ? null : [...client.models];
 		// Validated here too, so `AuthGatewayClientTable.set` refuses a bad programmatic cap.
 		this.spend = client.spend === undefined ? undefined : validateSpendCap(name, client.spend);
 		this.#grantsModels = client.models !== undefined;
@@ -349,7 +368,7 @@ class ClientScope implements AuthGatewayClientScope {
 	}
 
 	unpricedRefusal(model: Model<Api>): GatewayErrorClassification | undefined {
-		if (this.spend === undefined || isAuthGatewayPricedModel(model)) return undefined;
+		if (this.spend === undefined || authGatewayPriceDisposition(model) !== "unknown") return undefined;
 		return {
 			status: 403,
 			type: "permission_error",
