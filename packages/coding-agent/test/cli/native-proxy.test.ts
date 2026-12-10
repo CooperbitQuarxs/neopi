@@ -244,11 +244,17 @@ test("native proxy login discovers scoped resolved models and streams beside Neo
 		}
 		expect(await storage.keys.peek("proxy")).toBe(firstKey);
 
-		const old = registry.getProviderModels("neoproxy").find(model => model.id === "old-model")!;
+		const rollback = resolveCliModel({ cliModel: "neoproxy/old-model:high", modelRegistry: registry });
+		expect(rollback).toMatchObject({
+			model: { provider: "neoproxy", id: "old-model" },
+			thinkingLevel: Effort.High,
+		});
+		const old = rollback.model!;
 		const oldResult = await streamSimple(old, context, {
 			apiKey: registry.resolver(old),
 			fetch: localFetch,
 		}).result();
+		expect(oldResult).toMatchObject({ provider: "neoproxy", model: "old-model", stopReason: "stop" });
 		expect(oldResult.content).toContainEqual({ type: "text", text: "legacy answer" });
 		expect(legacyCalls.at(-1)).toEqual(["/v1/chat/completions", "Bearer legacy-key"]);
 
@@ -337,4 +343,4 @@ test("native proxy login discovers scoped resolved models and streams beside Neo
 			else unregisterOAuthProvider(id);
 		}
 	}
-});
+}, 30_000);

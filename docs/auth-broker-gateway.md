@@ -139,8 +139,12 @@ examples collide. No command below changes NeoProxy.
 
 **Before cutover, on the workstation:** from the original NeoProxy client's
 launch directory and environment, record its effective profile, settings path,
-qualified model selector and nonsecret origin. If a wrapper exports profile
-variables, use its effective environment for this check. An explicit
+qualified invocation selector, resolved model ID, and nonsecret origin. Use
+the model ID NeoPi reports for the NeoProxy model (for example the `model`
+field of an assistant `message_end` event from `--mode json`). Record it
+separately: `neoproxy/office-cheap:high` is an invocation selector, but the
+event reports `office-cheap`. If a wrapper exports profile variables, use its
+effective environment for this check. An explicit
 `--profile` wins, then `OMP_PROFILE` (including an explicitly empty value),
 then `PI_PROFILE`; do not assume that omitting the flag means `default`.
 
@@ -154,6 +158,7 @@ LEGACY_DIR=$(npi "${LEGACY_ARGS[@]}" config path)
 printf 'Legacy profile: %s\nLegacy settings directory: %s\n' "$LEGACY_PROFILE" "$LEGACY_DIR"
 npi --profile "$LEGACY_PROFILE" config path
 read -rp 'Original NeoProxy model selector (neoproxy/…): ' LEGACY_MODEL
+read -rp 'Resolved NeoProxy model ID (e.g. office-cheap): ' LEGACY_MODEL_ID
 read -rp 'Original NeoProxy origin (URL only, no credentials): ' LEGACY_ORIGIN
 ```
 
@@ -396,7 +401,7 @@ either backend. Do not start the listeners until this check passes.
      npi --profile "$LEGACY_PROFILE" --config "$ROLLBACK_DIR/no-fallback.yml" \
        -p --mode json --no-session --no-extensions --no-tools --model "$LEGACY_MODEL" \
        'Reply exactly: LEGACY_ROLLBACK_OK' > "$ROLLBACK_DIR/turn.jsonl"
-     jq -es --arg model "${LEGACY_MODEL#neoproxy/}" '
+     jq -es --arg model "$LEGACY_MODEL_ID" '
        map(select(.type == "message_end" and .message.role == "assistant"))
        | last | .message
        | select(.provider == "neoproxy" and .model == $model and .stopReason == "stop")
