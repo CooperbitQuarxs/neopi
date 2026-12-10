@@ -5,11 +5,12 @@ import { logger, openSqliteDatabase } from "@oh-my-pi/pi-utils";
 import { classifyGatewayError } from "../error/gateway";
 import type { Api, AssistantMessage, FetchImpl, Model, Usage } from "../types";
 import { safetyStop } from "../utils/provider-stop-details";
-import { type AuthGatewayPriceDisposition, authGatewayPriceDisposition, hashAuthGatewayToken } from "./clients";
+import { type AuthGatewayPriceDisposition, authGatewayPriceDisposition } from "./clients";
 import { setGatewayActivityHeaders } from "./http";
 import type { AuthGatewaySpendCharge } from "./spend";
+import { AuthGatewayVideoStore } from "./video-store";
 
-const RETAINED_OUTCOMES = 4096;
+const RETAINED_OWNER_OUTCOMES = 4096;
 const RECENT_OUTCOMES = 50;
 
 const REASONS = {
@@ -90,9 +91,16 @@ interface OutcomeFilter {
 /** A bounded journal of sanitized terminal outcomes, independent of spend enforcement. */
 export class AuthGatewayActivity {
 	readonly #db: Database;
-	readonly #insert: Statement<unknown, [string, string | null, string | null, string | null, string]>;
-	readonly #trim: Statement<unknown, [number]>;
-	readonly #claimSettlement: Statement<unknown, [string]>;
+	readonly videoJobs: AuthGatewayVideoStore;
+	// Members are not visible until the host supplies the verified roster.
+	#activeMembers: ReadonlySet<string> = new Set();
+	readonly #pruneMembers: Statement<unknown, [string]>;
+	readonly #write: (
+		outcome: StoredOutcome,
+		memberId: string | null,
+		key: string | null,
+		ownerModel: string | null,
+	) => void;
 	readonly #member: Statement<{ outcome: string }, [string, number]>;
 	readonly #owner: Statement<
 		{ outcome: string; key_name: string | null; model: string | null },
@@ -101,15 +109,46 @@ export class AuthGatewayActivity {
 
 	constructor(db = new Database(":memory:")) {
 		this.#db = db;
+		this.videoJobs = new AuthGatewayVideoStore(db);
 		db.run(`CREATE TABLE IF NOT EXISTS gateway_outcomes (
 			request_id TEXT NOT NULL UNIQUE, member_id TEXT, key_name TEXT, model TEXT, outcome TEXT NOT NULL
 		) STRICT`);
-		db.run("CREATE INDEX IF NOT EXISTS gateway_outcomes_member ON gateway_outcomes (member_id)");
-		db.run("CREATE TABLE IF NOT EXISTS gateway_settlements (id TEXT PRIMARY KEY) STRICT");
-		this.#claimSettlement = db.query("INSERT OR IGNORE INTO gateway_settlements VALUES (?)");
-		this.#insert = db.query("INSERT OR IGNORE INTO gateway_outcomes VALUES (?, ?, ?, ?, ?)");
-		this.#trim = db.query("DELETE FROM gateway_outcomes WHERE rowid <= ?");
-		this.#member = db.query("SELECT outcome FROM gateway_outcomes WHERE member_id = ? ORDER BY rowid DESC LIMIT ?");
+		// Legacy outcomes remain owner-only. Their member_id column is not used or backfilled.
+		db.run("DROP INDEX IF EXISTS gateway_outcomes_member");
+		db.run(`CREATE TABLE IF NOT EXISTS gateway_member_outcomes (
+			member_id TEXT NOT NULL, request_id TEXT NOT NULL, outcome TEXT NOT NULL, UNIQUE (member_id, request_id)
+		) STRICT`);
+		db.run("CREATE INDEX IF NOT EXISTS gateway_member_outcomes_member ON gateway_member_outcomes (member_id)");
+		const insertOwner = db.query(
+			"INSERT OR IGNORE INTO gateway_outcomes (request_id, key_name, model, outcome) VALUES (?, ?, ?, ?)",
+		);
+		const trimOwner = db.query("DELETE FROM gateway_outcomes WHERE rowid <= ?");
+		const insertMember = db.query("INSERT OR IGNORE INTO gateway_member_outcomes VALUES (?, ?, ?)");
+		const trimMember = db.query(`DELETE FROM gateway_member_outcomes WHERE member_id = ?1 AND rowid <= (
+			SELECT rowid FROM gateway_member_outcomes WHERE member_id = ?1 ORDER BY rowid DESC LIMIT 1 OFFSET ?2
+		)`);
+		this.#write = db.transaction(
+			(outcome: StoredOutcome, memberId: string | null, key: string | null, ownerModel: string | null) => {
+				const json = JSON.stringify(outcome);
+				const result = insertOwner.run(outcome.requestId, key, ownerModel, json);
+				if (result.changes > 0 && Number(result.lastInsertRowid) > RETAINED_OWNER_OUTCOMES) {
+					trimOwner.run(Number(result.lastInsertRowid) - RETAINED_OWNER_OUTCOMES);
+				}
+				if (
+					memberId !== null &&
+					this.#activeMembers.has(memberId) &&
+					insertMember.run(memberId, outcome.requestId, json).changes > 0
+				) {
+					trimMember.run(memberId, RECENT_OUTCOMES);
+				}
+			},
+		);
+		this.#pruneMembers = db.query(
+			"DELETE FROM gateway_member_outcomes WHERE member_id NOT IN (SELECT value FROM json_each(?))",
+		);
+		this.#member = db.query(
+			"SELECT outcome FROM gateway_member_outcomes WHERE member_id = ? ORDER BY rowid DESC LIMIT ?",
+		);
 		this.#owner = db.query(`SELECT outcome, key_name, model FROM gateway_outcomes
 			WHERE (?1 IS NULL OR request_id = ?1) AND (?2 IS NULL OR model = ?2) AND (?3 IS NULL OR key_name = ?3)
 			ORDER BY rowid DESC LIMIT ?4`);
@@ -126,28 +165,23 @@ export class AuthGatewayActivity {
 		this.#db.close();
 	}
 
+	/** Replace the active bearer generations and remove histories that no longer have an active bearer. */
+	setActiveMembers(memberIds: ReadonlySet<string>): void {
+		this.#activeMembers = new Set(memberIds);
+		this.#pruneMembers.run(JSON.stringify([...this.#activeMembers]));
+	}
+
 	record(outcome: StoredOutcome, memberId: string | null, key: string | null, ownerModel: string | null): void {
 		try {
-			const result = this.#insert.run(outcome.requestId, memberId, key, ownerModel, JSON.stringify(outcome));
-			if (result.changes > 0 && Number(result.lastInsertRowid) > RETAINED_OUTCOMES) {
-				this.#trim.run(Number(result.lastInsertRowid) - RETAINED_OUTCOMES);
-			}
+			this.#write(outcome, memberId, key, ownerModel);
 		} catch {
 			// A reporting failure must never change the inference response or the spend settlement.
 			logger.warn("auth-gateway activity write failed");
 		}
 	}
 
-	/** Delayed billing (video polls) retains its once-key even after the outcome journal rotates. */
-	claimSettlement(onceKey: string): boolean {
-		try {
-			return this.#claimSettlement.run(hashAuthGatewayToken(onceKey)).changes > 0;
-		} catch {
-			throw new Error("Delayed settlement is unavailable");
-		}
-	}
-
 	forMember(memberId: string): AuthGatewayOutcome[] {
+		if (!this.#activeMembers.has(memberId)) return [];
 		return this.#member.all(memberId, RECENT_OUTCOMES).map(row => readOutcome(row.outcome));
 	}
 
@@ -224,7 +258,12 @@ export class AuthGatewayActivityRequest {
 		if (this.#price !== "unknown") {
 			this.#estimatedUsd = (this.#estimatedUsd ?? 0) + charge.estimatedInputUsd + charge.estimatedOutputUsd;
 		}
-		if (charge.billedUsd !== undefined) this.#billedUsd = (this.#billedUsd ?? 0) + charge.billedUsd;
+		if (charge.billedUsd !== undefined) this.bill(charge.billedUsd);
+	}
+
+	/** Record a bill from a provider response that carries no token or estimate evidence. */
+	bill(billedUsd: number): void {
+		this.#billedUsd = (this.#billedUsd ?? 0) + billedUsd;
 	}
 
 	defer(): void {

@@ -43,7 +43,10 @@ export function setGatewayActivityHeaders(
 	headers.set("x-request-id", requestId);
 	headers.set("request-id", requestId);
 	headers.set("x-neopi-price-disposition", priceDisposition);
-	if (priceDisposition === "unknown" && billedUsd === null) headers.delete("x-litellm-response-cost");
+	if (headers.has("x-litellm-response-cost")) {
+		if (billedUsd !== null) headers.set("x-litellm-response-cost", billedUsd.toString());
+		else if (priceDisposition === "unknown") headers.delete("x-litellm-response-cost");
+	}
 }
 
 /** Error body of the media routes (embeddings, images, rerank, speech, transcriptions, video): `{ error: { code, type, message } }`. */

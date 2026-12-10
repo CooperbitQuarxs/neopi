@@ -73,9 +73,6 @@ import { isEnoent, isRecord, logger } from "@oh-my-pi/pi-utils";
 import type { GatewayErrorClassification } from "../error/gateway";
 import { AUTH_GATEWAY_SPEND_PERIODS, type AuthGatewaySpendCap } from "./clients";
 
-/** Once-keys {@link AuthGatewaySpendLedger.charge} remembers. */
-const ONCE_KEYS_RETAINED = 4096;
-
 /** Scope ids cannot collide with legacy cap names, which cannot contain a control character. */
 const MEMBER_PREFIX = "\0member:";
 
@@ -219,13 +216,26 @@ export interface AuthGatewaySpendRecord extends AuthGatewaySpendAmounts {
 	windowStartMs: number;
 }
 
+/** The receipt and its debit are stored in the same atomic snapshot. */
+interface DelayedSpendReceipt {
+	id: string;
+	expiresAt: number;
+}
+
+interface SpendFileState {
+	windows: AuthGatewaySpendRecord[];
+	delayed: DelayedSpendReceipt[];
+}
+
 /** Where window totals live between gateway runs. */
 export interface AuthGatewaySpendStore {
 	/** The persisted records, read once when a ledger opens. Throws when the store is unreadable. */
 	load(): readonly AuthGatewaySpendRecord[];
-	/** Persist `records`, the ledger's complete state. Returns without waiting on I/O. */
-	save(records: readonly AuthGatewaySpendRecord[]): void;
-	/** Resolves once every save so far is durable (or has failed and been logged). */
+	/** Job debits already present in those same totals. */
+	loadDelayed(): readonly DelayedSpendReceipt[];
+	/** Persist the complete ledger and its receipts together, without waiting on I/O. */
+	save(records: readonly AuthGatewaySpendRecord[], delayed: readonly DelayedSpendReceipt[]): void;
+	/** Resolves once the latest save is durable, or rejects if it could not be saved. */
 	flush(): Promise<void>;
 }
 
@@ -236,6 +246,7 @@ function copyRecord(record: AuthGatewaySpendRecord): AuthGatewaySpendRecord {
 /** Process-lifetime store; a second ledger over the same instance sees the first one's spend. */
 export class AuthGatewayMemorySpendStore implements AuthGatewaySpendStore {
 	#records: AuthGatewaySpendRecord[];
+	#delayed: DelayedSpendReceipt[] = [];
 
 	constructor(records: readonly AuthGatewaySpendRecord[] = []) {
 		this.#records = records.map(copyRecord);
@@ -245,8 +256,13 @@ export class AuthGatewayMemorySpendStore implements AuthGatewaySpendStore {
 		return this.#records.map(copyRecord);
 	}
 
-	save(records: readonly AuthGatewaySpendRecord[]): void {
+	loadDelayed(): readonly DelayedSpendReceipt[] {
+		return this.#delayed;
+	}
+
+	save(records: readonly AuthGatewaySpendRecord[], delayed: readonly DelayedSpendReceipt[]): void {
 		this.#records = records.map(copyRecord);
+		this.#delayed = [...delayed];
 	}
 
 	async flush(): Promise<void> {}
@@ -264,7 +280,7 @@ function isAmount(value: unknown): value is number {
 	return typeof value === "number" && Number.isFinite(value) && value >= 0;
 }
 
-function parseSpendFile(text: string): AuthGatewaySpendRecord[] {
+function parseSpendFile(text: string): SpendFileState {
 	let value: unknown;
 	try {
 		value = JSON.parse(text);
@@ -275,7 +291,7 @@ function parseSpendFile(text: string): AuthGatewaySpendRecord[] {
 		throw new Error(`expected { version: ${SPEND_FILE_VERSION}, windows: [...] }`);
 	}
 	const version = value.version;
-	return value.windows.map((entry: unknown, index): AuthGatewaySpendRecord => {
+	const windows = value.windows.map((entry: unknown, index): AuthGatewaySpendRecord => {
 		if (
 			!isRecord(entry) ||
 			typeof entry.client !== "string" ||
@@ -311,6 +327,24 @@ function parseSpendFile(text: string): AuthGatewaySpendRecord[] {
 		}
 		return { ...key, ...amounts };
 	});
+	const delayed: DelayedSpendReceipt[] = [];
+	if (value.delayed !== undefined) {
+		if (!Array.isArray(value.delayed)) throw new Error("delayed receipts are malformed");
+		const seen = new Set<string>();
+		for (const receipt of value.delayed) {
+			if (
+				!isRecord(receipt) ||
+				typeof receipt.id !== "string" ||
+				!isAmount(receipt.expiresAt) ||
+				seen.has(receipt.id)
+			) {
+				throw new Error("delayed receipt is malformed");
+			}
+			seen.add(receipt.id);
+			delayed.push({ id: receipt.id, expiresAt: receipt.expiresAt });
+		}
+	}
+	return { windows, delayed };
 }
 
 /**
@@ -326,14 +360,16 @@ function parseSpendFile(text: string): AuthGatewaySpendRecord[] {
 export class AuthGatewaySpendFileStore implements AuthGatewaySpendStore {
 	readonly path: string;
 	readonly #records: readonly AuthGatewaySpendRecord[];
+	readonly #delayed: readonly DelayedSpendReceipt[];
 	readonly #loadError: Error | undefined;
 	#pending: string | undefined;
 	#writing: Promise<void> | undefined;
+	#writeFailure: Error | undefined;
 
 	/** `contents` is the file's text, or `undefined` for a store that does not exist yet. */
 	constructor(filePath: string, contents: string | undefined, readError?: unknown) {
 		this.path = filePath;
-		let records: AuthGatewaySpendRecord[] = [];
+		let state: SpendFileState = { windows: [], delayed: [] };
 		let loadError: Error | undefined;
 		if (readError !== undefined) {
 			loadError = new Error(
@@ -341,12 +377,13 @@ export class AuthGatewaySpendFileStore implements AuthGatewaySpendStore {
 			);
 		} else if (contents !== undefined) {
 			try {
-				records = parseSpendFile(contents);
+				state = parseSpendFile(contents);
 			} catch (error) {
 				loadError = new Error(`Corrupt auth-gateway spend store: ${(error as Error).message}`);
 			}
 		}
-		this.#records = records;
+		this.#records = state.windows;
+		this.#delayed = state.delayed;
 		this.#loadError = loadError;
 	}
 
@@ -365,15 +402,25 @@ export class AuthGatewaySpendFileStore implements AuthGatewaySpendStore {
 		return this.#records.map(copyRecord);
 	}
 
-	save(records: readonly AuthGatewaySpendRecord[]): void {
+	loadDelayed(): readonly DelayedSpendReceipt[] {
+		if (this.#loadError) throw this.#loadError;
+		return this.#delayed;
+	}
+
+	save(records: readonly AuthGatewaySpendRecord[], delayed: readonly DelayedSpendReceipt[]): void {
 		// A store that failed to load is evidence; never replace it.
 		if (this.#loadError) return;
-		this.#pending = JSON.stringify({ version: SPEND_FILE_VERSION, windows: records });
+		this.#pending = JSON.stringify({
+			version: SPEND_FILE_VERSION,
+			windows: records,
+			...(delayed.length > 0 && { delayed }),
+		});
 		this.#writing ??= this.#drain();
 	}
 
 	async flush(): Promise<void> {
 		while (this.#writing) await this.#writing;
+		if (this.#writeFailure) throw this.#writeFailure;
 	}
 
 	async #drain(): Promise<void> {
@@ -384,7 +431,9 @@ export class AuthGatewaySpendFileStore implements AuthGatewaySpendStore {
 			try {
 				await Bun.write(tempPath, text, { mode: 0o600 });
 				await fs.rename(tempPath, this.path);
+				this.#writeFailure = undefined;
 			} catch (error) {
+				this.#writeFailure = new Error("Auth-gateway spend snapshot could not be saved");
 				logger.warn("auth-gateway spend store write failed", {
 					error: error instanceof Error ? error.message : String(error),
 				});
@@ -480,7 +529,8 @@ export class AuthGatewaySpendLedger {
 	readonly #historyLength: number;
 	readonly #clients = new Map<string, ClientSpend>();
 	readonly #failure: Error | undefined;
-	readonly #onceKeys = new Set<string>();
+	readonly #delayed = new Map<string, DelayedSpendReceipt>();
+	#trackedMembers: ReadonlySet<string> | undefined;
 
 	constructor(options: AuthGatewaySpendLedgerOptions = {}) {
 		this.#store = options.store ?? new AuthGatewayMemorySpendStore();
@@ -498,9 +548,11 @@ export class AuthGatewaySpendLedger {
 				bucket.startMs = record.windowStartMs;
 				bucket.amounts = copyAmounts(record);
 			}
+			for (const receipt of this.#store.loadDelayed()) this.#delayed.set(receipt.id, receipt);
 		} catch (error) {
 			failure = error instanceof Error ? error : new Error(String(error));
 			this.#clients.clear();
+			this.#delayed.clear();
 			logger.warn("auth-gateway spend store unreadable; refusing capped clients", { error: failure.message });
 		}
 		this.#failure = failure;
@@ -520,8 +572,9 @@ export class AuthGatewaySpendLedger {
 		client: string,
 		cap: AuthGatewaySpendCap,
 		memberId?: string,
+		pendingDebit = false,
 	): AuthGatewaySpendReservation | GatewayErrorClassification {
-		if (this.#failure) return this.#unavailable();
+		if (this.#failure || pendingDebit) return this.#unavailable();
 		const entry = this.#entry(client);
 		this.#roll(entry);
 		const refusal = this.#refusal(entry, cap, memberId !== undefined);
@@ -533,31 +586,58 @@ export class AuthGatewaySpendLedger {
 	}
 
 	/** The refusal {@link admit} would answer for `client` under `cap` now, or `undefined`; reserves nothing. */
-	check(client: string, cap: AuthGatewaySpendCap): GatewayErrorClassification | undefined {
-		if (this.#failure) return this.#unavailable();
+	check(client: string, cap: AuthGatewaySpendCap, pendingDebit = false): GatewayErrorClassification | undefined {
+		if (this.#failure || pendingDebit) return this.#unavailable();
 		const entry = this.#clients.get(client);
 		return entry ? this.#refusal(entry, cap) : undefined;
 	}
 
-	/** Accept a delayed settlement (for example a video poll) at most once per retained job id. */
-	acceptUsage(onceKey: string): boolean {
-		if (this.#onceKeys.has(onceKey)) return false;
-		this.#onceKeys.add(onceKey);
-		if (this.#onceKeys.size > ONCE_KEYS_RETAINED) {
-			for (const oldest of this.#onceKeys) {
-				this.#onceKeys.delete(oldest);
-				break;
-			}
-		}
-		return true;
-	}
-
 	/** Settle without a reservation. Only capped keys settle against a cap name. */
-	charge(client: string | undefined, cost: AuthGatewaySpendCharge, onceKey?: string, memberId?: string): void {
-		if (onceKey !== undefined && !this.acceptUsage(onceKey)) return;
+	charge(client: string | undefined, cost: AuthGatewaySpendCharge, memberId?: string): void {
 		const amounts = chargeAmounts(cost);
 		if (isZero(amounts)) return;
 		this.#settle(client === undefined ? undefined : this.#entry(client), amounts, memberId);
+	}
+
+	/** Complete (or replay) a staged video debit. Its receipt is durable iff its charge is durable. */
+	async settleDelayed(
+		{ id, expiresAt }: DelayedSpendReceipt,
+		client: string | undefined,
+		memberId: string | undefined,
+		cost: AuthGatewaySpendCharge,
+		at: number,
+	): Promise<void> {
+		if (this.#failure) throw new Error("Auth-gateway spend ledger is unavailable");
+		if (!this.#delayed.has(id)) {
+			this.#delayed.set(id, { id, expiresAt });
+			const amounts = chargeAmounts(cost);
+			if (!isZero(amounts))
+				this.#apply(client === undefined ? undefined : this.#entry(client), amounts, memberId, at);
+		}
+		// Resave even on a duplicate receipt: an earlier write might not have reached disk.
+		this.#persist();
+		await this.#store.flush();
+	}
+
+	/** Drop receipts older than the reference lifetime, but never while a debit can be replayed. */
+	expireDelayed(now: number, pending: ReadonlySet<string>): void {
+		let changed = false;
+		for (const [id, { expiresAt }] of this.#delayed) {
+			if (expiresAt <= now && !pending.has(id)) changed = this.#delayed.delete(id) || changed;
+		}
+		if (changed) this.#persist();
+	}
+
+	/** Only admitted bearers and those with a pending video need private windows. Named caps are untouched. */
+	trackMembers(members: ReadonlySet<string>): void {
+		this.#trackedMembers = members;
+		let changed = false;
+		for (const id of this.#clients.keys()) {
+			if (id.startsWith(MEMBER_PREFIX) && !members.has(id.slice(MEMBER_PREFIX.length))) {
+				changed = this.#clients.delete(id) || changed;
+			}
+		}
+		if (changed) this.#persist();
 	}
 
 	/** Settled billing facts for just this bearer generation, independent of named cap totals. */
@@ -660,16 +740,33 @@ export class AuthGatewaySpendLedger {
 	}
 
 	#settle(entry: ClientSpend | undefined, amounts: AuthGatewaySpendAmounts, memberId?: string): void {
-		if (entry) this.#addSpend(entry, amounts);
-		if (memberId !== undefined) this.#addSpend(this.#entry(`${MEMBER_PREFIX}${memberId}`), amounts);
-		if (!this.#failure) this.#store.save(this.#records());
+		this.#apply(entry, amounts, memberId);
+		this.#persist();
 	}
 
-	#addSpend(entry: ClientSpend, amounts: AuthGatewaySpendAmounts): void {
+	#persist(): void {
+		if (!this.#failure) this.#store.save(this.#records(), Array.from(this.#delayed.values()));
+	}
+
+	#apply(
+		entry: ClientSpend | undefined,
+		amounts: AuthGatewaySpendAmounts,
+		memberId: string | undefined,
+		at?: number,
+	): void {
+		if (entry) this.#addSpend(entry, amounts, at);
+		if (memberId !== undefined && (this.#trackedMembers?.has(memberId) ?? true)) {
+			this.#addSpend(this.#entry(`${MEMBER_PREFIX}${memberId}`), amounts, at);
+		}
+	}
+
+	#addSpend(entry: ClientSpend, amounts: AuthGatewaySpendAmounts, at?: number): void {
 		this.#roll(entry);
+		const now = this.#now();
 		for (const period of AUTH_GATEWAY_SPEND_PERIODS) {
-			const bucket = entry.windows[period].amounts;
-			for (const field of AMOUNT_FIELDS) bucket[field] += amounts[field];
+			const bucket = entry.windows[period];
+			if (at !== undefined && spendWindowStart(period, at) < spendWindowStart(period, now)) continue;
+			for (const field of AMOUNT_FIELDS) bucket.amounts[field] += amounts[field];
 		}
 	}
 

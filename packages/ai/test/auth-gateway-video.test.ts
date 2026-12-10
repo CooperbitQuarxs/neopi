@@ -5,6 +5,7 @@ import * as path from "node:path";
 import {
 	AuthGatewayActivity,
 	type AuthGatewayBootOptions,
+	type AuthGatewayClient,
 	type AuthGatewayOutcome,
 	AuthGatewaySpendFileStore,
 	AuthGatewaySpendLedger,
@@ -13,7 +14,6 @@ import {
 } from "@oh-my-pi/pi-ai/auth-gateway";
 import type { AuthGatewayServerHandle } from "@oh-my-pi/pi-ai/auth-gateway/types";
 import { AuthStorage } from "@oh-my-pi/pi-ai/auth-storage";
-import { decodeGatewayJobId, encodeGatewayJobId } from "@oh-my-pi/pi-ai/providers/video-server";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import type { Api, FetchImpl, Model, ModelSpec } from "@oh-my-pi/pi-catalog/types";
 
@@ -43,19 +43,24 @@ function model(id: string, api: Api = "openrouter-video", kind: "video" | undefi
 		baseUrl: "https://openrouter.ai/api/v1",
 		reasoning: false,
 		input: ["text", "image"],
-		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		cost: { input: 1, output: 0, cacheRead: 0, cacheWrite: 0 },
 		contextWindow: null,
 		maxTokens: null,
 		...(kind !== undefined && { kind }),
 	} satisfies ModelSpec<Api>);
 }
 
-async function boot(
-	options: Pick<AuthGatewayBootOptions, "activity" | "clients" | "spendLedger"> = {},
-): Promise<Harness> {
+interface HarnessOptions extends Pick<
+	AuthGatewayBootOptions,
+	"activity" | "clients" | "spendLedger" | "videoPollIntervalMs"
+> {
+	beforeSubmit?: () => Promise<void>;
+}
+
+async function boot({ beforeSubmit, ...options }: HarnessOptions = {}): Promise<Harness> {
 	const dir = await fs.mkdtemp(path.join(os.tmpdir(), "gw-video-"));
 	const storage = await AuthStorage.create(path.join(dir, "auth.db"));
-	storage.keys.setRuntime("openrouter", "openrouter-secret");
+	await storage.credentials.set("openrouter", [{ type: "api_key", source: "login", key: "openrouter-secret" }]);
 	const video = model("google/veo-3.1");
 	const wrongApi = model("openrouter/auto", "openrouter", undefined);
 	const upstream: UpstreamRequest[] = [];
@@ -70,6 +75,7 @@ async function boot(
 			...(body !== undefined && { body }),
 		});
 		if (url.endsWith("/videos") && method === "POST") {
+			await beforeSubmit?.();
 			return Response.json(
 				{
 					id: "job-upstream-123",
@@ -127,9 +133,11 @@ function gatewayHeaders(): Record<string, string> {
 async function submit(
 	harness: Harness,
 	token = "gw-token",
+	signal?: AbortSignal,
 ): Promise<{ response: Response; body: Record<string, unknown> }> {
 	const response = await fetch(`${harness.url}/v1/videos`, {
 		method: "POST",
+		signal,
 		headers: { ...gatewayHeaders(), Authorization: `Bearer ${token}` },
 		body: JSON.stringify({
 			model: "openrouter/google/veo-3.1",
@@ -156,19 +164,17 @@ describe("auth-gateway asynchronous video generation", () => {
 	afterEach(async () => {
 		await close(harness);
 		harness = undefined;
+		vi.restoreAllMocks();
 	});
 
-	it("submits with the broker credential and returns a stateless gateway job id", async () => {
+	it("submits with the broker credential and returns an opaque gateway job id", async () => {
 		harness = await boot();
 		const { response, body } = await submit(harness);
 		expect(response.status).toBe(202);
 		const gatewayId = body.id;
 		expect(typeof gatewayId).toBe("string");
-		expect(decodeGatewayJobId(gatewayId as string)).toEqual({
-			provider: "openrouter",
-			modelId: "google/veo-3.1",
-			upstreamId: "job-upstream-123",
-		});
+		expect(gatewayId).toMatch(/^[0-9a-f-]{36}$/);
+		expect(JSON.stringify(body)).not.toContain("job-upstream-123");
 		expect(body).toMatchObject({
 			status: "pending",
 			polling_url: `${harness.url}/v1/videos/${gatewayId}`,
@@ -243,91 +249,174 @@ describe("auth-gateway asynchronous video generation", () => {
 		});
 	});
 
-	it("binds scoped video polls to their issuing bearer and settles reported cost only once across restart", async () => {
-		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "gw-video-accounting-"));
-		const activityPath = path.join(dir, "activity.sqlite");
-		const spendPath = path.join(dir, "spend.json");
+	it("refuses a second bearer or altered job reference without sending upstream", async () => {
 		const clients = [
 			{ name: "submitter", tokenSha256: hashAuthGatewayToken("video-submitter") },
 			{ name: "other", tokenSha256: hashAuthGatewayToken("video-other") },
 		];
-		const start = async () => {
-			const activity = await AuthGatewayActivity.open(activityPath);
-			const spendLedger = new AuthGatewaySpendLedger({ store: await AuthGatewaySpendFileStore.open(spendPath) });
-			const gateway = await boot({ activity, clients, spendLedger });
-			return {
-				gateway,
-				async close() {
-					await close(gateway);
-					await spendLedger.close();
-					activity.close();
+		const activity = new AuthGatewayActivity();
+		const ledger = new AuthGatewaySpendLedger();
+		const gateway = await boot({ activity, clients, spendLedger: ledger, videoPollIntervalMs: 60_000 });
+		try {
+			const { body, response } = await submit(gateway, "video-submitter");
+			expect(response.status).toBe(202);
+			const ref = String(body.id);
+			const requested = (id: string, key: string) =>
+				fetch(`${gateway.url}/v1/videos/${id}`, {
+					headers: { Authorization: `Bearer ${key}`, "x-omp-install-id": "submitter" },
+				});
+			for (const id of [ref, `${ref}.other`]) {
+				expect((await requested(id, "video-other")).status).toBe(404);
+			}
+			expect(gateway.upstream).toHaveLength(1);
+			expect((await requested(ref, "video-submitter")).status).toBe(200);
+			expect((await requested(ref, "video-submitter")).status).toBe(200);
+			const billed = activity.query({ key: "submitter" }).filter(outcome => outcome.billedUsd !== null);
+			expect(billed.map(outcome => outcome.billedUsd)).toEqual([0.4]);
+			const afterLifetime = Date.now() + 86_400_001;
+			activity.videoJobs.expire(afterLifetime);
+			ledger.expireDelayed(afterLifetime, activity.videoJobs.pendingDebits());
+			expect((await requested(ref, "video-submitter")).status).toBe(404);
+			expect(gateway.upstream).toHaveLength(3);
+		} finally {
+			await close(gateway);
+			activity.close();
+		}
+	});
+
+	for (const interruption of ["before-debit-write", "after-debit-write"] as const) {
+		it(`settles a disconnected, rotated bearer independently and replays ${interruption} exactly once`, async () => {
+			const dir = await fs.mkdtemp(path.join(os.tmpdir(), "gw-video-accounting-"));
+			const activityPath = path.join(dir, "activity.sqlite");
+			const spendPath = path.join(dir, "spend.json");
+			const tempSnapshot = `${spendPath}.${process.pid}.tmp`;
+			const original = "video-submitter";
+			const rotated = "video-submitter-rotated";
+			const capped = (bearer: string): AuthGatewayClient => ({
+				name: "submitter",
+				tokenSha256: hashAuthGatewayToken(bearer),
+				spend: { period: "total", limitUsd: 0.3 },
+			});
+			const firstActivity = await AuthGatewayActivity.open(activityPath);
+			const store = await AuthGatewaySpendFileStore.open(spendPath);
+			const firstLedger = new AuthGatewaySpendLedger({ store });
+			const entered = Promise.withResolvers<void>();
+			const acknowledge = Promise.withResolvers<void>();
+			const interrupted = Promise.withResolvers<void>();
+			if (interruption === "before-debit-write") {
+				// Make the real snapshot writer fail after SQLite stages the debit.
+				await fs.mkdir(tempSnapshot);
+				const flush = store.flush.bind(store);
+				vi.spyOn(store, "flush").mockImplementation(async () => {
+					try {
+						await flush();
+					} catch (error) {
+						interrupted.resolve();
+						throw error;
+					}
+				});
+			} else {
+				// Stop at the other crash boundary: the debit and its receipt are already on disk.
+				vi.spyOn(firstActivity.videoJobs, "finish").mockImplementation(() => {
+					interrupted.resolve();
+					throw new Error("fixture interrupted after the spend snapshot");
+				});
+			}
+			const first = await boot({
+				activity: firstActivity,
+				clients: [capped(original)],
+				spendLedger: firstLedger,
+				videoPollIntervalMs: 10,
+				beforeSubmit: async () => {
+					entered.resolve();
+					await acknowledge.promise;
 				},
-			};
-		};
-		const first = await start();
-		let jobId: unknown;
-		try {
-			const submitted = await submit(first.gateway, "video-submitter");
-			expect(submitted.response.status).toBe(202);
-			jobId = submitted.body.id;
-			const blocked = await fetch(`${first.gateway.url}/v1/videos/${jobId}`, {
-				headers: { Authorization: "Bearer video-other" },
 			});
-			expect(blocked.status).toBe(404);
-			expect(first.gateway.upstream).toHaveLength(1);
-			const polled = await fetch(`${first.gateway.url}/v1/videos/${jobId}`, {
-				headers: { Authorization: "Bearer video-submitter" },
-			});
-			expect(polled.status).toBe(200);
-			await polled.text();
-		} finally {
-			await first.close();
-		}
-		const second = await start();
-		try {
-			const polledAgain = await fetch(`${second.gateway.url}/v1/videos/${jobId}`, {
-				headers: { Authorization: "Bearer video-submitter" },
-			});
-			expect(polledAgain.status).toBe(200);
-			await polledAgain.text();
-			const me = await fetch(`${second.gateway.url}/v1/me`, {
-				headers: { Authorization: "Bearer video-submitter" },
-			});
-			const body = (await me.json()) as { activity: AuthGatewayOutcome[] };
-			expect(body.activity.map(result => [result.attempts, result.billedUsd])).toEqual([
-				[1, null],
-				[1, 0.4],
-				[1, null],
-			]);
-		} finally {
-			await second.close();
-			await fs.rm(dir, { recursive: true, force: true });
-		}
-	});
+			let ref: string;
+			try {
+				const caller = new AbortController();
+				const pending = submit(first, original, caller.signal);
+				await entered.promise;
+				caller.abort();
+				await expect(pending).rejects.toThrow();
+				first.handle.setClients([capped(rotated)]);
+				acknowledge.resolve();
+				await interrupted.promise;
+				const pendingIds = firstActivity.videoJobs.pendingDebits();
+				expect(pendingIds.size).toBe(1);
+				ref = [...pendingIds][0];
+				expect(first.upstream.some(request => request.method === "GET")).toBe(true);
+				expect(
+					(
+						await fetch(`${first.url}/v1/videos/${ref}`, {
+							headers: { Authorization: `Bearer ${rotated}` },
+						})
+					).status,
+				).toBe(404);
+				const upstreamRequests = first.upstream.length;
+				expect((await submit(first, rotated)).response.status).toBe(503);
+				expect(first.upstream).toHaveLength(upstreamRequests);
+			} finally {
+				acknowledge.resolve();
+				await close(first);
+				await firstLedger.close().catch(() => {});
+				firstActivity.close();
+			}
 
-	it("rejects garbage ids and unknown encoded models before upstream dispatch", async () => {
-		harness = await boot();
-		const garbage = await fetch(`${harness.url}/v1/videos/not-base64!`, {
-			headers: { Authorization: "Bearer gw-token" },
+			const activity = await AuthGatewayActivity.open(activityPath);
+			const ledger = new AuthGatewaySpendLedger({ store: await AuthGatewaySpendFileStore.open(spendPath) });
+			expect(activity.videoJobs.pendingDebits().has(ref)).toBe(true);
+			expect(ledger.status("submitter").windows.total.enforcedTotalUsd).toBe(
+				interruption === "before-debit-write" ? 0 : 0.4,
+			);
+			if (interruption === "before-debit-write") await fs.rmdir(tempSnapshot);
+			const settled = Promise.withResolvers<void>();
+			const second = await boot({
+				activity,
+				clients: [capped(rotated)],
+				spendLedger: ledger,
+				videoPollIntervalMs: 10,
+			});
+			vi.spyOn(second.storage.usage, "observe").mockImplementation(() => settled.resolve());
+			try {
+				await settled.promise;
+				expect(ledger.status("submitter").windows.total.enforcedTotalUsd).toBe(0.4);
+				expect(activity.videoJobs.pendingDebits().has(ref)).toBe(false);
+				expect(second.upstream).toEqual([]);
+				expect((await submit(second, rotated)).response.status).toBe(429);
+				expect(second.upstream).toEqual([]);
+				const response = await fetch(`${second.url}/v1/me`, { headers: { Authorization: `Bearer ${rotated}` } });
+				const report = (await response.json()) as { activity: AuthGatewayOutcome[] };
+				expect(report.activity.every(row => row.billedUsd === null)).toBe(true);
+				const expires = Date.now() + 86_400_001;
+				activity.videoJobs.expire(expires);
+				ledger.expireDelayed(expires, activity.videoJobs.pendingDebits());
+				await ledger.flush();
+				const snapshot = (await Bun.file(spendPath).json()) as { windows: { client: string }[]; delayed?: unknown };
+				expect(snapshot.windows.map(row => row.client)).toEqual(Array(4).fill("submitter"));
+				expect(snapshot.delayed).toBeUndefined();
+			} finally {
+				await close(second);
+				await ledger.close();
+				activity.close();
+				await fs.rm(dir, { recursive: true, force: true });
+			}
 		});
-		expect(garbage.status).toBe(400);
-		expect(await garbage.json()).toMatchObject({ error: { code: 400, type: "invalid_request_error" } });
-		const unknownId = encodeGatewayJobId({ provider: "missing", modelId: "video", upstreamId: "job-1" });
-		const unknown = await fetch(`${harness.url}/v1/videos/${unknownId}`, {
-			headers: { Authorization: "Bearer gw-token" },
-		});
-		expect(unknown.status).toBe(404);
-		expect(harness.upstream).toHaveLength(0);
-	});
+	}
 
-	it("rejects models on the wrong API", async () => {
+	it("rejects unknown references and unsupported routes before upstream dispatch", async () => {
 		harness = await boot();
-		const gatewayId = encodeGatewayJobId({ provider: "openrouter", modelId: "openrouter/auto", upstreamId: "job-1" });
-		const response = await fetch(`${harness.url}/v1/videos/${gatewayId}`, {
-			headers: { Authorization: "Bearer gw-token" },
+		for (const id of ["not-a-job!", crypto.randomUUID()]) {
+			const unknown = await fetch(`${harness.url}/v1/videos/${id}`, { headers: gatewayHeaders() });
+			expect(unknown.status).toBe(404);
+		}
+		const wrongApi = await fetch(`${harness.url}/v1/videos`, {
+			method: "POST",
+			headers: gatewayHeaders(),
+			body: JSON.stringify({ model: "openrouter/openrouter/auto", prompt: "A lighthouse" }),
 		});
-		expect(response.status).toBe(400);
-		expect(await response.json()).toMatchObject({
+		expect(wrongApi.status).toBe(400);
+		expect(await wrongApi.json()).toMatchObject({
 			error: { message: expect.stringContaining("does not support video") },
 		});
 		expect(harness.upstream).toHaveLength(0);

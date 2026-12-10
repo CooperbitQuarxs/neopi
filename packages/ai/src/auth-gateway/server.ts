@@ -101,6 +101,7 @@ import { handleTranscriptions } from "./routes/transcriptions";
 import { handleVideoContent, handleVideoPoll, handleVideoSubmit } from "./routes/video";
 import { AuthGatewaySessionStateStore } from "./session-state";
 import { AuthGatewaySpendLedger, type AuthGatewaySpendReservation } from "./spend";
+import { AuthGatewayVideoTracker } from "./video-tracker";
 import { safetyStop } from "../utils/provider-stop-details";
 import type {
 	AuthGatewayAccount,
@@ -1053,6 +1054,8 @@ export interface AuthGatewayRouter {
 	 * route answers 500.
 	 */
 	route(req: Request, peer: string, client?: AuthGatewayClientScope): Promise<Response>;
+	/** Replace active members; retired generations no longer retain private histories or idle spend rows. */
+	setActiveMembers(members: ReadonlySet<string>): void;
 	/**
 	 * Closes the retained provider session state (Codex WebSockets, GitLab Duo
 	 * workflows), whose sockets and timers would otherwise keep the process alive.
@@ -1187,7 +1190,9 @@ export function createAuthGatewayRouter(
 	const spendLedger = hostOpts.spendLedger ?? new AuthGatewaySpendLedger();
 	const ownsActivity = hostOpts.activity === undefined;
 	const activity = hostOpts.activity ?? new AuthGatewayActivity();
-	const baseOpts: AuthGatewayRouteOptions = { ...hostOpts, spendLedger, activity };
+	const videoTracker = new AuthGatewayVideoTracker(hostOpts, activity, spendLedger, hostOpts.videoPollIntervalMs);
+	videoTracker.start(trackSettlement);
+	const baseOpts: AuthGatewayRouteOptions = { ...hostOpts, spendLedger, activity, videoTracker };
 	const listed = new WeakMap<Model<Api>, boolean>();
 	const isListedModel =
 		hostOpts.isListedModel ??
@@ -1234,7 +1239,8 @@ export function createAuthGatewayRouter(
 		// the `finally` below on every exit; a streamed turn holds its own.
 		let spendReservation: AuthGatewaySpendReservation | undefined;
 		if (client?.spend && encodeError) {
-			const admitted = spendLedger.admit(client.name, client.spend, client.memberId);
+			const pendingDebit = activity.videoJobs.blocksCap(client.name);
+			const admitted = spendLedger.admit(client.name, client.spend, client.memberId, pendingDebit);
 			if ("status" in admitted) {
 				trace?.refuse(admitted.status === 429 ? "spend_cap" : "spend_unavailable");
 				logger.info("auth-gateway spend cap refused", {
@@ -1243,7 +1249,7 @@ export function createAuthGatewayRouter(
 					peer,
 					status: admitted.status,
 				});
-				const ownerRefusal = spendLedger.check(client.name, client.spend) ?? admitted;
+				const ownerRefusal = spendLedger.check(client.name, client.spend, pendingDebit) ?? admitted;
 				refuse(ownerRefusal.status, ownerRefusal.type, ownerRefusal.message);
 				return encodeError(admitted.status, admitted.type, admitted.message);
 			}
@@ -1380,15 +1386,13 @@ export function createAuthGatewayRouter(
 				return await handleRerank(opts, req, peer);
 			}
 
-			// Video generation, OpenRouter's asynchronous wire: submit, then poll
-			// and download by the gateway-issued job id (stateless — the id
-			// encodes provider, model, and upstream job).
+			// A server-held record binds the opaque video reference to the submitting bearer generation.
 			if (req.method === "POST" && pathname === "/v1/videos") {
 				return await handleVideoSubmit(opts, req, peer);
 			}
 			const videoJob = req.method === "GET" ? VIDEO_JOB_PATH.exec(pathname) : null;
 			if (videoJob) {
-				const gatewayId = decodeURIComponent(videoJob[1]);
+				const gatewayId = videoJob[1];
 				const handler = videoJob[2] ? handleVideoContent : handleVideoPoll;
 				return await handler(opts, req, peer, gatewayId);
 			}
@@ -1444,9 +1448,17 @@ export function createAuthGatewayRouter(
 	};
 	return {
 		route,
+		setActiveMembers: members => {
+			activity.setActiveMembers(members);
+			videoTracker.setActiveMembers(members);
+		},
 		close: () => {
 			sessionStates.close();
-			if (ownsActivity) activity.close();
+			const pending = videoTracker.stop();
+			if (ownsActivity) {
+				if (pending) void pending.finally(() => activity.close());
+				else activity.close();
+			}
 		},
 	};
 }
@@ -1473,8 +1485,10 @@ export function startAuthGateway(opts: AuthGatewayBootOptions): AuthGatewayServe
 	};
 	const shutdown = new AbortController();
 	const router = createAuthGatewayRouter(routeOpts, track, shutdown.signal);
+	router.setActiveMembers(clients.memberIds());
 	const setClients = (list: readonly AuthGatewayClient[]): void => {
 		clients.set(list);
+		router.setActiveMembers(clients.memberIds());
 		requireBearer = true;
 	};
 	const ownerAuth = { ownerTokens: tokens, authenticateClient: (token: string) => clients.authenticate(token) };
@@ -1484,6 +1498,7 @@ export function startAuthGateway(opts: AuthGatewayBootOptions): AuthGatewayServe
 			? {
 					hook: opts.admin,
 					...ownerAuth,
+					activity,
 					clientScope: name => clients.byName(name),
 					applyClients: setClients,
 					spendLedger,

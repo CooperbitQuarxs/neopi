@@ -133,11 +133,14 @@ describe("spend reservations", () => {
 		expect(ledger.check("ci", { period: "day", inputLimitUsd: 0.1 })).toBeUndefined();
 	});
 
-	it("charges an unreserved cost once per once-key", () => {
+	it("charges an unreserved cost once per retained settlement receipt", async () => {
 		const ledger = new AuthGatewaySpendLedger();
-		ledger.charge("ci", cost(0.4), "video\u0000ci\u0000job-1");
-		ledger.charge("ci", cost(0.4), "video\u0000ci\u0000job-1");
-		ledger.charge("ci", cost(0.4), "video\u0000ci\u0000job-2");
+		const at = Date.now();
+		const expiresAt = at + 86_400_000;
+		const receipt = { id: "job-1", expiresAt };
+		await ledger.settleDelayed(receipt, "ci", undefined, cost(0.4), at);
+		await ledger.settleDelayed(receipt, "ci", undefined, cost(0.4), at);
+		await ledger.settleDelayed({ id: "job-2", expiresAt }, "ci", undefined, cost(0.4), at);
 		expect(ledger.status("ci").windows.total.enforcedTotalUsd).toBeCloseTo(0.8, 10);
 	});
 });

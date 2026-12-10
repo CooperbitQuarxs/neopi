@@ -285,7 +285,7 @@ neopi-gateway://192.168.1.31:4000?token=Zq3…x8&name=blackswan
 | `POST` | `/v1/embeddings`           | bearer | Embeddings, OpenAI wire (`embedding` models on `openai-embeddings`; OpenAI + OpenRouter; 8 MiB cap)                                              |
 | `POST` | `/v1/rerank`               | bearer | Rerank, OpenRouter wire (`rerank` models on `openrouter-rerank`)                                                                                 |
 | `POST` | `/v1/videos`               | bearer | Submit a video generation job, OpenRouter wire (`video` models on `openrouter-video`); answers `202` with gateway-rewritten polling/content URLs |
-| `GET`  | `/v1/videos/:id`           | bearer | Poll a video job. `:id` is gateway-issued and stateless: it encodes provider, model, and upstream job id                                         |
+| `GET`  | `/v1/videos/:id`           | issuing bearer | Poll a video job using its opaque gateway reference, valid for 24 hours                                                                  |
 | `GET`  | `/v1/videos/:id/content`   | bearer | Stream the finished video bytes with the upstream content type                                                                                   |
 
 For `POST /v1/systemone`, TypeSafe models accept TypeSafe's inline `assets` form (`data_base64` only; multipart `part` assets are rejected), and every asset must be referenced in `state`, `instructions`, or `criteria`; other native APIs reject that form with `422`. The existing `images` field remains available for compatible backends and accepts inline data only, for example `images: [{type:'image',data:'<base64>',mimeType:'image/png',detail:'high'}]`; file paths are not supported. Image data must be non-empty standard base64 with valid padding and canonical trailing bits; padding may be omitted. Optional `detail` must be `auto`, `low`, `high`, or `original`. Invalid image fields, or images sent to a judge model without image input, return `422` before provider credential lookup or any upstream request; images are never silently dropped.
@@ -320,8 +320,9 @@ catalog estimate; the amount reported as billed is never the estimate.
 The gateway bearer can query `GET /admin/api/activity?requestId=…&model=…&key=…`.
 Filters are optional exact matches, combined with AND. `model` is a qualified
 catalog ID; `key` is the name authenticated at admission, not a token or an
-install header. Both APIs return up to 50 newest completed outcomes from a
-profile-local journal of the last 4,096. Each outcome carries the gateway
+install header. `/v1/me` keeps the newest 50 outcomes for each live bearer
+independently. The owner API returns up to 50 from the newest 4,096 outcomes
+across the profile. Each outcome carries the gateway
 request ID, start time, resolved model and provider where known, terminal
 status, safe reason, observed transport attempts, and any reported tokens,
 estimated dollars, or billed dollars. Unverified model selectors are not
@@ -336,15 +337,20 @@ cannot be used to enforce a cap. Uncapped requests can proceed with a visible
 upstream-reported charge, including zero, is shown separately where available.
 
 Rotation starts a new member-visible usage history; it does not reset the
-existing named key's cap. The owner can still query earlier outcomes by key
-name. Install attribution headers never select a member's data. The
+existing named key's cap. A retired generation's private spend is removed
+when its pending jobs settle. The owner can still query earlier outcomes by
+key name. Install attribution headers never select a member's data. The
 `auth-gateway.activity.sqlite` journal and the spend file live beside each
 profile's key configuration and should remain owner-only.
 
-Scoped video job references are bound to the submitting bearer generation.
-Only that bearer can poll or download the job; an unsigned reference from a
-version before this binding cannot prove scoped ownership. Cost reported on
-completion is settled once even if the same job is polled after a restart.
+Video references are opaque and bound to the submitting bearer generation
+and original upstream credential. A different, rotated, or expired bearer
+reference cannot poll or download the job. The proxy tracks the accepted job
+and collects any provider bill even if the submitter disconnects or never
+polls. A known pending debit blocks admission against stale cap totals until
+the debit and its receipt are saved together. The gateway can replay an
+interrupted debit after restart without charging again. Expired completed job
+references and their receipts are reclaimed; the billed totals remain.
 
 #### Protocol fidelity and limits
 

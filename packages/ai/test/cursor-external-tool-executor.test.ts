@@ -6,6 +6,7 @@ import { buildGrpcRequest, type CursorOptions, streamCursor } from "@oh-my-pi/pi
 import { encodeStream as encodeChatCompletionsStream } from "@oh-my-pi/pi-ai/providers/openai-chat-server";
 import { streamCursor as streamWithWatchdog } from "@oh-my-pi/pi-ai/providers/register-builtins";
 import { raceWithSignal } from "@oh-my-pi/pi-ai/utils/abort";
+import { providerTransportAttemptScope } from "@oh-my-pi/pi-ai/utils/request-receipt";
 import type {
 	AssistantMessage,
 	Message,
@@ -309,7 +310,11 @@ describe("Cursor runs whose tools an external executor owns", () => {
 	});
 
 	it("hands an MCP call to the client and stops the turn for it", async () => {
-		const { assistant, observed } = await runReadTurn({ externalToolExecutor: true });
+		let attempts = 0;
+		const { assistant, observed } = await providerTransportAttemptScope.run(
+			() => attempts++,
+			() => runReadTurn({ externalToolExecutor: true, transport: "http2" }),
+		);
 		// What the client receives over pi-native: plain JSON, no symbol markers.
 		const received = JSON.parse(JSON.stringify(assistant)) as AssistantMessage;
 		const calls = received.content.filter((block): block is ToolCall => block.type === "toolCall");
@@ -319,6 +324,8 @@ describe("Cursor runs whose tools an external executor owns", () => {
 		expect(calls).toEqual([{ type: "toolCall", id: "call-read-1", name: "read", arguments: { path: "calc.py" } }]);
 		// The model wound up after the handoff, but the client still owes the result.
 		expect(received.stopReason).toBe("toolUse");
+		// The initial Run counts, but request-context and tool replies do not.
+		expect(attempts).toBe(1);
 	});
 
 	it("sends the client's result for a handed-off call on the next request", async () => {

@@ -78,6 +78,7 @@ export interface AuthGatewayAdminContext {
 	/** Admit `clients` now, without waiting for the file reload. */
 	applyClients(clients: readonly AuthGatewayClient[]): void;
 	spendLedger: AuthGatewaySpendLedger;
+	activity: AuthGatewayActivity;
 	refusals: AuthGatewayRefusalLog;
 	/** Resolve `modelId` for `client` exactly as the router's scoped resolver does. */
 	resolveForClient(client: AuthGatewayClientScope, modelId: string): Model<Api> | undefined;
@@ -209,7 +210,7 @@ function wouldAllow(ctx: AuthGatewayAdminContext, name: string, modelId: string)
 	const client = ctx.clientScope(name);
 	if (!client) throw new AdminRequestError(404, `key ${name} is not admitted by the running gateway`);
 	if (client.spend) {
-		const refusal = ctx.spendLedger.check(client.name, client.spend);
+		const refusal = ctx.spendLedger.check(client.name, client.spend, ctx.activity.videoJobs.blocksCap(client.name));
 		if (refusal) return { allowed: false, ...refusal };
 	}
 	const model = ctx.resolveForClient(client, modelId);

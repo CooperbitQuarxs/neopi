@@ -87,6 +87,8 @@ export interface AuthGatewayClientScope {
 	readonly spend?: AuthGatewaySpendCap;
 	/** Whether the client may call `model`. */
 	allows(model: Model<Api>, listCredentials?: (provider: string) => readonly StoredAuthCredential[]): boolean;
+	/** Whether an already-pinned credential still satisfies the current account grant. */
+	allowsCredential(provider: string, row: StoredAuthCredential | undefined): boolean;
 	/**
 	 * The 403 a capped client gets for a model without an enforceable USD rate;
 	 * `undefined` for a priced or explicitly free model, or an uncapped key.
@@ -367,6 +369,13 @@ class ClientScope implements AuthGatewayClientScope {
 		);
 	}
 
+	allowsCredential(provider: string, row: StoredAuthCredential | undefined): boolean {
+		if (!this.#bindsAccounts) return true;
+		if (row?.provider !== provider || row.disabledCause !== null || row.credential.type !== "oauth") return false;
+		const identity = resolveCredentialIdentityKey(provider, row.credential);
+		return identity !== null && (this.#accounts.get(provider)?.has(identity) ?? false);
+	}
+
 	unpricedRefusal(model: Model<Api>): GatewayErrorClassification | undefined {
 		if (this.spend === undefined || authGatewayPriceDisposition(model) !== "unknown") return undefined;
 		return {
@@ -477,6 +486,11 @@ export class AuthGatewayClientTable {
 	/** The client `token` authenticates, if any. */
 	authenticate(token: string): AuthGatewayClientScope | undefined {
 		return this.#byDigest.get(hashAuthGatewayToken(token));
+	}
+
+	/** The bearer generations currently admitted, never a caller-supplied identity. */
+	memberIds(): ReadonlySet<string> {
+		return new Set(Array.from(this.#byDigest.values(), scope => scope.memberId));
 	}
 
 	/** The admitted client named `name`, if any. */

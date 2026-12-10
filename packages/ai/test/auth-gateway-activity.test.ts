@@ -314,10 +314,28 @@ test("replayed empty completion settles both attempts once and keeps explicit ze
 	}
 });
 
+test("the cost header keeps a reported bill when the final unknown-price attempt has none", async () => {
+	let attempts = 0;
+	const h = await boot(async () =>
+		chatStream(++attempts === 1 ? frames({ text: "", input: 20, output: 0, billedUsd: 0.025 }) : frames()),
+	);
+	try {
+		const response = await h.chat(bob, modelId(unknown));
+		expect(response.status).toBe(200);
+		expect(response.headers.get("x-litellm-response-cost")).toBe("0.025");
+		expect((await me(h.get, bob)).activity).toMatchObject([
+			{ attempts: 2, priceDisposition: "unknown", billedUsd: 0.025, estimatedUsd: null },
+		]);
+	} finally {
+		await h.close();
+	}
+});
+
 test("a disconnected stream settles partial usage once; restart preserves it and rotation does not expose it", async () => {
 	const dir = await fs.mkdtemp(path.join(os.tmpdir(), "auth-gateway-activity-"));
 	const activityFile = path.join(dir, "activity.sqlite");
 	const spendFile = path.join(dir, "spend.json");
+	const cappedAlice = { ...aliceKey, spend: { ...aliceKey.spend, limitUsd: 0.07 } };
 	const open = async () => ({
 		activity: await AuthGatewayActivity.open(activityFile),
 		spendLedger: new AuthGatewaySpendLedger({ store: await AuthGatewaySpendFileStore.open(spendFile) }),
@@ -332,7 +350,7 @@ test("a disconnected stream settles partial usage once; restart preserves it and
 					},
 				}),
 			),
-		first,
+		{ ...first, clients: [cappedAlice, bobKey] },
 	);
 	let id: string | null = null;
 	try {
@@ -354,7 +372,7 @@ test("a disconnected stream settles partial usage once; restart preserves it and
 		first.activity.close();
 	}
 	const second = await open();
-	const newer = await boot(async () => chatStream(frames()), second);
+	const newer = await boot(async () => chatStream(frames()), { ...second, clients: [cappedAlice, bobKey] });
 	try {
 		const report = await me(newer.get, alice);
 		expect(report.activity).toMatchObject([
@@ -370,12 +388,15 @@ test("a disconnected stream settles partial usage once; restart preserves it and
 			},
 		]);
 		expect(report.spend.caps[0].spentUsd).toBe(0.08);
-		newer.gateway.setClients([{ ...aliceKey, tokenSha256: hashAuthGatewayToken(rotated) }, bobKey]);
+		newer.gateway.setClients([{ ...cappedAlice, tokenSha256: hashAuthGatewayToken(rotated) }, bobKey]);
 		expect((await newer.get("/v1/me", alice)).status).toBe(401);
 		const after = await me(newer.get, rotated);
 		expect(after.activity).toEqual([]);
 		expect(after.spend.caps[0].spentUsd).toBe(0);
-		expect(await ownerActivity(newer.get, { key: aliceKey.name })).toMatchObject([
+		const stillCapped = await newer.chat(rotated, modelId(priced));
+		expect(stillCapped.status).toBe(429);
+		expect(await stillCapped.text()).not.toContain("$0.08");
+		expect(await ownerActivity(newer.get, { key: aliceKey.name, requestId: id! })).toMatchObject([
 			{ requestId: id, key: aliceKey.name },
 		]);
 	} finally {
