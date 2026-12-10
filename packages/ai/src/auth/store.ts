@@ -224,6 +224,7 @@ export interface CredentialUpstream {
 		binding: CredentialBinding,
 		headers: Record<string, string>,
 		responseStatus: number,
+		capturedAt?: number,
 	): Promise<MeterObservation | undefined>;
 	/**
 	 * Optional store-supplied per-credential usage report lookup. When present,

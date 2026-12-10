@@ -1358,11 +1358,12 @@ export interface UsageApi {
 	}): Promise<UsageReport[] | null>;
 	/** Exact, measure-only samples from the credential authority, if supported by this backend. */
 	meterReports?(options?: { signal?: AbortSignal }): Promise<MeterObservation[]>;
-	/** Parse provider meter headers without mutating ranking, usage history, or block state. */
+	/** Parse provider meter headers without side effects; capturedAt is when the gateway received the response. */
 	observeMeterHeaders?(
 		binding: CredentialBinding,
 		headers: Record<string, string>,
 		responseStatus: number,
+		capturedAt?: number,
 	): Promise<MeterObservation | undefined>;
 	/** Ingest provider usage limits from response headers. */
 	ingestHeaders(

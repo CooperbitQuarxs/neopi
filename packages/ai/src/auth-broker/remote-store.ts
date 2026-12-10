@@ -1409,10 +1409,11 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 		binding: CredentialBinding,
 		headers: Record<string, string>,
 		responseStatus: number,
+		capturedAt = Date.now(),
 	): Promise<MeterObservation | undefined> {
 		this.#noteActivity();
-		if (!this.#hasVisibleMeterBinding(binding)) return { binding, source: "headers", at: Date.now() };
-		const observation = await this.#client.observeMeterHeaders(binding, headers, responseStatus);
+		if (!this.#hasVisibleMeterBinding(binding)) return { binding, source: "headers", at: capturedAt };
+		const observation = await this.#client.observeMeterHeaders(binding, headers, responseStatus, capturedAt);
 		if (!observation) return undefined;
 		if (
 			observation.source !== "headers" ||
@@ -1422,7 +1423,7 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 			(observation.report && observation.report.provider !== binding.provider) ||
 			!this.#hasVisibleMeterBinding(binding)
 		) {
-			return { binding, source: "headers", at: Date.now() };
+			return { binding, source: "headers", at: capturedAt };
 		}
 		return observation;
 	}

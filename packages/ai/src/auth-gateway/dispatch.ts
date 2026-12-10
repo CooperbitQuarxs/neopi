@@ -81,7 +81,7 @@ export interface AuthGatewayRouteOptions {
 	refreshModels?: (provider?: string) => Promise<AuthGatewayModelRefresh | undefined>;
 	/** Providers the host does not serve; `/v1/usage` and `/v1/credentials/check` leave their accounts out. */
 	excludeProviders?: ReadonlySet<string>;
-	/** Upstream transport for every provider call; defaults to global `fetch`. Test seam. */
+	/** Optional upstream transport override; otherwise providers select their default. */
 	fetch?: FetchImpl;
 	/** Private per-request selector, populated by the admitted router, never sent upstream. */
 	credentialId?: string;
@@ -495,12 +495,11 @@ interface MeteredBearer {
  * most recently picked by a retry. The broker checks the binding again.
  */
 export function gatewayMeterAttempts(
-	{ storage, drain, fetch: transport }: AuthGatewayRouteOptions,
+	{ storage, drain }: AuthGatewayRouteOptions,
 	model: Model<Api>,
 	options: SimpleStreamOptions,
 	track?: (task: Promise<void>) => void,
 ) {
-	const baseFetch = transport ?? fetch;
 	if (
 		!drain ||
 		model.resolveHeaders ||
@@ -537,7 +536,7 @@ export function gatewayMeterAttempts(
 		}
 	};
 	let unverifiedTransport = false;
-	const meteredFetch: FetchImpl = async (input, init) => {
+	const onRequest = (input: string | URL | Request, init?: RequestInit) => {
 		const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined));
 		const authorization = headers.get("authorization");
 		const bearer = /^Bearer ([^\s,]+)$/i.exec(authorization ?? "")?.[1];
@@ -553,32 +552,32 @@ export function gatewayMeterAttempts(
 		const accountId = headers.get("chatgpt-account-id");
 		const verified =
 			sent && (!accountId || accountId === sent.accountId) && !headers.has("anthropic-user-profile-id");
-		const response = await baseFetch(input, init);
-		if (!verified || response.redirected) {
-			unverifiedTransport = true;
-			return response;
-		}
-		const observationHeaders = pickMeterHeaders(response.headers);
-		const pending = pendingMeterHeaders.get(drain) ?? 0;
-		if (observationHeaders && storage.usage.observeMeterHeaders && pending < MAX_PENDING_METER_HEADERS) {
-			pendingMeterHeaders.set(drain, pending + 1);
-			const task = storage.usage
-				.observeMeterHeaders(sent.binding, observationHeaders, response.status)
-				.then(observation => {
-					if (observation) drain.observe(observation);
-				})
-				.catch(() => {
-					// Observation failure neither delays nor changes inference.
-				})
-				.finally(() => pendingMeterHeaders.set(drain, (pendingMeterHeaders.get(drain) ?? 1) - 1));
-			track?.(task);
-		}
-		return response;
+		return (response: Pick<Response, "headers" | "status" | "redirected">, capturedAt: number): void => {
+			if (!verified || response.redirected) {
+				unverifiedTransport = true;
+				return;
+			}
+			const observationHeaders = pickMeterHeaders(response.headers);
+			const pending = pendingMeterHeaders.get(drain) ?? 0;
+			if (observationHeaders && storage.usage.observeMeterHeaders && pending < MAX_PENDING_METER_HEADERS) {
+				pendingMeterHeaders.set(drain, pending + 1);
+				const task = storage.usage
+					.observeMeterHeaders(sent.binding, observationHeaders, response.status, capturedAt)
+					.then(observation => {
+						if (observation) drain.observe(observation);
+					})
+					.catch(() => {
+						// Observation failure neither delays nor changes inference.
+					})
+					.finally(() => pendingMeterHeaders.set(drain, (pendingMeterHeaders.get(drain) ?? 1) - 1));
+				track?.(task);
+			}
+		};
 	};
 	return {
 		remember,
 		bindingFor: (id: number | undefined) => (unverifiedTransport || id === undefined ? undefined : byId.get(id)),
-		fetch: storage.usage.observeMeterHeaders ? meteredFetch : baseFetch,
+		onRequest: storage.usage.observeMeterHeaders ? onRequest : undefined,
 	};
 }
 
@@ -586,14 +585,12 @@ export function gatewayMeterAttempts(
 export interface GatewayUsageSettlement {
 	/** When the usage happened, epoch ms; defaults to now. Prices time-based models. */
 	at?: number;
-	/** Verified key name for work collected after the admitted request is gone. */
-	clientName?: string;
+	/** Gateway dispatch lower bound for chat metering; billing still uses {@link at}. */
+	meterStartedAt?: number;
 	/** Explicit USD charge decoded by a route, when it is not on {@link Usage.billedUsd}. */
 	billedUsd?: number;
 	/** Exact credential generation for metered chat usage; unbound traffic is not attributable. */
 	binding?: CredentialBinding;
-	/** A completed media call can affect its provider meter even when it reports no usage numbers. */
-	completedUnboundWork?: boolean;
 }
 
 /**
@@ -639,9 +636,8 @@ function gatewaySpendCharge(model: Model<Api>, usage: Usage, settle: GatewayUsag
  * records both capped and uncapped usage separately from the named cap. Error/aborted turns still record — the
  * provider billed whatever the partial turn consumed; results with neither
  * tokens nor cost (pre-flight failures) are skipped. A split judgment
- * reporting partial usage calls this once per report. Every settled request
- * also reaches the measure-only drain meter, on `credentialId`, the stored
- * credential the request ran on.
+ * reporting partial usage calls this once per report. Chat usage also reaches
+ * the measure-only drain meter, using the available binding.
  */
 export function recordGatewayUsage(
 	opts: AuthGatewayUsageOptions,
@@ -657,9 +653,9 @@ export function recordGatewayUsage(
 		!(costUsd > 0) &&
 		usage.billedUsd === undefined &&
 		settle.billedUsd === undefined;
-	if (emptyUsage && !(opts.drain && settle.completedUnboundWork)) return;
+	if (emptyUsage) return;
 	let charge: AuthGatewaySpendCharge | undefined;
-	if (!emptyUsage && (opts.activityRequest || opts.spendReservation || (opts.client && opts.spendLedger))) {
+	if (opts.activityRequest || opts.spendReservation || (opts.client && opts.spendLedger)) {
 		charge = gatewaySpendCharge(model, usage, settle);
 		opts.activityRequest?.usage(usage, charge);
 		if (opts.spendReservation) opts.spendReservation.charge(charge);
@@ -673,25 +669,25 @@ export function recordGatewayUsage(
 		cacheRead: usage.cacheRead,
 		cacheWrite: usage.cacheWrite,
 	};
-	if (!emptyUsage)
-		opts.storage.usage.observe({
-			provider: model.provider,
-			model: model.id,
-			at: settle.at,
-			usage: tokens,
-			costUsd,
-			client,
-		});
-	if (opts.drain) {
+	opts.storage.usage.observe({
+		provider: model.provider,
+		model: model.id,
+		at: settle.at,
+		usage: tokens,
+		costUsd,
+		client,
+	});
+	if (opts.drain && settle.meterStartedAt !== undefined) {
 		const disposition = authGatewayPriceDisposition(model);
 		const estimate =
 			settle.binding && disposition === "priced" ? (charge ?? gatewaySpendCharge(model, usage, settle)) : undefined;
 		opts.drain.record({
-			client: settle.clientName ?? opts.client?.name,
+			client: opts.client?.name,
 			provider: model.provider,
 			model: model.id,
 			binding: settle.binding,
-			at: settle.at,
+			at: Date.now(),
+			startedAt: settle.meterStartedAt,
 			tokens,
 			costUsd: estimate
 				? estimate.estimatedInputUsd + estimate.estimatedOutputUsd

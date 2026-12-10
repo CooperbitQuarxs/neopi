@@ -44,7 +44,11 @@ type PollIssue = "credential_unavailable" | "poll_failed";
 
 /** Server-held ownership and the recoverable outbox of deferred debits. Contains no bearer tokens. */
 export class AuthGatewayVideoStore {
-	readonly #archive: (state: "dispatched" | "polling" | "unreconciled", id: string | null, reason: VideoIssue) => void;
+	readonly #archive: (
+		state: "dispatched" | "polling" | "unreconciled",
+		id: string | null,
+		reason: VideoIssue,
+	) => boolean;
 
 	constructor(readonly db: Database) {
 		db.run(`CREATE TABLE IF NOT EXISTS gateway_video_jobs (
@@ -78,9 +82,10 @@ export class AuthGatewayVideoStore {
 			SELECT rowid FROM gateway_video_archive ORDER BY rowid DESC LIMIT 1 OFFSET ?
 		)`);
 		this.#archive = db.transaction((state, id, reason) => {
-			if (archive.run(state, id, reason).changes === 0) return;
+			if (archive.run(state, id, reason).changes === 0) return false;
 			remove.run(state, id);
 			trim.run(MAX_ARCHIVED_JOBS);
+			return true;
 		});
 	}
 
@@ -201,8 +206,17 @@ export class AuthGatewayVideoStore {
 		return job.state === "polling" && job.at <= now - POLLING_LIFETIME_MS;
 	}
 
-	archiveAfterLastPoll(id: string): void {
-		this.#archive("polling", id, "polling_deadline");
+	archiveAfterLastPoll(id: string): boolean {
+		return this.#archive("polling", id, "polling_deadline");
+	}
+
+	/** Accepted jobs still contributing unbound usage, including those restored on startup. */
+	pendingMeterWork(): { id: string; provider: string }[] {
+		return this.db
+			.query<{ id: string; provider: string }, []>(
+				"SELECT id, provider FROM gateway_video_jobs WHERE state IN ('polling', 'debit')",
+			)
+			.all();
 	}
 
 	unreconciled({ requestId, model, key }: { requestId?: string; model?: string; key?: string }) {

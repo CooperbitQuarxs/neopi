@@ -1,10 +1,13 @@
+import { Database } from "bun:sqlite";
 import { describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { clearCustomApis } from "@oh-my-pi/pi-ai/api-registry";
-import { startAuthGateway } from "@oh-my-pi/pi-ai/auth-gateway";
-import { AuthStorage } from "@oh-my-pi/pi-ai/auth-storage";
+import { type AuthGatewayDrainUsage, createAuthGatewayRouter, startAuthGateway } from "@oh-my-pi/pi-ai/auth-gateway";
+import { AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai/auth-storage";
+import type { MeterObservation } from "@oh-my-pi/pi-ai/auth/meter-observation";
+import * as coworkTransport from "@oh-my-pi/pi-ai/providers/cowork-fetch";
 import { createMockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
 import { noStoreErrorResponse } from "@oh-my-pi/pi-ai/auth-gateway/http";
 import { encodeStream, parseRequest } from "@oh-my-pi/pi-ai/providers/pi-native-server";
@@ -15,8 +18,10 @@ import type {
 	Context,
 	Usage,
 } from "@oh-my-pi/pi-ai/types";
+import { parseClaudeRateLimitHeaders } from "@oh-my-pi/pi-ai/usage/claude";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
+import { anthropicChunks } from "./helpers/factory-droid";
 
 function makeEventStream(events: AssistantMessageEvent[], final: AssistantMessage): AssistantMessageEventStream {
 	async function* iter() {
@@ -345,6 +350,113 @@ describe("pi-native gateway retry budgets", () => {
 			await fs.rm(dir, { recursive: true, force: true });
 		}
 	});
+});
+
+it("meters native Claude through its default transport and binds both same-bearer attempts", async () => {
+	// If the gateway bypasses coworkFetch, the fallback can only reach this local rejection.
+	const upstream = Bun.serve({
+		hostname: "127.0.0.1",
+		port: 0,
+		fetch: () => new Response("unexpected fallback transport", { status: 400 }),
+	});
+	const storage = new AuthStorage(new SqliteAuthCredentialStore(new Database(":memory:")), {
+		usageProviderResolver: () => undefined,
+		rankingStrategyResolver: () => undefined,
+	});
+	const model = buildModel({
+		provider: "anthropic",
+		id: "claude-sonnet-5",
+		name: "Claude Sonnet",
+		api: "anthropic-messages",
+		baseUrl: upstream.url.origin,
+		reasoning: false,
+		input: ["text"],
+		cost: { input: 3, output: 15, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: 8192,
+		maxTokens: 128,
+	});
+	const observations: MeterObservation[] = [];
+	const settlements: AuthGatewayDrainUsage[] = [];
+	const pending: Promise<void>[] = [];
+	const router = createAuthGatewayRouter(
+		{
+			storage,
+			resolveModel: () => model,
+			drain: {
+				observe: observation => observations.push(observation),
+				record: usage => settlements.push(usage),
+			},
+		},
+		task => pending.push(task),
+	);
+	const access = "sk-ant-oat01-gateway-meter-fixture";
+	const seen: { authorization: string | null; receivedAt: number }[] = [];
+	const send = vi.spyOn(coworkTransport, "coworkFetch").mockImplementation(async (_input, init) => {
+		const first = seen.length === 0;
+		const full = anthropicChunks("retried successfully");
+		const frames = first
+			? [full[0], JSON.stringify({ type: "error", error: { type: "overloaded_error", message: "Overloaded" } })]
+			: full;
+		const wire = frames.map(chunk => `event: ${JSON.parse(chunk).type}\ndata: ${chunk}\n\n`).join("");
+		seen.push({ authorization: new Headers(init?.headers).get("authorization"), receivedAt: Date.now() });
+		return new Response(wire, {
+			headers: {
+				"content-type": "text/event-stream",
+				"anthropic-ratelimit-unified-7d-utilization": first ? "0.21" : "0.73",
+			},
+		});
+	});
+	const capture = vi.spyOn(storage.usage, "observeMeterHeaders");
+	const billing = vi.spyOn(storage.usage, "observe");
+	try {
+		await storage.credentials.set("anthropic", [
+			{ type: "oauth", accountId: "meter-fixture", access, refresh: "unused", expires: Date.now() + 3_600_000 },
+		]);
+		storage.usage.setProvider("anthropic", {
+			id: "anthropic",
+			fetchUsage: async () => null,
+			parseRateLimitHeaders: parseClaudeRateLimitHeaders,
+		});
+		const [row] = storage.credentials.list("anthropic");
+		const response = await router.route(
+			new Request("http://gateway.test/v1/pi/stream", {
+				method: "POST",
+				body: JSON.stringify({ modelId: model.id, context: baseContext, stream: false }),
+			}),
+			"test",
+		);
+		expect(response.status).toBe(200);
+		expect(await response.json()).toMatchObject({
+			message: { content: [{ type: "text", text: "retried successfully" }] },
+		});
+		await Promise.all(pending);
+		expect(seen.map(attempt => attempt.authorization)).toEqual([`Bearer ${access}`, `Bearer ${access}`]);
+		expect(observations.map(observation => observation.report?.limits[0]?.amount)).toMatchObject([
+			{ used: 21 },
+			{ used: 73 },
+		]);
+		expect(settlements).toMatchObject([
+			{ binding: { credentialId: row.id }, tokens: { input: 7, output: 0 } },
+			{ binding: { credentialId: row.id }, tokens: { input: 7, output: 5 } },
+		]);
+		expect(billing.mock.calls).toHaveLength(2);
+		expect(settlements[0]?.at).toBeGreaterThanOrEqual(billing.mock.calls[0][0].at!);
+		for (const [i, attempt] of seen.entries()) {
+			const capturedAt = capture.mock.calls[i]?.[3];
+			if (capturedAt === undefined) throw new Error("meter observation omitted its capture time");
+			expect(capturedAt).toBeGreaterThanOrEqual(attempt.receivedAt);
+			expect(observations[i]?.at).toBe(capturedAt);
+			expect(settlements[i]?.startedAt).toBeLessThanOrEqual(attempt.receivedAt);
+			expect(settlements[i]?.at).toBeGreaterThanOrEqual(capturedAt);
+		}
+	} finally {
+		billing.mockRestore();
+		capture.mockRestore();
+		send.mockRestore();
+		router.close();
+		storage.close();
+		upstream.stop(true);
+	}
 });
 
 describe("pi-native gateway reasoning flags", () => {

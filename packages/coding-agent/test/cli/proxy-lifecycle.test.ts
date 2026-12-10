@@ -14,6 +14,8 @@ const DEADLINE = 90_000;
 function mockBroker(label: string, providers: readonly string[], bootstrapOnly = false) {
 	const token = `${label}-broker-secret`;
 	let ready = true;
+	const routingUsage = Promise.withResolvers<void>();
+	const meterUsage = Promise.withResolvers<void>();
 	const server = Bun.serve({
 		hostname: "127.0.0.1",
 		port: 0,
@@ -39,7 +41,14 @@ function mockBroker(label: string, providers: readonly string[], bootstrapOnly =
 					})),
 				});
 			}
-			if (pathname === "/v1/usage") return Response.json({ generatedAt: now, reports: [] });
+			if (pathname === "/v1/usage") {
+				routingUsage.resolve();
+				return Response.json({ generatedAt: now, reports: [] });
+			}
+			if (pathname === "/v1/usage/meter-reports") {
+				meterUsage.resolve();
+				return new Response(null, { status: 501 });
+			}
 			if (pathname === "/v1/usage/observed") return Response.json({ ok: true });
 			return new Response(null, { status: 404 });
 		},
@@ -47,6 +56,8 @@ function mockBroker(label: string, providers: readonly string[], bootstrapOnly =
 	return {
 		server,
 		token,
+		routingUsage: routingUsage.promise,
+		meterUsage: meterUsage.promise,
 		deny: () => {
 			ready = false;
 		},
@@ -163,6 +174,9 @@ test(
 		let replacement: Bun.Subprocess | undefined;
 		try {
 			const url = await waitForListener(first.stdout);
+			// An older broker can refuse measurement; the proxy still runs its own
+			// normal periodic usage path before any inference asks it to rank keys.
+			await raceWithSignal(Promise.all([broker.routingUsage, broker.meterUsage]), AbortSignal.timeout(10_000));
 			const token = (await Bun.file(path.join(client.root, "auth-gateway.token")).text()).trim();
 			const submit = api(url, "/v1/videos", token, {
 				method: "POST",

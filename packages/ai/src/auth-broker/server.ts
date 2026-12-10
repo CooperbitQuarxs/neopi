@@ -52,6 +52,9 @@ import {
 	credentialUploadRequestSchema,
 	MAX_METER_HEADERS_BODY_BYTES,
 	meterHeadersRequestSchema,
+	METER_HEADERS_CAPTURE_TIME_HEADER,
+	METER_REPORT_SERVER_TIME_HEADER,
+	parseMeterTimestamp,
 } from "./wire-schemas";
 
 const DEFAULT_EXTERNAL_CHANGE_POLL_MS = 250;
@@ -888,7 +891,12 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 					if (!opts.storage.usage.meterReports) return json(501, { error: "meter reports unavailable" });
 					try {
 						const observations = await opts.storage.usage.meterReports({ signal: req.signal });
-						return json(200, { observations }, { "Cache-Control": "no-store" });
+						// Never re-export a clock-aligned estimate as an authoritative broker sample.
+						return json(
+							200,
+							{ observations: observations.filter(observation => observation.timeUncertaintyMs === undefined) },
+							{ "Cache-Control": "no-store", [METER_REPORT_SERVER_TIME_HEADER]: String(Date.now()) },
+						);
 					} catch {
 						return json(502, { error: "meter reports unavailable" });
 					}
@@ -899,13 +907,27 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 					}
 					const parsed = await readMeterHeadersRequest(req);
 					if (!parsed) return json(400, { error: "invalid meter headers request" });
+					const captureHeader = req.headers.get(METER_HEADERS_CAPTURE_TIME_HEADER);
+					// This is a client clock. Only validate its representation, never its age against broker time.
+					const capturedAt = parseMeterTimestamp(captureHeader);
+					if (captureHeader !== null && capturedAt === undefined) {
+						return json(400, { error: "invalid meter headers request" });
+					}
 					try {
 						const observation = await opts.storage.usage.observeMeterHeaders(
 							parsed.binding,
 							parsed.headers,
 							parsed.responseStatus,
+							capturedAt,
 						);
-						return json(200, { observation }, { "Cache-Control": "no-store" });
+						if (observation?.timeUncertaintyMs !== undefined) {
+							return json(200, {}, { "Cache-Control": "no-store" });
+						}
+						const headers: Record<string, string> = { "Cache-Control": "no-store" };
+						if (capturedAt !== undefined && observation?.at === capturedAt) {
+							headers[METER_HEADERS_CAPTURE_TIME_HEADER] = String(capturedAt);
+						}
+						return json(200, { observation }, headers);
 					} catch {
 						return json(502, { error: "meter headers unavailable" });
 					}

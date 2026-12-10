@@ -159,6 +159,7 @@ export async function handleVideoSubmit(opts: AuthGatewayRouteOptions, req: Requ
 				signal.throwIfAborted();
 				if (!dispatched) {
 					tracker.jobs.dispatch(ref);
+					tracker.beginMetering(ref, model.provider);
 					dispatched = true;
 				}
 				return send(input, init);
@@ -186,7 +187,10 @@ export async function handleVideoSubmit(opts: AuthGatewayRouteOptions, req: Requ
 		confirmedRejected = error instanceof VideoApiError && [400, 401, 403, 404, 422].includes(error.status);
 		return req.signal.aborted ? aborted() : videoError(error, "submit", peer);
 	} finally {
-		if (!acknowledged && !tracker.stopped) tracker.jobs.endSubmission(ref, confirmedRejected);
+		if (!acknowledged && !tracker.stopped) {
+			tracker.jobs.endSubmission(ref, confirmedRejected);
+			tracker.endMetering(ref);
+		}
 	}
 }
 

@@ -310,6 +310,16 @@ export const usageResponseSchema: Type<UsageResponse, unknown> = type({
 
 export const MAX_METER_HEADERS_BODY_BYTES = 8 * 1024;
 
+// Optional HTTP headers keep the strict JSON bodies compatible with older peers.
+export const METER_REPORT_SERVER_TIME_HEADER = "X-Auth-Broker-Meter-Server-Time";
+export const METER_HEADERS_CAPTURE_TIME_HEADER = "X-Auth-Broker-Meter-Capture-Time";
+
+export function parseMeterTimestamp(value: string | null): number | undefined {
+	if (value === null || !/^[1-9]\d{0,15}$/.test(value)) return undefined;
+	const timestamp = Number(value);
+	return Number.isSafeInteger(timestamp) ? timestamp : undefined;
+}
+
 const meterBindingSchema = type({
 	"+": "reject",
 	provider: type("string").atLeastLength(1).atMostLength(128),
@@ -361,7 +371,7 @@ const meterReportSchema = type({
 	}),
 });
 
-const meterObservationSchema: FluentType<MeterObservation> = type({
+const meterObservationSchema: FluentType<Omit<MeterObservation, "timeUncertaintyMs">> = type({
 	"+": "reject",
 	binding: meterBindingSchema,
 	source: "'headers' | 'report'",

@@ -7,6 +7,8 @@ export interface MeterObservation {
 	binding: CredentialBinding;
 	source: "headers" | "report";
 	at: number;
+	/** Gateway-only bound on clock alignment error; absent for exact local timestamps. */
+	timeUncertaintyMs?: number;
 	report?: UsageReport;
 }
 

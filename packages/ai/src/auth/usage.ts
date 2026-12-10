@@ -677,15 +677,17 @@ export class UsageService implements UsageApi {
 		binding: CredentialBinding,
 		headers: Record<string, string>,
 		responseStatus: number,
+		capturedAt = Date.now(),
 	): Promise<MeterObservation | undefined> {
 		const store = this.#deps.store;
 		if (!Number.isInteger(responseStatus) || responseStatus < 100 || responseStatus > 599) return undefined;
+		if (!Number.isSafeInteger(capturedAt) || capturedAt <= 0) return undefined;
 		const selected = pickMeterHeaders(headers);
 		if (!selected) return undefined;
-		if (store.observeMeterHeaders) return store.observeMeterHeaders(binding, selected, responseStatus);
+		if (store.observeMeterHeaders) return store.observeMeterHeaders(binding, selected, responseStatus, capturedAt);
 		if (!store.withPinnedUsageTransaction || store.refreshSnapshot || store.fetchUsageReports) return undefined;
 		return store.withPinnedUsageTransaction<MeterObservation | undefined>(binding.credentialId, row => {
-			const at = Date.now();
+			const at = capturedAt;
 			if (!this.#matchesMeterBinding(row, binding)) return { binding, source: "headers", at };
 			const reader = this.providerFor(binding.provider);
 			const parsed = reader?.parseRateLimitHeaders?.(selected, at, { responseStatus });

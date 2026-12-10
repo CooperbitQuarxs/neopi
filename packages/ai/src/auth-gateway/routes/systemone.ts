@@ -43,7 +43,7 @@ function recordJudgmentUsage(
 ): void {
 	const billedUsd = usage.cost.total > 0 ? usage.cost.total : undefined;
 	if (billedUsd === undefined) calculateCost(model, usage);
-	recordGatewayUsage(bootOpts, model, client, usage, { billedUsd, completedUnboundWork: true });
+	recordGatewayUsage(bootOpts, model, client, usage, { billedUsd });
 }
 
 export async function handleSystemOne(
@@ -118,6 +118,7 @@ export async function handleSystemOne(
 		...gatewayRequestLogFields(bootOpts, apiKey),
 	});
 
+	const releaseMeter = bootOpts.drain?.trackTurn?.(model.provider, "unbound");
 	try {
 		const result = await judge.judge(parsed.request, {
 			signal: controller.signal,
@@ -140,5 +141,7 @@ export async function handleSystemOne(
 				: classifyGatewayError(error);
 		logger.warn("auth-gateway judgment failed", { format: "systemone", error: classified.message, peer });
 		return noStoreErrorResponse(classified.status, classified.type, classified.message);
+	} finally {
+		releaseMeter?.();
 	}
 }

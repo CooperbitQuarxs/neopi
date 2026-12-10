@@ -96,6 +96,7 @@ import type {
 	StreamOptions,
 	ThinkingBudgets,
 	ToolChoice,
+	Usage,
 } from "./types";
 import { getHeaderCaseInsensitive, resolveCacheRetention } from "./utils";
 import { AssistantMessageEventStream } from "./utils/event-stream";
@@ -1520,6 +1521,7 @@ function streamSimpleRequest<TApi extends Api>(
 				bufferedEvents.length = 0;
 			};
 
+			const onRetriedUsage = requestOptions.onRetriedUsage;
 			try {
 				const attemptOptions = {
 					...requestOptions,
@@ -1528,6 +1530,10 @@ function streamSimpleRequest<TApi extends Api>(
 					oauthIdentity,
 					prepareReplayContext: credentialScope?.prepareReplayContext,
 					fetch: wrapFetchForCredentialScope(requestOptions.fetch ?? fetch, credentialScope),
+					// Provider-internal retries stay inside this attempt's credential fence.
+					onRetriedUsage: onRetriedUsage
+						? (usage: Usage, timestamp: number) => onRetriedUsage(usage, timestamp, credentialId)
+						: undefined,
 				};
 				const inner =
 					observation && canObserve

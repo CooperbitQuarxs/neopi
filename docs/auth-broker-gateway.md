@@ -301,13 +301,21 @@ or insufficient. Coupled windows overlap; do not add their drain percentages.
 
 Chat usage is correlated on the exact credential generation across all four
 ingress codecs. Claude and Codex HTTP rate-limit headers are captured from the
-actual upstream exchange and checked by the broker. A replaced bearer starts a
-new series; no credential material or binding fingerprint is returned by the
-gateway API. Header observations do not calibrate against unsettled streaming
-usage. Media and other unverifiable upstream work stay unbound and suppress
-attribution and external-usage inference in overlapping provider intervals.
-Scoped keys do not receive account meter data through `/v1/me`. Measurement
-does not change routing or enforce a quota.
+actual upstream exchange without replacing its transport. The broker validates
+the binding; the gateway orders header readings by when it received them and
+uses a clock uncertainty bound for broker reports. An interval with uncertain
+timing or overlapping unsettled work does not train the forecast.
+
+The current view uses the gateway's visible credential snapshot. Replaced or
+removed credentials appear only in history without a current forecast, and no
+credential material or binding fingerprint is returned. Media stays unbound
+from dispatch through completion, or through settlement for asynchronous video
+jobs, including those that end without a bill. It suppresses attribution and
+external-usage inference in overlapping provider intervals.
+
+The normal periodic quota refresh still warms routing data and reconciles
+credential blocks independently of measurement. Scoped keys receive no account
+meter data through `/v1/me`. Measurement never changes routing or enforces a quota.
 
 For `POST /v1/systemone`, TypeSafe models accept TypeSafe's inline `assets` form (`data_base64` only; multipart `part` assets are rejected), and every asset must be referenced in `state`, `instructions`, or `criteria`; other native APIs reject that form with `422`. The existing `images` field remains available for compatible backends and accepts inline data only, for example `images: [{type:'image',data:'<base64>',mimeType:'image/png',detail:'high'}]`; file paths are not supported. Image data must be non-empty standard base64 with valid padding and canonical trailing bits; padding may be omitted. Optional `detail` must be `auto`, `low`, `high`, or `original`. Invalid image fields, or images sent to a judge model without image input, return `422` before provider credential lookup or any upstream request; images are never silently dropped.
 

@@ -55,13 +55,14 @@ export async function handleRerank(bootOpts: AuthGatewayRouteOptions, req: Reque
 		...gatewayRequestLogFields(bootOpts, apiKey),
 	});
 
+	const releaseMeter = bootOpts.drain?.trackTurn?.(model.provider, "unbound");
 	try {
 		const result = await rerank(model, parsed.request, {
 			apiKey: buildGatewayApiKeyResolver(bootOpts, model, sessionId, apiKey, controller.signal, "rerank", peer),
 			fetch: bootOpts.fetch,
 			signal: controller.signal,
 		});
-		recordGatewayUsage(bootOpts, model, client, result.usage, { completedUnboundWork: true });
+		recordGatewayUsage(bootOpts, model, client, result.usage);
 		return json(
 			200,
 			rerankWire.encodeResponse(
@@ -77,5 +78,7 @@ export async function handleRerank(bootOpts: AuthGatewayRouteOptions, req: Reque
 		const classified = classifyGatewayError(error);
 		logger.warn("auth-gateway rerank failed", { format: "rerank", error: classified.message, peer });
 		return codedErrorResponse(classified.status, classified.type, classified.message);
+	} finally {
+		releaseMeter?.();
 	}
 }

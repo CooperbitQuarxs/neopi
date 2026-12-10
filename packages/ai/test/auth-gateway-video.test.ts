@@ -14,9 +14,11 @@ import {
 } from "@oh-my-pi/pi-ai/auth-gateway";
 import type { AuthGatewayServerHandle } from "@oh-my-pi/pi-ai/auth-gateway/types";
 import { AuthStorage } from "@oh-my-pi/pi-ai/auth-storage";
+import { bindMeterCredential } from "@oh-my-pi/pi-ai/auth/meter-observation";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import type { Api, FetchImpl, Model, ModelSpec } from "@oh-my-pi/pi-catalog/types";
 import { raceWithSignal } from "../src/utils/abort";
+import { mediaMeterFixture } from "./helpers/media-meter";
 
 const VIDEO_BYTES = new Uint8Array([0, 0, 0, 24, 0x66, 0x74, 0x79, 0x70]);
 
@@ -53,7 +55,7 @@ function model(id: string, api: Api = "openrouter-video", kind: "video" | undefi
 
 interface HarnessOptions extends Pick<
 	AuthGatewayBootOptions,
-	"activity" | "clients" | "spendLedger" | "videoPollIntervalMs" | "videoShutdownGraceMs"
+	"activity" | "clients" | "drain" | "spendLedger" | "videoPollIntervalMs" | "videoShutdownGraceMs"
 > {
 	bearerTokens?: AuthGatewayBootOptions["bearerTokens"];
 	beforeSubmit?: (signal: AbortSignal) => Promise<void>;
@@ -183,6 +185,36 @@ describe("auth-gateway asynchronous video generation", () => {
 		await close(harness);
 		harness = undefined;
 		vi.restoreAllMocks();
+	});
+
+	it("covers an accepted video until terminal no-bill settlement and then releases its unbound span", async () => {
+		const measurement = mediaMeterFixture();
+		harness = await boot({
+			drain: measurement.meter,
+			videoPollIntervalMs: 60_000,
+			beforePoll: () => Response.json({ id: "job-upstream-123", status: "completed" }),
+		});
+		const binding = bindMeterCredential(harness.storage.credentials.list("openrouter")[0]);
+		if (!binding) throw new Error("missing fixture credential");
+		measurement.read(binding, 0.1);
+		measurement.tick();
+		const { response, body } = await submit(harness);
+		expect(response.status).toBe(202);
+		measurement.tick();
+		expect(measurement.read(binding, 0.2)?.observations.at(-1)).toMatchObject({
+			state: "stale",
+			reason: "unbound-traffic",
+		});
+		measurement.tick();
+		const poll = await fetch(`${harness.url}/v1/videos/${body.id}`, { headers: gatewayHeaders() });
+		expect(await poll.json()).toMatchObject({ status: "completed" });
+		measurement.tick();
+		expect(measurement.read(binding, 0.3)?.observations.at(-1)).toMatchObject({
+			state: "stale",
+			reason: "unbound-traffic",
+		});
+		measurement.tick();
+		expect(measurement.read(binding, 0.4)?.observations.at(-1)).toMatchObject({ state: "external" });
 	});
 
 	it("submits with the broker credential and returns an opaque gateway job id", async () => {
@@ -610,8 +642,9 @@ describe("auth-gateway asynchronous video generation", () => {
 			} else {
 				const archive = activity.videoJobs.archiveAfterLastPoll.bind(activity.videoJobs);
 				vi.spyOn(activity.videoJobs, "archiveAfterLastPoll").mockImplementation(id => {
-					archive(id);
+					const archived = archive(id);
 					terminal.resolve();
+					return archived;
 				});
 			}
 			const stagingFailed = Promise.withResolvers<void>();

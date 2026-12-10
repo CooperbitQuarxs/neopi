@@ -49,6 +49,7 @@ import { deterministicUuid } from "../utils/deterministic-id";
 import { parseBind } from "../utils/parse-bind";
 import { providerTransportAttemptScope } from "../utils/request-receipt";
 import { resolvePeer } from "../utils/resolve-peer";
+import { providerTransportResponseScope } from "../utils/transport-fetch";
 import { AuthGatewayActivity, AuthGatewayActivityRequest } from "./activity";
 import {
 	AUTH_GATEWAY_ACTIVITY_PATH,
@@ -355,11 +356,13 @@ function chatUsageSettler(
 	client: ClientUsageIdentity,
 	credentialBinding: (id: number | undefined) => CredentialBinding | undefined,
 ) {
+	const meterStartedAt = bootOpts.drain ? Date.now() : undefined;
 	let discarded: WeakSet<Usage> | undefined;
 	const settle = (usage: Usage, timestamp: number, credentialId?: number): void => {
 		if (discarded?.has(usage)) return;
 		recordGatewayUsage(bootOpts, model, client, usage, {
 			at: timestamp || undefined,
+			meterStartedAt,
 			binding: credentialBinding(credentialId),
 		});
 	};
@@ -490,7 +493,6 @@ async function handleFormatEndpoint(
 	streamOpts.providerSessionState = lease.states;
 	const meter = gatewayMeterAttempts(bootOpts, model, streamOpts, trackSettlement);
 	meter?.remember(apiKey);
-	if (meter) streamOpts.fetch = meter.fetch;
 	streamOpts.apiKey = replay.wrap(
 		buildGatewayApiKeyResolver(bootOpts, model, sessionId, apiKey, controller.signal, route.label, peer, resolved => {
 			lease.updateAccount(resolveGatewayAccount(resolved));
@@ -515,10 +517,12 @@ async function handleFormatEndpoint(
 	if (!parsed.stream) {
 		try {
 			if (controller.signal.aborted) return clientClosedResponse(route);
-			const message = await completeSimple(model, parsed.context, {
-				...streamOpts,
-				onAttempt: result => usage.settle(result.usage, result.timestamp, result.credentialId),
-			});
+			const message = await providerTransportResponseScope.run(meter?.onRequest, () =>
+				completeSimple(model, parsed.context, {
+					...streamOpts,
+					onAttempt: result => usage.settle(result.usage, result.timestamp, result.credentialId),
+				}),
+			);
 			replay.record(message);
 			if (controller.signal.aborted) return clientClosedResponse(route);
 			if (safetyStop(message)) bootOpts.activityRequest?.refuse("upstream_refusal");
@@ -577,7 +581,9 @@ async function handleFormatEndpoint(
 		let events: AssistantMessageEventStream;
 		try {
 			if (controller.signal.aborted) return clientClosedResponse(route);
-			events = streamSimple(model, parsed.context, streamOpts);
+			events = providerTransportResponseScope.run(meter?.onRequest, () =>
+				streamSimple(model, parsed.context, streamOpts),
+			);
 		} catch (error) {
 			const classified = classifyGatewayError(error);
 			logger.warn("auth-gateway streamSimple threw", { format: route.label, error: classified.message, peer });
@@ -735,7 +741,6 @@ async function handlePiNative(
 	}
 	const meter = gatewayMeterAttempts(bootOpts, model, streamOpts, trackSettlement);
 	meter?.remember(apiKey);
-	if (meter) streamOpts.fetch = meter.fetch;
 	streamOpts.apiKey = replay.wrap(
 		buildGatewayApiKeyResolver(bootOpts, model, sessionId, apiKey, controller.signal, "pi-native", peer, resolved => {
 			lease.updateAccount(resolveGatewayAccount(resolved));
@@ -761,10 +766,12 @@ async function handlePiNative(
 	if (!parsed.stream) {
 		try {
 			if (controller.signal.aborted) return aborted();
-			const message = await completeSimple(model, parsed.context, {
-				...streamOpts,
-				onAttempt: result => usage.settle(result.usage, result.timestamp, result.credentialId),
-			});
+			const message = await providerTransportResponseScope.run(meter?.onRequest, () =>
+				completeSimple(model, parsed.context, {
+					...streamOpts,
+					onAttempt: result => usage.settle(result.usage, result.timestamp, result.credentialId),
+				}),
+			);
 			replay.record(message);
 			if (controller.signal.aborted) return aborted();
 			if (safetyStop(message)) bootOpts.activityRequest?.refuse("upstream_refusal");
@@ -819,7 +826,9 @@ async function handlePiNative(
 		let events: AssistantMessageEventStream;
 		try {
 			if (controller.signal.aborted) return aborted();
-			events = streamSimple(model, parsed.context, streamOpts);
+			events = providerTransportResponseScope.run(meter?.onRequest, () =>
+				streamSimple(model, parsed.context, streamOpts),
+			);
 		} catch (error) {
 			const classified = classifyGatewayError(error);
 			logger.warn("auth-gateway streamSimple threw", { format: "pi-native", error: classified.message, peer });

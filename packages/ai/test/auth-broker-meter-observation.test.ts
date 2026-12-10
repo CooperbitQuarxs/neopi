@@ -7,10 +7,13 @@ import {
 	RemoteAuthCredentialStore,
 	startAuthBroker,
 } from "@oh-my-pi/pi-ai/auth-broker";
+import { METER_HEADERS_CAPTURE_TIME_HEADER, METER_REPORT_SERVER_TIME_HEADER } from "../src/auth-broker/wire-schemas";
+import { AuthGatewayDrainMeter } from "../src/auth-gateway/drain";
 import { bindMeterCredential } from "../src/auth/meter-observation";
 import type { OAuthCredential } from "../src/auth/types";
 import type { UsageReport } from "../src/usage";
 import { parseClaudeRateLimitHeaders } from "../src/usage/claude";
+import { openaiCodexUsageProvider } from "../src/usage/openai-codex";
 
 const provider = "anthropic";
 const token = "broker-test-token";
@@ -35,16 +38,16 @@ function oauth(id: string): OAuthCredential {
 	};
 }
 
-function meterReport(fraction: number): UsageReport {
+function meterReport(fraction: number, fetchedAt = Date.now(), resetsAt = fetchedAt + 60_000): UsageReport {
 	return {
 		provider,
-		fetchedAt: Date.now(),
+		fetchedAt,
 		limits: [
 			{
 				id: "anthropic:5h",
 				label: "private-label",
 				scope: { provider, accountId: "private-account", orgId: "private-org", windowId: "5h", shared: true },
-				window: { id: "5h", label: "private-window-label", durationMs: 18_000_000, resetsAt: Date.now() + 60_000 },
+				window: { id: "5h", label: "private-window-label", durationMs: 18_000_000, resetsAt },
 				amount: { unit: "percent", usedFraction: fraction },
 				notes: ["private-note"],
 			},
@@ -167,7 +170,9 @@ test("meter reports are pinned, sanitized and filtered to the remote account poo
 	expect(first.report?.limits[0].scope).toEqual({ provider, windowId: "5h", shared: true });
 	expect(first.report?.metadata).toEqual({ inactiveSharedGates: ["7d"] });
 	expect(JSON.stringify(first.report)).not.toContain("private-");
-	expect(await usage.meterReports!()).toEqual([{ ...first, at: expect.any(Number) }]);
+	const [cached] = await usage.meterReports!();
+	expect(cached.binding).toEqual(first.binding);
+	expect(cached.report?.limits).toEqual(first.report?.limits);
 	expect(tokens.sort()).toEqual([oauth("a").access, oauth("b").access]);
 	expect(refresh).not.toHaveBeenCalled();
 	expect(storage.usage.history()).toEqual([]);
@@ -198,10 +203,134 @@ test("a report read racing a bearer rotation rejects the old generation instead 
 	} finally {
 		release.resolve();
 	}
-	expect(await pending).toEqual([{ binding: oldBinding, source: "report", at: expect.any(Number) }]);
+	expect(await pending).toEqual([
+		{ binding: oldBinding, source: "report", at: expect.any(Number), timeUncertaintyMs: expect.any(Number) },
+	]);
 	const [replacement] = await usage.meterReports!();
 	expect(replacement.binding).not.toEqual(oldBinding);
 	expect(replacement.binding.credentialId).toBe(row.id);
 	expect(replacement.report?.limits[0].amount.usedFraction).toBe(0.6);
 	expect(refresh).not.toHaveBeenCalled();
+});
+
+test("a broker six minutes ahead reports gateway-time readings without refreshing cached ages or shifting absolute resets", async () => {
+	await store.saveOAuth(provider, oauth("a"));
+	const skew = 6 * 60_000;
+	const fetchedAt = Date.now() - 4 * 60_000;
+	const resetsAt = fetchedAt + 5 * 60 * 60_000;
+	const fetchUsage = vi.fn(async () => meterReport(0.5, fetchedAt, resetsAt));
+	storage.usage.setProvider(provider, { id: provider, fetchUsage });
+	const now = () => Date.now() - skew;
+	client = new AuthBrokerClient({ url: broker.url, token, now });
+	const { usage } = await connect();
+	for (let index = 0; index < 2; index++) {
+		const startedAt = now();
+		const [observation] = await usage.meterReports!();
+		const uncertainty = observation.timeUncertaintyMs!;
+		expect(uncertainty).toBeGreaterThan(0);
+		expect(uncertainty).toBeLessThanOrEqual(Math.ceil((now() - startedAt) / 2) + 1);
+		expect(observation.at).toBeLessThanOrEqual(now());
+		expect(Math.abs(observation.report!.fetchedAt - (fetchedAt - skew))).toBeLessThanOrEqual(uncertainty);
+		expect(observation.report?.limits[0].window?.resetsAt).toBe(resetsAt);
+	}
+	expect(fetchUsage).toHaveBeenCalledTimes(1);
+});
+
+test("a skewed broker withholds reset deadlines that may have been derived from its clock", async () => {
+	const codex = "openai-codex";
+	await store.saveOAuth(codex, oauth("codex"));
+	const fetchImpl = Object.assign(
+		async () =>
+			Response.json({
+				rate_limit: {
+					primary_window: { used_percent: 21, limit_window_seconds: 18_000, reset_after_seconds: 1_800 },
+				},
+			}),
+		{
+			preconnect: () => {
+				throw new Error("unexpected preconnect in meter fixture");
+			},
+		},
+	);
+	storage.usage.setProvider(codex, {
+		...openaiCodexUsageProvider,
+		fetchUsage: params => openaiCodexUsageProvider.fetchUsage(params, { fetch: fetchImpl }),
+	});
+	const [local] = await storage.usage.meterReports!();
+	expect(local.report?.limits[0].window?.resetsAt).toBeGreaterThan(Date.now());
+	client = new AuthBrokerClient({ url: broker.url, token, now: () => Date.now() - 6 * 60_000 });
+	const { usage } = await connect();
+	const [remoteObservation] = await usage.meterReports!();
+	expect(remoteObservation.report?.limits[0].amount.usedFraction).toBeCloseTo(0.21);
+	expect(remoteObservation.report?.limits[0].window?.resetsAt).toBeUndefined();
+});
+
+test("inverted broker header posts keep the later upstream reading, even with a faster gateway clock", async () => {
+	await store.saveOAuth(provider, oauth("a"));
+	storage.usage.setProvider(provider, {
+		id: provider,
+		fetchUsage: async () => null,
+		parseRateLimitHeaders: parseClaudeRateLimitHeaders,
+	});
+	const now = () => Date.now() + 6 * 60_000;
+	const olderAt = now() - 200;
+	const newerAt = olderAt + 100;
+	const releaseOlder = Promise.withResolvers<void>();
+	client = new AuthBrokerClient({
+		url: broker.url,
+		token,
+		now,
+		fetchImpl: (async (input, init) => {
+			if (new Headers(init?.headers).get(METER_HEADERS_CAPTURE_TIME_HEADER) === String(olderAt)) {
+				await releaseOlder.promise;
+			}
+			return fetch(input, init);
+		}) as typeof fetch,
+	});
+	const { usage } = await connect();
+	const binding = bindMeterCredential(remote!.listAuthCredentials(provider)[0])!;
+	const headers = (fraction: string) => ({ "anthropic-ratelimit-unified-5h-utilization": fraction });
+	const meter = new AuthGatewayDrainMeter({ now, sample: async () => [] });
+	const olderPending = usage.observeMeterHeaders!(binding, headers("0.21"), 200, olderAt);
+	const newer = await usage.observeMeterHeaders!(binding, headers("0.73"), 200, newerAt).finally(releaseOlder.resolve);
+	const older = await olderPending;
+	expect(newer?.at).toBe(newerAt);
+	expect(newer?.report?.fetchedAt).toBe(newerAt);
+	expect(older?.at).toBe(olderAt);
+	expect(older?.report?.fetchedAt).toBe(olderAt);
+	meter.observe(newer!);
+	meter.observe(older!);
+	const tied = await usage.observeMeterHeaders!(binding, headers("0.12"), 200, newerAt);
+	meter.observe(tied!);
+	const [window] = meter.report().accounts[0].windows;
+	expect(window.readingAt).toBe(newerAt);
+	expect(window.usedPct).toBeCloseTo(73);
+});
+
+test("legacy brokers cannot supply exact header timing or bounded report timing by accident", async () => {
+	await store.saveOAuth(provider, oauth("a"));
+	storage.usage.setProvider(provider, {
+		id: provider,
+		fetchUsage: async () => meterReport(0.2),
+		parseRateLimitHeaders: parseClaudeRateLimitHeaders,
+	});
+	client = new AuthBrokerClient({
+		url: broker.url,
+		token,
+		fetchImpl: (async (input, init) => {
+			const headers = new Headers(init?.headers);
+			headers.delete(METER_HEADERS_CAPTURE_TIME_HEADER);
+			const response = await fetch(input, { ...init, headers });
+			const responseHeaders = new Headers(response.headers);
+			responseHeaders.delete(METER_REPORT_SERVER_TIME_HEADER);
+			return new Response(response.body, { status: response.status, headers: responseHeaders });
+		}) as typeof fetch,
+	});
+	const { usage } = await connect();
+	const binding = bindMeterCredential(remote!.listAuthCredentials(provider)[0])!;
+	const [observation] = await usage.meterReports!();
+	expect(observation.timeUncertaintyMs).toBe(Infinity);
+	expect(
+		await usage.observeMeterHeaders!(binding, { "anthropic-ratelimit-unified-5h-utilization": "0.3" }, 200),
+	).toBeUndefined();
 });

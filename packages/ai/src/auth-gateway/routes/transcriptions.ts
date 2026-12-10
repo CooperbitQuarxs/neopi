@@ -67,6 +67,7 @@ export async function handleTranscriptions(
 		...gatewayRequestLogFields(bootOpts, apiKey),
 	});
 
+	const releaseMeter = bootOpts.drain?.trackTurn?.(model.provider, "unbound");
 	try {
 		const result = await transcribeAudio(model, parsed.request, {
 			apiKey: buildGatewayApiKeyResolver(
@@ -81,7 +82,7 @@ export async function handleTranscriptions(
 			fetch: bootOpts.fetch,
 			signal: controller.signal,
 		});
-		recordGatewayUsage(bootOpts, model, client, result.usage, { completedUnboundWork: true });
+		recordGatewayUsage(bootOpts, model, client, result.usage);
 		return json(
 			200,
 			transcriptions.encodeResponse(result),
@@ -96,5 +97,7 @@ export async function handleTranscriptions(
 			peer,
 		});
 		return codedErrorResponse(classified.status, classified.type, classified.message);
+	} finally {
+		releaseMeter?.();
 	}
 }

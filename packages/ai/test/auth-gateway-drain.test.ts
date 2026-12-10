@@ -16,7 +16,9 @@ import { AuthStorage } from "@oh-my-pi/pi-ai/auth-storage";
 import { bindMeterCredential, type MeterObservation } from "@oh-my-pi/pi-ai/auth/meter-observation";
 import type { CredentialBinding } from "@oh-my-pi/pi-ai/auth/types";
 import { createMockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
+import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
 import type { UsageLimit, UsageReport } from "@oh-my-pi/pi-ai/usage";
+import { openaiCodexUsageProvider } from "@oh-my-pi/pi-ai/usage/openai-codex";
 
 const T0 = Date.UTC(2026, 11, 8, 12);
 const STEP_MS = 5 * 60_000;
@@ -406,6 +408,135 @@ describe("auth-gateway drain attribution", () => {
 		expect(window.observations.at(-1)).toMatchObject({ state: "stale", reason: "unbound-traffic" });
 	});
 
+	it("withholds attribution during unbound work and for delayed reports from before it released", async () => {
+		const sim = new Simulation();
+		await sim.read([{ usedPct: 3 }]);
+		const release = sim.meter.trackTurn("anthropic", "unbound");
+		await sim.read([{ usedPct: 5 }]);
+		expect(sim.window().observations.at(-1)).toMatchObject({ state: "stale", reason: "unbound-traffic" });
+		const delayedReading = observed(sim.clock.now + 1000, [{ usedPct: 8 }]);
+		sim.clock.now += STEP_MS;
+		release();
+		// This result was captured during media work, but the media is no longer live.
+		sim.meter.observe(delayedReading);
+		expect(sim.window().observations.at(-1)).toMatchObject({ state: "stale", reason: "unbound-traffic" });
+		await sim.read([{ usedPct: 10 }]);
+		expect(sim.window().externalPct).toBe(0);
+		await sim.read([{ usedPct: 11 }]);
+		expect(sim.window().externalPct).toBeCloseTo(1, 9);
+	});
+
+	it("does not call a turn external when it drains only after crossing a sampled baseline", async () => {
+		const sim = new Simulation();
+		await sim.read([{ usedPct: 10 }]);
+		const startedAt = ++sim.clock.now;
+		const release = sim.meter.trackTurn("anthropic");
+		await sim.read([{ usedPct: 10 }]);
+		sim.meter.record({
+			client: "alice",
+			binding: bindingFor(),
+			provider: "anthropic",
+			model: "opus",
+			startedAt,
+			at: ++sim.clock.now,
+			tokens: { input: 100, output: 10, cacheRead: 0, cacheWrite: 0 },
+			costUsd: 1,
+		});
+		release();
+		await sim.read([{ usedPct: 14 }]);
+		expect(sim.window().externalPct).toBe(0);
+		expect(sim.window().observations.at(-1)).toMatchObject({
+			state: "stale",
+			reason: "incomplete-ledger",
+			models: [{ model: "opus", requests: 1 }],
+		});
+		expect(sim.share("alice")).toMatchObject({ requests: 1, attributedPct: 0 });
+		await sim.read([{ usedPct: 15 }]);
+		expect(sim.window().externalPct).toBeCloseTo(1, 9);
+		expect(sim.share("alice")?.requests).toBe(1);
+	});
+
+	it("uses broker clock bounds at both interval endpoints and rejects unknowable or future samples", () => {
+		const sim = new Simulation();
+		const resetsAt = T0 + HOUR_MS;
+		const broker = (fetchedAt: number, usedPct: number, timeUncertaintyMs: number) =>
+			sim.meter.observe({
+				...observed(fetchedAt, [{ usedPct, resetsAt }]),
+				at: Math.max(fetchedAt, sim.clock.now),
+				timeUncertaintyMs,
+			});
+		broker(T0, 10, 5_000);
+		sim.use("alice", "opus", 1); // completion could precede or follow the initial sample
+		sim.clock.now += STEP_MS;
+		broker(sim.clock.now - 5_000, 12, 2_000);
+		expect(sim.window().externalPct).toBe(0);
+		expect(sim.window().observations.at(-1)).toMatchObject({ state: "stale", reason: "timing" });
+		expect(sim.window().forecast).toMatchObject({ state: "unknown", reason: "stale" });
+
+		// A completion could also occur after the upper sample despite preceding its midpoint.
+		sim.clock.now += STEP_MS;
+		sim.use("alice", "opus", 1);
+		const nearCompletion = sim.clock.now;
+		sim.clock.now += 10_000;
+		broker(nearCompletion + 1_000, 14, 2_000);
+		expect(sim.window().observations.at(-1)).toMatchObject({ state: "stale", reason: "timing" });
+		expect(sim.window().externalPct).toBe(0);
+
+		// The preceding uncertain endpoint belongs to both adjoining intervals.
+		// Allow the first new reading to clear it, then collect two clean samples.
+		sim.clock.now += STEP_MS;
+		for (let used = 16; used <= 20; used += 2) {
+			sim.use("alice", "opus", 1);
+			sim.clock.now += STEP_MS;
+			broker(sim.clock.now - 5_000, used, 2_000);
+		}
+		expect(sim.window().forecast).toMatchObject({ state: "estimated" });
+		const good = sim.window().readingAt!;
+		broker(good + 500, 20, 2_000); // the cached sample aligned with a different midpoint
+		expect(sim.window().forecast).toMatchObject({ state: "estimated" });
+		broker(good + 1000, 22, 2_000);
+		expect(sim.window().forecast).toMatchObject({ state: "unknown", reason: "stale" });
+		expect(sim.window().usedPct).toBe(20);
+
+		sim.clock.now += STEP_MS;
+		broker(sim.clock.now + 6 * 60_000, 60, 0);
+		expect(sim.window().observations.at(-1)).toMatchObject({ state: "stale", reason: "timing", usedPct: 60 });
+		sim.clock.now++;
+		broker(sim.clock.now, 50, Infinity);
+		expect(sim.window().usedPct).toBe(20);
+		expect(sim.window().observations.at(-1)).toMatchObject({ state: "stale", reason: "timing", usedPct: 50 });
+		expect(sim.window().forecast).toMatchObject({ state: "unknown", reason: "stale" });
+	});
+
+	it("keeps only the newest header capture and ignores older binding rejections", async () => {
+		const sim = new Simulation();
+		const resetsAt = T0 + HOUR_MS;
+		await sim.read([{ usedPct: 10, resetsAt }]);
+		for (let used = 12; used <= 14; used += 2) {
+			sim.use("alice", "opus", 1);
+			const fetchedAt = sim.clock.now + STEP_MS;
+			sim.clock.now = fetchedAt + 1000;
+			sim.meter.observe({ ...observed(fetchedAt, [{ usedPct: used, resetsAt }]), at: sim.clock.now });
+		}
+		const forecast = sim.window().forecast;
+		expect(forecast.state).toBe("estimated");
+		sim.meter.observe({ binding: bindingFor(), source: "report", at: sim.clock.now - 1 });
+		expect(sim.window().forecast).toEqual(forecast);
+		const earlier = sim.clock.now + 1;
+		const newer = sim.clock.now + 2;
+		sim.clock.now = newer;
+		sim.meter.observe({ ...observed(newer, [{ usedPct: 73 }]), source: "headers" });
+		sim.meter.observe({ ...observed(earlier, [{ usedPct: 21 }]), source: "headers" });
+		sim.meter.observe({ ...observed(newer, [{ usedPct: 99 }]), source: "headers" });
+		sim.meter.observe({ binding: bindingFor(), source: "headers", at: earlier });
+		sim.meter.observe({ binding: bindingFor(), source: "report", at: earlier });
+		expect(sim.window().forecast).toEqual(forecast);
+		expect(sim.window().observations.filter(entry => entry.source === "headers")).toMatchObject([
+			{ at: newer, source: "headers", state: "fresh", usedPct: 73 },
+		]);
+		expect(sim.window().observations.at(-1)).toMatchObject({ source: "headers", state: "fresh" });
+	});
+
 	it("forecasts linear burn before reset only while recent measured evidence is available", async () => {
 		const sim = new Simulation();
 		const resetsAt = T0 + 2 * HOUR_MS;
@@ -485,21 +616,68 @@ describe("auth-gateway drain attribution", () => {
 		expect(sim.window("anthropic:7d:fable").clients).toEqual([]);
 	});
 
-	it("calibrates Codex chat and Spark against separate meters", () => {
+	it.each([false, true])("preserves an uncorroborated Fable drop (shared reading present: %s)", async withShared => {
+		const sim = new Simulation();
+		const sharedId = "anthropic:7d";
+		const childId = "anthropic:7d:fable";
+		const shared = (usedPct: number): LimitSpec => ({ id: sharedId, windowId: "7d", shared: true, usedPct });
+		const child = (usedPct: number): LimitSpec => ({ id: childId, windowId: "7d", tier: "fable", usedPct });
+		await sim.read([shared(20), child(0)]);
+		for (let used = 23; used <= 32; used += 3) {
+			sim.use("standard", "claude-opus-5-5", 1);
+			await sim.read([shared(used), child(0)]);
+		}
+		sim.use("scoped", "claude-mythos-5", 1);
+		await sim.read([shared(37), child(10)]);
+		await sim.read(withShared ? [shared(37), child(0)] : [child(0)]);
+		expect(sim.window(childId).observations.at(-1)).toMatchObject({ reset: "unknown", resetAdjustmentPct: 10 });
+		expect(sim.share("scoped", childId)?.attributedPct).toBeCloseTo(10, 9);
+
+		// A shared-only drop is likewise not evidence to debit the scoped client.
+		await sim.read([shared(32), child(0)]);
+		expect(sim.window(sharedId).observations.at(-1)).toMatchObject({ reset: "unknown", resetAdjustmentPct: 5 });
+		expect(sim.share("scoped", sharedId)?.attributedPct).toBeCloseTo(5, 9);
+		expect(sim.share("standard", sharedId)?.attributedPct).toBeCloseTo(12, 9);
+		expect(sim.window(sharedId).models.find(model => model.model === "claude-opus-5-5")).toMatchObject({
+			state: "calibrated",
+		});
+	});
+
+	it.each([true, false])("calibrates Codex chat and parsed Spark meters (limit_name present: %s)", async named => {
 		let now = T0;
 		const meter = new AuthGatewayDrainMeter({ now: () => now, sample: async () => null });
 		const binding = { ...bindingFor(), provider: "openai-codex" };
-		const read = (chat: number, spark: number) => {
+		const read = async (chat: number, spark: number) => {
 			now += STEP_MS;
-			const report = usageReport(now, 1, [
-				{ id: "openai-codex:primary", usedPct: chat, shared: true },
-				{ id: "openai-codex:spark:primary", usedPct: spark, shared: true },
-			]);
-			report.provider = "openai-codex";
-			for (const limit of report.limits) limit.scope.provider = report.provider;
-			meter.observe({ binding, source: "report", at: now, report });
+			const payload = {
+				plan_type: "pro",
+				rate_limit: {
+					allowed: true,
+					limit_reached: false,
+					primary_window: { used_percent: chat, limit_window_seconds: 17940, reset_at: 2_000_000_000 },
+					secondary_window: { used_percent: 1, limit_window_seconds: 604740, reset_at: 2_000_500_000 },
+				},
+				additional_rate_limits: [
+					{
+						...(named && { limit_name: "GPT-5.3-Codex-Spark" }),
+						metered_feature: "codex_bengalfox",
+						rate_limit: {
+							allowed: true,
+							limit_reached: false,
+							primary_window: { used_percent: spark, limit_window_seconds: 18000, reset_at: 2_000_001_000 },
+							secondary_window: { used_percent: 61, limit_window_seconds: 604800, reset_at: 2_000_600_000 },
+						},
+					},
+				],
+			};
+			const report = await openaiCodexUsageProvider.fetchUsage(
+				{ provider: "openai-codex", credential: { type: "oauth", accessToken: "fake", accountId: "fixture" } },
+				{ fetch: (() => Promise.resolve(Response.json(payload))) as unknown as FetchImpl },
+			);
+			if (!report) throw new Error("could not parse the Codex fixture");
+			meter.observe({ binding, source: "report", at: now, report: { ...report, fetchedAt: now } });
 		};
-		read(0, 0);
+		await read(0, 0);
 		for (const [client, model] of [
 			["chat", "gpt-5.3-codex"],
 			["spark", "gpt-5.3-codex-spark"],
@@ -515,14 +693,16 @@ describe("auth-gateway drain attribution", () => {
 				costDisposition: "catalog-estimated",
 			});
 		}
-		read(2, 4);
+		await read(2, 4);
 		const windows = meter.report().accounts[0]?.windows;
 		const chat = windows?.find(win => win.limitId === "openai-codex:primary");
 		expect(chat?.clients.map(client => client.client)).toEqual(["chat"]);
 		expect(chat?.clients[0]?.attributedPct).toBeCloseTo(2, 9);
 		const spark = windows?.find(win => win.limitId === "openai-codex:spark:primary");
+		expect(spark?.modelId).toBe(named ? "GPT-5.3-Codex-Spark" : "codex_bengalfox");
 		expect(spark?.clients.map(client => client.client)).toEqual(["spark"]);
 		expect(spark?.clients[0]?.attributedPct).toBeCloseTo(4, 9);
+		expect(spark?.externalPct).toBe(0);
 		expect(spark?.observations.at(-1)?.models).toMatchObject([
 			{ estimatedUsd: 0, costDisposition: "catalog-estimated" },
 		]);
@@ -535,12 +715,23 @@ describe("auth-gateway drain attribution", () => {
 			const first = new Simulation({ path: statePath });
 			const previous = bindingFor(1, "private-old");
 			const current = bindingFor(1, "private-current");
-			await first.read([{ usedPct: 10 }], 1, previous);
-			first.use("old", "opus", 1, 1, previous);
-			await first.read([{ usedPct: 12 }], 1, previous);
+			const resetsAt = T0 + HOUR_MS;
+			await first.read([{ usedPct: 8, resetsAt }], 1, previous);
+			for (const usedPct of [10, 12]) {
+				first.use("old", "opus", 1, 1, previous);
+				await first.read([{ usedPct, resetsAt }], 1, previous);
+			}
+			expect(first.meter.report([previous]).accounts[0]?.windows[0]?.forecast.state).toBe("estimated");
 			first.use("old", "opus", 10, 1, previous);
 			await first.meter.close();
 			const second = new Simulation({ persisted: await Bun.file(statePath).text() }, first.clock);
+			const rotated = second.meter.report([current]);
+			expect(rotated.accounts).toEqual([
+				{ account: "anthropic:1", provider: "anthropic", credentialIds: [1], windows: [] },
+			]);
+			expect(rotated.history?.[0]?.windows[0]).toMatchObject({ usedPct: 12 });
+			expect(rotated.history?.[0]?.windows[0]).not.toHaveProperty("forecast");
+			expect(JSON.stringify(rotated)).not.toContain("private-");
 			await second.read([{ usedPct: 12 }], 1, current);
 			second.meter.observe({ binding: previous, source: "report", at: second.clock.now });
 			second.use("new", "opus", 1, 1, current);
@@ -548,6 +739,11 @@ describe("auth-gateway drain attribution", () => {
 			expect(second.window().clients.map(share => share.client)).toEqual(["new"]);
 			expect(second.window().clients[0]?.attributedPct).toBeCloseTo(1, 9);
 			expect(second.window().models[0]?.samples).toBe(1);
+			const removed = second.meter.report([]);
+			expect(removed.accounts).toEqual([]);
+			expect(removed.history).toHaveLength(2);
+			expect(removed.history?.flatMap(account => account.windows).map(win => win.usedPct)).toEqual([12, 13]);
+			expect(removed.history?.every(account => account.windows.every(win => !("forecast" in win)))).toBe(true);
 			expect(JSON.stringify(second.meter.report())).not.toContain("private-");
 		} finally {
 			await fs.rm(file, { recursive: true, force: true });
