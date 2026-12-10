@@ -12,6 +12,7 @@
 
 import { type Type, type } from "@oh-my-pi/omptype";
 import { logger } from "@oh-my-pi/pi-utils";
+import type { MeterObservation } from "../auth/meter-observation";
 import type { AuthCredentialSnapshotEntry, AuthStorage, StoredCredentialBlock } from "../auth-storage";
 import { parseBind } from "../utils/parse-bind";
 import { resolvePeer } from "../utils/resolve-peer";
@@ -50,6 +51,11 @@ import {
 	credentialDisableRequestSchema,
 	credentialRefreshRequestSchema,
 	credentialUploadRequestSchema,
+	MAX_METER_HEADERS_BODY_BYTES,
+	meterHeadersRequestSchema,
+	METER_HEADERS_CAPTURE_TIME_HEADER,
+	METER_REPORT_SERVER_TIME_HEADER,
+	parseMeterTimestamp,
 } from "./wire-schemas";
 
 const DEFAULT_EXTERNAL_CHANGE_POLL_MS = 250;
@@ -155,6 +161,33 @@ async function parseBody<t>(
 	return { ok: true, data: result };
 }
 
+/** Count streamed bytes before JSON decoding; never echo invalid input on this route. */
+async function readMeterHeadersRequest(req: Request): Promise<typeof meterHeadersRequestSchema.infer | undefined> {
+	const reader = req.body?.getReader();
+	if (!reader) return undefined;
+	try {
+		const decoder = new TextDecoder("utf-8", { fatal: true });
+		let raw = "";
+		let bytes = 0;
+		for (;;) {
+			const { done, value } = await reader.read();
+			if (done) break;
+			bytes += value.byteLength;
+			if (bytes > MAX_METER_HEADERS_BODY_BYTES) {
+				void reader.cancel().catch(() => {});
+				return undefined;
+			}
+			raw += decoder.decode(value, { stream: true });
+		}
+		const parsed = meterHeadersRequestSchema(JSON.parse(raw + decoder.decode()));
+		return parsed instanceof type.errors ? undefined : parsed;
+	} catch {
+		return undefined;
+	} finally {
+		reader.releaseLock();
+	}
+}
+
 const REFRESH_ROUTE = /^\/v1\/credential\/(\d+)\/refresh$/;
 const DISABLE_ROUTE = /^\/v1\/credential\/(\d+)\/disable$/;
 const BLOCK_ROUTE = /^\/v1\/credential\/(\d+)\/block$/;
@@ -163,6 +196,7 @@ const STATIC_ROUTES: Record<string, true> = {
 	"/v1/snapshot/stream": true,
 	"/v1/snapshot": true,
 	"/v1/usage": true,
+	"/v1/usage/meter-headers": true,
 	"/v1/usage/history": true,
 	"/v1/usage/observed": true,
 	"/v1/usage/clients": true,
@@ -853,6 +887,37 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 				if (req.method === "GET" && pathname === "/v1/snapshot") {
 					return serveSnapshot(req, url, snapshotSource, generationGate, peer);
 				}
+				if (req.method === "POST" && pathname === "/v1/usage/meter-headers") {
+					if (!opts.storage.usage.observeMeterHeaders) {
+						return json(501, { error: "meter headers unavailable" });
+					}
+					const parsed = await readMeterHeadersRequest(req);
+					if (!parsed) return json(400, { error: "invalid meter headers request" });
+					const captureHeader = req.headers.get(METER_HEADERS_CAPTURE_TIME_HEADER);
+					// This is a client clock. Only validate its representation, never its age against broker time.
+					const capturedAt = parseMeterTimestamp(captureHeader);
+					if (captureHeader !== null && capturedAt === undefined) {
+						return json(400, { error: "invalid meter headers request" });
+					}
+					try {
+						const observation = await opts.storage.usage.observeMeterHeaders(
+							parsed.binding,
+							parsed.headers,
+							parsed.responseStatus,
+							capturedAt,
+						);
+						if (observation?.timeUncertaintyMs !== undefined) {
+							return json(200, {}, { "Cache-Control": "no-store" });
+						}
+						const headers: Record<string, string> = { "Cache-Control": "no-store" };
+						if (capturedAt !== undefined && observation?.at === capturedAt) {
+							headers[METER_HEADERS_CAPTURE_TIME_HEADER] = String(capturedAt);
+						}
+						return json(200, { observation }, headers);
+					} catch {
+						return json(502, { error: "meter headers unavailable" });
+					}
+				}
 				if (req.method === "GET" && pathname === "/v1/usage") {
 					try {
 						// AuthStorage caches usage reports internally with a 5-minute per-credential
@@ -863,13 +928,34 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 						// Credential selection only needs its own provider. Do not hold
 						// that request behind unrelated providers' cold usage probes.
 						const provider = url.searchParams.get("provider") ?? undefined;
-						const reports = (await opts.storage.usage.reports?.({ provider, signal: req.signal })) ?? [];
+						const includeMeter = url.searchParams.get("meter") === "1";
+						let meterObservations: MeterObservation[] = [];
+						const reports =
+							(await opts.storage.usage.reports?.({
+								provider,
+								signal: req.signal,
+								onMeterObservations: includeMeter
+									? observations => {
+											// A proxy's clock-aligned estimates are not authoritative broker samples.
+											meterObservations = observations.filter(
+												sample => sample.timeUncertaintyMs === undefined,
+											);
+										}
+									: undefined,
+							})) ?? [];
 						// Drop the `raw` field — it's the provider-specific upstream body,
 						// large and unstable. Everything UI-relevant lives in `limits` and
 						// `metadata`.
 						const trimmed = reports.map(({ raw: _raw, ...rest }) => rest);
 						logger.info("auth-broker usage served", { peer, reports: trimmed.length });
-						return json(200, { generatedAt: Date.now(), reports: trimmed });
+						const generatedAt = Date.now();
+						return includeMeter
+							? json(
+									200,
+									{ generatedAt, reports: trimmed, meterObservations },
+									{ "Cache-Control": "no-store", [METER_REPORT_SERVER_TIME_HEADER]: String(generatedAt) },
+								)
+							: json(200, { generatedAt, reports: trimmed });
 					} catch (error) {
 						const message = error instanceof Error ? error.message : String(error);
 						logger.warn("auth-broker usage fetch failed", { peer, error: message });

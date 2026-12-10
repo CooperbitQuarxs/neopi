@@ -82,7 +82,8 @@ omp auth-broker status    [--json]
 | `POST`   | `/v1/credential/:id/block`   | bearer | Upsert a provider/scope rate-limit block                           |
 | `DELETE` | `/v1/credential/:id/block`   | bearer | Delete one block named by body `providerKey` and `blockScope`      |
 | `DELETE` | `/v1/credential/:id/blocks`  | bearer | Delete all rate-limit blocks for a credential                      |
-| `GET`    | `/v1/usage`                  | bearer | Current `UsageReport[]`; optional `provider` query filter           |
+| `GET`    | `/v1/usage`                  | bearer | Current reports; `provider` filters, `meter=1` adds a sanitized credential-bound projection from the same read |
+| `POST`   | `/v1/usage/meter-headers`    | bearer | Validate an attempt's binding and normalize its rate-limit values |
 | `GET`    | `/v1/usage/history`          | bearer | Persisted usage history; optional `sinceMs` and `provider` filters |
 | `POST`   | `/v1/usage/observed`         | bearer | Record usage observed by a broker client                           |
 | `GET`    | `/v1/usage/clients`          | bearer | Summarize client-observed usage since optional `sinceMs`           |
@@ -270,6 +271,7 @@ neopi-gateway://192.168.1.31:4000?token=Zq3…x8&name=blackswan
 | `GET`  | `/v1/usage`                | bearer | Aggregate `UsageReport[]` (proxied through `AuthStorage`)                                                                                        |
 | `GET`  | `/v1/me`                   | scoped bearer | This key's granted models, cap and spend details, and recent outcomes                                                                       |
 | `GET`  | `/admin/api/activity`      | gateway bearer | Recent sanitized outcomes, optionally filtered by `requestId`, `model` or `key`                                                             |
+| `GET`  | `/admin/api/drain`         | gateway bearer | Account meter observations, per-model drain and pre-reset forecasts (measurement only) |
 | `GET`  | `/v1/models`               | bearer | Registry catalog filtered to providers with credentials                                                                                          |
 | `GET`  | `/v1/credentials/check`    | bearer | Per-credential auth health probe                                                                                                                 |
 | `GET`  | `/v1/neoproxy/accounts`    | gateway bearer | Secret-free per-credential NeoProxy account catalogue and native usage windows |
@@ -287,6 +289,38 @@ neopi-gateway://192.168.1.31:4000?token=Zq3…x8&name=blackswan
 | `POST` | `/v1/videos`               | bearer | Submit a video generation job, OpenRouter wire (`video` models on `openrouter-video`); answers `202` with gateway-rewritten polling/content URLs |
 | `GET`  | `/v1/videos/:id`           | issuing bearer | Poll a video job using its opaque gateway reference, valid for 24 hours                                                                  |
 | `GET`  | `/v1/videos/:id/content`   | bearer | Stream the finished video bytes with the upstream content type                                                                                   |
+
+`/admin/api/drain` extends the existing owner report without changing the admin
+page. Each window distinguishes fresh observations, stale observations,
+calibration intervals, and inferred outside usage. It labels scheduled resets
+separately from early partial resets and coupled model-family resets. Ambiguous
+drops are not treated as a new quota cycle. `forecast` gives a range for usage
+immediately before the scheduled reset, or `unknown` when evidence is stale
+or insufficient. Coupled windows overlap; do not add their drain percentages.
+
+Chat usage is correlated on the exact credential generation across all four
+ingress codecs. Claude and Codex HTTP rate-limit headers are captured from the
+actual upstream exchange without replacing its transport. The broker validates
+the binding; the gateway orders header readings by when it received them and
+uses a clock uncertainty bound for broker reports. Uncertain timing, unsettled
+work, or a sent attempt that ends before reporting usage leaves the interval
+incomplete. A missing usage report does not create a charge.
+Quota values carried forward or inferred by an adapter for routing and display
+are not meter observations; for example, Muse Code's idle response preserves the
+last reported weekly counter in ordinary usage without recording a new reading.
+
+The current view uses the gateway's visible credential snapshot. Replaced or
+removed credentials appear only in history without a current forecast, and no
+credential material or binding fingerprint is returned. Media stays unbound
+from dispatch through completion, or through settlement for asynchronous video
+jobs, including those that end without a bill. A recovered job's coverage begins
+at its persisted submission time, so a cached reading from before restart does
+not misclassify that work as external.
+
+The normal periodic quota refresh warms routing data and reconciles credential
+blocks. It also supplies generation-bound meter observations from the same
+upstream reads; there is no second meter probe. Scoped keys receive no account
+meter data through `/v1/me`. Measurement never changes routing or enforces a quota.
 
 For `POST /v1/systemone`, TypeSafe models accept TypeSafe's inline `assets` form (`data_base64` only; multipart `part` assets are rejected), and every asset must be referenced in `state`, `instructions`, or `criteria`; other native APIs reject that form with `422`. The existing `images` field remains available for compatible backends and accepts inline data only, for example `images: [{type:'image',data:'<base64>',mimeType:'image/png',detail:'high'}]`; file paths are not supported. Image data must be non-empty standard base64 with valid padding and canonical trailing bits; padding may be omitted. Optional `detail` must be `auto`, `low`, `high`, or `original`. Invalid image fields, or images sent to a judge model without image input, return `422` before provider credential lookup or any upstream request; images are never silently dropped.
 

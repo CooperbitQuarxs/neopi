@@ -13,8 +13,12 @@ import {
 	hashAuthGatewayToken,
 } from "@oh-my-pi/pi-ai/auth-gateway";
 import { AuthStorage } from "@oh-my-pi/pi-ai/auth-storage";
+import { bindMeterCredential, type MeterObservation } from "@oh-my-pi/pi-ai/auth/meter-observation";
+import type { CredentialBinding } from "@oh-my-pi/pi-ai/auth/types";
 import { createMockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
+import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
 import type { UsageLimit, UsageReport } from "@oh-my-pi/pi-ai/usage";
+import { openaiCodexUsageProvider } from "@oh-my-pi/pi-ai/usage/openai-codex";
 
 const T0 = Date.UTC(2026, 11, 8, 12);
 const STEP_MS = 5 * 60_000;
@@ -25,6 +29,9 @@ interface LimitSpec {
 	usedPct: number;
 	resetsAt?: number;
 	modelId?: string;
+	tier?: string;
+	shared?: boolean;
+	windowId?: string;
 }
 
 function usageReport(fetchedAt: number, credentialId: number, limits: readonly LimitSpec[]): UsageReport {
@@ -35,11 +42,24 @@ function usageReport(fetchedAt: number, credentialId: number, limits: readonly L
 		limits: limits.map((spec): UsageLimit => ({
 			id: spec.id ?? "5h",
 			label: spec.id ?? "5h",
-			scope: { provider: "anthropic", modelId: spec.modelId },
-			window: { id: spec.id ?? "5h", label: spec.id ?? "5h", resetsAt: spec.resetsAt, durationMs: 5 * HOUR_MS },
+			scope: { provider: "anthropic", modelId: spec.modelId, tier: spec.tier, shared: spec.shared },
+			window: {
+				id: spec.windowId ?? spec.id ?? "5h",
+				label: spec.id ?? "5h",
+				resetsAt: spec.resetsAt,
+				durationMs: 5 * HOUR_MS,
+			},
 			amount: { used: spec.usedPct, limit: 100, unit: "percent" },
 		})),
 	};
+}
+
+function bindingFor(credentialId = 1, fingerprint = `generation-${credentialId}`): CredentialBinding {
+	return { provider: "anthropic", credentialId, fingerprint };
+}
+
+function observed(at: number, limits: readonly LimitSpec[], binding = bindingFor()): MeterObservation {
+	return { binding, source: "report", at, report: usageReport(at, binding.credentialId, limits) };
 }
 
 type Use = [client: string | undefined, model: string, costUsd: number];
@@ -47,7 +67,7 @@ type Use = [client: string | undefined, model: string, costUsd: number];
 /** A meter driven by a synthetic clock and a queue of synthetic usage reports. */
 class Simulation {
 	readonly clock: { now: number };
-	readonly queue: UsageReport[][] = [];
+	readonly queue: MeterObservation[][] = [];
 	readonly meter: AuthGatewayDrainMeter;
 
 	constructor(options: Partial<AuthGatewayDrainMeterOptions> = {}, clock = { now: T0 }) {
@@ -59,23 +79,31 @@ class Simulation {
 		});
 	}
 
-	use(client: string | undefined, model: string, costUsd: number, credentialId = 1): void {
+	use(
+		client: string | undefined,
+		model: string,
+		costUsd: number | null,
+		credentialId = 1,
+		binding: CredentialBinding | null = bindingFor(credentialId),
+		input = (costUsd ?? 1) * 1000,
+	): void {
 		this.clock.now += 1000;
 		this.meter.record({
 			client,
 			provider: "anthropic",
 			model,
-			credentialId,
+			binding: binding ?? undefined,
 			at: this.clock.now,
-			tokens: { input: 1000, output: 100, cacheRead: 0, cacheWrite: 0 },
-			costUsd,
+			tokens: { input, output: input / 10, cacheRead: input / 5, cacheWrite: input / 20 },
+			costUsd: costUsd ?? 0,
+			costDisposition: costUsd === null ? "unknown" : "catalog-estimated",
 		});
 	}
 
 	/** Advance to the next reading and sample it. */
-	async read(limits: readonly LimitSpec[], credentialId = 1): Promise<void> {
+	async read(limits: readonly LimitSpec[], credentialId = 1, binding = bindingFor(credentialId)): Promise<void> {
 		this.clock.now += STEP_MS;
-		this.queue.push([usageReport(this.clock.now, credentialId, limits)]);
+		this.queue.push([observed(this.clock.now, limits, binding)]);
 		await this.meter.sampleNow();
 	}
 
@@ -118,16 +146,12 @@ async function calibrateTwoModels(
 }
 
 describe("auth-gateway drain attribution", () => {
-	it("splits one model's delta between two clients by their cost share", async () => {
+	it("splits one model's delta by its clients' token shares, not API-equivalent price", async () => {
 		const sim = new Simulation();
 		await sim.read([{ usedPct: 10 }]);
-		await sim.interval(
-			[
-				["alice", "opus", 3],
-				["bob", "opus", 1],
-			],
-			14,
-		);
+		sim.use("alice", "opus", 3);
+		sim.use("bob", "opus", 3, 1, bindingFor(), 1000);
+		await sim.read([{ usedPct: 14 }]);
 		const window = sim.window();
 		expect(window.usedPct).toBeCloseTo(14, 9);
 		expect(window.unmeasuredPct).toBeCloseTo(10, 9);
@@ -146,7 +170,7 @@ describe("auth-gateway drain attribution", () => {
 		expect(models.find(entry => entry.model === "opus")?.ratePctPerUsd).toBeCloseTo(2, 9);
 
 		const before = { alice: sim.share("alice")?.attributedPct ?? 0, bob: sim.share("bob")?.attributedPct ?? 0 };
-		// Same tokens and the same dollars on each side; opus drains four times as much per dollar.
+		// Same tokens and dollars in this interval, but the trained %/token differs fourfold.
 		await sim.interval(
 			[
 				["alice", "opus", 2],
@@ -204,15 +228,18 @@ describe("auth-gateway drain attribution", () => {
 		for (const entry of window.clients) expect(entry.attributedPct).toBeGreaterThanOrEqual(0);
 		expect(window.externalPct).toBeGreaterThanOrEqual(0);
 
-		// A drop without any reset time rebaselines instead of going negative.
+		// An unclocked drop is ambiguous and cannot erase completed attribution.
 		await sim.interval([["alice", "opus", 1]], 9);
+		const beforeDrop = sim.window();
+		const aliceBeforeDrop = sim.share("alice")?.attributedPct ?? 0;
 		await sim.interval([["alice", "opus", 1]], 1);
 		const dropped = sim.window();
-		expect(dropped.unmeasuredPct).toBeCloseTo(1, 9);
-		expect(dropped.clients).toHaveLength(0);
-		expect(dropped.externalPct).toBe(0);
+		expect(dropped.cycleStartedAt).toBe(window.cycleStartedAt);
+		expect(dropped.observations.at(-1)).toMatchObject({ reset: "unknown" });
+		expect(sim.share("bob")?.attributedPct).toBeCloseTo(3, 9);
+		expect(dropped.externalPct).toBeCloseTo(beforeDrop.externalPct, 9);
 		await sim.interval([["alice", "opus", 1]], 2);
-		expect(sim.share("alice")?.attributedPct).toBeCloseTo(1, 9);
+		expect(sim.share("alice")?.attributedPct).toBeCloseTo(aliceBeforeDrop + 1, 9);
 	});
 
 	it("accumulates coarse integer readings instead of attributing zero forever", async () => {
@@ -260,8 +287,9 @@ describe("auth-gateway drain attribution", () => {
 		expect(opus.modelId).toBe("opus");
 		expect(opus.clients.map(entry => entry.client)).toEqual(["alice"]);
 		expect(sim.share("alice", "7d-opus")?.attributedPct).toBeCloseTo(2, 9);
-		expect(sim.share("alice", "7d")?.attributedPct).toBeCloseTo(2, 9);
-		expect(sim.share("bob", "7d")?.attributedPct).toBeCloseTo(2, 9);
+		expect(sim.share("alice", "7d")?.attributedPct).toBe(0);
+		expect(sim.share("bob", "7d")?.attributedPct).toBe(0);
+		expect(sim.window("7d").unmeasuredPct).toBeCloseTo(4, 9);
 	});
 
 	it("reports more uncertainty for uncalibrated rates and mixed-model intervals", async () => {
@@ -316,13 +344,410 @@ describe("auth-gateway drain attribution", () => {
 		// A cached report with an unchanged fetchedAt is not a new interval; carol stays pending.
 		const fetchedAt = sim.clock.now;
 		sim.use("carol", "opus", 1);
-		sim.queue.push([usageReport(fetchedAt, 1, [{ usedPct: 5 }])]);
+		sim.queue.push([observed(fetchedAt, [{ usedPct: 5 }])]);
 		await sim.meter.sampleNow();
 		expect(sim.window().usedPct).toBeCloseTo(2, 9);
 		expect(sim.share("carol")).toBeUndefined();
 		await sim.read([{ usedPct: 3 }]);
 		expect(sim.share("carol")?.attributedPct).toBeCloseTo(1, 9);
 		expect(sim.meter.report().accounts.map(entry => entry.account)).toEqual(["anthropic:1"]);
+	});
+
+	it("keeps initial headers separate from settled-token calibration", async () => {
+		const sim = new Simulation();
+		await sim.read([{ usedPct: 20 }]);
+		const header = observed(sim.clock.now + 1, [{ usedPct: 22 }]);
+		sim.meter.observe({ ...header, source: "headers" });
+		expect(sim.window().externalPct).toBe(0);
+		expect(sim.window().observations.at(-1)).toMatchObject({ source: "headers", state: "fresh", usedPct: 22 });
+		sim.use("alice", "opus", 1);
+		await sim.read([{ usedPct: 22 }]);
+		expect(sim.share("alice")?.attributedPct).toBeCloseTo(2, 9);
+		expect(sim.window().observations.at(-1)).toMatchObject({
+			source: "report",
+			state: "calibration",
+			models: [
+				{
+					model: "opus",
+					tokens: { input: 1000, output: 100, cacheRead: 200, cacheWrite: 50 },
+					estimatedUsd: 1,
+					unknownCostRequests: 0,
+				},
+			],
+		});
+	});
+
+	it("withholds a mixed-model split when neither model has its own rate", async () => {
+		const sim = new Simulation();
+		const resetsAt = T0 + HOUR_MS;
+		await sim.read([{ usedPct: 3, resetsAt }]);
+		sim.use("alice", "opus", 1);
+		sim.use("bob", "haiku", null);
+		await sim.read([{ usedPct: 8, resetsAt }]);
+		const window = sim.window();
+		expect(window.forecast).toEqual({ state: "unknown", reason: "no-evidence" });
+		expect(window.unmeasuredPct).toBeCloseTo(8, 9);
+		expect(window.clients.every(client => client.attributedPct === 0)).toBe(true);
+		expect(window.observations.at(-1)?.models?.find(model => model.model === "haiku")).toMatchObject({
+			estimatedUsd: null,
+			unknownCostRequests: 1,
+			costDisposition: "unknown",
+		});
+	});
+
+	it("does not identify unbound provider traffic as an external jump, including tokenless media", async () => {
+		const sim = new Simulation();
+		await sim.read([{ usedPct: 3 }]);
+		sim.use("media", "video", null, 1, null, 0);
+		sim.use("alice", "opus", 1);
+		await sim.read([{ usedPct: 8 }]);
+		const window = sim.window();
+		expect(window.externalPct).toBe(0);
+		expect(window.clients).toMatchObject([{ client: "alice", attributedPct: 0 }]);
+		expect(window.models.every(model => model.samples === 0)).toBe(true);
+		expect(window.observations.at(-1)).toMatchObject({ state: "stale", reason: "unbound-traffic" });
+	});
+
+	it("withholds attribution during unbound work and for delayed reports from before it released", async () => {
+		const sim = new Simulation();
+		await sim.read([{ usedPct: 3 }]);
+		const release = sim.meter.trackTurn("anthropic", "unbound");
+		await sim.read([{ usedPct: 5 }]);
+		expect(sim.window().observations.at(-1)).toMatchObject({ state: "stale", reason: "unbound-traffic" });
+		const delayedReading = observed(sim.clock.now + 1000, [{ usedPct: 8 }]);
+		sim.clock.now += STEP_MS;
+		release();
+		// This result was captured during media work, but the media is no longer live.
+		sim.meter.observe(delayedReading);
+		expect(sim.window().observations.at(-1)).toMatchObject({ state: "stale", reason: "unbound-traffic" });
+		await sim.read([{ usedPct: 10 }]);
+		expect(sim.window().externalPct).toBe(0);
+		await sim.read([{ usedPct: 11 }]);
+		expect(sim.window().externalPct).toBeCloseTo(1, 9);
+	});
+
+	it("does not call a turn external when it drains only after crossing a sampled baseline", async () => {
+		const sim = new Simulation();
+		await sim.read([{ usedPct: 10 }]);
+		const startedAt = ++sim.clock.now;
+		const release = sim.meter.trackTurn("anthropic");
+		await sim.read([{ usedPct: 10 }]);
+		sim.meter.record({
+			client: "alice",
+			binding: bindingFor(),
+			provider: "anthropic",
+			model: "opus",
+			startedAt,
+			at: ++sim.clock.now,
+			tokens: { input: 100, output: 10, cacheRead: 0, cacheWrite: 0 },
+			costUsd: 1,
+		});
+		release();
+		await sim.read([{ usedPct: 14 }]);
+		expect(sim.window().externalPct).toBe(0);
+		expect(sim.window().observations.at(-1)).toMatchObject({
+			state: "stale",
+			reason: "incomplete-ledger",
+			models: [{ model: "opus", requests: 1 }],
+		});
+		expect(sim.share("alice")).toMatchObject({ requests: 1, attributedPct: 0 });
+		await sim.read([{ usedPct: 15 }]);
+		expect(sim.window().externalPct).toBeCloseTo(1, 9);
+		expect(sim.share("alice")?.requests).toBe(1);
+	});
+
+	it("uses broker clock bounds at both interval endpoints and rejects unknowable or future samples", () => {
+		const sim = new Simulation();
+		const resetsAt = T0 + HOUR_MS;
+		const broker = (fetchedAt: number, usedPct: number, timeUncertaintyMs: number) =>
+			sim.meter.observe({
+				...observed(fetchedAt, [{ usedPct, resetsAt }]),
+				at: Math.max(fetchedAt, sim.clock.now),
+				timeUncertaintyMs,
+			});
+		broker(T0, 10, 5_000);
+		sim.use("alice", "opus", 1); // completion could precede or follow the initial sample
+		sim.clock.now += STEP_MS;
+		broker(sim.clock.now - 5_000, 12, 2_000);
+		expect(sim.window().externalPct).toBe(0);
+		expect(sim.window().observations.at(-1)).toMatchObject({ state: "stale", reason: "timing" });
+		expect(sim.window().forecast).toMatchObject({ state: "unknown", reason: "stale" });
+
+		// A completion could also occur after the upper sample despite preceding its midpoint.
+		sim.clock.now += STEP_MS;
+		sim.use("alice", "opus", 1);
+		const nearCompletion = sim.clock.now;
+		sim.clock.now += 10_000;
+		broker(nearCompletion + 1_000, 14, 2_000);
+		expect(sim.window().observations.at(-1)).toMatchObject({ state: "stale", reason: "timing" });
+		expect(sim.window().externalPct).toBe(0);
+
+		// The preceding uncertain endpoint belongs to both adjoining intervals.
+		// Allow the first new reading to clear it, then collect two clean samples.
+		sim.clock.now += STEP_MS;
+		for (let used = 16; used <= 20; used += 2) {
+			sim.use("alice", "opus", 1);
+			sim.clock.now += STEP_MS;
+			broker(sim.clock.now - 5_000, used, 2_000);
+		}
+		expect(sim.window().forecast).toMatchObject({ state: "estimated" });
+		const good = sim.window().readingAt!;
+		broker(good + 500, 20, 2_000); // the cached sample aligned with a different midpoint
+		expect(sim.window().forecast).toMatchObject({ state: "estimated" });
+		broker(good + 1000, 22, 2_000);
+		expect(sim.window().forecast).toMatchObject({ state: "unknown", reason: "stale" });
+		expect(sim.window().usedPct).toBe(20);
+
+		sim.clock.now += STEP_MS;
+		broker(sim.clock.now + 6 * 60_000, 60, 0);
+		expect(sim.window().observations.at(-1)).toMatchObject({ state: "stale", reason: "timing", usedPct: 60 });
+		sim.clock.now++;
+		broker(sim.clock.now, 50, Infinity);
+		expect(sim.window().usedPct).toBe(20);
+		expect(sim.window().observations.at(-1)).toMatchObject({ state: "stale", reason: "timing", usedPct: 50 });
+		expect(sim.window().forecast).toMatchObject({ state: "unknown", reason: "stale" });
+	});
+
+	it("keeps only the newest header capture and ignores older binding rejections", async () => {
+		const sim = new Simulation();
+		const resetsAt = T0 + HOUR_MS;
+		await sim.read([{ usedPct: 10, resetsAt }]);
+		for (let used = 12; used <= 14; used += 2) {
+			sim.use("alice", "opus", 1);
+			const fetchedAt = sim.clock.now + STEP_MS;
+			sim.clock.now = fetchedAt + 1000;
+			sim.meter.observe({ ...observed(fetchedAt, [{ usedPct: used, resetsAt }]), at: sim.clock.now });
+		}
+		const forecast = sim.window().forecast;
+		expect(forecast.state).toBe("estimated");
+		sim.meter.observe({ binding: bindingFor(), source: "report", at: sim.clock.now - 1 });
+		expect(sim.window().forecast).toEqual(forecast);
+		const earlier = sim.clock.now + 1;
+		const newer = sim.clock.now + 2;
+		sim.clock.now = newer;
+		sim.meter.observe({ ...observed(newer, [{ usedPct: 73 }]), source: "headers" });
+		sim.meter.observe({ ...observed(earlier, [{ usedPct: 21 }]), source: "headers" });
+		sim.meter.observe({ ...observed(newer, [{ usedPct: 99 }]), source: "headers" });
+		sim.meter.observe({ binding: bindingFor(), source: "headers", at: earlier });
+		sim.meter.observe({ binding: bindingFor(), source: "report", at: earlier });
+		expect(sim.window().forecast).toEqual(forecast);
+		expect(sim.window().observations.filter(entry => entry.source === "headers")).toMatchObject([
+			{ at: newer, source: "headers", state: "fresh", usedPct: 73 },
+		]);
+		expect(sim.window().observations.at(-1)).toMatchObject({ source: "headers", state: "fresh" });
+	});
+
+	it("forecasts linear burn before reset only while recent measured evidence is available", async () => {
+		const sim = new Simulation();
+		const resetsAt = T0 + 2 * HOUR_MS;
+		await sim.read([{ usedPct: 10, resetsAt }]);
+		for (let i = 0; i < 3; i++) await sim.read([{ usedPct: 10, resetsAt }]);
+		expect(sim.window().forecast).toMatchObject({ state: "unknown", reason: "no-evidence" });
+		for (let used = 11; used <= 20; used++) {
+			sim.use("alice", "opus", null);
+			await sim.read([{ usedPct: used, resetsAt }]);
+		}
+		const prediction = sim.window().forecast;
+		expect(prediction.state).toBe("estimated");
+		if (prediction.state !== "estimated") throw new Error("expected forecast");
+		const heldOutPct = 20 + Math.floor((resetsAt - sim.clock.now) / (STEP_MS + 1000));
+		expect(prediction.ratePctPerHour).toBeCloseTo((10 * HOUR_MS) / (10 * (STEP_MS + 1000) + STEP_MS), 7);
+		expect(prediction.models[0]?.ratePctPerHour).toBeCloseTo(prediction.ratePctPerHour, 7);
+		expect(prediction.usedPctBeforeReset.low).toBeLessThan(heldOutPct);
+		expect(prediction.usedPctBeforeReset.high).toBeGreaterThan(heldOutPct);
+		expect(sim.window().models[0]).toMatchObject({ ratePctPerUsd: undefined, state: "calibrated" });
+		sim.clock.now += 4 * STEP_MS;
+		expect(sim.window().forecast).toEqual({ state: "unknown", reason: "stale" });
+		sim.clock.now -= 4 * STEP_MS;
+		sim.meter.observe({ binding: bindingFor(), source: "headers", at: sim.clock.now });
+		expect(sim.window().forecast).toEqual({ state: "unknown", reason: "stale" });
+		expect(sim.window().observations.at(-1)).toMatchObject({ source: "headers", state: "stale", reason: "binding" });
+	});
+
+	it("recognizes a free/partial reset without rebasing the unchanged clock", async () => {
+		const sim = new Simulation();
+		const resetsAt = T0 + HOUR_MS;
+		await sim.read([{ usedPct: 20, resetsAt }]);
+		sim.use("alice", "opus", 1);
+		await sim.read([{ usedPct: 22, resetsAt }]);
+		const cycleStartedAt = sim.window().cycleStartedAt;
+		await sim.read([{ usedPct: 16, resetsAt }]);
+		expect(sim.window()).toMatchObject({ cycleStartedAt, resetsAt, usedPct: 16 });
+		expect(sim.share("alice")?.attributedPct).toBeCloseTo(2, 9);
+		expect(sim.window().observations.at(-1)).toMatchObject({ reset: "partial", resetAdjustmentPct: 6 });
+	});
+
+	it("keeps cycle history on a drop without a clock and does not blame an unsettled turn on outside usage", async () => {
+		const sim = new Simulation();
+		await sim.read([{ usedPct: 20 }]);
+		await sim.interval([["alice", "opus", 1]], 22);
+		const cycleStartedAt = sim.window().cycleStartedAt;
+		await sim.read([{ usedPct: 16 }]);
+		expect(sim.window()).toMatchObject({ cycleStartedAt, usedPct: 16 });
+		expect(sim.share("alice")?.attributedPct).toBeCloseTo(2);
+		expect(sim.window().observations.at(-1)).toMatchObject({ reset: "unknown" });
+		const settle = sim.meter.trackTurn("anthropic");
+		await sim.read([{ usedPct: 24 }]);
+		settle();
+		expect(sim.window().externalPct).toBeCloseTo(0, 9);
+		expect(sim.window().observations.at(-1)).toMatchObject({ state: "stale", reason: "incomplete-ledger" });
+	});
+
+	it("clears the Fable contribution to weekly without converting its normalized percent to shared points", async () => {
+		const sim = new Simulation();
+		const resetsAt = T0 + 24 * HOUR_MS;
+		const weekly = (shared: number, fable: number): LimitSpec[] => [
+			{ id: "anthropic:7d", windowId: "7d", usedPct: shared, shared: true, resetsAt },
+			{ id: "anthropic:7d:fable", windowId: "7d", usedPct: fable, tier: "fable", resetsAt },
+		];
+		await sim.read(weekly(20, 0));
+		sim.use("standard", "claude-opus-5-5", 1);
+		await sim.read(weekly(23, 0));
+		sim.use("scoped", "claude-mythos-5", 1);
+		await sim.read(weekly(28, 10));
+		expect(sim.share("scoped", "anthropic:7d:fable")?.attributedPct).toBeCloseTo(10, 9);
+		await sim.read(weekly(23, 0));
+		expect(sim.window("anthropic:7d").observations.at(-1)).toMatchObject({
+			reset: "model-coupled",
+			resetAdjustmentPct: 0,
+		});
+		expect(sim.share("standard", "anthropic:7d")?.attributedPct).toBeCloseTo(3, 9);
+		expect(sim.share("scoped", "anthropic:7d")?.attributedPct).toBeCloseTo(0, 9);
+		expect(sim.window("anthropic:7d:fable").clients).toEqual([]);
+	});
+
+	it.each([false, true])("preserves an uncorroborated Fable drop (shared reading present: %s)", async withShared => {
+		const sim = new Simulation();
+		const sharedId = "anthropic:7d";
+		const childId = "anthropic:7d:fable";
+		const shared = (usedPct: number): LimitSpec => ({ id: sharedId, windowId: "7d", shared: true, usedPct });
+		const child = (usedPct: number): LimitSpec => ({ id: childId, windowId: "7d", tier: "fable", usedPct });
+		await sim.read([shared(20), child(0)]);
+		for (let used = 23; used <= 32; used += 3) {
+			sim.use("standard", "claude-opus-5-5", 1);
+			await sim.read([shared(used), child(0)]);
+		}
+		sim.use("scoped", "claude-mythos-5", 1);
+		await sim.read([shared(37), child(10)]);
+		await sim.read(withShared ? [shared(37), child(0)] : [child(0)]);
+		expect(sim.window(childId).observations.at(-1)).toMatchObject({ reset: "unknown", resetAdjustmentPct: 10 });
+		expect(sim.share("scoped", childId)?.attributedPct).toBeCloseTo(10, 9);
+
+		// A shared-only drop is likewise not evidence to debit the scoped client.
+		await sim.read([shared(32), child(0)]);
+		expect(sim.window(sharedId).observations.at(-1)).toMatchObject({ reset: "unknown", resetAdjustmentPct: 5 });
+		expect(sim.share("scoped", sharedId)?.attributedPct).toBeCloseTo(5, 9);
+		expect(sim.share("standard", sharedId)?.attributedPct).toBeCloseTo(12, 9);
+		expect(sim.window(sharedId).models.find(model => model.model === "claude-opus-5-5")).toMatchObject({
+			state: "calibrated",
+		});
+	});
+
+	it.each([true, false])("calibrates Codex chat and parsed Spark meters (limit_name present: %s)", async named => {
+		let now = T0;
+		const meter = new AuthGatewayDrainMeter({ now: () => now, sample: async () => null });
+		const binding = { ...bindingFor(), provider: "openai-codex" };
+		const read = async (chat: number, spark: number) => {
+			now += STEP_MS;
+			const payload = {
+				plan_type: "pro",
+				rate_limit: {
+					allowed: true,
+					limit_reached: false,
+					primary_window: { used_percent: chat, limit_window_seconds: 17940, reset_at: 2_000_000_000 },
+					secondary_window: { used_percent: 1, limit_window_seconds: 604740, reset_at: 2_000_500_000 },
+				},
+				additional_rate_limits: [
+					{
+						...(named && { limit_name: "GPT-5.3-Codex-Spark" }),
+						metered_feature: "codex_bengalfox",
+						rate_limit: {
+							allowed: true,
+							limit_reached: false,
+							primary_window: { used_percent: spark, limit_window_seconds: 18000, reset_at: 2_000_001_000 },
+							secondary_window: { used_percent: 61, limit_window_seconds: 604800, reset_at: 2_000_600_000 },
+						},
+					},
+				],
+			};
+			const report = await openaiCodexUsageProvider.fetchUsage(
+				{ provider: "openai-codex", credential: { type: "oauth", accessToken: "fake", accountId: "fixture" } },
+				{ fetch: (() => Promise.resolve(Response.json(payload))) as unknown as FetchImpl },
+			);
+			if (!report) throw new Error("could not parse the Codex fixture");
+			meter.observe({ binding, source: "report", at: now, report: { ...report, fetchedAt: now } });
+		};
+		await read(0, 0);
+		for (const [client, model] of [
+			["chat", "gpt-5.3-codex"],
+			["spark", "gpt-5.3-codex-spark"],
+		]) {
+			meter.record({
+				client,
+				model,
+				binding,
+				provider: binding.provider,
+				at: ++now,
+				tokens: { input: 100, output: 10, cacheRead: 0, cacheWrite: 0 },
+				costUsd: 0,
+				costDisposition: "catalog-estimated",
+			});
+		}
+		await read(2, 4);
+		const windows = meter.report().accounts[0]?.windows;
+		const chat = windows?.find(win => win.limitId === "openai-codex:primary");
+		expect(chat?.clients.map(client => client.client)).toEqual(["chat"]);
+		expect(chat?.clients[0]?.attributedPct).toBeCloseTo(2, 9);
+		const spark = windows?.find(win => win.limitId === "openai-codex:spark:primary");
+		expect(spark?.modelId).toBe(named ? "GPT-5.3-Codex-Spark" : "codex_bengalfox");
+		expect(spark?.clients.map(client => client.client)).toEqual(["spark"]);
+		expect(spark?.clients[0]?.attributedPct).toBeCloseTo(4, 9);
+		expect(spark?.externalPct).toBe(0);
+		expect(spark?.observations.at(-1)?.models).toMatchObject([
+			{ estimatedUsd: 0, costDisposition: "catalog-estimated" },
+		]);
+	});
+
+	it("isolates generations of the same row across sampling, races, and restart", async () => {
+		const file = await fs.mkdtemp(path.join(os.tmpdir(), "gw-drain-binding-"));
+		try {
+			const statePath = path.join(file, "state.json");
+			const first = new Simulation({ path: statePath });
+			const previous = bindingFor(1, "private-old");
+			const current = bindingFor(1, "private-current");
+			const resetsAt = T0 + HOUR_MS;
+			await first.read([{ usedPct: 8, resetsAt }], 1, previous);
+			for (const usedPct of [10, 12]) {
+				first.use("old", "opus", 1, 1, previous);
+				await first.read([{ usedPct, resetsAt }], 1, previous);
+			}
+			expect(first.meter.report([previous]).accounts[0]?.windows[0]?.forecast.state).toBe("estimated");
+			first.use("old", "opus", 10, 1, previous);
+			await first.meter.close();
+			const second = new Simulation({ persisted: await Bun.file(statePath).text() }, first.clock);
+			const rotated = second.meter.report([current]);
+			expect(rotated.accounts).toEqual([
+				{ account: "anthropic:1", provider: "anthropic", credentialIds: [1], windows: [] },
+			]);
+			expect(rotated.history?.[0]?.windows[0]).toMatchObject({ usedPct: 12 });
+			expect(rotated.history?.[0]?.windows[0]).not.toHaveProperty("forecast");
+			expect(JSON.stringify(rotated)).not.toContain("private-");
+			await second.read([{ usedPct: 12 }], 1, current);
+			second.meter.observe({ binding: previous, source: "report", at: second.clock.now });
+			second.use("new", "opus", 1, 1, current);
+			await second.read([{ usedPct: 13 }], 1, current);
+			expect(second.window().clients.map(share => share.client)).toEqual(["new"]);
+			expect(second.window().clients[0]?.attributedPct).toBeCloseTo(1, 9);
+			expect(second.window().models[0]?.samples).toBe(1);
+			const removed = second.meter.report([]);
+			expect(removed.accounts).toEqual([]);
+			expect(removed.history).toHaveLength(2);
+			expect(removed.history?.flatMap(account => account.windows).map(win => win.usedPct)).toEqual([12, 13]);
+			expect(removed.history?.every(account => account.windows.every(win => !("forecast" in win)))).toBe(true);
+			expect(JSON.stringify(second.meter.report())).not.toContain("private-");
+		} finally {
+			await fs.rm(file, { recursive: true, force: true });
+		}
 	});
 });
 
@@ -378,12 +803,16 @@ describe("auth-gateway drain persistence", () => {
 		for (const contents of ["{not json", JSON.stringify({ version: 1, windows: [{ account: 5 }], pending: [] })]) {
 			const file = await tempPath();
 			await Bun.write(file, contents);
-			const queue: UsageReport[][] = [[usageReport(T0, 1, [{ usedPct: 7 }])]];
-			const meter = await AuthGatewayDrainMeter.open({ path: file, sample: async () => queue.shift() ?? null });
+			const queue: MeterObservation[][] = [[observed(T0, [{ usedPct: 7 }])]];
+			const meter = await AuthGatewayDrainMeter.open({
+				path: file,
+				now: () => T0,
+				sample: async () => queue.shift() ?? null,
+			});
 			expect(meter.report()).toEqual({ measureOnly: true, accounts: [] });
 			await meter.sampleNow();
 			await meter.close();
-			const restored = await AuthGatewayDrainMeter.open({ path: file, sample: async () => null });
+			const restored = await AuthGatewayDrainMeter.open({ path: file, now: () => T0, sample: async () => null });
 			expect(restored.report().accounts[0]?.windows[0]?.usedPct).toBeCloseTo(7, 9);
 		}
 	});
@@ -402,10 +831,20 @@ describe("auth-gateway drain through the router", () => {
 		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "gw-drain-router-"));
 		const storage = await AuthStorage.create(path.join(dir, "auth.db"));
 		await storage.credentials.set("drain-mock", { type: "api_key", key: "fake-drain-key" });
-		const credentialId = storage.credentials.list("drain-mock")[0].id;
-		const chat = createMockModel({ provider: "drain-mock", id: "mock/drain-chat" });
-		const queue: UsageReport[][] = [];
-		const meter = new AuthGatewayDrainMeter({ sample: async () => queue.shift() ?? null });
+		const row = storage.credentials.list("drain-mock")[0];
+		const binding = bindMeterCredential(row);
+		if (!binding) throw new Error("fixture credential could not be bound");
+		const chat = createMockModel({
+			provider: "drain-mock",
+			id: "mock/drain-chat",
+			cost: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0 },
+		});
+		let readingAt = Date.now() - 60_000;
+		const queue: MeterObservation[][] = [];
+		const meter = new AuthGatewayDrainMeter({
+			now: () => Math.max(Date.now(), readingAt),
+			sample: async () => queue.shift() ?? null,
+		});
 		const router = createAuthGatewayRouter({
 			storage,
 			drain: meter,
@@ -433,11 +872,13 @@ describe("auth-gateway drain through the router", () => {
 			});
 		const turn = (costUsd: number) => ({
 			content: ["ok"],
-			usage: { input: 10, output: 5, cost: { total: costUsd } },
+			usage: { input: 10, output: 5, cost: { input: costUsd, total: costUsd } },
 		});
-		const reading = (usedPct: number): UsageReport => ({
-			...usageReport(Date.now(), credentialId, [{ usedPct }]),
-			provider: "drain-mock",
+		const reading = (usedPct: number): MeterObservation => ({
+			binding,
+			source: "report",
+			at: readingAt,
+			report: { ...usageReport(readingAt, row.id, [{ usedPct }]), provider: binding.provider },
 		});
 
 		queue.push([reading(100)]);
@@ -454,9 +895,10 @@ describe("auth-gateway drain through the router", () => {
 		// A streamed turn settles a few microtasks after its body ends.
 		for (let i = 0; i < 100; i++) await Promise.resolve();
 
-		queue.push([{ ...reading(100), fetchedAt: Date.now() + 1 }]);
+		readingAt = Date.now() + 1;
+		queue.push([reading(100)]);
 		await meter.sampleNow();
-		const window = meter.report().accounts.find(entry => entry.credentialIds.includes(credentialId))?.windows[0];
+		const window = meter.report().accounts.find(entry => entry.credentialIds.includes(row.id))?.windows[0];
 		expect(window?.clients.find(entry => entry.client === "alice")).toMatchObject({ requests: 2 });
 		expect(window?.clients.find(entry => entry.client === "alice")?.estimatedUsd).toBeCloseTo(0.5, 9);
 		expect(window?.clients.find(entry => entry.client === null)?.estimatedUsd).toBeCloseTo(0.1, 9);

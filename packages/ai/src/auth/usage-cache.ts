@@ -1,5 +1,5 @@
 import type { AuthCredentialStore } from "./store";
-import type { AuthCredential, OAuthCredential } from "./types";
+import type { AuthCredential, CredentialBinding, OAuthCredential } from "./types";
 import type { CredentialPool } from "./pool";
 import type { Provider } from "../types";
 import type { UsageCredential, UsageProvider, UsageReport } from "../usage";
@@ -44,20 +44,22 @@ export type UsageRequestDescriptor = {
 	 * row-id changes.
 	 */
 	credentialId?: number;
+	/** Exact stored row and bearer that supplied this request, when provable. */
+	meterBinding?: CredentialBinding;
 	/** Every local credential source this one probe answers for, each with its own currentness check. */
 	localSources?: { source: LocalUsageSource; current: () => boolean }[];
 };
 /** Forced-refresh markers active for one reports pass; used by UsageService. */
 export type ForcedUsageRefresh = { all: boolean; providers: Set<Provider> };
 /** Cached value and its logical expiry; used by UsageService. */
-export type UsageCacheEntry<T> = { value: T; expiresAt: number };
+export type UsageCacheEntry<T> = { value: T; expiresAt: number; meterBinding?: CredentialBinding };
 
 function parseUsageCacheEntry<T>(raw: string): UsageCacheEntry<T> | undefined {
 	try {
-		const parsed = JSON.parse(raw) as { value?: T; expiresAt?: unknown };
+		const parsed = JSON.parse(raw) as Partial<UsageCacheEntry<T>>;
 		const expiresAt = typeof parsed.expiresAt === "number" ? parsed.expiresAt : undefined;
 		if (!expiresAt || !Number.isFinite(expiresAt)) return undefined;
-		return { value: parsed.value as T, expiresAt };
+		return { value: parsed.value as T, expiresAt, meterBinding: parsed.meterBinding };
 	} catch {
 		return undefined;
 	}
@@ -243,7 +245,7 @@ export class UsageCache {
 		const deadline = value === null ? undefined : retentionDeadline(value);
 		// Failure cooldowns must not make a last-good report fresh beyond retention.
 		const expiresAt = deadline === undefined ? entry.expiresAt : Math.min(entry.expiresAt, deadline);
-		const payload = JSON.stringify({ value, expiresAt });
+		const payload = JSON.stringify({ value, expiresAt, meterBinding: entry.meterBinding });
 		const write = strict ? this.#store.setCacheStrict : this.#store.setCache;
 		if (!write) throw new Error("Authoritative pinned usage cache writes are unsupported");
 		write.call(this.#store, `${USAGE_CACHE_PREFIX}${key}`, payload, Math.floor((deadline ?? expiresAt) / 1000));

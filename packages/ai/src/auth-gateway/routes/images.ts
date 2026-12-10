@@ -94,6 +94,7 @@ async function handleImages(
 		...gatewayRequestLogFields(bootOpts, apiKey),
 	});
 
+	const releaseMeter = bootOpts.drain?.trackTurn?.(model.provider, "unbound");
 	try {
 		const result = await generateImage(model, parsed.request, {
 			apiKey: buildGatewayApiKeyResolver(bootOpts, model, sessionId, apiKey, controller.signal, "images", peer),
@@ -101,7 +102,7 @@ async function handleImages(
 			signal: controller.signal,
 		});
 		if (result.usage.cost.total === 0) calculateCost(model, result.usage);
-		recordGatewayUsage(bootOpts, model, client, result.usage, { credentialId: apiKey.credentialId });
+		recordGatewayUsage(bootOpts, model, client, result.usage);
 		return json(
 			200,
 			imagesServer.encodeResponse(result, parsed.modelId),
@@ -112,6 +113,8 @@ async function handleImages(
 		const classified = classifyGatewayError(error);
 		logger.warn("auth-gateway image generation failed", { format: "images", error: classified.message, peer });
 		return codedErrorResponse(classified.status, classified.type, classified.message);
+	} finally {
+		releaseMeter?.();
 	}
 }
 

@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { hasProviderTlsTrust, resolveExtraCa, withExtraCaInit } from "@oh-my-pi/pi-utils";
 import { coworkFetch } from "../providers/cowork-fetch";
 import { withInferenceUserAgent } from "../providers/inference-headers";
@@ -10,6 +11,16 @@ import { providerSendScope, providerTransportAttemptScope } from "./request-rece
 const TRANSPORT_FETCH = Symbol("omp.transportFetch");
 
 type TransportFetch = FetchImpl & { [TRANSPORT_FETCH]?: true };
+
+type OnTransportResponse = (response: Pick<Response, "headers" | "status" | "redirected">, capturedAt: number) => void;
+
+type TransportResponseObserver = (
+	input: string | URL | Request,
+	init: RequestInit | undefined,
+) => OnTransportResponse | undefined;
+
+/** Request-local response tap. It cannot choose the transport or consume the body. */
+export const providerTransportResponseScope = new AsyncLocalStorage<TransportResponseObserver | undefined>();
 
 /**
  * The one fetch every inference request goes through. Per call it applies, in
@@ -69,7 +80,25 @@ export function transportFetch(
 					receipt.unattributable = true;
 				}
 			}
-			return base(input, init);
+			const observe = providerTransportResponseScope.getStore();
+			if (!observe) return base(input, init);
+			let onResponse: OnTransportResponse | undefined;
+			try {
+				onResponse = observe(input, init);
+			} catch {
+				// Collecting a measurement must not interfere with the dispatch.
+			}
+			if (!onResponse) return base(input, init);
+			return providerTransportResponseScope
+				.exit(() => base(input, init))
+				.then(response => {
+					try {
+						onResponse(response, Date.now());
+					} catch {
+						// Deliver the original response even if the observer fails.
+					}
+					return response;
+				});
 		};
 		if (!isRequestDebugEnabled()) return dispatch();
 		const session = await createFetchRequestDebugSession(input, init);

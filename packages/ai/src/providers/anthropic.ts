@@ -2566,7 +2566,7 @@ const streamAnthropicOnce = (
 				if (options?.onRetriedUsage) {
 					const report = stream.providerReportedUsage;
 					stream.clearProviderUsage();
-					if (report) options.onRetriedUsage(report.usage, report.timestamp);
+					if (report) options.onRetriedUsage(report.usage, report.timestamp, options.credentialId);
 				}
 				output.usage = createEmptyUsage(copilotDynamicHeaders?.premiumRequests);
 			};

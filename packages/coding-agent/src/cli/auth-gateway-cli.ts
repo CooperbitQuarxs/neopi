@@ -38,6 +38,7 @@ import {
 	RemoteAuthCredentialStore,
 	type SnapshotResponse,
 } from "@oh-my-pi/pi-ai/auth-broker";
+import { bindMeterCredential, type MeterObservation } from "@oh-my-pi/pi-ai/auth/meter-observation";
 import {
 	AUTH_GATEWAY_HEALTH_SERVICE,
 	AuthGatewayActivity,
@@ -601,13 +602,30 @@ async function serveGateway(
 	// Measure-only account drain attribution; a bad state file restarts measurement, never blocks requests.
 	const drain = await AuthGatewayDrainMeter.open({
 		path: path.join(getConfigRootDir(), "auth-gateway.drain.json"),
-		sample: () => storage.usage.reports(),
+		sample: async () => {
+			if (discoverySignal.aborted) return null;
+			let observations: MeterObservation[] | null = null;
+			try {
+				// One canonical refresh still warms routing and heals blocks when the
+				// broker has no usable meter sidecar.
+				await storage.usage.reports({
+					signal: discoverySignal,
+					onMeterObservations: samples => {
+						observations = samples;
+					},
+				});
+			} catch {
+				if (!discoverySignal.aborted) logger.warn("auth-gateway routing usage refresh failed");
+			}
+			return observations;
+		},
 	});
 	resources.defer(() => drain.close());
 	const schedule = (work: () => Promise<void>): void => {
 		if (!signal.aborted) track(work());
 	};
 	signal.throwIfAborted();
+	const excludedProviders = new Set(cfgDisabledProviders.get(settings));
 	const handle = startAuthGateway({
 		storage,
 		bind,
@@ -618,13 +636,21 @@ async function serveGateway(
 		listModels: () => index.qualified.values(),
 		isListedModel: model => index.qualified.has(`${model.provider}/${model.id}`),
 		refreshModels,
-		excludeProviders: new Set(cfgDisabledProviders.get(settings)),
+		excludeProviders: excludedProviders,
 		clients,
 		spendLedger,
 		activity,
 		// The owner's `/admin` page edits the served clients file (or the default one it would create).
 		admin: gatewayToken
-			? createAuthGatewayAdminHook(clientsPath ?? getAuthGatewayClientsPath(), { drainReport: () => drain.report() })
+			? createAuthGatewayAdminHook(clientsPath ?? getAuthGatewayClientsPath(), {
+					drainReport: () =>
+						drain.report(
+							store.listAuthCredentials().flatMap(row => {
+								const binding = !excludedProviders.has(row.provider) && bindMeterCredential(row);
+								return binding ? [binding] : [];
+							}),
+						),
+				})
 			: undefined,
 		drain,
 	});

@@ -67,6 +67,9 @@ export interface UsageScope {
 	sharedGroup?: string;
 }
 
+/** Marks a carried or synthesized counter that has no fresh upstream measurement. */
+export const routingOnlyUsageLimit = Symbol("routingOnlyUsageLimit");
+
 /** Normalized limit entry for a single window or quota bucket. */
 export interface UsageLimit {
 	/** Stable identifier for this limit entry. */
@@ -78,6 +81,8 @@ export interface UsageLimit {
 	amount: UsageAmount;
 	status?: UsageStatus;
 	notes?: string[];
+	/** Local provenance only; normal routing and usage display still use the limit. */
+	[routingOnlyUsageLimit]?: true;
 }
 
 /**

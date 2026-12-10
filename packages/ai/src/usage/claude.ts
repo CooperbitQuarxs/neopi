@@ -906,6 +906,11 @@ function isScopedWeeklyRow(limit: UsageLimit): boolean {
 	return windowId === undefined || windowId === "7d";
 }
 
+/** The known umbrella meter affected by a reset of the Fable/Mythos weekly counter. */
+export function claudeCoupledWeeklyMeter(limit: UsageLimit): string | undefined {
+	return limit.scope.provider === "anthropic" && isScopedWeeklyRow(limit) ? "anthropic:7d" : undefined;
+}
+
 /** Claude families metered by the shared model-scoped weekly counter. */
 const SCOPED_WEEKLY_TIER_KINDS = ["fable", "mythos"] as const;
 
