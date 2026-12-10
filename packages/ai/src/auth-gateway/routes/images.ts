@@ -101,7 +101,7 @@ async function handleImages(
 			signal: controller.signal,
 		});
 		if (result.usage.cost.total === 0) calculateCost(model, result.usage);
-		recordGatewayUsage(bootOpts, model, client, result.usage, { credentialId: apiKey.credentialId });
+		recordGatewayUsage(bootOpts, model, client, result.usage, { completedUnboundWork: true });
 		return json(
 			200,
 			imagesServer.encodeResponse(result, parsed.modelId),

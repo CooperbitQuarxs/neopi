@@ -25,6 +25,7 @@ import { fingerprintCredential } from "./credential-binding";
 import type { SessionAffinity } from "./affinity";
 import type { CredentialBlocks } from "./blocks";
 import type { KeyOverrides } from "./cascade";
+import { bindMeterCredential, type MeterObservation, pickMeterHeaders } from "./meter-observation";
 import {
 	buildUsageCredential,
 	oauthUsageRequest,
@@ -46,11 +47,13 @@ import type {
 	CredentialBinding,
 	OAuthCredential,
 	ObservedUsageInput,
+	StoredAuthCredential,
 	UsageApi,
 } from "./types";
 import {
 	dedupeUsageReports,
 	isUsageLimitExhausted,
+	normalizeMeterReport,
 	scopedUsageLimits,
 	usageReportMetadataValue,
 	usageReportScopeAccountId,
@@ -124,6 +127,14 @@ type UsageReportsOptions = {
 	signal?: AbortSignal;
 };
 
+const MAX_METER_REPORT_CACHE_ENTRIES = 512;
+
+interface CachedMeterReport {
+	report: UsageReport | undefined;
+	reader: UsageProvider;
+	expiresAt: number;
+}
+
 const localUsageSources = new WeakMap<UsageReport, { source: LocalUsageSource; current: () => boolean }[]>();
 
 /** Credential attribution is local-only and never serialized onto the usage report. */
@@ -168,6 +179,8 @@ export class UsageService implements UsageApi {
 	#usageRequestInFlight: Map<string, { refreshEpoch: number; promise: Promise<UsageReport | null> }> = new Map();
 	#usageHeaderIngestAt: Map<string, number> = new Map();
 	#usageReportsInFlight: Map<string, Promise<UsageReport[] | null>> = new Map();
+	#meterReportCache = new Map<string, CachedMeterReport>();
+	#meterReportsInFlight?: Promise<MeterObservation[]>;
 	readonly fetch: typeof fetch;
 	readonly logger: UsageLogger;
 	readonly requestTimeoutMs: number;
@@ -571,6 +584,130 @@ export class UsageService implements UsageApi {
 	/** Broker host: aggregate recorded per-client usage since `sinceMs`. */
 	clientSummary(sinceMs: number): ClientUsageSummary {
 		return this.#deps.store.getClientUsageSummary?.(sinceMs) ?? { clients: [] };
+	}
+
+	/** Report-only measurement: no refresh, persisted cache, ranking, or block reconciliation. */
+	async meterReports(options?: { signal?: AbortSignal }): Promise<MeterObservation[]> {
+		const store = this.#deps.store;
+		options?.signal?.throwIfAborted();
+		if (store.fetchMeterReports) return store.fetchMeterReports(options?.signal);
+		if (!store.withPinnedUsageTransaction || store.refreshSnapshot || store.fetchUsageReports) return [];
+		this.#meterReportsInFlight ??= this.#pollMeterReports().finally(() => {
+			this.#meterReportsInFlight = undefined;
+		});
+		return raceSignal(this.#meterReportsInFlight, options?.signal, "meter reports aborted");
+	}
+
+	async #pollMeterReports(): Promise<MeterObservation[]> {
+		const store = this.#deps.store;
+		const requests = store.listAuthCredentials().flatMap(({ id }) =>
+			store.withPinnedUsageTransaction!(id, row => {
+				if (!row) return [];
+				const reader = this.providerFor(row.provider);
+				const binding = reader ? this.#meterBinding(row) : undefined;
+				if (!reader || !binding || (row.credential.type === "oauth" && row.credential.expires <= Date.now())) {
+					return [];
+				}
+				// The usage adapter does not enforce the stored key's request origin.
+				// Header observation remains available; never send such a key to a probe.
+				if (row.credential.type === "api_key" && (row.credential.requestOrigin || row.credential.tlsTrust)) {
+					return [];
+				}
+				return [{ row, binding, reader }];
+			}),
+		);
+		const reports = await Promise.all(
+			requests.map(({ row, binding, reader }) => this.#probeMeterReport(row, binding, reader)),
+		);
+		const observations: MeterObservation[] = [];
+		for (const [index, { binding, reader }] of requests.entries()) {
+			const current = store.withPinnedUsageTransaction!(binding.credentialId, row =>
+				this.#matchesMeterBinding(row, binding),
+			);
+			if (!current) {
+				this.#meterReportCache.delete(binding.fingerprint);
+				observations.push({ binding, source: "report", at: Date.now() });
+				continue;
+			}
+			const report = reports[index];
+			if (report && this.providerFor(binding.provider) === reader) {
+				observations.push({ binding, source: "report", at: Date.now(), report });
+			}
+		}
+		return observations;
+	}
+
+	async #probeMeterReport(
+		row: StoredAuthCredential,
+		binding: CredentialBinding,
+		reader: UsageProvider,
+	): Promise<UsageReport | undefined> {
+		const key = binding.fingerprint;
+		const cached = this.#meterReportCache.get(key);
+		if (cached && cached.reader === reader && cached.expiresAt > Date.now()) return cached.report;
+		const credential = buildUsageCredential(row.credential);
+		// The only OAuth secret a measurement may use is the access token pinned above.
+		delete credential.refreshToken;
+		const params = usageRequest(row.provider, credential);
+		let report: UsageReport | undefined;
+		try {
+			if (!reader.supports || reader.supports(params)) {
+				const timeoutMs = this.requestTimeoutMs;
+				const signal = Number.isFinite(timeoutMs) && timeoutMs > 0 ? AbortSignal.timeout(timeoutMs) : undefined;
+				const fetched = await reader.fetchUsage({ ...params, signal }, { fetch: this.fetch });
+				report = fetched ? normalizeMeterReport(fetched, row.provider) : undefined;
+			}
+		} catch {
+			// A failed probe is not evidence about quota or credential health.
+		}
+		this.#meterReportCache.delete(key);
+		if (this.#meterReportCache.size >= MAX_METER_REPORT_CACHE_ENTRIES) {
+			const oldest = this.#meterReportCache.keys().next().value;
+			if (oldest !== undefined) this.#meterReportCache.delete(oldest);
+		}
+		this.#meterReportCache.set(key, {
+			reader,
+			report,
+			expiresAt: Date.now() + (report ? USAGE_REPORT_TTL_MS : USAGE_FAILURE_BACKOFF_MS),
+		});
+		return report;
+	}
+
+	async observeMeterHeaders(
+		binding: CredentialBinding,
+		headers: Record<string, string>,
+		responseStatus: number,
+	): Promise<MeterObservation | undefined> {
+		const store = this.#deps.store;
+		if (!Number.isInteger(responseStatus) || responseStatus < 100 || responseStatus > 599) return undefined;
+		const selected = pickMeterHeaders(headers);
+		if (!selected) return undefined;
+		if (store.observeMeterHeaders) return store.observeMeterHeaders(binding, selected, responseStatus);
+		if (!store.withPinnedUsageTransaction || store.refreshSnapshot || store.fetchUsageReports) return undefined;
+		return store.withPinnedUsageTransaction<MeterObservation | undefined>(binding.credentialId, row => {
+			const at = Date.now();
+			if (!this.#matchesMeterBinding(row, binding)) return { binding, source: "headers", at };
+			const reader = this.providerFor(binding.provider);
+			const parsed = reader?.parseRateLimitHeaders?.(selected, at, { responseStatus });
+			const report = parsed ? normalizeMeterReport(parsed, binding.provider) : undefined;
+			return report ? { binding, source: "headers", at, report } : undefined;
+		});
+	}
+
+	#meterBinding(row: StoredAuthCredential): CredentialBinding | undefined {
+		const credential = row.credential;
+		// No commands, env expansion, or custom key resolvers during measurement.
+		if (
+			credential.type === "api_key" &&
+			(credential.key.startsWith("!") || this.#deps.overrides.peekStored(credential) !== credential.key)
+		) {
+			return undefined;
+		}
+		return bindMeterCredential(row);
+	}
+
+	#matchesMeterBinding(row: StoredAuthCredential | undefined, binding: CredentialBinding): boolean {
+		return row?.provider === binding.provider && this.#meterBinding(row)?.fingerprint === binding.fingerprint;
 	}
 
 	/** Merge rate-limit headers for the session's active OAuth credential (legacy callers). */

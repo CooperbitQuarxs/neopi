@@ -9,10 +9,12 @@
  */
 import * as os from "node:os";
 import { getAppName, getInstallId, logger, postmortem } from "@oh-my-pi/pi-utils";
+import { bindMeterCredential, type MeterObservation } from "../auth/meter-observation";
 import type { AuthCredentialStore } from "../auth/store";
 import {
 	type AuthCredential,
 	type AuthCredentialSnapshotEntry,
+	type CredentialBinding,
 	type CredentialUpsertOptions,
 	type DisabledCredentialSummary,
 	type OAuthCredential,
@@ -1378,6 +1380,63 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 		if (!reports) return null;
 		const visible = this.#filterUsageReports(this.#applyUsageOverlays(reports));
 		return provider === undefined ? visible : visible.filter(report => report.provider === provider);
+	}
+
+	async fetchMeterReports(signal?: AbortSignal): Promise<MeterObservation[]> {
+		this.#noteActivity();
+		const initial = this.#snapshot.credentials;
+		const observations = await this.#client.fetchMeterReports(signal);
+		const visible = new Map(this.listAuthCredentials().map(row => [row.id, row]));
+		return observations.filter(({ binding, source, report }) => {
+			const row = visible.get(binding.credentialId);
+			if (!row || source !== "report" || row.provider !== binding.provider) return false;
+			if (bindMeterCredential(row)?.fingerprint === binding.fingerprint) {
+				return !report || report.provider === binding.provider;
+			}
+			// An SSE rotation can race a broker rejection. Keep that rejection,
+			// but never deliver a meter for a superseded or invisible row.
+			if (report) return false;
+			const previous = initial.find(entry => entry.id === row.id && entry.provider === row.provider);
+			return (
+				previous !== undefined &&
+				bindMeterCredential({ ...row, credential: previous.credential as AuthCredential })?.fingerprint ===
+					binding.fingerprint
+			);
+		});
+	}
+
+	async observeMeterHeaders(
+		binding: CredentialBinding,
+		headers: Record<string, string>,
+		responseStatus: number,
+	): Promise<MeterObservation | undefined> {
+		this.#noteActivity();
+		if (!this.#hasVisibleMeterBinding(binding)) return { binding, source: "headers", at: Date.now() };
+		const observation = await this.#client.observeMeterHeaders(binding, headers, responseStatus);
+		if (!observation) return undefined;
+		if (
+			observation.source !== "headers" ||
+			observation.binding.provider !== binding.provider ||
+			observation.binding.credentialId !== binding.credentialId ||
+			observation.binding.fingerprint !== binding.fingerprint ||
+			(observation.report && observation.report.provider !== binding.provider) ||
+			!this.#hasVisibleMeterBinding(binding)
+		) {
+			return { binding, source: "headers", at: Date.now() };
+		}
+		return observation;
+	}
+
+	#hasVisibleMeterBinding(binding: CredentialBinding): boolean {
+		const entry = this.#snapshot.credentials.find(row => row.id === binding.credentialId);
+		if (!entry || entry.provider !== binding.provider) return false;
+		const current = bindMeterCredential({
+			id: entry.id,
+			provider: entry.provider,
+			credential: entry.credential as AuthCredential,
+			disabledCause: null,
+		});
+		return current?.fingerprint === binding.fingerprint;
 	}
 
 	/**

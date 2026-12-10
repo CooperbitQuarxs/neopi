@@ -69,7 +69,7 @@ export async function handleEmbeddings(
 			fetch: bootOpts.fetch,
 			signal: controller.signal,
 		});
-		recordGatewayUsage(bootOpts, model, client, result.usage, { credentialId: apiKey.credentialId });
+		recordGatewayUsage(bootOpts, model, client, result.usage, { completedUnboundWork: true });
 		return json(
 			200,
 			embeddings.encodeResponse(result, parsed.modelId),

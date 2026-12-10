@@ -11,6 +11,8 @@
  * newer broker. Request bodies the broker acts on use `"+": "reject"`: a broker
  * must not apply a write whose fields it cannot read. The observed-usage report
  * is the exception, since its unknown fields cannot change what gets recorded.
+ * The private meter routes keep strict response shapes so provider or account
+ * data cannot hitch a ride beside the measurements.
  * The OAuth credential schema keeps extra keys on writes too: it preserves
  * provider-specific extension fields so they round-trip through the broker
  * instead of being dropped (see below).
@@ -26,7 +28,8 @@ import {
 	type RemoteOAuthCredential,
 	type SnapshotCredential,
 } from "../auth-storage";
-import { usageStatusSchema, usageUnitSchema } from "../usage";
+import { usageAmountSchema as knownUsageAmountSchema, usageStatusSchema, usageUnitSchema } from "../usage";
+import type { MeterObservation } from "../auth/meter-observation";
 import type {
 	ClientUsageReportRequest,
 	ClientUsageReportResponse,
@@ -304,6 +307,70 @@ export const usageResponseSchema: Type<UsageResponse, unknown> = type({
 	generatedAt: "number",
 	reports: arkUsageReportSchema.array(),
 });
+
+export const MAX_METER_HEADERS_BODY_BYTES = 8 * 1024;
+
+const meterBindingSchema = type({
+	"+": "reject",
+	provider: type("string").atLeastLength(1).atMostLength(128),
+	credentialId: "number.integer > 0",
+	fingerprint: /^[0-9a-f]{64}$/,
+});
+
+export const meterHeadersRequestSchema = type({
+	"+": "reject",
+	binding: meterBindingSchema,
+	headers: { "[string]": "string" },
+	responseStatus: "100 <= number.integer <= 599",
+});
+
+const meterScopeSchema = type({
+	"+": "reject",
+	provider: "string",
+	"modelId?": "string",
+	"tier?": "string",
+	"windowId?": "string",
+	"shared?": "boolean",
+	"sharedGroup?": "string",
+});
+
+const meterWindowSchema = type({
+	"+": "reject",
+	id: "string",
+	label: "string",
+	"durationMs?": "number",
+	"resetsAt?": "number",
+});
+
+const meterReportSchema = type({
+	"+": "reject",
+	provider: "string",
+	fetchedAt: "number",
+	limits: type({
+		"+": "reject",
+		id: "string",
+		label: "string",
+		scope: meterScopeSchema,
+		"window?": meterWindowSchema,
+		amount: knownUsageAmountSchema.onUndeclaredKey("reject"),
+		"status?": usageStatusSchema,
+	}).array(),
+	"metadata?": type({
+		"+": "reject",
+		inactiveSharedGates: type("'5h' | '7d'").array(),
+	}),
+});
+
+const meterObservationSchema: FluentType<MeterObservation> = type({
+	"+": "reject",
+	binding: meterBindingSchema,
+	source: "'headers' | 'report'",
+	at: "number",
+	"report?": meterReportSchema,
+});
+
+export const meterReportsResponseSchema = type({ "+": "reject", observations: meterObservationSchema.array() });
+export const meterHeadersResponseSchema = type({ "+": "reject", "observation?": meterObservationSchema });
 
 const usageHistoryEntrySchema = type({
 	recordedAt: "number",

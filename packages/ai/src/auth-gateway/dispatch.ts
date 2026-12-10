@@ -18,15 +18,16 @@ import {
 } from "../auth-retry";
 import type { AuthApiKeyOptions, AuthStorage } from "../auth-storage";
 import { fingerprintCredential } from "../auth/credential-binding";
-import { oauthAccountKey, type StoredAuthCredential } from "../auth/types";
+import { bindMeterCredential, pickMeterHeaders } from "../auth/meter-observation";
+import { type CredentialBinding, oauthAccountKey, type StoredAuthCredential } from "../auth/types";
 import * as AIError from "../error";
 import { classifyGatewayError, type GatewayErrorClassification } from "../error/gateway";
 import { getProviderDefinition } from "../registry";
-import type { Api, FetchImpl, Model, Usage } from "../types";
+import type { Api, FetchImpl, Model, SimpleStreamOptions, Usage } from "../types";
 import type { ClientUsageIdentity } from "../usage";
 import { deterministicUuid } from "../utils/deterministic-id";
 import type { AuthGatewayActivity, AuthGatewayActivityRequest } from "./activity";
-import type { AuthGatewayClientScope } from "./clients";
+import { authGatewayPriceDisposition, type AuthGatewayClientScope } from "./clients";
 import type { AuthGatewayRefusalLog } from "./refusals";
 import type { AuthGatewayDrainRecorder } from "./drain";
 import type { AuthGatewaySpendCharge, AuthGatewaySpendLedger, AuthGatewaySpendReservation } from "./spend";
@@ -478,6 +479,109 @@ function gatewayCredentialSessionId(opts: AuthGatewayCredentialOptions, model: M
 	return opts.client?.credentialSessionId(model.provider, sessionId) ?? sessionId;
 }
 
+const ACCOUNT_OVERRIDE_HEADER =
+	/^(?:authorization|proxy-authorization|api-key|x-api-key|x-goog-api-key|cookie|chatgpt-account-id|openai-organization|openai-project|anthropic-organization-id|anthropic-user-profile-id)$/i;
+const MAX_PENDING_METER_HEADERS = 32;
+const pendingMeterHeaders = new WeakMap<AuthGatewayDrainRecorder, number>();
+
+interface MeteredBearer {
+	binding: CredentialBinding;
+	accountId?: string;
+}
+
+/**
+ * One request's immutable credential generations. Match each HTTP exchange to
+ * the bearer it actually sends before awaiting the response, not to the key
+ * most recently picked by a retry. The broker checks the binding again.
+ */
+export function gatewayMeterAttempts(
+	{ storage, drain, fetch: transport }: AuthGatewayRouteOptions,
+	model: Model<Api>,
+	options: SimpleStreamOptions,
+	track?: (task: Promise<void>) => void,
+) {
+	const baseFetch = transport ?? fetch;
+	if (
+		!drain ||
+		model.resolveHeaders ||
+		options.userProfileId ||
+		[model.headers, options.headers].some(
+			headers => headers && Object.keys(headers).some(name => ACCOUNT_OVERRIDE_HEADER.test(name)),
+		)
+	)
+		return undefined;
+	const byBearer = new Map<string, MeteredBearer | undefined>();
+	const byId = new Map<number, CredentialBinding | undefined>();
+	const remember = (resolved: ResolvedApiKey): void => {
+		const id = resolved.credentialId;
+		if (id === undefined) return;
+		const row = storage.credentials.list(model.provider).find(candidate => candidate.id === id);
+		const material = resolved.oauthAccess ?? resolved.apiKey;
+		const binding = row && bindMeterCredential(row, material);
+		if (!row || !binding) {
+			byId.set(id, undefined);
+			byBearer.set(material, undefined);
+			return;
+		}
+		// Terminal usage carries a row id, not a bearer. If that row changed within
+		// the turn, usage that cannot distinguish the two generations stays unbound.
+		if (!byId.has(id)) byId.set(id, binding);
+		else if (byId.get(id)?.fingerprint !== binding.fingerprint) byId.set(id, undefined);
+		if (!byBearer.has(material)) {
+			byBearer.set(material, {
+				binding,
+				accountId: row.credential.type === "oauth" ? row.credential.accountId : undefined,
+			});
+		} else if (byBearer.get(material)?.binding.fingerprint !== binding.fingerprint) {
+			byBearer.set(material, undefined);
+		}
+	};
+	let unverifiedTransport = false;
+	const meteredFetch: FetchImpl = async (input, init) => {
+		const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined));
+		const authorization = headers.get("authorization");
+		const bearer = /^Bearer ([^\s,]+)$/i.exec(authorization ?? "")?.[1];
+		const key = headers.get("x-api-key") ?? headers.get("api-key");
+		const sent =
+			authorization === null
+				? key
+					? byBearer.get(key)
+					: undefined
+				: bearer && !key
+					? byBearer.get(bearer)
+					: undefined;
+		const accountId = headers.get("chatgpt-account-id");
+		const verified =
+			sent && (!accountId || accountId === sent.accountId) && !headers.has("anthropic-user-profile-id");
+		const response = await baseFetch(input, init);
+		if (!verified || response.redirected) {
+			unverifiedTransport = true;
+			return response;
+		}
+		const observationHeaders = pickMeterHeaders(response.headers);
+		const pending = pendingMeterHeaders.get(drain) ?? 0;
+		if (observationHeaders && storage.usage.observeMeterHeaders && pending < MAX_PENDING_METER_HEADERS) {
+			pendingMeterHeaders.set(drain, pending + 1);
+			const task = storage.usage
+				.observeMeterHeaders(sent.binding, observationHeaders, response.status)
+				.then(observation => {
+					if (observation) drain.observe(observation);
+				})
+				.catch(() => {
+					// Observation failure neither delays nor changes inference.
+				})
+				.finally(() => pendingMeterHeaders.set(drain, (pendingMeterHeaders.get(drain) ?? 1) - 1));
+			track?.(task);
+		}
+		return response;
+	};
+	return {
+		remember,
+		bindingFor: (id: number | undefined) => (unverifiedTransport || id === undefined ? undefined : byId.get(id)),
+		fetch: storage.usage.observeMeterHeaders ? meteredFetch : baseFetch,
+	};
+}
+
 /** How {@link recordGatewayUsage} settles one usage report. */
 export interface GatewayUsageSettlement {
 	/** When the usage happened, epoch ms; defaults to now. Prices time-based models. */
@@ -486,8 +590,10 @@ export interface GatewayUsageSettlement {
 	clientName?: string;
 	/** Explicit USD charge decoded by a route, when it is not on {@link Usage.billedUsd}. */
 	billedUsd?: number;
-	/** The stored credential the request ran on, for the measure-only drain meter. */
-	credentialId?: number;
+	/** Exact credential generation for metered chat usage; unbound traffic is not attributable. */
+	binding?: CredentialBinding;
+	/** A completed media call can affect its provider meter even when it reports no usage numbers. */
+	completedUnboundWork?: boolean;
 }
 
 /**
@@ -545,16 +651,16 @@ export function recordGatewayUsage(
 	settle: GatewayUsageSettlement = {},
 ): void {
 	const costUsd = usage.cost.total;
-	if (
+	const emptyUsage =
 		usage.input + usage.output + usage.cacheRead + usage.cacheWrite === 0 &&
 		!(usage.totalTokens > 0) &&
 		!(costUsd > 0) &&
 		usage.billedUsd === undefined &&
-		settle.billedUsd === undefined
-	)
-		return;
-	if (opts.activityRequest || opts.spendReservation || (opts.client && opts.spendLedger)) {
-		const charge = gatewaySpendCharge(model, usage, settle);
+		settle.billedUsd === undefined;
+	if (emptyUsage && !(opts.drain && settle.completedUnboundWork)) return;
+	let charge: AuthGatewaySpendCharge | undefined;
+	if (!emptyUsage && (opts.activityRequest || opts.spendReservation || (opts.client && opts.spendLedger))) {
+		charge = gatewaySpendCharge(model, usage, settle);
 		opts.activityRequest?.usage(usage, charge);
 		if (opts.spendReservation) opts.spendReservation.charge(charge);
 		else if (opts.client) {
@@ -567,23 +673,34 @@ export function recordGatewayUsage(
 		cacheRead: usage.cacheRead,
 		cacheWrite: usage.cacheWrite,
 	};
-	opts.storage.usage.observe({
-		provider: model.provider,
-		model: model.id,
-		at: settle.at,
-		usage: tokens,
-		costUsd,
-		client,
-	});
-	opts.drain?.record({
-		client: settle.clientName ?? opts.client?.name,
-		provider: model.provider,
-		model: model.id,
-		credentialId: settle.credentialId,
-		at: settle.at,
-		tokens,
-		costUsd,
-	});
+	if (!emptyUsage)
+		opts.storage.usage.observe({
+			provider: model.provider,
+			model: model.id,
+			at: settle.at,
+			usage: tokens,
+			costUsd,
+			client,
+		});
+	if (opts.drain) {
+		const disposition = authGatewayPriceDisposition(model);
+		const estimate =
+			settle.binding && disposition === "priced" ? (charge ?? gatewaySpendCharge(model, usage, settle)) : undefined;
+		opts.drain.record({
+			client: settle.clientName ?? opts.client?.name,
+			provider: model.provider,
+			model: model.id,
+			binding: settle.binding,
+			at: settle.at,
+			tokens,
+			costUsd: estimate
+				? estimate.estimatedInputUsd + estimate.estimatedOutputUsd
+				: disposition === "free"
+					? 0
+					: costUsd,
+			costDisposition: disposition === "unknown" ? "unknown" : "catalog-estimated",
+		});
+	}
 }
 
 /**

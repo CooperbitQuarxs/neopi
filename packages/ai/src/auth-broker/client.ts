@@ -8,6 +8,8 @@
 
 import { type } from "@oh-my-pi/omptype";
 import { readSseEvents } from "@oh-my-pi/pi-utils";
+import { type MeterObservation, pickMeterHeaders } from "../auth/meter-observation";
+import type { CredentialBinding } from "../auth/types";
 import type {
 	AuthCredential,
 	CredentialUpsertOptions,
@@ -48,6 +50,9 @@ import {
 	credentialUploadResponseSchema,
 	disabledCredentialsResponseSchema,
 	healthzResponseSchema,
+	meterHeadersRequestSchema,
+	meterHeadersResponseSchema,
+	meterReportsResponseSchema,
 	snapshotResponseSchema,
 	snapshotStreamEventSchema,
 	usageHistoryResponseSchema,
@@ -66,6 +71,8 @@ const RESPONSE_SCHEMAS = {
 	credentialUploadResponseSchema,
 	disabledCredentialsResponseSchema,
 	healthzResponseSchema,
+	meterHeadersResponseSchema,
+	meterReportsResponseSchema,
 	usageHistoryResponseSchema,
 	usageResponseSchema,
 	usageStaleResponseSchema,
@@ -297,6 +304,51 @@ export class AuthBrokerClient {
 			signal: options.signal,
 			timeoutMs,
 		});
+	}
+
+	async fetchMeterReports(signal?: AbortSignal): Promise<MeterObservation[]> {
+		try {
+			const response = await this.#request<{ observations: MeterObservation[] }>("GET", "/v1/usage/meter-reports", {
+				schema: "meterReportsResponseSchema",
+				signal,
+				timeoutMs: Math.max(DEFAULT_TIMEOUT_MS, this.#timeoutMs) * 2,
+			});
+			return response.observations;
+		} catch (error) {
+			if (error instanceof AuthBrokerError && (error.status === 404 || error.status === 501)) return [];
+			throw new AuthBrokerError("Auth broker meter reports failed", {
+				status: error instanceof AuthBrokerError ? error.status : undefined,
+			});
+		}
+	}
+
+	async observeMeterHeaders(
+		{ provider, credentialId, fingerprint }: CredentialBinding,
+		headers: Record<string, string>,
+		responseStatus: number,
+	): Promise<MeterObservation | undefined> {
+		const selected = pickMeterHeaders(headers);
+		if (!selected) return undefined;
+		const body = meterHeadersRequestSchema({
+			binding: { provider, credentialId, fingerprint },
+			headers: selected,
+			responseStatus,
+		});
+		// The allowlist bounds the header count and value lengths; the schema
+		// bounds the remaining wire fields, well below the broker's body cap.
+		if (body instanceof type.errors) return undefined;
+		try {
+			const response = await this.#request<{ observation?: MeterObservation }>("POST", "/v1/usage/meter-headers", {
+				body,
+				schema: "meterHeadersResponseSchema",
+			});
+			return response.observation;
+		} catch (error) {
+			if (error instanceof AuthBrokerError && (error.status === 404 || error.status === 501)) return undefined;
+			throw new AuthBrokerError("Auth broker meter headers failed", {
+				status: error instanceof AuthBrokerError ? error.status : undefined,
+			});
+		}
 	}
 
 	/** Recorded usage-limit snapshots from the broker host, oldest first. */

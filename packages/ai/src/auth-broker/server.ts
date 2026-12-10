@@ -50,6 +50,8 @@ import {
 	credentialDisableRequestSchema,
 	credentialRefreshRequestSchema,
 	credentialUploadRequestSchema,
+	MAX_METER_HEADERS_BODY_BYTES,
+	meterHeadersRequestSchema,
 } from "./wire-schemas";
 
 const DEFAULT_EXTERNAL_CHANGE_POLL_MS = 250;
@@ -155,6 +157,33 @@ async function parseBody<t>(
 	return { ok: true, data: result };
 }
 
+/** Count streamed bytes before JSON decoding; never echo invalid input on this route. */
+async function readMeterHeadersRequest(req: Request): Promise<typeof meterHeadersRequestSchema.infer | undefined> {
+	const reader = req.body?.getReader();
+	if (!reader) return undefined;
+	try {
+		const decoder = new TextDecoder("utf-8", { fatal: true });
+		let raw = "";
+		let bytes = 0;
+		for (;;) {
+			const { done, value } = await reader.read();
+			if (done) break;
+			bytes += value.byteLength;
+			if (bytes > MAX_METER_HEADERS_BODY_BYTES) {
+				void reader.cancel().catch(() => {});
+				return undefined;
+			}
+			raw += decoder.decode(value, { stream: true });
+		}
+		const parsed = meterHeadersRequestSchema(JSON.parse(raw + decoder.decode()));
+		return parsed instanceof type.errors ? undefined : parsed;
+	} catch {
+		return undefined;
+	} finally {
+		reader.releaseLock();
+	}
+}
+
 const REFRESH_ROUTE = /^\/v1\/credential\/(\d+)\/refresh$/;
 const DISABLE_ROUTE = /^\/v1\/credential\/(\d+)\/disable$/;
 const BLOCK_ROUTE = /^\/v1\/credential\/(\d+)\/block$/;
@@ -163,6 +192,8 @@ const STATIC_ROUTES: Record<string, true> = {
 	"/v1/snapshot/stream": true,
 	"/v1/snapshot": true,
 	"/v1/usage": true,
+	"/v1/usage/meter-reports": true,
+	"/v1/usage/meter-headers": true,
 	"/v1/usage/history": true,
 	"/v1/usage/observed": true,
 	"/v1/usage/clients": true,
@@ -852,6 +883,32 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 				}
 				if (req.method === "GET" && pathname === "/v1/snapshot") {
 					return serveSnapshot(req, url, snapshotSource, generationGate, peer);
+				}
+				if (req.method === "GET" && pathname === "/v1/usage/meter-reports") {
+					if (!opts.storage.usage.meterReports) return json(501, { error: "meter reports unavailable" });
+					try {
+						const observations = await opts.storage.usage.meterReports({ signal: req.signal });
+						return json(200, { observations }, { "Cache-Control": "no-store" });
+					} catch {
+						return json(502, { error: "meter reports unavailable" });
+					}
+				}
+				if (req.method === "POST" && pathname === "/v1/usage/meter-headers") {
+					if (!opts.storage.usage.observeMeterHeaders) {
+						return json(501, { error: "meter headers unavailable" });
+					}
+					const parsed = await readMeterHeadersRequest(req);
+					if (!parsed) return json(400, { error: "invalid meter headers request" });
+					try {
+						const observation = await opts.storage.usage.observeMeterHeaders(
+							parsed.binding,
+							parsed.headers,
+							parsed.responseStatus,
+						);
+						return json(200, { observation }, { "Cache-Control": "no-store" });
+					} catch {
+						return json(502, { error: "meter headers unavailable" });
+					}
 				}
 				if (req.method === "GET" && pathname === "/v1/usage") {
 					try {

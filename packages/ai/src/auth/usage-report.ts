@@ -8,6 +8,78 @@ import type {
 	UsageReport,
 } from "../usage";
 
+const meterScopeId = /^[a-zA-Z0-9][a-zA-Z0-9._:/+ -]{0,127}$/;
+
+/** Project a native report onto measurement fields, never copying display or account data. */
+export function normalizeMeterReport(report: UsageReport, provider: UsageReport["provider"]): UsageReport | undefined {
+	if (report.provider !== provider || !Number.isFinite(report.fetchedAt)) return undefined;
+	const limits: UsageLimit[] = [];
+	for (const { id, amount, scope, window, status } of report.limits) {
+		if (scope.provider !== provider || !meterScopeId.test(id)) continue;
+		const counters = {
+			used: finiteMeterNumber(amount.used),
+			limit: finiteMeterNumber(amount.limit),
+			remaining: finiteMeterNumber(amount.remaining),
+			usedFraction: finiteMeterNumber(amount.usedFraction),
+			remainingFraction: finiteMeterNumber(amount.remainingFraction),
+		};
+		if (
+			(counters.used ??
+				counters.limit ??
+				counters.remaining ??
+				counters.usedFraction ??
+				counters.remainingFraction) === undefined
+		) {
+			continue;
+		}
+		const windowId = safeMeterScopeId(scope.windowId);
+		const measuredWindowId = safeMeterScopeId(window?.id);
+		limits.push({
+			id,
+			label: id,
+			amount: { unit: amount.unit, ...counters },
+			scope: {
+				provider,
+				windowId,
+				modelId: safeMeterScopeId(scope.modelId),
+				tier: safeMeterScopeId(scope.tier),
+				shared: scope.shared,
+				sharedGroup: safeMeterScopeId(scope.sharedGroup),
+			},
+			window:
+				window && measuredWindowId
+					? {
+							id: measuredWindowId,
+							label: measuredWindowId,
+							durationMs: finiteMeterNumber(window.durationMs),
+							resetsAt: finiteMeterNumber(window.resetsAt),
+						}
+					: undefined,
+			status,
+		});
+	}
+	if (limits.length === 0) return undefined;
+	const inactive = report.metadata?.inactiveSharedGates;
+	const inactiveSharedGates =
+		Array.isArray(inactive) && provider === "anthropic"
+			? ["5h", "7d"].filter(window => inactive.includes(window))
+			: [];
+	return {
+		provider,
+		fetchedAt: report.fetchedAt,
+		limits,
+		...(inactiveSharedGates.length > 0 ? { metadata: { inactiveSharedGates } } : {}),
+	};
+}
+
+function finiteMeterNumber(value: number | undefined): number | undefined {
+	return value !== undefined && Number.isFinite(value) ? value : undefined;
+}
+
+function safeMeterScopeId(value: string | undefined): string | undefined {
+	return value !== undefined && meterScopeId.test(value) ? value : undefined;
+}
+
 /** Read a string identity field from report metadata. */
 export function usageReportMetadataValue(report: UsageReport, key: string): string | undefined {
 	const metadata = report.metadata;

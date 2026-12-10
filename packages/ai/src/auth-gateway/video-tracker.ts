@@ -349,7 +349,6 @@ export class AuthGatewayVideoTracker {
 				usage,
 				{
 					at,
-					credentialId: job.credentialId ?? undefined,
 					clientName: job.keyName ?? undefined,
 				},
 			);

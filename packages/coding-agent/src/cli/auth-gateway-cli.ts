@@ -601,7 +601,7 @@ async function serveGateway(
 	// Measure-only account drain attribution; a bad state file restarts measurement, never blocks requests.
 	const drain = await AuthGatewayDrainMeter.open({
 		path: path.join(getConfigRootDir(), "auth-gateway.drain.json"),
-		sample: () => storage.usage.reports(),
+		sample: async () => (await storage.usage.meterReports?.({ signal })) ?? null,
 	});
 	resources.defer(() => drain.close());
 	const schedule = (work: () => Promise<void>): void => {

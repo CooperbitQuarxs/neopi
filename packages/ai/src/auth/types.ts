@@ -1,5 +1,6 @@
 import type { ProviderTlsTrust } from "@oh-my-pi/pi-utils";
 import type { ApiKeyResolver, ResolvedApiKey } from "../auth-retry";
+import type { MeterObservation } from "./meter-observation";
 import type { SessionCredential } from "./affinity";
 import type {
 	OAuthAuthInfo,
@@ -1355,6 +1356,14 @@ export interface UsageApi {
 		baseUrlResolver?: (provider: Provider) => string | undefined;
 		signal?: AbortSignal;
 	}): Promise<UsageReport[] | null>;
+	/** Exact, measure-only samples from the credential authority, if supported by this backend. */
+	meterReports?(options?: { signal?: AbortSignal }): Promise<MeterObservation[]>;
+	/** Parse provider meter headers without mutating ranking, usage history, or block state. */
+	observeMeterHeaders?(
+		binding: CredentialBinding,
+		headers: Record<string, string>,
+		responseStatus: number,
+	): Promise<MeterObservation | undefined>;
 	/** Ingest provider usage limits from response headers. */
 	ingestHeaders(
 		provider: Provider,
