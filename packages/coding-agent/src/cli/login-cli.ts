@@ -7,12 +7,14 @@
  * the next session sees the models the credential unlocked.
  */
 import { getOAuthProviders } from "@oh-my-pi/pi-ai";
+import { NATIVE_PROXY_PROVIDER_ID } from "@oh-my-pi/pi-ai/auth-gateway/catalog";
 import { APP_NAME, getAgentDbPath, getProjectDir } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
 import { t } from "@oh-my-pi/pi-utils/i18n";
+import { NEOPROXY_PROVIDER_ID } from "../config/model-discovery";
 import { ModelRegistry } from "../config/model-registry";
 import { Settings } from "../config/settings";
-import { registerNeoProxyLogin } from "../neopi/neoproxy-connect";
+import { registerNativeProxyLogin, registerNeoProxyLogin } from "../neopi/neoproxy-connect";
 import { discoverAuthStorage, loadCliExtensionProviders } from "../sdk";
 import { resolveAuthBrokerConfig } from "../session/auth-broker-config";
 import { createLoginReadline, formatLoginIdentity, pickOAuthProvider, runTerminalOAuthLogin } from "./oauth-terminal";
@@ -30,13 +32,16 @@ export async function runLoginCommand(provider: string | undefined, options: { u
 	const rl = createLoginReadline();
 	try {
 		const modelRegistry = new ModelRegistry(authStorage);
-		if (options.url) registerNeoProxyLogin(modelRegistry, options.url);
 		// Extensions may register OAuth providers; load them so they are listed.
 		await loadCliExtensionProviders(modelRegistry, settings, cwd);
 
 		const providers = getOAuthProviders().filter(p => p.available);
 		const providerId = provider ?? (await pickOAuthProvider(rl, providers));
-		if (options.url && providerId !== "neoproxy") throw new Error(t("cli.commands.login.url_neoproxy_only"));
+		if (options.url) {
+			if (providerId === NEOPROXY_PROVIDER_ID) registerNeoProxyLogin(modelRegistry, options.url);
+			else if (providerId === NATIVE_PROXY_PROVIDER_ID) registerNativeProxyLogin(modelRegistry, options.url);
+			else throw new Error(t("cli.commands.login.url_proxy_only"));
+		}
 		const info = providers.find(p => p.id === providerId);
 		if (!info) {
 			throw new Error(t("cli.commands.login.unknown_provider", { provider: providerId, app: APP_NAME }));

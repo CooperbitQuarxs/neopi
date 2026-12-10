@@ -116,7 +116,8 @@ function resolveStreamUrl(model: Model<Api>): string {
 			`pi-native transport requires \`baseUrl\` on model ${model.id} (set it on the provider config in models.yml)`,
 		);
 	}
-	return `${model.baseUrl.replace(/\/+$/, "")}/v1/pi/stream`;
+	const baseUrl = model.baseUrl.replace(/\/+$/, "");
+	return model.gatewayModelId ? `${baseUrl}/pi/stream` : `${baseUrl}/v1/pi/stream`;
 }
 
 function buildHeaders(model: Model<Api>, apiKey: string | undefined): Record<string, string> {
@@ -187,7 +188,7 @@ export function streamPiNative<TApi extends Api>(
 				typeof options?.apiKey === "string" ? options.apiKey : undefined,
 			);
 			const body = JSON.stringify({
-				modelId: `${model.provider}/${model.id}`,
+				modelId: model.gatewayModelId ?? `${model.provider}/${model.id}`,
 				context,
 				options: buildWireOptions(options),
 				stream: true,
@@ -208,6 +209,7 @@ export function streamPiNative<TApi extends Api>(
 				body,
 				signal: watchdog.signal,
 				timeout: false,
+				...(model.gatewayModelId && { redirect: "error", credentials: "omit" }),
 			};
 			try {
 				response = await fetchImpl(url, init);
