@@ -14,6 +14,8 @@ const DEADLINE = 90_000;
 function mockBroker(label: string, providers: readonly string[], bootstrapOnly = false) {
 	const token = `${label}-broker-secret`;
 	let ready = true;
+	const routingUsage = Promise.withResolvers<void>();
+	const usageRequests: string[] = [];
 	const server = Bun.serve({
 		hostname: "127.0.0.1",
 		port: 0,
@@ -21,7 +23,8 @@ function mockBroker(label: string, providers: readonly string[], bootstrapOnly =
 			if (!ready || req.headers.get("authorization") !== `Bearer ${token}`) {
 				return Response.json({ error: "unauthorized" }, { status: 401 });
 			}
-			const pathname = new URL(req.url).pathname;
+			const url = new URL(req.url);
+			const { pathname } = url;
 			const now = Date.now();
 			if (pathname === "/v1/snapshot") {
 				if (bootstrapOnly) ready = false;
@@ -39,7 +42,11 @@ function mockBroker(label: string, providers: readonly string[], bootstrapOnly =
 					})),
 				});
 			}
-			if (pathname === "/v1/usage") return Response.json({ generatedAt: now, reports: [] });
+			if (pathname.startsWith("/v1/usage") && req.method === "GET") usageRequests.push(pathname + url.search);
+			if (pathname === "/v1/usage") {
+				routingUsage.resolve();
+				return Response.json({ generatedAt: now, reports: [] });
+			}
 			if (pathname === "/v1/usage/observed") return Response.json({ ok: true });
 			return new Response(null, { status: 404 });
 		},
@@ -47,6 +54,8 @@ function mockBroker(label: string, providers: readonly string[], bootstrapOnly =
 	return {
 		server,
 		token,
+		routingUsage: routingUsage.promise,
+		usageRequests,
 		deny: () => {
 			ready = false;
 		},
@@ -163,6 +172,9 @@ test(
 		let replacement: Bun.Subprocess | undefined;
 		try {
 			const url = await waitForListener(first.stdout);
+			// An older broker ignores the opt-in and still serves ordinary usage;
+			// the startup poll must not need a second route or an inference request.
+			await raceWithSignal(broker.routingUsage, AbortSignal.timeout(10_000));
 			const token = (await Bun.file(path.join(client.root, "auth-gateway.token")).text()).trim();
 			const submit = api(url, "/v1/videos", token, {
 				method: "POST",
@@ -182,6 +194,7 @@ test(
 			const stopped = await raceWithSignal(client.cmd("proxy", "stop"), AbortSignal.timeout(12_000));
 			expect(stopped.exit).toBe(0);
 			expect(await raceWithSignal(first.exited, AbortSignal.timeout(5_000))).toBe(0);
+			expect(broker.usageRequests).toEqual(["/v1/usage?meter=1"]);
 
 			const next = start();
 			replacement = next;

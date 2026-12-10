@@ -93,6 +93,7 @@ export class AuthGatewayVideoTracker {
 	readonly #submissions = new Set<Promise<VideoJob>>();
 	#acceptingSubmissions = true;
 	readonly #settling = new Map<string, Promise<void>>();
+	readonly #meterWork = new Map<string, () => void>();
 	#activeMembers: ReadonlySet<string> | undefined;
 	#timer: NodeJS.Timeout | undefined;
 	readonly #unstagedFinalBills = new Map<
@@ -140,6 +141,9 @@ export class AuthGatewayVideoTracker {
 
 	start(track?: (task: Promise<void>) => void): void {
 		this.jobs.recoverSubmissions();
+		if (this.host.drain?.trackTurn) {
+			for (const { id, provider, at } of this.jobs.pendingMeterWork()) this.beginMetering(id, provider, at);
+		}
 		this.#timer = setInterval(() => {
 			if (this.#sweep) return;
 			const sweep = this.#run()
@@ -158,6 +162,8 @@ export class AuthGatewayVideoTracker {
 		clearInterval(this.#timer);
 		this.#acceptingSubmissions = false;
 		this.#controller.abort();
+		for (const release of this.#meterWork.values()) release();
+		this.#meterWork.clear();
 		// No continuation may change these rows after stopping, even on direct router close.
 		try {
 			this.jobs.recoverSubmissions();
@@ -166,6 +172,17 @@ export class AuthGatewayVideoTracker {
 			logger.warn("auth-gateway video acknowledgments require startup recovery");
 		}
 		return this.#sweep;
+	}
+
+	beginMetering(id: string, provider: string, since?: number): void {
+		if (this.#meterWork.has(id)) return;
+		const release = this.host.drain?.trackTurn?.(provider, "unbound", since);
+		if (release) this.#meterWork.set(id, release);
+	}
+
+	endMetering(id: string): void {
+		this.#meterWork.get(id)?.();
+		this.#meterWork.delete(id);
 	}
 
 	setActiveMembers(members: ReadonlySet<string>): void {
@@ -228,6 +245,7 @@ export class AuthGatewayVideoTracker {
 			if (debit) submitTrace?.bill(billedUsd);
 			return debit;
 		} else if (this.jobs.finish(job.id, "polling")) {
+			this.endMetering(job.id);
 			this.#pruneMemberSpend();
 		}
 	}
@@ -297,7 +315,8 @@ export class AuthGatewayVideoTracker {
 				}
 			} finally {
 				// Never archive a bill that could not be staged. Retry the exact evidence on the next sweep.
-				if (lastPoll && !finalBill && !this.stopped) this.jobs.archiveAfterLastPoll(job.id);
+				if (lastPoll && !finalBill && !this.stopped && this.jobs.archiveAfterLastPoll(job.id))
+					this.endMetering(job.id);
 			}
 		}
 		if (!this.#controller.signal.aborted) this.#pruneMemberSpend();
@@ -328,6 +347,7 @@ export class AuthGatewayVideoTracker {
 			if (this.#controller.signal.aborted) return;
 			if (job.submitOutcome !== null) this.activity.restoreVideoSubmit(job);
 			if (!this.jobs.finish(job.id, "debit")) return;
+			this.endMetering(job.id);
 			const usage: Usage = {
 				input: 0,
 				output: 0,
@@ -342,17 +362,7 @@ export class AuthGatewayVideoTracker {
 				trace.bill(billedUsd);
 				if (trace.route === BACKGROUND_ROUTE) trace.finish(200);
 			}
-			recordGatewayUsage(
-				{ storage: this.host.storage, drain: this.host.drain },
-				model,
-				resolveClientIdentity(new Headers()),
-				usage,
-				{
-					at,
-					credentialId: job.credentialId ?? undefined,
-					clientName: job.keyName ?? undefined,
-				},
-			);
+			recordGatewayUsage({ storage: this.host.storage }, model, resolveClientIdentity(new Headers()), usage, { at });
 			this.#pruneMemberSpend();
 		})().finally(() => this.#settling.delete(job.id));
 		this.#settling.set(job.id, pending);

@@ -96,6 +96,7 @@ import type {
 	StreamOptions,
 	ThinkingBudgets,
 	ToolChoice,
+	Usage,
 } from "./types";
 import { getHeaderCaseInsensitive, resolveCacheRetention } from "./utils";
 import { AssistantMessageEventStream } from "./utils/event-stream";
@@ -1523,6 +1524,7 @@ function streamSimpleRequest<TApi extends Api>(
 				bufferedEvents.length = 0;
 			};
 
+			const onRetriedUsage = requestOptions.onRetriedUsage;
 			try {
 				const attemptOptions = {
 					...requestOptions,
@@ -1531,15 +1533,27 @@ function streamSimpleRequest<TApi extends Api>(
 					oauthIdentity,
 					prepareReplayContext: credentialScope?.prepareReplayContext,
 					fetch: wrapFetchForCredentialScope(requestOptions.fetch ?? fetch, credentialScope),
+					// Provider-internal retries stay inside this attempt's credential fence.
+					onRetriedUsage: onRetriedUsage
+						? (usage: Usage, timestamp: number) => onRetriedUsage(usage, timestamp, credentialId)
+						: undefined,
 				};
 				const start = () =>
 					observation && canObserve
 						? providerSendScope.run(send, () => streamSimpleRequest(model, context, attemptOptions))
 						: streamSimpleRequest(model, context, attemptOptions);
 				const pin = providerWirePinScope.getStore();
-				// Probe adapters must carry the selected bearer as-is. Some OAuth
-				// providers return a JSON envelope (e.g. Copilot enterprise auth).
-				if (pin && apiKey?.trimStart().startsWith("{")) pin.refuse("unsupported_credential_format");
+				// Plain bearer/token grammar excludes JSON envelopes and any auth
+				// shape the adapter could reinterpret before the final fetch.
+				if (
+					pin &&
+					(!apiKey ||
+						apiKey === NO_AUTH_SENTINEL ||
+						apiKey === AUTHENTICATED_SENTINEL ||
+						!/^[\w.~+/-]+=*$/.test(apiKey))
+				) {
+					pin.refuse("unsupported_adapter");
+				}
 				const inner = pin ? providerWirePinScope.run({ ...pin, bearer: apiKey }, start) : start();
 				for await (const event of inner) {
 					if (credentialId !== undefined) {

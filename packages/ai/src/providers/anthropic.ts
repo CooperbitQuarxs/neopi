@@ -176,7 +176,8 @@ import {
 } from "./anthropic-identity";
 import { fitBedrockAnthropicPayload } from "./bedrock-anthropic";
 import { buildClaudeCodeTlsFetchOptions, resolveAnthropicBaseUrl } from "./anthropic-http-options";
-import { providerSendScope } from "../utils/request-receipt";
+import { isFoundryEnabled } from "../utils/foundry";
+import { providerSendScope, providerWirePinScope } from "../utils/request-receipt";
 import {
 	buildBetaHeader,
 	mergeAnthropicBetaHeader,
@@ -948,6 +949,14 @@ function resolveAnthropicCustomHeaders(
 ): Record<string, string> | undefined {
 	if (!model.compat.firstPartyProvider) return undefined;
 	return resolveAnthropicCustomHeadersForBaseUrl(baseUrl);
+}
+
+/** Probe admission uses the same relay/header resolution as the actual adapter. */
+export function hasAnthropicProbeAmbientAuth(model: Model<"anthropic-messages">): boolean {
+	return (
+		model.compat.firstPartyProvider === true &&
+		(isFoundryEnabled() || resolveAnthropicCustomHeaders(model, resolveAnthropicBaseUrl(model)) !== undefined)
+	);
 }
 
 const ANTHROPIC_MESSAGE_EVENTS: ReadonlySet<string> = new Set([
@@ -2566,7 +2575,7 @@ const streamAnthropicOnce = (
 				if (options?.onRetriedUsage) {
 					const report = stream.providerReportedUsage;
 					stream.clearProviderUsage();
-					if (report) options.onRetriedUsage(report.usage, report.timestamp);
+					if (report) options.onRetriedUsage(report.usage, report.timestamp, options.credentialId);
 				}
 				output.usage = createEmptyUsage(copilotDynamicHeaders?.premiumRequests);
 			};
@@ -4172,6 +4181,11 @@ export function buildAnthropicClientOptions(args: AnthropicClientOptionsArgs): A
 	const needsFineGrainedToolStreamingBeta =
 		hasTools && !hasBufferedInputTools && isOfficialAnthropicApiUrl(baseUrl) && !supportsEagerToolInputStreaming;
 	const foundryCustomHeaders = resolveAnthropicCustomHeaders(model, baseUrl);
+	// Foundry can add mTLS and a relay can add proprietary auth headers.
+	// Reject at the source, where the adapter knows the actual effective configuration.
+	if (foundryCustomHeaders || (model.compat.firstPartyProvider && isFoundryEnabled())) {
+		providerWirePinScope.getStore()?.refuse("unsupported_adapter");
+	}
 	const tlsFetchOptions = buildClaudeCodeTlsFetchOptions(model, baseUrl);
 	// Disable Bun's native ~300s pre-response fetch timeout (issue #2422).
 	// `AnthropicMessagesClient` already arms its own DEFAULT_TIMEOUT_MS timer

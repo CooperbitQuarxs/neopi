@@ -63,13 +63,14 @@ export async function handleEmbeddings(
 		...gatewayRequestLogFields(bootOpts, apiKey),
 	});
 
+	const releaseMeter = bootOpts.drain?.trackTurn?.(model.provider, "unbound");
 	try {
 		const result = await embed(model, parsed.request, {
 			apiKey: buildGatewayApiKeyResolver(bootOpts, model, sessionId, apiKey, controller.signal, "embeddings", peer),
 			fetch: bootOpts.fetch,
 			signal: controller.signal,
 		});
-		recordGatewayUsage(bootOpts, model, client, result.usage, { credentialId: apiKey.credentialId });
+		recordGatewayUsage(bootOpts, model, client, result.usage);
 		return json(
 			200,
 			embeddings.encodeResponse(result, parsed.modelId),
@@ -84,5 +85,7 @@ export async function handleEmbeddings(
 			peer,
 		});
 		return codedErrorResponse(classified.status, classified.type, classified.message);
+	} finally {
+		releaseMeter?.();
 	}
 }

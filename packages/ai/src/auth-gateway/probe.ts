@@ -378,7 +378,7 @@ type ProbeCode =
 	| "binding_changed"
 	| "upstream_auth"
 	| "credential_override"
-	| "unsupported_credential_format"
+	| "unsupported_adapter"
 	| "upstream_rate_limit"
 	| "upstream_error"
 	| "no_response"

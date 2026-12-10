@@ -1,5 +1,6 @@
 import type { ProviderTlsTrust } from "@oh-my-pi/pi-utils";
 import type { ApiKeyResolver, ResolvedApiKey } from "../auth-retry";
+import type { MeterObservation } from "./meter-observation";
 import type { SessionCredential } from "./affinity";
 import type {
 	OAuthAuthInfo,
@@ -1368,7 +1369,16 @@ export interface UsageApi {
 		provider?: Provider;
 		baseUrlResolver?: (provider: Provider) => string | undefined;
 		signal?: AbortSignal;
+		/** Optional sanitized observations from the same per-row reads, before report deduplication. */
+		onMeterObservations?: (observations: MeterObservation[]) => void;
 	}): Promise<UsageReport[] | null>;
+	/** Parse provider meter headers without side effects; capturedAt is when the gateway received the response. */
+	observeMeterHeaders?(
+		binding: CredentialBinding,
+		headers: Record<string, string>,
+		responseStatus: number,
+		capturedAt?: number,
+	): Promise<MeterObservation | undefined>;
 	/** Ingest provider usage limits from response headers. */
 	ingestHeaders(
 		provider: Provider,

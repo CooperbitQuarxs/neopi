@@ -1,109 +1,29 @@
-/**
- * Measure-only account drain attribution for the auth gateway.
- *
- * Subscription accounts report usage as percentages of rolling or fixed
- * windows (5-hour, weekly, sometimes per model), not per request. This module
- * estimates how much of each window's observed percentage each gateway client
- * drained. It never refuses, delays or alters a request; nothing in the router
- * reads it.
- *
- * ## Inputs
- *
- * - **Ledger.** {@link AuthGatewayDrainMeter.record} receives every settled
- *   request: client, model, the stored credential row it ran on and its
- *   estimated dollar cost. Requests on credentials without a row id (env and
- *   runtime keys) cannot be placed on an account and are not ledgered.
- * - **Samples.** On an interval the meter reads usage reports (in `serve`,
- *   `storage.usage.reports()`), keyed to accounts by the reports'
- *   `metadata.credentialId` / `metadata.credentialIds`. Every limit whose used
- *   fraction resolves is one account window. A reading is new only when the
- *   report's `fetchedAt` advanced; requests settled at or before `fetchedAt`
- *   belong to the interval it closes, later ones wait for the next reading, so
- *   a cached or lagging report never splits traffic from the drain it caused.
- *
- * ## Attribution per interval
- *
- * Each interval ends at a new reading; its observed delta `O` is the rise in
- * used percent (never negative; a dip within reading granularity is ignored).
- * Each request's weight is its estimated dollar cost (a nominal $1 per million
- * tokens when the model is unpriced; per-model rates absorb the unit). A window
- * scoped to one model (`scope.modelId`) only sees that model's requests.
- *
- * - **Rates.** Single-model intervals (exactly one model's traffic, nothing
- *   else carried) are calibration samples `(O, W)` for that model. Its drain
- *   rate, percent per estimated dollar, is the pooled ratio `ΣO / ΣW` after
- *   dropping samples clearly above the pooled prediction (`O > g + 2·r·W`,
- *   external traffic only ever adds drain). Pooling telescopes coarse
- *   readings: a run of 0, 0, 0, 1 ticks still yields the right mean rate. The
- *   interval being attributed joins its own model's rate, so a tick is never
- *   explained by a rate that has not yet seen it; the model's calibration
- *   state and error come from earlier samples only. A model whose samples have
- *   not risen by one reading step `g` has no rate; when another model in the
- *   window has one it borrows their pooled rate as a cost-proportional prior.
- * - **Predicted mode** (every model in the interval has a rate). Predicted
- *   proxy drain `D = Σ weight · rate`. When `O ≥ D` each client gets its
- *   predicted share and `O − D` goes to `external`, never to clients. When
- *   `O < D` `O` is split by predicted share and the unobserved prediction
- *   carries into the next interval instead of going negative. Requests are
- *   aligned to readings by `fetchedAt`, so only rounding can hide predicted
- *   drain: the carry is capped at one reading step.
- * - **Proportional mode** (some model has no rate yet). `O` is split by
- *   weight. Zero deltas keep the weight pending, so coarse integer readings
- *   spread each tick over all traffic since the previous one instead of
- *   attributing zero forever. With no proxy traffic at all `O` is `external`.
- *
- * ## Resets
- *
- * A reading below the previous one by more than half a step, or a reset time
- * that moved later by more than half the window, starts a new cycle: carried
- * predictions and the old cycle's totals are dropped. When the previous reset
- * time falls inside the interval, requests after it are attributed against the
- * new reading from zero; otherwise the new reading is the cycle's unmeasured
- * baseline.
- *
- * ## Uncertainty
- *
- * Each attributed amount adds `amount · e` to its client's uncertainty, where
- * `e = √Σ e_m²` over the models in the interval and `e_m` is 1 for an
- * uncalibrated model (or a borrowed prior) and `1/√k` for a model calibrated
- * over `k` reading steps; mixed-model intervals therefore always carry more
- * than either model alone. Rate error is systematic, so it accumulates
- * linearly. The reported uncertainty adds the client's share of one reading
- * step and its carried, not-yet-observed prediction. `external` carries the
- * clients' summed systematic uncertainty plus one step.
- *
- * ## Persistence
- *
- * Window cycles, carried predictions, calibration samples and the pending
- * ledger persist to a JSON file the caller names, rewritten after each sample
- * behind a temporary file and rename. A missing, unreadable or corrupt file
- * restarts measurement with a logged warning and is overwritten by the next
- * sample; it never affects requests.
- */
 import * as fs from "node:fs/promises";
-import { isEnoent, isRecord, logger } from "@oh-my-pi/pi-utils";
+import { type } from "@oh-my-pi/omptype";
+import { isEnoent, logger } from "@oh-my-pi/pi-utils";
+import type { MeterObservation } from "../auth/meter-observation";
+import type { CredentialBinding } from "../auth/types";
 import { resolveUsedFraction, type UsageLimit, type UsageReport } from "../usage";
+import { claudeCoupledWeeklyMeter, claudeRankingStrategy } from "../usage/claude";
+import { codexRankingStrategy } from "../usage/openai-codex";
 
-/** How often `serve` samples usage reports; the broker caches each account's report for about this long. */
 export const AUTH_GATEWAY_DRAIN_SAMPLE_INTERVAL_MS = 5 * 60_000;
-
-/** Weight of one token of an unpriced model, so it still has a per-model rate. */
-const NOMINAL_USD_PER_TOKEN = 1e-6;
-/** Providers mostly report whole percents; finer readings narrow this. */
-const DEFAULT_GRANULARITY_PCT = 1;
-const MIN_GRANULARITY_PCT = 0.01;
-/** Reset-time drift tolerated before a later reset time counts as a new cycle. */
+const HOUR_MS = 3_600_000;
 const RESET_JITTER_MS = 60_000;
-const CALIBRATION_SAMPLES_RETAINED = 64;
-/** Reading steps a model's pooled samples must span to count as calibrated. */
+const HISTORY_LIMIT = 64;
+const MODEL_LIMIT = 128;
+const SHARE_LIMIT = 512;
+const SERIES_LIMIT = 256;
+const WINDOWS_PER_SERIES = 32;
+const UNBOUND_LIMIT = 1024;
+const LEDGER_LIMIT = 4096;
+const PRIVATE_SCOPE_LIMIT = 4096;
+const LEDGER_AGE_MS = 24 * HOUR_MS;
+const SERIES_AGE_MS = 30 * LEDGER_AGE_MS;
+const MAX_FILE_BYTES = 16 * 1024 * 1024;
 const CALIBRATED_STEPS = 10;
-const PENDING_MAX_AGE_MS = 86_400_000;
-const PENDING_PER_CREDENTIAL = 4096;
-const MAX_PRIVATE_SCOPES = 4096;
-const WINDOW_RETENTION_MS = 30 * 86_400_000;
-const WEIGHT_EPSILON = 1e-12;
-const DRAIN_FILE_VERSION = 1;
-/** Ledger key of the gateway bearer; scoped client names are never empty. */
+const CALIBRATION_AGE_MS = 6 * HOUR_MS;
+const EPSILON = 1e-9;
 const GATEWAY_CLIENT = "";
 const OWNER_PROBE_CLIENT = "\0owner-probe";
 export const UNLISTED_PROBE_MODEL_LABEL = "<unlisted-probe>";
@@ -114,80 +34,128 @@ export function authGatewayDrainMatchKey(value: string): string {
 	return new Bun.CryptoHasher("sha256").update(JSON.stringify(value)).digest("hex");
 }
 
-/** One settled gateway request, as {@link recordGatewayUsage} hands it to the drain recorder. */
+const Tokens = type({
+	input: "number >= 0",
+	output: "number >= 0",
+	cacheRead: "number >= 0",
+	cacheWrite: "number >= 0",
+});
+type Tokens = typeof Tokens.infer;
+const CostDisposition = type("'catalog-estimated' | 'unknown'");
+type CostDisposition = typeof CostDisposition.infer;
+
+/** One settled request. A request without a verified generation does not enter the ledger. */
 export interface AuthGatewayDrainUsage {
-	/** Scoped client name; `undefined` for the gateway bearer. */
 	client: string | undefined;
 	source?: "owner_probe";
 	provider: string;
 	model: string;
-	/** Internal match key for a redacted model label; never used in drain reports. */
+	/** Exact scope match for an unlisted model; its reported model label is fixed. */
 	modelScopeKey?: string;
-	/** Stored credential row the request ran on; without one the request cannot be placed on an account. */
-	credentialId: number | undefined;
-	/** Settlement time in epoch ms; defaults to the meter's clock. */
+	readonly binding: CredentialBinding | undefined;
 	at?: number;
-	tokens: { input: number; output: number; cacheRead: number; cacheWrite: number };
-	/** Estimated dollar cost. */
+	/** Earliest dispatch/attempt time at which the usage could have reached the meter. */
+	startedAt?: number;
+	tokens: Tokens;
 	costUsd: number;
+	/** Absent for older callers; positive finite cost implies a catalog estimate. */
+	costDisposition?: CostDisposition;
 }
 
-/** Receives settled requests; must never throw or block. */
 export interface AuthGatewayDrainRecorder {
 	record(usage: AuthGatewayDrainUsage): void;
+	observe(observation: MeterObservation): void;
+	/** Suppress attribution while work is unsettled. Unbound work may restore a known dispatch lower bound. */
+	trackTurn?(provider: string, kind?: "unbound", since?: number): () => void;
+	/** Redact a privately probed model before any response or polling sample is recorded. */
+	protectModelScope?(scopeKey: string): void;
 }
 
-/** How far a model's drain rate in one window has been learned. */
 export type AuthGatewayDrainCalibration = "uncalibrated" | "learning" | "calibrated";
 
-/** One client's attributed share of a window's current cycle. */
 export interface AuthGatewayDrainClientShare {
-	/** Scoped client name; `null` for the gateway bearer. */
 	client: string | null;
 	source?: "owner_probe";
-	/** Percentage points of the window attributed to this client this cycle. */
 	attributedPct: number;
-	/** ± percentage points. */
 	uncertaintyPct: number;
-	/** Estimated dollar cost of the client's requests on this window this cycle. */
 	estimatedUsd: number;
 	requests: number;
 }
 
-/** One model's learned drain rate in one window. */
 export interface AuthGatewayDrainModelRate {
 	model: string;
 	state: AuthGatewayDrainCalibration;
-	/** Percentage points per estimated dollar; absent while uncalibrated. */
 	ratePctPerUsd: number | undefined;
-	/** Relative error of the rate (1 while uncalibrated). */
+	ratePctPerMillionTokens?: number;
 	relativeError: number;
 	samples: number;
 }
 
-/** One account window's measurement. */
+const Reading = type({
+	at: "number",
+	usedPct: "number >= 0",
+	"resetsAt?": "number",
+	"timeUncertaintyMs?": "number > 0",
+});
+type Reading = typeof Reading.infer;
+const ModelTotals = type({
+	model: "string",
+	tokens: Tokens,
+	requests: "number.integer >= 0",
+	estimatedUsd: "number >= 0 | null",
+	unknownCostRequests: "number.integer >= 0",
+	costDisposition: "'catalog-estimated' | 'unknown' | 'mixed'",
+});
+export type AuthGatewayDrainIntervalModel = typeof ModelTotals.infer;
+const Observation = type({
+	at: "number",
+	source: "'headers' | 'report'",
+	state: "'fresh' | 'stale' | 'external' | 'calibration'",
+	"reason?": "'binding' | 'cached' | 'age' | 'timing' | 'incomplete-ledger' | 'unbound-traffic'",
+	"resetsAt?": "number",
+	"usedPct?": "number >= 0",
+	"deltaPct?": "number",
+	"elapsedMs?": "number > 0",
+	"elapsedUncertaintyMs?": "number > 0",
+	"reset?": "'scheduled' | 'partial' | 'model-coupled' | 'unknown'",
+	"resetAdjustmentPct?": "number >= 0",
+	"attributedPct?": "number >= 0",
+	"externalPct?": "number >= 0",
+	"models?": ModelTotals.array().atMostLength(MODEL_LIMIT),
+});
+export type AuthGatewayDrainObservation = typeof Observation.infer;
+
+export type AuthGatewayDrainForecast =
+	| { state: "unknown"; reason: "stale" | "no-evidence" | "no-reset" }
+	| {
+			state: "estimated";
+			ratePctPerHour: number;
+			resetAt: number;
+			usedPctBeforeReset: { low: number; high: number };
+			models: { model: string; ratePctPerHour: number }[];
+	  };
+
 export interface AuthGatewayDrainWindowReport {
 	limitId: string;
 	label: string;
-	/** Set when the window counts only this model's traffic. */
 	modelId: string | undefined;
 	resetsAt: number | undefined;
-	/** Latest observed used percent. */
 	usedPct: number | undefined;
-	/** `fetchedAt` of the latest reading. */
 	readingAt: number | undefined;
-	/** When the meter last sampled this window. */
 	lastSampleAt: number;
 	granularityPct: number;
 	cycleStartedAt: number | undefined;
-	/** Used percent already present when this cycle's measurement began. */
 	unmeasuredPct: number;
 	clients: AuthGatewayDrainClientShare[];
 	externalPct: number;
 	externalUncertaintyPct: number;
-	/** Predicted proxy drain not yet seen in readings. */
 	carriedPct: number;
+	/** Unassigned reductions, in this window's units, since the cycle began. */
+	resetAdjustmentPct: number;
 	models: AuthGatewayDrainModelRate[];
+	/** Read-only bounded history; header samples never consume settled usage. */
+	observations: AuthGatewayDrainObservation[];
+	forecast: AuthGatewayDrainForecast;
 }
 
 export interface AuthGatewayDrainAccountReport {
@@ -197,103 +165,140 @@ export interface AuthGatewayDrainAccountReport {
 	windows: AuthGatewayDrainWindowReport[];
 }
 
-/** {@link AuthGatewayDrainMeter.report}: estimates only; nothing enforces them. */
 export interface AuthGatewayDrainReport {
 	measureOnly: true;
 	accounts: AuthGatewayDrainAccountReport[];
+	history?: (Omit<AuthGatewayDrainAccountReport, "windows"> & {
+		windows: Omit<AuthGatewayDrainWindowReport, "forecast">[];
+	})[];
 }
 
 export interface AuthGatewayDrainMeterOptions {
-	/** Reads current usage reports; `serve` passes `() => storage.usage.reports()`. */
-	sample: () => Promise<readonly UsageReport[] | null>;
+	sample: () => Promise<readonly MeterObservation[] | null>;
 	now?: () => number;
 	intervalMs?: number;
-	/** File the meter persists to; omitted keeps state in memory. */
 	path?: string;
-	/** Prior contents of {@link path}, as {@link AuthGatewayDrainMeter.open} read them. */
 	persisted?: string;
 }
 
-interface Reading {
-	at: number;
-	usedPct: number;
-	resetsAt: number | undefined;
+const LedgerEntry = type({
+	client: "string",
+	model: "string",
+	"modelScopeKey?": "string",
+	at: "number",
+	"startedAt?": "number",
+	tokens: Tokens,
+	costUsd: "number >= 0 | null",
+});
+type LedgerEntry = typeof LedgerEntry.infer;
+const Share = type({ client: "string", model: "string", weight: "number >= 0" });
+type Share = typeof Share.infer;
+const Credit = type({
+	client: "string",
+	model: "string",
+	pct: "number >= 0",
+	systematic: "number >= 0",
+	weight: "number >= 0",
+	costUsd: "number >= 0",
+	requests: "number.integer >= 0",
+});
+type Credit = typeof Credit.infer;
+const CalibrationSample = type({
+	at: "number",
+	pct: "number >= 0",
+	weight: "number > 0",
+	costUsd: "number >= 0 | null",
+});
+type CalibrationSample = typeof CalibrationSample.infer;
+const ModelCalibration = type({
+	model: "string",
+	samples: CalibrationSample.array().atMostLength(HISTORY_LIMIT),
+});
+type ModelCalibration = typeof ModelCalibration.infer;
+const WindowFile = type({
+	limitId: "string",
+	"limitKey?": "string",
+	label: "string",
+	"modelId?": "string",
+	"last?": Reading,
+	"header?": Reading,
+	sampledAt: "number",
+	"reportObservedAt?": "number",
+	granularity: "0.01 <= number <= 1",
+	"cycleStartedAt?": "number",
+	baselinePct: "number >= 0",
+	externalPct: "number >= 0",
+	resetAdjustmentPct: "number >= 0",
+	"staleAt?": "number",
+	"reportIssueAt?": "number",
+	credits: Credit.array().atMostLength(SHARE_LIMIT),
+	pool: Share.array().atMostLength(SHARE_LIMIT),
+	calibration: ModelCalibration.array().atMostLength(MODEL_LIMIT),
+	observations: Observation.array().atMostLength(HISTORY_LIMIT),
+});
+type WindowFile = typeof WindowFile.infer;
+interface WindowState extends Omit<WindowFile, "credits" | "pool" | "calibration"> {
+	credits: Map<string, Credit>;
+	pool: Map<string, Share>;
+	calibration: Map<string, ModelCalibration>;
 }
-
-interface PendingRequest {
-	client: string;
-	model: string;
-	modelScopeKey?: string;
-	weight: number;
-	costUsd: number;
-	at: number;
-}
-
-interface PoolShare {
-	client: string;
-	model: string;
-	weight: number;
-}
-
-interface ClientCycle {
-	pct: number;
-	systematic: number;
-	weight: number;
-	costUsd: number;
-	requests: number;
-}
-
-/** A calibration sample: observed delta and the model's weight in that interval. */
-type CalibrationSample = [observedPct: number, weight: number];
-
-interface WindowState {
-	account: string;
-	provider: string;
-	credentialIds: number[];
-	limitId: string;
-	/** Stable quota window identity after redaction. */
-	limitKey?: string;
-	label: string;
-	modelId: string | undefined;
-	durationMs: number | undefined;
-	last: Reading | undefined;
-	sampledAt: number;
-	granularity: number;
-	cycleStartedAt: number | undefined;
-	baselinePct: number;
-	externalPct: number;
-	clients: Map<string, ClientCycle>;
-	pool: Map<string, PoolShare>;
-	calibration: Map<string, CalibrationSample[]>;
-}
-
-interface ModelRate {
-	rate: number | undefined;
-	relErr: number;
-	state: AuthGatewayDrainCalibration;
-	samples: number;
-	/** Trimmed pooled sums, for sibling priors. */
-	sumO: number;
-	sumW: number;
-}
-
-interface DrainState {
+const Binding = type({ provider: "string", credentialId: "number.integer", fingerprint: "string" });
+const SeriesFile = type({
+	binding: Binding,
+	activeAt: "number",
+	touchedAt: "number",
+	"headerObservedAt?": "number",
+	"headerRejectedAt?": "number",
+	"ledgerTruncatedAt?": "number",
+	ledger: LedgerEntry.array().atMostLength(LEDGER_LIMIT),
+	windows: WindowFile.array().atMostLength(WINDOWS_PER_SERIES),
+});
+type SeriesFile = typeof SeriesFile.infer;
+interface Series extends Omit<SeriesFile, "windows"> {
 	windows: Map<string, WindowState>;
-	pending: Map<number, PendingRequest[]>;
-	accountReadingAt: Map<string, number>;
-	/** Null means no further scope is safe to label, after exceeding the digest cap. */
-	privateScopes: Set<string> | null;
+}
+// Version 1 keyed data by row id alone. It cannot be attached to a verified generation.
+const Coverage = type(["number", "number"]);
+type Coverage = typeof Coverage.infer;
+const UnboundTraffic = type({
+	provider: "string",
+	"times?": type("number").array().atMostLength(UNBOUND_LIMIT),
+	"spans?": Coverage.array().atMostLength(UNBOUND_LIMIT),
+	"truncatedAt?": "number",
+});
+type UnboundTraffic = { provider: string; spans: Coverage[]; truncatedAt?: number };
+const DrainFile = type({
+	version: "2",
+	series: SeriesFile.array().atMostLength(SERIES_LIMIT),
+	unbound: UnboundTraffic.array().atMostLength(SERIES_LIMIT),
+	"unboundOverflowAt?": "number",
+	"privateScopes?": type("string").array().atMostLength(PRIVATE_SCOPE_LIMIT).or("null"),
+});
+
+function seriesId(binding: CredentialBinding): string {
+	return JSON.stringify([binding.provider, binding.credentialId, binding.fingerprint]);
 }
 
-/** Samples account windows and attributes their drain to gateway clients; see the module doc. */
+function clientModelKey(credit: Pick<Credit, "client" | "model">): string {
+	return JSON.stringify([credit.client, credit.model]);
+}
+
+function tokenCount(tokens: Tokens): number {
+	return tokens.input + tokens.output + tokens.cacheRead + tokens.cacheWrite;
+}
+
+/** Measure only; no result from this ledger feeds request routing or enforcement. */
 export class AuthGatewayDrainMeter implements AuthGatewayDrainRecorder {
-	readonly #sample: () => Promise<readonly UsageReport[] | null>;
+	readonly #sample: AuthGatewayDrainMeterOptions["sample"];
 	readonly #now: () => number;
 	readonly #intervalMs: number;
 	readonly #path: string | undefined;
-	#windows = new Map<string, WindowState>();
-	#pending = new Map<number, PendingRequest[]>();
-	#accountReadingAt = new Map<string, number>();
+	readonly #series = new Map<string, Series>();
+	readonly #unbound = new Map<string, UnboundTraffic>();
+	readonly #inFlight = new Map<string, { turns: number; unbound: number }>();
+	readonly #inFlightOverflow = { turns: 0, unbound: 0 };
+	#unboundOverflowAt: number | undefined;
+	// On overflow, redact every model scope instead of forgetting which were private.
 	#privateScopes: Set<string> | null = new Set();
 	#timer: NodeJS.Timeout | undefined;
 	#sampling: Promise<void> | undefined;
@@ -307,74 +312,338 @@ export class AuthGatewayDrainMeter implements AuthGatewayDrainRecorder {
 		this.#path = options.path;
 		if (options.persisted !== undefined) {
 			try {
-				const state = parseDrainFile(options.persisted);
-				this.#windows = state.windows;
-				this.#pending = state.pending;
-				this.#accountReadingAt = state.accountReadingAt;
-				this.#privateScopes = state.privateScopes;
-			} catch (error) {
-				logger.warn("auth-gateway drain state unreadable; measurement restarts", {
-					path: options.path,
-					error: error instanceof Error ? error.message : String(error),
-				});
+				if (options.persisted.length > MAX_FILE_BYTES) throw new Error("file too large");
+				const state = DrainFile.assert(JSON.parse(options.persisted));
+				for (const { provider, times, spans, truncatedAt } of state.unbound) {
+					this.#unbound.set(provider, {
+						provider,
+						spans: spans ?? times?.map<Coverage>(at => [at, at]) ?? [],
+						truncatedAt,
+					});
+				}
+				this.#unboundOverflowAt = state.unboundOverflowAt;
+				this.#privateScopes = state.privateScopes === null ? null : new Set(state.privateScopes);
+				for (const entry of state.series) {
+					const windows = new Map<string, WindowState>();
+					for (const win of entry.windows) {
+						windows.set(win.limitKey ?? authGatewayDrainMatchKey(win.limitId), {
+							...win,
+							credits: new Map(win.credits.map(credit => [clientModelKey(credit), credit])),
+							pool: new Map(win.pool.map(share => [clientModelKey(share), share])),
+							calibration: new Map(win.calibration.map(model => [model.model, model])),
+						});
+					}
+					entry.headerObservedAt ??= entry.windows.reduce<number | undefined>(
+						(latest, win) => (win.header ? Math.max(latest ?? -Infinity, win.header.at) : latest),
+						undefined,
+					);
+					this.#series.set(seriesId(entry.binding), { ...entry, windows });
+				}
+				this.#prune(this.#now());
+			} catch {
+				// Schema diagnostics can include private generation material. Do not log the values.
+				logger.warn("auth-gateway drain state unreadable; measurement restarts", { path: options.path });
 			}
 		}
 	}
 
-	/** A meter persisting to `path`, resuming from it when it holds valid state. Never throws. */
 	static async open(options: Omit<AuthGatewayDrainMeterOptions, "persisted"> & { path: string }) {
 		let persisted: string | undefined;
 		try {
-			persisted = await Bun.file(options.path).text();
+			const file = Bun.file(options.path);
+			if ((await file.stat()).size > MAX_FILE_BYTES) throw new Error("file too large");
+			persisted = await file.text();
 		} catch (error) {
-			if (!isEnoent(error)) {
-				logger.warn("auth-gateway drain state unreadable; measurement restarts", {
-					path: options.path,
-					error: error instanceof Error ? error.message : String(error),
-				});
-			}
+			if (!isEnoent(error))
+				logger.warn("auth-gateway drain state unreadable; measurement restarts", { path: options.path });
 		}
 		return new AuthGatewayDrainMeter({ ...options, persisted });
 	}
 
+	#getSeries(binding: CredentialBinding, at: number): Series {
+		const key = seriesId(binding);
+		let series = this.#series.get(key);
+		if (!series) {
+			if (this.#series.size >= SERIES_LIMIT) {
+				let oldest: [string, Series] | undefined;
+				for (const entry of this.#series) if (!oldest || entry[1].touchedAt < oldest[1].touchedAt) oldest = entry;
+				if (oldest) this.#series.delete(oldest[0]);
+			}
+			series = { binding: { ...binding }, activeAt: 0, touchedAt: at, ledger: [], windows: new Map() };
+			this.#series.set(key, series);
+		}
+		series.touchedAt = Math.max(series.touchedAt, at);
+		return series;
+	}
+
+	trackTurn(provider: string, kind?: "unbound", since?: number): () => void {
+		const now = kind === "unbound" ? this.#now() : undefined;
+		const startedAt =
+			now === undefined || since === undefined || !Number.isFinite(since) ? now : Math.min(now, since);
+		let active = this.#inFlight.get(provider);
+		if (!active) {
+			if (this.#inFlight.size >= SERIES_LIMIT) active = this.#inFlightOverflow;
+			else {
+				active = { turns: 0, unbound: 0 };
+				this.#inFlight.set(provider, active);
+			}
+		}
+		const tracked = active;
+		tracked.turns++;
+		if (startedAt !== undefined) tracked.unbound++;
+		let released = false;
+		return () => {
+			if (released) return;
+			released = true;
+			if (--tracked.turns === 0 && tracked !== this.#inFlightOverflow) this.#inFlight.delete(provider);
+			if (startedAt !== undefined) {
+				tracked.unbound--;
+				const at = this.#now();
+				this.#recordUnbound(provider, Math.min(startedAt, at), at);
+			}
+		};
+	}
+
+	#recordUnbound(provider: string, start: number, end: number): void {
+		let traffic = this.#unbound.get(provider);
+		if (!traffic) {
+			if (this.#unbound.size >= SERIES_LIMIT) {
+				this.#unboundOverflowAt = Math.max(this.#unboundOverflowAt ?? -Infinity, end);
+				return;
+			}
+			traffic = { provider, spans: [] };
+			this.#unbound.set(provider, traffic);
+		}
+		traffic.spans.push([start, end]);
+		if (traffic.spans.length > UNBOUND_LIMIT) {
+			const [, lostEnd] = traffic.spans.shift()!;
+			traffic.truncatedAt = Math.max(traffic.truncatedAt ?? -Infinity, lostEnd);
+		}
+	}
+
 	record(usage: AuthGatewayDrainUsage): void {
-		if (usage.credentialId === undefined) return;
-		const scopeKey = usage.modelScopeKey;
-		if (scopeKey !== undefined && this.#privateScopes && !this.#privateScopes.has(scopeKey)) {
-			if (this.#privateScopes.size < MAX_PRIVATE_SCOPES) this.#privateScopes.add(scopeKey);
-			else this.#privateScopes = null;
-			// An existing quota window can carry the selector before the probe settles.
-			for (const win of this.#windows.values()) {
+		const { binding } = usage;
+		const at = usage.at ?? this.#now();
+		if (!Number.isFinite(at)) return;
+		const startedAt =
+			usage.startedAt !== undefined && Number.isFinite(usage.startedAt) ? Math.min(usage.startedAt, at) : undefined;
+		if (!binding || binding.provider !== usage.provider) {
+			this.#recordUnbound(usage.provider, startedAt ?? at, at);
+			return;
+		}
+		const tokens = Tokens(usage.tokens);
+		if (tokens instanceof type.errors || !Number.isFinite(tokenCount(tokens))) return;
+		const known =
+			usage.costDisposition === "catalog-estimated" || (usage.costDisposition === undefined && usage.costUsd > 0);
+		const costUsd = known && Number.isFinite(usage.costUsd) && usage.costUsd >= 0 ? usage.costUsd : null;
+		if (tokenCount(tokens) === 0 && !costUsd) return;
+		const series = this.#getSeries(binding, at);
+		if (usage.modelScopeKey !== undefined) this.protectModelScope(usage.modelScopeKey);
+		series.ledger.push({
+			client: usage.source === "owner_probe" ? OWNER_PROBE_CLIENT : (usage.client ?? GATEWAY_CLIENT),
+			model: usage.model,
+			modelScopeKey: usage.modelScopeKey,
+			at,
+			startedAt,
+			tokens: { ...tokens },
+			costUsd,
+		});
+		if (series.ledger.length > LEDGER_LIMIT) {
+			const [lost] = series.ledger.splice(0, 1);
+			series.ledgerTruncatedAt = Math.max(series.ledgerTruncatedAt ?? 0, lost.at);
+		}
+	}
+
+	protectModelScope(scopeKey: string): void {
+		if (!this.#privateScopes || this.#privateScopes.has(scopeKey)) return;
+		if (this.#privateScopes.size < PRIVATE_SCOPE_LIMIT) this.#privateScopes.add(scopeKey);
+		else this.#privateScopes = null;
+		for (const { windows } of this.#series.values()) {
+			for (const [key, win] of windows) {
 				if (
-					win.limitKey === undefined &&
 					win.modelId !== undefined &&
+					win.limitKey === undefined &&
 					(this.#privateScopes === null || authGatewayDrainMatchKey(win.modelId) === scopeKey)
 				) {
-					redactWindowModel(win, win.modelId, authGatewayDrainMatchKey(win.limitId));
+					redactWindow(win, key);
 				}
 			}
 		}
-		const { input, output, cacheRead, cacheWrite } = usage.tokens;
-		const costUsd = Number.isFinite(usage.costUsd) && usage.costUsd > 0 ? usage.costUsd : 0;
-		const weight = costUsd > 0 ? costUsd : (input + output + cacheRead + cacheWrite) * NOMINAL_USD_PER_TOKEN;
-		if (!(weight > 0) || !Number.isFinite(weight)) return;
-		let list = this.#pending.get(usage.credentialId);
-		if (!list) {
-			list = [];
-			this.#pending.set(usage.credentialId, list);
-		}
-		list.push({
-			client: usage.source === "owner_probe" ? OWNER_PROBE_CLIENT : (usage.client ?? GATEWAY_CLIENT),
-			model: usage.model,
-			...(usage.modelScopeKey !== undefined && { modelScopeKey: usage.modelScopeKey }),
-			weight,
-			costUsd,
-			at: usage.at ?? this.#now(),
-		});
-		if (list.length > PENDING_PER_CREDENTIAL) list.splice(0, list.length - PENDING_PER_CREDENTIAL);
 	}
 
-	/** Sample now and every interval after; the timer never keeps the process alive. */
+	observe({ binding, source, at, report, timeUncertaintyMs = 0 }: MeterObservation): void {
+		if (!Number.isFinite(at)) return;
+		const known = this.#series.get(seriesId(binding));
+		if (source === "headers" && at <= (known?.headerObservedAt ?? -Infinity)) return;
+		if (!report || report.provider !== binding.provider) {
+			const series = source === "headers" ? this.#getSeries(binding, at) : known;
+			if (!series) return;
+			if (source === "headers") {
+				series.headerObservedAt = at;
+				series.headerRejectedAt = at;
+			}
+			for (const win of series.windows.values()) markIssue(series, win, { at, source, reason: "binding" });
+			return;
+		}
+
+		const now = this.#now();
+		const readingAt = source === "report" ? report.fetchedAt : at;
+		const timed =
+			source === "headers" ||
+			(Number.isFinite(timeUncertaintyMs) &&
+				timeUncertaintyMs >= 0 &&
+				Number.isFinite(readingAt) &&
+				readingAt <= Math.min(at, now) &&
+				Number.isFinite(readingAt - timeUncertaintyMs) &&
+				Number.isFinite(readingAt + timeUncertaintyMs));
+		const series = this.#getSeries(binding, at);
+		if (source === "headers") {
+			series.headerObservedAt = at;
+			series.headerRejectedAt = undefined;
+		}
+		const readings = new Map<UsageLimit, { win: WindowState; cur: Reading }>();
+		const byId = new Map<string, { win: WindowState; cur: Reading }>();
+		const privateMatch = new Map<UsageLimit, string>();
+		for (const limit of report.limits) {
+			const fraction = resolveUsedFraction(limit);
+			if (fraction === undefined || !Number.isFinite(fraction * 100) || fraction < 0) continue;
+			const modelId = limit.scope.modelId;
+			const scopeKey =
+				modelId !== undefined && (this.#privateScopes === null || this.#privateScopes.size > 0)
+					? authGatewayDrainMatchKey(modelId)
+					: undefined;
+			if (scopeKey !== undefined) privateMatch.set(limit, scopeKey);
+			const win = getWindow(
+				series,
+				limit,
+				scopeKey !== undefined && (this.#privateScopes === null || this.#privateScopes.has(scopeKey)),
+			);
+			if (!win) continue;
+			const cur: Reading = { at: readingAt, usedPct: fraction * 100 };
+			const reset = limit.window?.resetsAt;
+			if (reset !== undefined && Number.isFinite(reset)) cur.resetsAt = reset;
+			if (source === "headers") {
+				win.header = cur;
+				appendObservation(win, { ...cur, source, state: "fresh" });
+				continue;
+			}
+			if (!timed) {
+				markIssue(series, win, { at: Math.min(at, now), source, reason: "timing", usedPct: cur.usedPct });
+				continue;
+			}
+			if (timeUncertaintyMs > 0) cur.timeUncertaintyMs = timeUncertaintyMs;
+			const prev = win.last;
+			if (prev && latestAt(cur) <= earliestAt(prev)) continue;
+			if (prev && earliestAt(cur) <= latestAt(prev)) {
+				// Re-aligning a cached broker sample can shift its midpoint slightly.
+				if (cur.usedPct === prev.usedPct && cur.resetsAt === prev.resetsAt) continue;
+				markIssue(series, win, { at, source, reason: "timing", usedPct: cur.usedPct });
+				continue;
+			}
+			if (now - earliestAt(cur) > this.#intervalMs * 3) {
+				markIssue(series, win, { at, source, reason: "age", usedPct: cur.usedPct });
+				continue;
+			}
+			if (prev && Math.abs(cur.usedPct - Math.round(cur.usedPct)) >= 1e-6) {
+				const delta = Math.abs(cur.usedPct - prev.usedPct);
+				if (delta > EPSILON) win.granularity = Math.max(0.01, Math.min(win.granularity, delta));
+			}
+			const reading = { win, cur };
+			readings.set(limit, reading);
+			byId.set(limit.id, reading);
+		}
+		if (source === "headers") {
+			series.activeAt = Math.max(series.activeAt, readingAt);
+			return;
+		}
+
+		// A scoped drop can rebase the child or debit the parent only if both
+		// counters show a matching drop over the same pair of samples.
+		const coupled = new Map<string, UsageLimit[]>();
+		const coupledChildren = new Set<UsageLimit>();
+		for (const [limit, { win, cur }] of readings) {
+			const parentId = claudeCoupledWeeklyMeter(limit);
+			const parent = parentId && byId.get(parentId);
+			if (!parentId || !parent || !win.last || parent.win.last?.at !== win.last.at) continue;
+			if (cur.usedPct > win.granularity / 2 || !meterDropped(win, cur) || !meterDropped(parent.win, parent.cur))
+				continue;
+			if (resetKind(win, cur) === "scheduled" || resetKind(parent.win, parent.cur) === "scheduled") continue;
+			coupledChildren.add(limit);
+			const peers = coupled.get(parentId);
+			if (peers) peers.push(limit);
+			else coupled.set(parentId, [limit]);
+		}
+		const unbound = this.#unbound.get(binding.provider);
+		const active = this.#inFlight.get(binding.provider);
+		const scopedByModel = new Map<string, ReadonlySet<UsageLimit>>();
+		const applies = (model: string, limit: UsageLimit): boolean => {
+			// Codex scopes use upstream meter labels, not catalog model IDs.
+			if (report.provider !== "openai-codex" && limit.scope.modelId !== undefined)
+				return limit.scope.modelId === model;
+			let limits = scopedByModel.get(model);
+			if (!limits) {
+				limits = new Set(measurementLimits(report, model));
+				scopedByModel.set(model, limits);
+			}
+			return limits.has(limit);
+		};
+		for (const [limit, { win, cur }] of readings) {
+			series.activeAt = Math.max(series.activeAt, cur.at);
+			win.sampledAt = now;
+			win.reportObservedAt = Math.max(win.reportObservedAt ?? -Infinity, at);
+			if (at >= (win.reportIssueAt ?? -Infinity)) win.reportIssueAt = undefined;
+			const prev = win.last;
+			const requests: LedgerEntry[] = [];
+			let unknownReason: IntervalIssue | undefined;
+			if (prev) {
+				const earliestStart = earliestAt(prev);
+				const latestEnd = latestAt(cur);
+				const latestStart = latestAt(prev);
+				const earliestEnd = earliestAt(cur);
+				const resetBoundary = resetKind(win, cur) === "scheduled" ? prev.resetsAt : undefined;
+				if (
+					active?.unbound ||
+					this.#inFlightOverflow.unbound ||
+					(unbound?.truncatedAt ?? -Infinity) >= earliestStart ||
+					(this.#unboundOverflowAt ?? -Infinity) >= earliestStart ||
+					unbound?.spans.some(([start, end]) => end >= earliestStart && start <= latestEnd)
+				) {
+					unknownReason = "unbound-traffic";
+				} else if (
+					active?.turns ||
+					this.#inFlightOverflow.turns ||
+					(series.ledgerTruncatedAt ?? -Infinity) >= earliestStart
+				) {
+					unknownReason = "incomplete-ledger";
+				}
+				for (const request of series.ledger) {
+					const start = request.startedAt ?? request.at;
+					if (request.at < earliestStart || start > latestEnd) continue;
+					if (request.modelScopeKey !== undefined && limit.scope.modelId !== undefined) {
+						if (request.modelScopeKey !== privateMatch.get(limit)) continue;
+					} else if (!applies(request.model, limit)) continue;
+					// Totals use the nominal completion interval, so an ambiguous turn
+					// is not counted twice. Attribution requires its whole span to fit.
+					if (request.at > prev.at && request.at <= cur.at) requests.push(request);
+					if (!unknownReason) {
+						if (request.at === earliestStart && !prev.timeUncertaintyMs && request.startedAt === undefined)
+							continue;
+						if (
+							start <= latestStart ||
+							request.at > earliestEnd ||
+							(resetBoundary !== undefined && start <= resetBoundary && request.at > resetBoundary)
+						) {
+							unknownReason = prev.timeUncertaintyMs || cur.timeUncertaintyMs ? "timing" : "incomplete-ledger";
+						}
+					}
+				}
+			}
+			const siblings = coupled.get(limit.id);
+			const affected = siblings && ((model: string) => siblings.some(sibling => applies(model, sibling)));
+			observeReport(win, cur, requests, affected, coupledChildren.has(limit), unknownReason);
+		}
+	}
+
 	start(): void {
 		if (this.#timer) return;
 		void this.sampleNow();
@@ -387,7 +656,6 @@ export class AuthGatewayDrainMeter implements AuthGatewayDrainRecorder {
 		this.#timer = undefined;
 	}
 
-	/** Stop sampling and write the final state. */
 	async close(): Promise<void> {
 		this.stop();
 		await this.#sampling;
@@ -395,7 +663,6 @@ export class AuthGatewayDrainMeter implements AuthGatewayDrainRecorder {
 		while (this.#writing) await this.#writing;
 	}
 
-	/** Take one sample; concurrent calls share it. A failed sample is logged and skipped. */
 	sampleNow(): Promise<void> {
 		this.#sampling ??= this.#sampleOnce().finally(() => {
 			this.#sampling = undefined;
@@ -405,151 +672,110 @@ export class AuthGatewayDrainMeter implements AuthGatewayDrainRecorder {
 
 	async #sampleOnce(): Promise<void> {
 		try {
-			const reports = await this.#sample();
-			if (reports) this.#ingest(reports);
-		} catch (error) {
-			logger.warn("auth-gateway drain sample failed", {
-				error: error instanceof Error ? error.message : String(error),
-			});
+			const observations = await this.#sample();
+			if (observations) for (const observation of observations) this.observe(observation);
+		} catch {
+			logger.warn("auth-gateway drain sample failed");
 		}
-	}
-
-	#ingest(reports: readonly UsageReport[]): void {
-		const now = this.#now();
-		for (const report of reports) {
-			const ids = reportCredentialIds(report);
-			if (ids.length === 0) continue;
-			const account = `${report.provider}:${ids.join("+")}`;
-			const readingAt = report.fetchedAt;
-			const previous = this.#accountReadingAt.get(account);
-			if (previous !== undefined && readingAt <= previous) continue;
-			this.#accountReadingAt.set(account, readingAt);
-			const requests = this.#takePending(ids, readingAt);
-			for (const limit of report.limits) {
-				const fraction = resolveUsedFraction(limit);
-				if (fraction === undefined || !Number.isFinite(fraction)) continue;
-				const modelId = limit.scope.modelId;
-				const scopeKey =
-					modelId !== undefined && (this.#privateScopes === null || this.#privateScopes.size > 0)
-						? authGatewayDrainMatchKey(modelId)
-						: undefined;
-				const privateModel =
-					scopeKey !== undefined && (this.#privateScopes === null || this.#privateScopes.has(scopeKey));
-				const win = this.#window(account, report.provider, ids, limit, privateModel);
-				win.sampledAt = now;
-				const scoped =
-					modelId === undefined
-						? requests
-						: requests.filter(request =>
-								request.modelScopeKey === undefined
-									? request.model === modelId
-									: request.modelScopeKey === scopeKey,
-							);
-				observe(win, { at: readingAt, usedPct: fraction * 100, resetsAt: limit.window?.resetsAt }, scoped);
-			}
-		}
-		this.#prune(now);
+		this.#prune(this.#now());
 		this.#save();
 	}
 
-	#takePending(ids: readonly number[], until: number): PendingRequest[] {
-		const requests: PendingRequest[] = [];
-		for (const id of ids) {
-			const list = this.#pending.get(id);
-			if (!list) continue;
-			const later: PendingRequest[] = [];
-			for (const request of list) {
-				(request.at <= until ? requests : later).push(request);
-			}
-			if (later.length > 0) this.#pending.set(id, later);
-			else this.#pending.delete(id);
-		}
-		return requests;
-	}
-
-	#window(account: string, provider: string, ids: number[], limit: UsageLimit, privateModel: boolean): WindowState {
-		const modelId = limit.scope.modelId;
-		const limitKey = modelId === undefined ? limit.id : authGatewayDrainMatchKey(limit.id);
-		const key = `${account}\0${modelId === undefined ? "all" : "model"}\0${limitKey}`;
-		let win = this.#windows.get(key);
-		if (!win) {
-			win = {
-				account,
-				provider,
-				credentialIds: ids,
-				limitId: limit.id,
-				label: limit.label,
-				modelId: limit.scope.modelId,
-				durationMs: limit.window?.durationMs,
-				last: undefined,
-				sampledAt: 0,
-				granularity: DEFAULT_GRANULARITY_PCT,
-				cycleStartedAt: undefined,
-				baselinePct: 0,
-				externalPct: 0,
-				clients: new Map(),
-				pool: new Map(),
-				calibration: new Map(),
-			};
-			this.#windows.set(key, win);
-		}
-		if (modelId !== undefined && privateModel) {
-			if (win.limitKey === undefined) redactWindowModel(win, modelId, limitKey);
-		} else if (win.limitKey === undefined) {
-			win.label = limit.label;
-		}
-		win.durationMs = limit.window?.durationMs ?? win.durationMs;
-		return win;
-	}
-
 	#prune(now: number): void {
-		for (const [key, win] of this.#windows) {
-			if (win.sampledAt < now - WINDOW_RETENTION_MS) this.#windows.delete(key);
+		for (const [provider, traffic] of this.#unbound) {
+			traffic.spans = traffic.spans.filter(([, end]) => {
+				if (end >= now - LEDGER_AGE_MS) return true;
+				traffic.truncatedAt = Math.max(traffic.truncatedAt ?? -Infinity, end);
+				return false;
+			});
+			if (traffic.spans.length === 0 && (traffic.truncatedAt ?? -Infinity) < now - SERIES_AGE_MS)
+				this.#unbound.delete(provider);
 		}
-		const live = new Set([...this.#windows.values()].map(win => win.account));
-		for (const account of this.#accountReadingAt.keys()) {
-			if (!live.has(account)) this.#accountReadingAt.delete(account);
-		}
-		for (const [id, list] of this.#pending) {
-			const fresh = list.filter(request => request.at >= now - PENDING_MAX_AGE_MS);
-			if (fresh.length > 0) this.#pending.set(id, fresh);
-			else this.#pending.delete(id);
+		for (const [key, series] of this.#series) {
+			if (series.touchedAt < now - SERIES_AGE_MS) {
+				this.#series.delete(key);
+				continue;
+			}
+			series.ledger = series.ledger.filter(request => {
+				if (request.at >= now - LEDGER_AGE_MS) return true;
+				series.ledgerTruncatedAt = Math.max(series.ledgerTruncatedAt ?? 0, request.at);
+				return false;
+			});
+			for (const [id, win] of series.windows) {
+				if (Math.max(win.sampledAt, win.header?.at ?? 0, win.reportIssueAt ?? 0) < now - SERIES_AGE_MS)
+					series.windows.delete(id);
+			}
 		}
 	}
 
-	report(): AuthGatewayDrainReport {
-		const accounts = new Map<string, AuthGatewayDrainAccountReport>();
-		const windows = [...this.#windows.values()].sort((a, b) => {
-			const left = a.account === b.account ? a.limitId : a.account;
-			const right = a.account === b.account ? b.limitId : b.account;
-			return left < right ? -1 : left > right ? 1 : 0;
-		});
-		for (const win of windows) {
-			let account = accounts.get(win.account);
-			if (!account) {
-				account = {
-					account: win.account,
-					provider: win.provider,
-					credentialIds: [...win.credentialIds],
-					windows: [],
-				};
-				accounts.set(win.account, account);
+	report(visibleBindings?: Iterable<CredentialBinding>): AuthGatewayDrainReport {
+		const now = this.#now();
+		const active = new Map<string, { binding: CredentialBinding; series?: Series }>();
+		let history: NonNullable<AuthGatewayDrainReport["history"]> | undefined;
+		if (visibleBindings === undefined) {
+			// Internal callers without an authority snapshot can inspect the last measured generation.
+			for (const series of this.#series.values()) {
+				if (series.windows.size === 0) continue;
+				const id = accountId(series.binding);
+				if (series.activeAt >= (active.get(id)?.series?.activeAt ?? -Infinity))
+					active.set(id, { binding: series.binding, series });
 			}
-			account.windows.push(windowReport(win));
+		} else {
+			const visible = new Set<string>();
+			for (const binding of visibleBindings) {
+				const id = seriesId(binding);
+				visible.add(id);
+				active.set(accountId(binding), { binding, series: this.#series.get(id) });
+			}
+			for (const [id, series] of this.#series) {
+				if (visible.has(id) || series.windows.size === 0) continue;
+				(history ??= []).push({
+					...accountProjection(series.binding),
+					windows: sortedWindows(series).map(win => windowReport(win, now)),
+				});
+			}
+			history?.sort((a, b) => a.account.localeCompare(b.account));
 		}
-		return { measureOnly: true, accounts: [...accounts.values()] };
+		return {
+			measureOnly: true,
+			accounts: [...active]
+				.sort(([a], [b]) => a.localeCompare(b))
+				.map(([, { binding, series }]) => ({
+					...accountProjection(binding),
+					windows: series
+						? sortedWindows(series).map(win => ({
+								...windowReport(win, now),
+								forecast: forecast(win, now, this.#intervalMs * 3, series.headerRejectedAt),
+							}))
+						: [],
+				})),
+			...(history && { history }),
+		};
 	}
 
 	#save(): void {
 		if (this.#path === undefined) return;
-		this.#writeText = JSON.stringify(
-			serializeDrainState({
-				windows: this.#windows,
-				pending: this.#pending,
-				accountReadingAt: this.#accountReadingAt,
-				privateScopes: this.#privateScopes,
-			}),
-		);
+		// Keep newest generations when the disk budget is reached; never save a partial series.
+		const unbound = JSON.stringify([...this.#unbound.values()]);
+		const scopes = JSON.stringify(this.#privateScopes === null ? null : [...this.#privateScopes]);
+		const entries: string[] = [];
+		let bytes = Buffer.byteLength(unbound) + Buffer.byteLength(scopes) + 128;
+		for (const series of [...this.#series.values()].sort((a, b) => b.touchedAt - a.touchedAt)) {
+			const text = JSON.stringify({
+				...series,
+				windows: [...series.windows.values()].map(win => ({
+					...win,
+					credits: [...win.credits.values()],
+					pool: [...win.pool.values()],
+					calibration: [...win.calibration.values()],
+				})),
+			});
+			bytes += Buffer.byteLength(text) + 1;
+			if (bytes > MAX_FILE_BYTES) break;
+			entries.push(text);
+		}
+		const overflow = this.#unboundOverflowAt === undefined ? "" : `,"unboundOverflowAt":${this.#unboundOverflowAt}`;
+		this.#writeText = `{"version":2,"series":[${entries.join(",")}],"unbound":${unbound},"privateScopes":${scopes}${overflow}}`;
 		this.#writing ??= this.#writeLoop(this.#path);
 	}
 
@@ -571,481 +797,556 @@ export class AuthGatewayDrainMeter implements AuthGatewayDrainRecorder {
 	}
 }
 
-/** Provider quota IDs and labels may echo their model scope. */
-function redactWindowModel(win: WindowState, modelId: string, limitKey: string): void {
-	win.limitKey = limitKey;
-	if (modelId) win.limitId = win.limitId.replaceAll(modelId, UNLISTED_PROBE_MODEL_LABEL);
+function accountId(binding: CredentialBinding): string {
+	return `${binding.provider}:${binding.credentialId}`;
+}
+
+function accountProjection(binding: CredentialBinding): Omit<AuthGatewayDrainAccountReport, "windows"> {
+	return { account: accountId(binding), provider: binding.provider, credentialIds: [binding.credentialId] };
+}
+
+function sortedWindows(series: Series): WindowState[] {
+	return [...series.windows.values()].sort((a, b) => a.limitId.localeCompare(b.limitId));
+}
+
+function measurementLimits(report: UsageReport, modelId: string): UsageLimit[] {
+	if (report.provider === "anthropic") {
+		const applicable = claudeRankingStrategy.scopeLimitsForReserve?.(report, { modelId }) ?? [];
+		const included = new Set(applicable);
+		// Older/synthetic normalized account-wide rows may omit `shared`.
+		return report.limits.filter(
+			limit => included.has(limit) || (limit.scope.tier === undefined && limit.scope.shared !== false),
+		);
+	}
+	if (report.provider === "openai-codex") return codexRankingStrategy.scopeLimits?.(report, { modelId }) ?? [];
+	return report.limits.filter(limit => limit.scope.tier === undefined && limit.scope.shared !== false);
+}
+
+function redactWindow(win: WindowState, key: string): void {
+	win.limitKey = key;
+	win.limitId = `private:${key}`;
 	win.label = UNLISTED_PROBE_MODEL_LABEL;
 	win.modelId = UNLISTED_PROBE_MODEL_LABEL;
 }
 
-/** Every stored credential row a report covers; merged same-account reports list several. */
-function reportCredentialIds(report: UsageReport): number[] {
-	const ids = new Set<number>();
-	const many = report.metadata?.credentialIds;
-	if (Array.isArray(many)) {
-		for (const id of many) if (Number.isSafeInteger(id)) ids.add(id as number);
+function getWindow(series: Series, limit: UsageLimit, privateModel: boolean): WindowState | undefined {
+	const modelId = limit.scope.modelId;
+	const key = authGatewayDrainMatchKey(limit.id);
+	let win = series.windows.get(key);
+	if (!win) {
+		if (series.windows.size >= WINDOWS_PER_SERIES) return undefined;
+		win = {
+			limitId: limit.id,
+			label: limit.label,
+			modelId: limit.scope.modelId,
+			sampledAt: 0,
+			granularity: 1,
+			baselinePct: 0,
+			externalPct: 0,
+			resetAdjustmentPct: 0,
+			credits: new Map(),
+			pool: new Map(),
+			calibration: new Map(),
+			observations: [],
+		};
+		series.windows.set(key, win);
 	}
-	const one = report.metadata?.credentialId;
-	if (Number.isSafeInteger(one)) ids.add(one as number);
-	return [...ids].sort((a, b) => a - b);
+	if (privateModel && modelId !== undefined && win.limitKey === undefined) redactWindow(win, key);
+	else if (win.limitKey === undefined) win.label = limit.label;
+	return win;
 }
 
-/** Close the interval ending at `cur`; see the module doc. */
-function observe(win: WindowState, cur: Reading, requests: readonly PendingRequest[]): void {
+function appendObservation(win: WindowState, observation: AuthGatewayDrainObservation): void {
+	// Keep report evidence independently bounded so bursts of response headers cannot evict it.
+	const limit = observation.source === "headers" ? HISTORY_LIMIT / 4 : (HISTORY_LIMIT * 3) / 4;
+	let count = 0;
+	for (let i = win.observations.length - 1; i >= 0; i--) {
+		if (win.observations[i].source === observation.source && ++count >= limit) win.observations.splice(i, 1);
+	}
+	win.observations.push(observation);
+}
+
+type IntervalIssue = "timing" | "unbound-traffic" | "incomplete-ledger";
+
+function earliestAt(reading: Reading): number {
+	return reading.at - (reading.timeUncertaintyMs ?? 0);
+}
+
+function latestAt(reading: Reading): number {
+	return reading.at + (reading.timeUncertaintyMs ?? 0);
+}
+
+function markIssue(
+	series: Series,
+	win: WindowState,
+	issue: Pick<AuthGatewayDrainObservation, "at" | "source" | "reason" | "usedPct">,
+): void {
+	if (issue.at < Math.max(series.headerObservedAt ?? -Infinity, win.reportObservedAt ?? win.sampledAt)) return;
+	if (issue.source === "report") {
+		if (issue.at <= (win.reportIssueAt ?? -Infinity)) return;
+		win.reportIssueAt = issue.at;
+	}
+	appendObservation(win, { ...issue, state: "stale" });
+}
+
+function meterDropped(win: WindowState, cur: Reading): boolean {
+	return win.last !== undefined && cur.usedPct < win.last.usedPct - win.granularity / 2;
+}
+
+function resetKind(win: WindowState, cur: Reading): AuthGatewayDrainObservation["reset"] {
 	const prev = win.last;
+	if (!prev) return undefined;
+	const boundary = prev.resetsAt;
+	const dropped = meterDropped(win, cur);
+	const advanced = boundary !== undefined && cur.resetsAt !== undefined && cur.resetsAt - boundary > RESET_JITTER_MS;
+	if (boundary !== undefined && boundary > latestAt(prev) && boundary <= earliestAt(cur) && (advanced || dropped))
+		return "scheduled";
+	if (!dropped) return advanced ? "unknown" : undefined;
+	return boundary !== undefined && cur.resetsAt !== undefined && Math.abs(cur.resetsAt - boundary) <= RESET_JITTER_MS
+		? "partial"
+		: "unknown";
+}
+
+function intervalModels(requests: readonly LedgerEntry[]): AuthGatewayDrainIntervalModel[] {
+	const models = new Map<string, AuthGatewayDrainIntervalModel>();
+	for (const { model, tokens, costUsd } of requests) {
+		let entry = models.get(model);
+		if (!entry) {
+			if (models.size >= MODEL_LIMIT) continue;
+			entry = {
+				model,
+				requests: 0,
+				tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+				estimatedUsd: null,
+				unknownCostRequests: 0,
+				costDisposition: "unknown",
+			};
+			models.set(model, entry);
+		}
+		entry.requests++;
+		entry.tokens.input += tokens.input;
+		entry.tokens.output += tokens.output;
+		entry.tokens.cacheRead += tokens.cacheRead;
+		entry.tokens.cacheWrite += tokens.cacheWrite;
+		if (costUsd === null) entry.unknownCostRequests++;
+		else entry.estimatedUsd = (entry.estimatedUsd ?? 0) + costUsd;
+		entry.costDisposition =
+			entry.estimatedUsd === null ? "unknown" : entry.unknownCostRequests > 0 ? "mixed" : "catalog-estimated";
+	}
+	return [...models.values()];
+}
+
+function observeReport(
+	win: WindowState,
+	cur: Reading,
+	requests: readonly LedgerEntry[],
+	affected: ((model: string) => boolean) | undefined,
+	coupledChild: boolean,
+	unknownReason: IntervalIssue | undefined,
+): void {
+	const prev = win.last;
+	const reading: AuthGatewayDrainObservation = { at: cur.at, usedPct: cur.usedPct, source: "report", state: "fresh" };
+	if (cur.resetsAt !== undefined) reading.resetsAt = cur.resetsAt;
+	win.staleAt = undefined;
 	if (!prev) {
 		win.last = cur;
 		win.cycleStartedAt = cur.at;
 		win.baselinePct = cur.usedPct;
+		appendObservation(win, reading);
 		return;
 	}
-	// A fractional reading means the provider reports finer than whole percents.
-	const step = Math.abs(cur.usedPct - prev.usedPct);
-	if (step > 1e-9 && Math.abs(cur.usedPct - Math.round(cur.usedPct)) >= 1e-6) {
-		win.granularity = Math.max(MIN_GRANULARITY_PCT, Math.min(win.granularity, step));
+	const delta = cur.usedPct - prev.usedPct;
+	reading.deltaPct = delta;
+	reading.elapsedMs = cur.at - prev.at;
+	const elapsedUncertainty = (prev.timeUncertaintyMs ?? 0) + (cur.timeUncertaintyMs ?? 0);
+	if (elapsedUncertainty > 0) reading.elapsedUncertaintyMs = elapsedUncertainty;
+	let reset = resetKind(win, cur);
+	if (affected || coupledChild) reset = "model-coupled";
+	win.last = cur;
+	if (unknownReason && reset !== undefined && reset !== "scheduled") reset = "unknown";
+	if (unknownReason || reset === "unknown") win.staleAt = cur.at;
+	if (unknownReason) {
+		reading.state = "stale";
+		reading.reason = unknownReason;
 	}
-	const dropped = cur.usedPct < prev.usedPct - win.granularity / 2;
-	const jumped =
-		prev.resetsAt !== undefined &&
-		cur.resetsAt !== undefined &&
-		cur.resetsAt - prev.resetsAt > Math.max(RESET_JITTER_MS, (win.durationMs ?? 0) / 2);
-	if (dropped || jumped) {
-		const boundary =
-			prev.resetsAt !== undefined && prev.resetsAt > prev.at && prev.resetsAt <= cur.at ? prev.resetsAt : undefined;
-		win.clients.clear();
-		win.pool.clear();
-		win.externalPct = 0;
-		win.last = cur;
-		if (boundary === undefined) {
-			win.cycleStartedAt = cur.at;
-			win.baselinePct = cur.usedPct;
-			return;
+	if (reset) {
+		reading.reset = reset;
+		if (reset === "scheduled" || (reset === "model-coupled" && coupledChild)) {
+			win.credits.clear();
+			win.pool.clear();
+			win.externalPct = 0;
+			win.resetAdjustmentPct = 0;
+			const boundary = reset === "scheduled" ? prev.resetsAt : undefined;
+			win.cycleStartedAt = boundary ?? cur.at;
+			win.baselinePct = boundary === undefined ? cur.usedPct : 0;
+			const after = boundary === undefined ? requests : requests.filter(request => request.at > boundary);
+			reading.models = intervalModels(after);
+			if (boundary !== undefined && !unknownReason) {
+				Object.assign(reading, attribute(win, cur.usedPct, after, cur.at, false));
+			} else if (boundary !== undefined) {
+				win.baselinePct = cur.usedPct;
+				addRequestCredits(win, after);
+			}
+		} else {
+			// A scoped reset is not a whole shared cycle reset. Keep unrelated contributions,
+			// debiting only supported contributions in the *shared meter's own units*.
+			const drop = Math.max(0, -delta);
+			if (reset === "model-coupled" && affected && !unknownReason) {
+				let eligible = 0;
+				for (const credit of win.credits.values()) if (affected(credit.model)) eligible += credit.pct;
+				const debit = Math.min(eligible, drop);
+				for (const credit of win.credits.values())
+					if (eligible > 0 && affected(credit.model)) {
+						credit.pct *= 1 - debit / eligible;
+						credit.systematic *= 1 - debit / eligible;
+					}
+				for (const [key, share] of win.pool) if (affected(share.model)) win.pool.delete(key);
+				reading.resetAdjustmentPct = Math.max(0, drop - debit - EPSILON);
+			} else {
+				// Which clients were credited is not known. Keep the history and show the
+				// unexplained adjustment instead of converting a credit into negative drain.
+				win.pool.clear();
+				reading.resetAdjustmentPct = drop;
+			}
+			win.resetAdjustmentPct += reading.resetAdjustmentPct;
+			reading.models = intervalModels(requests);
+			addRequestCredits(win, requests);
 		}
-		win.cycleStartedAt = boundary;
-		win.baselinePct = 0;
-		attribute(
-			win,
-			Math.max(0, cur.usedPct),
-			requests.filter(request => request.at > boundary),
-		);
+		appendObservation(win, reading);
 		return;
 	}
-	win.last = { ...cur, usedPct: Math.max(prev.usedPct, cur.usedPct) };
-	attribute(win, Math.max(0, cur.usedPct - prev.usedPct), requests);
+	if (delta < 0) win.last = { ...cur, usedPct: prev.usedPct };
+	reading.models = intervalModels(requests);
+	if (unknownReason) {
+		win.pool.clear();
+		win.baselinePct += Math.max(0, delta);
+		addRequestCredits(win, requests);
+	} else {
+		Object.assign(reading, attribute(win, Math.max(0, delta), requests, cur.at, true));
+	}
+	appendObservation(win, reading);
 }
 
-function attribute(win: WindowState, observed: number, requests: readonly PendingRequest[]): void {
-	const priorModels = new Set<string>();
-	for (const share of win.pool.values()) priorModels.add(share.model);
-	const fresh = new Map<string, number>();
+function addRequestCredits(win: WindowState, requests: readonly LedgerEntry[]): void {
 	for (const request of requests) {
-		const key = `${request.client}\0${request.model}`;
-		const share = win.pool.get(key);
-		if (share) share.weight += request.weight;
-		else win.pool.set(key, { client: request.client, model: request.model, weight: request.weight });
-		fresh.set(request.model, (fresh.get(request.model) ?? 0) + request.weight);
-		const client = clientCycle(win, request.client);
-		client.weight += request.weight;
-		client.costUsd += request.costUsd;
-		client.requests++;
+		const credit = creditFor(win, request.client, request.model);
+		if (!credit) continue;
+		credit.weight += tokenCount(request.tokens) / 1e6;
+		credit.costUsd += request.costUsd ?? 0;
+		credit.requests++;
 	}
-	const sample = calibrationSample(priorModels, fresh, observed);
+}
 
-	if (win.pool.size === 0) {
-		win.externalPct += observed;
-		recordSample(win, sample);
-		return;
+function creditFor(win: WindowState, client: string, model: string): Credit | undefined {
+	const key = clientModelKey({ client, model });
+	let credit = win.credits.get(key);
+	if (!credit && win.credits.size < SHARE_LIMIT) {
+		credit = { client, model, pct: 0, systematic: 0, weight: 0, costUsd: 0, requests: 0 };
+		win.credits.set(key, credit);
 	}
-	const rates = poolRates(win, sample);
-	let relErrSq = 0;
-	for (const rate of rates.values()) relErrSq += rate.relErr ** 2;
-	const relErr = Math.sqrt(relErrSq);
+	return credit;
+}
 
-	if ([...rates.values()].every(rate => rate.rate !== undefined)) {
-		let demand = 0;
-		for (const share of win.pool.values()) demand += share.weight * (rates.get(share.model)?.rate ?? 0);
-		if (demand > 0) {
-			const attributed = Math.min(observed, demand);
-			const fraction = attributed / demand;
-			for (const share of win.pool.values()) {
-				credit(win, share.client, share.weight * (rates.get(share.model)?.rate ?? 0) * fraction, relErr);
-				share.weight *= 1 - fraction;
-			}
-			win.externalPct += observed - attributed;
-			// Only rounding can hide predicted drain: carry at most one reading step.
-			const carried = demand - attributed;
-			const scale = carried > win.granularity ? win.granularity / carried : 1;
-			for (const [key, share] of win.pool) {
-				share.weight *= scale;
-				if (share.weight <= WEIGHT_EPSILON) win.pool.delete(key);
-			}
-			recordSample(win, sample);
-			return;
+interface Rate {
+	rate: number | undefined;
+	ratePerUsd: number | undefined;
+	relativeError: number;
+	steps: number;
+	samples: number;
+}
+
+function learnedRate(win: WindowState, model: string, now: number, sample?: CalibrationSample): Rate {
+	const history = win.calibration.get(model)?.samples ?? [];
+	let points = sample?.pct ?? 0;
+	let weight = sample?.weight ?? 0;
+	let cost = sample?.costUsd ?? 0;
+	let pricedPoints = sample?.costUsd ? sample.pct : 0;
+	let samples = 0;
+	for (const entry of history) {
+		if (entry.at < now - CALIBRATION_AGE_MS) continue;
+		points += entry.pct;
+		weight += entry.weight;
+		if (entry.costUsd) {
+			pricedPoints += entry.pct;
+			cost += entry.costUsd;
 		}
+		samples++;
 	}
-
-	if (observed > 0) {
-		let total = 0;
-		for (const share of win.pool.values()) total += share.weight;
-		for (const share of win.pool.values()) credit(win, share.client, (observed * share.weight) / total, relErr);
-		win.pool.clear();
-	}
-	recordSample(win, sample);
-}
-
-/** A single-model interval's calibration sample, or `undefined` when traffic was mixed or absent. */
-function calibrationSample(
-	priorModels: ReadonlySet<string>,
-	fresh: ReadonlyMap<string, number>,
-	observed: number,
-): { model: string; sample: CalibrationSample } | undefined {
-	if (fresh.size !== 1) return undefined;
-	const [[model, weight]] = fresh;
-	for (const prior of priorModels) if (prior !== model) return undefined;
-	return { model, sample: [observed, weight] };
-}
-
-function recordSample(win: WindowState, entry: { model: string; sample: CalibrationSample } | undefined): void {
-	if (!entry) return;
-	let samples = win.calibration.get(entry.model);
-	if (!samples) {
-		samples = [];
-		win.calibration.set(entry.model, samples);
-	}
-	samples.push(entry.sample);
-	if (samples.length > CALIBRATION_SAMPLES_RETAINED) samples.splice(0, samples.length - CALIBRATION_SAMPLES_RETAINED);
-}
-
-function clientCycle(win: WindowState, client: string): ClientCycle {
-	let entry = win.clients.get(client);
-	if (!entry) {
-		entry = { pct: 0, systematic: 0, weight: 0, costUsd: 0, requests: 0 };
-		win.clients.set(client, entry);
-	}
-	return entry;
-}
-
-function credit(win: WindowState, client: string, pct: number, relErr: number): void {
-	const entry = clientCycle(win, client);
-	entry.pct += pct;
-	entry.systematic += pct * relErr;
-}
-
-/** Pooled `ΣO / ΣW` after dropping samples clearly above it; no rate until the samples rose one reading step. */
-function pooledRate(
-	samples: readonly CalibrationSample[],
-	granularity: number,
-): { rate: number | undefined; steps: number; sumO: number; sumW: number } {
-	let sumO = 0;
-	let sumW = 0;
-	for (const [o, w] of samples) {
-		sumO += o;
-		sumW += w;
-	}
-	if (sumW <= 0) return { rate: undefined, steps: 0, sumO: 0, sumW: 0 };
-	const pooled = sumO / sumW;
-	let trimmedO = 0;
-	let trimmedW = 0;
-	for (const [o, w] of samples) {
-		if (o > granularity + 2 * pooled * w) continue;
-		trimmedO += o;
-		trimmedW += w;
-	}
-	if (trimmedW <= 0) {
-		trimmedO = sumO;
-		trimmedW = sumW;
-	}
-	const steps = trimmedO / granularity;
-	return { rate: steps < 1 ? undefined : trimmedO / trimmedW, steps, sumO: trimmedO, sumW: trimmedW };
-}
-
-/**
- * One model's rate in `win`. `current`, the interval being attributed, joins the
- * rate so a tick is never explained by a rate that has not seen it yet; the
- * calibration state and relative error come from earlier samples only, since an
- * interval cannot vouch for its own split.
- */
-function learnedRate(win: WindowState, model: string, current?: CalibrationSample): ModelRate {
-	const history = win.calibration.get(model) ?? [];
-	const learned = pooledRate(history, win.granularity);
-	const withCurrent = current ? pooledRate([...history, current], win.granularity) : learned;
-	if (withCurrent.rate === undefined) {
-		return { rate: undefined, relErr: 1, state: "uncalibrated", samples: history.length, sumO: 0, sumW: 0 };
-	}
-	const calibrated = learned.rate !== undefined;
+	const steps = points / win.granularity;
 	return {
-		rate: withCurrent.rate,
-		relErr: calibrated ? Math.min(1, 1 / Math.sqrt(learned.steps)) : 1,
-		state: !calibrated ? "uncalibrated" : learned.steps >= CALIBRATED_STEPS ? "calibrated" : "learning",
-		samples: history.length,
-		sumO: withCurrent.sumO,
-		sumW: withCurrent.sumW,
+		rate: steps + EPSILON >= 1 && weight > 0 ? points / weight : undefined,
+		ratePerUsd: pricedPoints + EPSILON >= win.granularity && cost > 0 ? pricedPoints / cost : undefined,
+		relativeError: steps >= 1 ? 1 / Math.sqrt(steps) : 1,
+		steps,
+		samples,
 	};
 }
 
-/**
- * Rates for every model in the pool. A model without one borrows the pooled
- * rate of the window's other models (the cost-proportional prior) at full
- * relative error; with none learned it stays without a rate.
- */
-function poolRates(win: WindowState, current?: { model: string; sample: CalibrationSample }): Map<string, ModelRate> {
-	const rateOf = (model: string): ModelRate =>
-		learnedRate(win, model, current?.model === model ? current.sample : undefined);
-	const rates = new Map<string, ModelRate>();
-	for (const share of win.pool.values()) {
-		if (!rates.has(share.model)) rates.set(share.model, rateOf(share.model));
+function recordCalibration(win: WindowState, model: string, sample: CalibrationSample): void {
+	let entry = win.calibration.get(model);
+	if (!entry) {
+		if (win.calibration.size >= MODEL_LIMIT) return;
+		entry = { model, samples: [] };
+		win.calibration.set(model, entry);
 	}
-	let priorO = 0;
-	let priorW = 0;
-	for (const model of win.calibration.keys()) {
-		const rate = rates.get(model) ?? rateOf(model);
-		if (rate.rate === undefined) continue;
-		priorO += rate.sumO;
-		priorW += rate.sumW;
-	}
-	if (priorW > 0) {
-		for (const [model, rate] of rates) {
-			if (rate.rate === undefined) rates.set(model, { ...rate, rate: priorO / priorW, relErr: 1 });
-		}
-	}
-	return rates;
+	entry.samples.push(sample);
+	if (entry.samples.length > HISTORY_LIMIT) entry.samples.shift();
 }
 
-function windowReport(win: WindowState): AuthGatewayDrainWindowReport {
-	const rates = poolRates(win);
-	const carriedBy = new Map<string, number>();
-	let carriedPct = 0;
-	for (const share of win.pool.values()) {
-		const rate = rates.get(share.model)?.rate;
-		if (rate === undefined) continue;
-		const carried = share.weight * rate;
-		carriedBy.set(share.client, (carriedBy.get(share.client) ?? 0) + carried);
-		carriedPct += carried;
+function attribute(
+	win: WindowState,
+	observed: number,
+	requests: readonly LedgerEntry[],
+	at: number,
+	calibrate: boolean,
+): Pick<AuthGatewayDrainObservation, "state" | "reason" | "attributedPct" | "externalPct"> {
+	const fresh = new Map<string, { weight: number; costUsd: number | null }>();
+	const priorModels = new Set<string>();
+	for (const share of win.pool.values()) priorModels.add(share.model);
+	let truncated = false;
+	for (const request of requests) {
+		const { client, model, costUsd } = request;
+		const weight = tokenCount(request.tokens) / 1e6;
+		const credit = creditFor(win, client, model);
+		if (credit) {
+			credit.weight += weight;
+			credit.costUsd += costUsd ?? 0;
+			credit.requests++;
+		} else {
+			truncated = true;
+		}
+		if (weight <= 0) continue;
+		const aggregate = fresh.get(model);
+		if (aggregate) {
+			aggregate.weight += weight;
+			aggregate.costUsd = aggregate.costUsd === null || costUsd === null ? null : aggregate.costUsd + costUsd;
+		} else if (fresh.size < MODEL_LIMIT) fresh.set(model, { weight, costUsd });
+		else truncated = true;
+		const pooledKey = JSON.stringify([client, model]);
+		const pending = win.pool.get(pooledKey);
+		if (pending) pending.weight += weight;
+		else if (win.pool.size < SHARE_LIMIT) win.pool.set(pooledKey, { client, model, weight });
+		else truncated = true;
 	}
+	if (truncated) {
+		win.staleAt = at;
+		win.pool.clear();
+		win.baselinePct += observed;
+		return { state: "stale", reason: "incomplete-ledger" };
+	}
+	if (win.pool.size === 0) {
+		win.externalPct += observed;
+		return { state: observed > EPSILON ? "external" : "fresh", attributedPct: 0, externalPct: observed };
+	}
+
+	let sample: CalibrationSample | undefined;
+	let sampleKey: string | undefined;
+	if (calibrate && fresh.size === 1) {
+		const [[model, only]] = fresh;
+		if (priorModels.size === 0 || (priorModels.size === 1 && priorModels.has(model))) {
+			const past = learnedRate(win, model, at);
+			let pooledWeight = 0;
+			for (const share of win.pool.values()) pooledWeight += share.weight;
+			// A large rise next to an independently learned rate cannot train that rate.
+			if (past.rate === undefined || observed <= win.granularity + 2 * past.rate * pooledWeight + EPSILON) {
+				sample = { at, pct: observed, ...only };
+				sampleKey = model;
+			}
+		}
+	}
+	const rates = new Map<string, Rate>();
+	let demand = 0;
+	let totalWeight = 0;
+	for (const share of win.pool.values()) {
+		let rate = rates.get(share.model);
+		if (!rate) {
+			const past = learnedRate(win, share.model, at);
+			rate =
+				share.model === sampleKey
+					? { ...learnedRate(win, share.model, at, sample), relativeError: past.relativeError }
+					: past;
+			rates.set(share.model, rate);
+		}
+		demand += share.weight * (rate.rate ?? 0);
+		totalWeight += share.weight;
+	}
+	const relativeError = Math.sqrt([...rates.values()].reduce((sum, rate) => sum + rate.relativeError ** 2, 0));
+	const allKnown = [...rates.values()].every(rate => rate.rate !== undefined);
+	// There is no defensible weight split between unrelated models without rates.
+	const proportional = rates.size === 1 && demand <= EPSILON && observed > 0;
+	const attributed = proportional ? observed : Math.min(observed, demand);
+	const fraction = demand > EPSILON ? attributed / demand : 0;
+	const carry = Math.max(0, demand - attributed);
+	const scale = carry > win.granularity ? win.granularity / carry : 1;
+	for (const [key, share] of win.pool) {
+		const rate = rates.get(share.model)?.rate;
+		const pct = proportional ? (attributed * share.weight) / totalWeight : share.weight * (rate ?? 0) * fraction;
+		const credit = creditFor(win, share.client, share.model);
+		if (credit) {
+			credit.pct += pct;
+			credit.systematic += pct * relativeError;
+		}
+		if (proportional || (rate === undefined && observed > 0)) win.pool.delete(key);
+		else if (rate !== undefined) {
+			share.weight *= (1 - fraction) * scale;
+			if (share.weight <= EPSILON) win.pool.delete(key);
+		}
+	}
+	const remainder = Math.max(0, observed - attributed);
+	const external = allKnown ? remainder : 0;
+	win.externalPct += external;
+	win.baselinePct += remainder - external;
+	if (sample && sampleKey !== undefined) recordCalibration(win, sampleKey, sample);
+	return {
+		state: external > EPSILON ? "external" : sample ? "calibration" : "fresh",
+		attributedPct: attributed,
+		externalPct: external,
+	};
+}
+
+function forecast(
+	win: WindowState,
+	now: number,
+	freshnessMs: number,
+	headerRejectedAt: number | undefined,
+): AuthGatewayDrainForecast {
+	const last = win.last;
+	if (
+		!last ||
+		latestAt(last) > now ||
+		now - earliestAt(last) > freshnessMs ||
+		win.staleAt !== undefined ||
+		win.reportIssueAt !== undefined ||
+		(headerRejectedAt !== undefined && headerRejectedAt >= (win.reportObservedAt ?? win.sampledAt))
+	)
+		return { state: "unknown", reason: "stale" };
+	if (last.resetsAt === undefined || last.resetsAt <= now) return { state: "unknown", reason: "no-reset" };
+	let seen = 0;
+	let elapsed = 0;
+	let elapsedUncertainty = 0;
+	const totals = new Map<string, number>();
+	for (let i = win.observations.length - 1; i >= 0; i--) {
+		const interval = win.observations[i];
+		if (interval.source !== "report" || interval.elapsedMs === undefined) continue;
+		if (interval.state === "stale" && elapsed === 0) return { state: "unknown", reason: "stale" };
+		if (
+			interval.at - interval.elapsedMs - (interval.elapsedUncertaintyMs ?? 0) < now - HOUR_MS ||
+			interval.reset ||
+			interval.state === "external" ||
+			interval.state === "stale"
+		)
+			break;
+		elapsed += interval.elapsedMs;
+		elapsedUncertainty += interval.elapsedUncertaintyMs ?? 0;
+		seen += Math.max(0, interval.deltaPct ?? 0);
+		for (const model of interval.models ?? []) {
+			const weight = tokenCount(model.tokens) / 1e6;
+			totals.set(model.model, (totals.get(model.model) ?? 0) + weight);
+		}
+	}
+	if (elapsed <= elapsedUncertainty || seen + EPSILON < 2 * win.granularity || totals.size === 0)
+		return { state: "unknown", reason: "no-evidence" };
+	let demand = 0;
+	let error = win.granularity;
+	const models: { model: string; ratePctPerHour: number }[] = [];
+	for (const [model, weight] of totals) {
+		if (weight <= 0) continue;
+		const rate = learnedRate(win, model, now);
+		if (rate.rate === undefined || rate.samples < 2) return { state: "unknown", reason: "no-evidence" };
+		const predicted = rate.rate * weight;
+		demand += predicted;
+		error += predicted * rate.relativeError;
+		models.push({ model, ratePctPerHour: (predicted * HOUR_MS) / elapsed });
+	}
+	if (demand <= 0 || Math.abs(demand - seen) > error) return { state: "unknown", reason: "no-evidence" };
+	const remaining = {
+		low: Math.max(0, last.resetsAt - latestAt(last)) / (elapsed + elapsedUncertainty),
+		high: (last.resetsAt - earliestAt(last)) / (elapsed - elapsedUncertainty),
+	};
+	const bounded = (pct: number) => Math.min(Math.max(0, pct), Math.max(100, last.usedPct));
+	return {
+		state: "estimated",
+		ratePctPerHour: (demand * HOUR_MS) / elapsed,
+		resetAt: last.resetsAt,
+		models,
+		usedPctBeforeReset: {
+			low: bounded(last.usedPct - win.granularity + Math.max(0, demand - error) * remaining.low),
+			high: bounded(last.usedPct + win.granularity + (demand + error) * remaining.high),
+		},
+	};
+}
+
+function windowReport(win: WindowState, now: number): Omit<AuthGatewayDrainWindowReport, "forecast"> {
+	let carriedPct = 0;
+	const carriedBy = new Map<string, number>();
+	const models = new Set(win.calibration.keys());
+	for (const share of win.pool.values()) {
+		models.add(share.model);
+		const carried = share.weight * (learnedRate(win, share.model, now).rate ?? 0);
+		carriedPct += carried;
+		carriedBy.set(share.client, (carriedBy.get(share.client) ?? 0) + carried);
+	}
+	const clients = new Map<string, AuthGatewayDrainClientShare>();
 	let totalWeight = 0;
 	let systematic = 0;
-	for (const entry of win.clients.values()) {
-		totalWeight += entry.weight;
-		systematic += entry.systematic;
+	for (const credit of win.credits.values()) {
+		models.add(credit.model);
+		totalWeight += credit.weight;
+		systematic += credit.systematic;
 	}
-	const clients: AuthGatewayDrainClientShare[] = [];
-	for (const [client, entry] of win.clients) {
-		const share = totalWeight > 0 ? entry.weight / totalWeight : 0;
-		clients.push({
-			client: client === GATEWAY_CLIENT || client === OWNER_PROBE_CLIENT ? null : client,
-			...(client === OWNER_PROBE_CLIENT ? { source: "owner_probe" as const } : {}),
-			attributedPct: entry.pct,
-			uncertaintyPct: entry.systematic + win.granularity * share + (carriedBy.get(client) ?? 0),
-			estimatedUsd: entry.costUsd,
-			requests: entry.requests,
-		});
+	for (const credit of win.credits.values()) {
+		let entry = clients.get(credit.client);
+		if (!entry) {
+			entry = {
+				client: credit.client === GATEWAY_CLIENT || credit.client === OWNER_PROBE_CLIENT ? null : credit.client,
+				...(credit.client === OWNER_PROBE_CLIENT && { source: "owner_probe" as const }),
+				attributedPct: 0,
+				uncertaintyPct: carriedBy.get(credit.client) ?? 0,
+				estimatedUsd: 0,
+				requests: 0,
+			};
+			clients.set(credit.client, entry);
+		}
+		entry.attributedPct += credit.pct;
+		entry.uncertaintyPct +=
+			credit.systematic + (totalWeight > 0 ? (win.granularity * credit.weight) / totalWeight : 0);
+		entry.estimatedUsd += credit.costUsd;
+		entry.requests += credit.requests;
 	}
-	clients.sort((a, b) => b.attributedPct - a.attributedPct);
-	const models = new Set([...win.calibration.keys(), ...rates.keys()]);
+	const latest = win.last ?? win.header;
 	return {
 		limitId: win.limitId,
 		label: win.label,
 		modelId: win.modelId,
-		resetsAt: win.last?.resetsAt,
-		usedPct: win.last?.usedPct,
-		readingAt: win.last?.at,
-		lastSampleAt: win.sampledAt,
+		resetsAt: latest?.resetsAt,
+		usedPct: latest?.usedPct,
+		readingAt: latest?.at,
+		lastSampleAt: win.sampledAt || win.header?.at || 0,
 		granularityPct: win.granularity,
 		cycleStartedAt: win.cycleStartedAt,
 		unmeasuredPct: win.baselinePct,
-		clients,
+		clients: [...clients.values()].sort((a, b) => b.attributedPct - a.attributedPct),
 		externalPct: win.externalPct,
 		externalUncertaintyPct: systematic + win.granularity,
 		carriedPct,
+		resetAdjustmentPct: win.resetAdjustmentPct,
 		models: [...models].sort().map(model => {
-			const rate = learnedRate(win, model);
+			const rate = learnedRate(win, model, now);
+			const state =
+				rate.rate === undefined
+					? "uncalibrated"
+					: rate.steps >= CALIBRATED_STEPS - EPSILON
+						? "calibrated"
+						: "learning";
 			return {
 				model,
-				state: rate.state,
-				ratePctPerUsd: rate.rate,
-				relativeError: rate.relErr,
+				state,
+				ratePctPerUsd: rate.ratePerUsd,
+				ratePctPerMillionTokens: rate.rate,
+				relativeError: rate.relativeError,
 				samples: rate.samples,
 			};
 		}),
+		observations: structuredClone(win.observations),
 	};
-}
-
-// ─── Persistence ─────────────────────────────────────────────────────────────
-
-function serializeDrainState(state: DrainState): unknown {
-	return {
-		version: DRAIN_FILE_VERSION,
-		windows: [...state.windows.values()].map(win => ({
-			account: win.account,
-			provider: win.provider,
-			credentialIds: win.credentialIds,
-			limitId: win.limitId,
-			limitKey: win.limitKey,
-			label: win.label,
-			modelId: win.modelId ?? null,
-			durationMs: win.durationMs ?? null,
-			last: win.last ? { at: win.last.at, usedPct: win.last.usedPct, resetsAt: win.last.resetsAt ?? null } : null,
-			sampledAt: win.sampledAt,
-			granularityPct: win.granularity,
-			cycleStartedAt: win.cycleStartedAt ?? null,
-			baselinePct: win.baselinePct,
-			externalPct: win.externalPct,
-			clients: [...win.clients].map(([client, entry]) => ({ client, ...entry })),
-			pool: [...win.pool.values()],
-			calibration: [...win.calibration].map(([model, samples]) => ({ model, samples })),
-		})),
-		pending: [...state.pending].map(([credentialId, requests]) => ({ credentialId, requests })),
-		accountReadingAt: [...state.accountReadingAt].map(([account, at]) => ({ account, at })),
-		privateScopes: state.privateScopes === null ? null : [...state.privateScopes],
-	};
-}
-
-function fail(field: string, expected: string): never {
-	throw new Error(`${field} is not ${expected}`);
-}
-
-function num(value: unknown, field: string): number {
-	return typeof value === "number" && Number.isFinite(value) ? value : fail(field, "a finite number");
-}
-
-function amount(value: unknown, field: string): number {
-	const parsed = num(value, field);
-	return parsed >= 0 ? parsed : fail(field, "non-negative");
-}
-
-function optionalNum(value: unknown, field: string): number | undefined {
-	return value === null || value === undefined ? undefined : num(value, field);
-}
-
-function str(value: unknown, field: string): string {
-	return typeof value === "string" ? value : fail(field, "a string");
-}
-
-function optionalStr(value: unknown, field: string): string | undefined {
-	return value === null || value === undefined ? undefined : str(value, field);
-}
-
-function list(value: unknown, field: string): unknown[] {
-	return Array.isArray(value) ? value : fail(field, "an array");
-}
-
-function obj(value: unknown, field: string): Record<string, unknown> {
-	return isRecord(value) ? value : fail(field, "an object");
-}
-
-function parseDrainFile(text: string): DrainState {
-	let value: unknown;
-	try {
-		value = JSON.parse(text);
-	} catch {
-		throw new Error("not valid JSON");
-	}
-	const root = obj(value, "file");
-	if (root.version !== DRAIN_FILE_VERSION) fail("version", String(DRAIN_FILE_VERSION));
-	const windows = new Map<string, WindowState>();
-	list(root.windows, "windows").forEach((raw, index) => {
-		const at = `windows[${index}]`;
-		const entry = obj(raw, at);
-		const last = entry.last === null ? undefined : obj(entry.last, `${at}.last`);
-		const win: WindowState = {
-			account: str(entry.account, `${at}.account`),
-			provider: str(entry.provider, `${at}.provider`),
-			credentialIds: list(entry.credentialIds, `${at}.credentialIds`).map((id, i) =>
-				Number.isSafeInteger(id) ? (id as number) : fail(`${at}.credentialIds[${i}]`, "an integer"),
-			),
-			limitId: str(entry.limitId, `${at}.limitId`),
-			limitKey: optionalStr(entry.limitKey, `${at}.limitKey`),
-			label: str(entry.label, `${at}.label`),
-			modelId: optionalStr(entry.modelId, `${at}.modelId`),
-			durationMs: optionalNum(entry.durationMs, `${at}.durationMs`),
-			last: last && {
-				at: num(last.at, `${at}.last.at`),
-				usedPct: num(last.usedPct, `${at}.last.usedPct`),
-				resetsAt: optionalNum(last.resetsAt, `${at}.last.resetsAt`),
-			},
-			sampledAt: num(entry.sampledAt, `${at}.sampledAt`),
-			granularity: Math.max(MIN_GRANULARITY_PCT, amount(entry.granularityPct, `${at}.granularityPct`)),
-			cycleStartedAt: optionalNum(entry.cycleStartedAt, `${at}.cycleStartedAt`),
-			baselinePct: num(entry.baselinePct, `${at}.baselinePct`),
-			externalPct: amount(entry.externalPct, `${at}.externalPct`),
-			clients: new Map(),
-			pool: new Map(),
-			calibration: new Map(),
-		};
-		list(entry.clients, `${at}.clients`).forEach((rawClient, i) => {
-			const field = `${at}.clients[${i}]`;
-			const client = obj(rawClient, field);
-			win.clients.set(str(client.client, `${field}.client`), {
-				pct: amount(client.pct, `${field}.pct`),
-				systematic: amount(client.systematic, `${field}.systematic`),
-				weight: amount(client.weight, `${field}.weight`),
-				costUsd: amount(client.costUsd, `${field}.costUsd`),
-				requests: amount(client.requests, `${field}.requests`),
-			});
-		});
-		list(entry.pool, `${at}.pool`).forEach((rawShare, i) => {
-			const field = `${at}.pool[${i}]`;
-			const share = obj(rawShare, field);
-			const client = str(share.client, `${field}.client`);
-			const model = str(share.model, `${field}.model`);
-			win.pool.set(`${client}\0${model}`, { client, model, weight: amount(share.weight, `${field}.weight`) });
-		});
-		list(entry.calibration, `${at}.calibration`).forEach((rawModel, i) => {
-			const field = `${at}.calibration[${i}]`;
-			const model = obj(rawModel, field);
-			const samples = list(model.samples, `${field}.samples`).map((rawSample, j): CalibrationSample => {
-				const pair = list(rawSample, `${field}.samples[${j}]`);
-				return [amount(pair[0], `${field}.samples[${j}][0]`), amount(pair[1], `${field}.samples[${j}][1]`)];
-			});
-			win.calibration.set(str(model.model, `${field}.model`), samples);
-		});
-		const limitKey =
-			win.limitKey ?? (win.modelId === undefined ? win.limitId : authGatewayDrainMatchKey(win.limitId));
-		windows.set(`${win.account}\0${win.modelId === undefined ? "all" : "model"}\0${limitKey}`, win);
-	});
-	const pending = new Map<number, PendingRequest[]>();
-	list(root.pending, "pending").forEach((raw, index) => {
-		const at = `pending[${index}]`;
-		const entry = obj(raw, at);
-		const id = Number.isSafeInteger(entry.credentialId)
-			? (entry.credentialId as number)
-			: fail(`${at}.credentialId`, "an integer");
-		pending.set(
-			id,
-			list(entry.requests, `${at}.requests`).map((rawRequest, i) => {
-				const field = `${at}.requests[${i}]`;
-				const request = obj(rawRequest, field);
-				return {
-					client: str(request.client, `${field}.client`),
-					model: str(request.model, `${field}.model`),
-					modelScopeKey: optionalStr(request.modelScopeKey, `${field}.modelScopeKey`),
-					weight: amount(request.weight, `${field}.weight`),
-					costUsd: amount(request.costUsd, `${field}.costUsd`),
-					at: num(request.at, `${field}.at`),
-				};
-			}),
-		);
-	});
-	const accountReadingAt = new Map<string, number>();
-	list(root.accountReadingAt, "accountReadingAt").forEach((raw, index) => {
-		const entry = obj(raw, `accountReadingAt[${index}]`);
-		accountReadingAt.set(
-			str(entry.account, `accountReadingAt[${index}].account`),
-			num(entry.at, `accountReadingAt[${index}].at`),
-		);
-	});
-	const scopeKeys = root.privateScopes === null ? null : list(root.privateScopes ?? [], "privateScopes");
-	const privateScopes =
-		scopeKeys === null || scopeKeys.length > MAX_PRIVATE_SCOPES
-			? null
-			: new Set(scopeKeys.map((key, i) => str(key, `privateScopes[${i}]`)));
-	if (privateScopes === null) {
-		for (const win of windows.values()) {
-			if (win.limitKey === undefined && win.modelId !== undefined) {
-				redactWindowModel(win, win.modelId, authGatewayDrainMatchKey(win.limitId));
-			}
-		}
-	}
-	return { windows, pending, accountReadingAt, privateScopes };
 }

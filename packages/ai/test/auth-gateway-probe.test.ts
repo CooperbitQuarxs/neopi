@@ -16,6 +16,9 @@ import * as authPolicy from "@oh-my-pi/pi-catalog/compat/auth";
 import { getOAuthApiKey } from "@oh-my-pi/pi-ai/registry/oauth";
 import { CredentialScopeError, logger } from "@oh-my-pi/pi-utils";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { providerWirePinScope } from "../src/utils/request-receipt";
+import { transportFetch } from "../src/utils/transport-fetch";
+import { withEnv } from "./helpers";
 import { completionsChunks } from "./helpers/factory-droid";
 
 const owner = "fixture-owner-bearer-secret";
@@ -42,13 +45,13 @@ const entitled = "anthropic/diagnostic-entitled";
 const ambient = "anthropic/diagnostic-ambient";
 const noModel = "openai/not-served";
 
-function chatModel(slug: string): Model<Api> {
+function chatModel(slug: string, api: Api = "openai-completions"): Model<Api> {
 	const [provider, id] = slug.split("/");
 	return buildModel({
 		provider,
 		id,
 		name: id,
-		api: "openai-completions",
+		api,
 		baseUrl: "https://proxy-diagnostics.test/v1",
 		reasoning: false,
 		input: ["text"],
@@ -96,6 +99,7 @@ function oauth(id: string, access: string, expires: number): OAuthCredential {
 interface CapturedRequest {
 	authorization: string | null;
 	accountId: string | null;
+	relayToken: string | null;
 	body: Record<string, unknown>;
 	path: string;
 }
@@ -142,10 +146,13 @@ async function fixture(presetFile?: string, options: FixtureOptions = {}) {
 	let responder: (request: CapturedRequest) => Response = completed;
 	const transport: FetchImpl = async (input, init) => {
 		const headers = new Headers(init?.headers);
+		const raw = init?.body;
+		const text = raw instanceof Uint8Array ? new TextDecoder().decode(raw) : String(raw);
 		const request = {
 			authorization: headers.get("authorization"),
 			accountId: headers.get("chatgpt-account-id"),
-			body: JSON.parse(String(init?.body)),
+			relayToken: headers.get("x-auth-token"),
+			body: JSON.parse(text),
 			path: new URL(input instanceof Request ? input.url : input).pathname,
 		};
 		sent.push(request);
@@ -165,7 +172,7 @@ async function fixture(presetFile?: string, options: FixtureOptions = {}) {
 			listModels: () => [models.get(normal)!, models.get(meter)!, models.get(entitled)!, models.get(ambient)!],
 			probePresets: presets,
 			excludeProviders: new Set(["excluded-provider"]),
-			drain: { record: usage => drain.push(usage) },
+			drain: { record: usage => drain.push(usage), observe() {} },
 			fetch: transport,
 		});
 	}
@@ -318,7 +325,11 @@ test("invalid auth, endpoint, model and entitlement stop at distinct stages befo
 				stage: stage("ingress", "unsupported_endpoint", 400),
 			},
 			{ recipe: probe(h.primary, noModel), status: 200, stage: stage("model_resolution", "model_not_found", 404) },
-			{ recipe: probe(h.expired, ambient), status: 200, stage: stage("model_resolution", "unsupported_model", 400) },
+			{
+				recipe: probe(h.expired, ambient),
+				status: 200,
+				stage: stage("model_resolution", "unsupported_adapter", 400),
+			},
 			{ recipe: probe(h.expired, entitled), status: 200, stage: stage("credential_selection", "not_entitled", 403) },
 		];
 		for (const entry of requests) {
@@ -467,13 +478,15 @@ test("a token inside the refresh skew is renewed and a pinned OAuth 401 never ne
 	}
 });
 
-test("dynamic credential headers cannot alter the pinned upstream bearer", async () => {
+test("a probe refuses a dynamic header provider without invoking it", async () => {
 	const h = await fixture();
 	try {
 		const model = h.models.get(normal)!;
+		let headerCalls = 0;
 		h.models.set(normal, {
 			...model,
 			async resolveHeaders() {
+				headerCalls++;
 				return { Authorization: `Bearer ${siblingKey}` };
 			},
 		});
@@ -482,16 +495,12 @@ test("dynamic credential headers cannot alter the pinned upstream bearer", async
 			ok: false,
 			credentialId: h.primary,
 			attempts: 0,
-			failedStage: "upstream_request",
-			stages: expect.arrayContaining([stage("upstream_request", "credential_override", 403)]),
+			failedStage: "model_resolution",
+			stages: expect.arrayContaining([stage("model_resolution", "unsupported_adapter", 400)]),
 		});
 		expect(h.sent).toEqual([]);
-		h.models.set(normal, {
-			...model,
-			async resolveHeaders() {
-				return { "x-ordinary": "probe fixture" };
-			},
-		});
+		expect(headerCalls).toBe(0);
+		h.models.set(normal, model);
 		const allowed = await h.request("POST", probePath, probe(h.primary));
 		expect(await allowed.json()).toMatchObject({ ok: true, credentialId: h.primary });
 		expect(h.sent.map(send => send.authorization)).toEqual([`Bearer ${pinnedKey}`]);
@@ -500,13 +509,14 @@ test("dynamic credential headers cannot alter the pinned upstream bearer", async
 	}
 });
 
-test("a probe rejects static selectors and account selectors synthesized after the stream guard", async () => {
+test("a probe rejects configured account selectors and arbitrary header overrides", async () => {
 	const h = await fixture();
 	try {
 		const model = h.models.get(normal)!;
 		for (const configured of [
 			{ ...model, headers: { "OpenAI-Organization": "other-org" } },
 			{ ...model, headers: { "OpenAI-Project": "other-project" } },
+			{ ...model, headers: { "X-Auth-Token": "other-relay-account" } },
 			{ ...model, compat: { ...model.compat, sessionHeader: "OpenAI-Project" } },
 		] as Model<Api>[]) {
 			h.models.set(normal, configured);
@@ -515,11 +525,84 @@ test("a probe rejects static selectors and account selectors synthesized after t
 				ok: false,
 				credentialId: h.primary,
 				attempts: 0,
-				failedStage: "upstream_request",
-				stages: expect.arrayContaining([stage("upstream_request", "credential_override", 403)]),
+				failedStage: "model_resolution",
+				stages: expect.arrayContaining([stage("model_resolution", "unsupported_adapter", 400)]),
 			});
 		}
 		expect(h.sent).toEqual([]);
+	} finally {
+		await h.close();
+	}
+});
+
+test("the final fetch refuses an account selector even with the correct bearer", async () => {
+	let sent = 0;
+	const model = chatModel(normal);
+	const fetch = transportFetch(model, async () => {
+		sent++;
+		return new Response();
+	});
+	await providerWirePinScope.run(
+		{
+			bearer: pinnedKey,
+			refuse() {
+				throw new Error("account mismatch");
+			},
+		},
+		async () => {
+			await expect(
+				fetch(`${model.baseUrl}/chat/completions`, {
+					method: "POST",
+					headers: { authorization: `Bearer ${pinnedKey}`, "OpenAI-Project": "other-project" },
+				}),
+			).rejects.toThrow("account mismatch");
+			expect(sent).toBe(0);
+			await fetch(`${model.baseUrl}/chat/completions`, {
+				method: "POST",
+				headers: { authorization: `Bearer ${pinnedKey}` },
+			});
+			expect(sent).toBe(1);
+		},
+	);
+});
+
+test("ambient Anthropic relay authentication cannot go out on a pinned probe", async () => {
+	const h = await fixture();
+	try {
+		const relay = "anthropic/diagnostic-relay";
+		const relayToken = "fixture-ambient-relay-bearer";
+		const model = chatModel(relay, "anthropic-messages");
+		h.models.set(relay, model);
+		h.respond(() =>
+			Response.json(
+				{ type: "error", error: { type: "invalid_request_error", message: "fixture" } },
+				{ status: 400 },
+			),
+		);
+		const payload = { max_tokens: 10, messages: [{ role: "user", content: "check relay auth" }] };
+		await withEnv(
+			{
+				ANTHROPIC_BASE_URL: model.baseUrl,
+				ANTHROPIC_CUSTOM_HEADERS: `X-Auth-Token: ${relayToken}`,
+				CLAUDE_CODE_USE_FOUNDRY: undefined,
+			},
+			async () => {
+				await (await h.request("POST", "/v1/messages", { ...payload, model: relay })).text();
+				expect(h.sent).toEqual([expect.objectContaining({ relayToken })]);
+				h.sent.length = 0;
+				const result = await readJson(
+					h.request("POST", probePath, { model: relay, endpoint: "/v1/messages", credentialId: h.other, payload }),
+				);
+				expect(result).toMatchObject({
+					attempts: 0,
+					credentialId: h.other,
+					failedStage: "model_resolution",
+					stages: expect.arrayContaining([stage("model_resolution", "unsupported_adapter", 400)]),
+				});
+				expect(h.sent).toEqual([]);
+				expect(JSON.stringify(result)).not.toContain(relayToken);
+			},
+		);
 	} finally {
 		await h.close();
 	}
@@ -567,14 +650,45 @@ test("a real Copilot OAuth envelope is explicitly unsupported rather than report
 			ok: false,
 			credentialId: id,
 			attempts: 0,
-			failedStage: "upstream_request",
-			stages: expect.arrayContaining([
-				{ stage: "credential_selection", state: "ok" },
-				stage("upstream_request", "unsupported_credential_format", 400),
-			]),
+			failedStage: "model_resolution",
+			stages: expect.arrayContaining([stage("model_resolution", "unsupported_adapter", 400)]),
 		});
 		expect(h.sent).toEqual([]);
 		expect(JSON.stringify(result)).not.toContain(credential.access);
+		// Even a supported adapter cannot be dispatched with a structured credential.
+		await h.storage.credentials.set("openai", { type: "api_key", key: wireKey!.apiKey });
+		const [{ id: unsupportedKey }] = h.storage.credentials.list("openai");
+		const unsupportedShape = await readJson(h.request("POST", probePath, probe(unsupportedKey)));
+		expect(unsupportedShape).toMatchObject({
+			credentialId: unsupportedKey,
+			attempts: 0,
+			failedStage: "upstream_request",
+			stages: expect.arrayContaining([stage("upstream_request", "unsupported_adapter", 400)]),
+		});
+		expect(h.sent).toEqual([]);
+	} finally {
+		await h.close();
+	}
+});
+
+test("a cold GitLab Duo credential never starts a direct-access token exchange", async () => {
+	const h = await fixture();
+	try {
+		const model = "gitlab-duo/duo-chat-sonnet-4-6";
+		// Uniqueness guarantees this credential cannot hit the direct-access cache.
+		const gitlabToken = `fixture-duo-${crypto.randomUUID()}`;
+		await h.storage.credentials.set("gitlab-duo", { type: "api_key", key: gitlabToken });
+		const [{ id }] = h.storage.credentials.list("gitlab-duo");
+		h.models.set(model, chatModel(model, "anthropic-messages"));
+		h.respond(() => Response.json({ token: "fixture-minted-token", headers: {} }));
+		const trace = await readJson(h.request("POST", probePath, probe(id, model)));
+		expect(trace).toMatchObject({
+			credentialId: id,
+			attempts: 0,
+			failedStage: "model_resolution",
+			stages: expect.arrayContaining([stage("model_resolution", "unsupported_adapter", 400)]),
+		});
+		expect(h.sent).toEqual([]);
 	} finally {
 		await h.close();
 	}
@@ -617,7 +731,8 @@ test("native probes replace both caller cache identities and redact an unlisted 
 			expect(record).toMatchObject({
 				source: "owner_probe",
 				client: undefined,
-				credentialId: h.primary,
+				binding: { credentialId: h.primary, provider: "openai", fingerprint: expect.any(String) },
+				modelScopeKey: expect.stringMatching(/^[a-f0-9]{64}$/),
 				model: "<unlisted-probe>",
 			});
 		const activity = await readJson<{ activity: unknown[] }>(
