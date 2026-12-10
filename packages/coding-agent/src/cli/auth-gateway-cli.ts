@@ -837,12 +837,13 @@ async function probeGatewayHealth(baseUrl: string): Promise<boolean> {
  * other client) pairs from that single paste.
  */
 async function runLink(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
-	const runtime = await readGatewayRuntime();
-	const bind = flags.bind
-		? parseBind(flags.bind)
-		: runtime
-			? { hostname: runtime.hostname, port: runtime.port }
-			: parseBind(DEFAULT_AUTH_GATEWAY_BIND);
+	const runtime = flags.bind === undefined ? await readGatewayRuntime() : null;
+	const bind =
+		flags.bind !== undefined
+			? parseBind(flags.bind)
+			: runtime
+				? { hostname: runtime.hostname, port: runtime.port }
+				: parseBind(DEFAULT_AUTH_GATEWAY_BIND);
 	const localUrl = gatewayLocalUrl(bind);
 
 	if (!(await probeGatewayHealth(localUrl))) {

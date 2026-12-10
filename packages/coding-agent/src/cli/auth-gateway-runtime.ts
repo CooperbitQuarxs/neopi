@@ -1,11 +1,13 @@
 import { timingSafeEqual } from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as http from "node:http";
+import * as os from "node:os";
 import * as path from "node:path";
 import * as stream from "node:stream";
 import { hashAuthGatewayToken, isWildcardHost } from "@oh-my-pi/pi-ai/auth-gateway";
 import { FileLock } from "@oh-my-pi/pi-natives";
 import { APP_NAME, getConfigRootDir, isEnoent, logger, postmortem, VERSION } from "@oh-my-pi/pi-utils";
+import { $ } from "bun";
 import { spawnDetached } from "../subprocess/detached";
 import { resolveCliEntryCmd, workerEnvFromParent } from "../subprocess/worker-client";
 import { generateToken } from "./token-file";
@@ -74,8 +76,9 @@ async function readRuntimeRecord(): Promise<RuntimeRecord | null> {
 	}
 }
 
+/** Best-effort discovery for legacy pairing; managed commands require the private record. */
 export async function readGatewayRuntime(): Promise<AuthGatewayRuntime | null> {
-	const record = await readRuntimeRecord();
+	const record = await readRuntimeRecord().catch(() => null);
 	if (!record) return null;
 	const { control: _control, ...runtime } = record;
 	return runtime;
@@ -88,20 +91,27 @@ function controlAuthorization(root: string, nonce: string): string {
 
 async function gatewayLeaseKey(canonicalRoot: string): Promise<string> {
 	// Linux and Windows use kernel-owned names: no file is written at the key.
-	if (process.platform === "linux" || process.platform === "win32") {
+	const platform = os.platform();
+	if (platform === "linux" || platform === "win32") {
 		return path.join(canonicalRoot, "auth-gateway.runtime.json.lock");
 	}
-	// flock needs a writable sidecar even when the old foreground command is
-	// using a read-only profile. Keep one name per canonical root, independent
-	// of both the profile spelling and a caller's TMPDIR.
+	// macOS flock needs a writable sidecar even for read-only legacy profiles.
+	// Use the OS's per-user directory, not a caller's TMPDIR, so launches agree.
+	let dir: string;
+	if (platform === "darwin") {
+		const userTemp = (await $`/usr/bin/getconf DARWIN_USER_TEMP_DIR`.quiet()).text().trim();
+		if (!path.isAbsolute(userTemp)) throw new Error("Could not locate the per-user proxy lease directory.");
+		dir = await fs.realpath(userTemp);
+	} else {
+		dir = path.join(canonicalRoot, ".auth-gateway-locks");
+		await fs.mkdir(dir, { recursive: true, mode: 0o700 });
+	}
 	const uid = process.getuid!();
-	const dir = path.join("/tmp", `npi-proxy-leases-${uid}`);
-	await fs.mkdir(dir, { recursive: true, mode: 0o700 });
 	const stat = await fs.lstat(dir);
 	if (!stat.isDirectory() || stat.uid !== uid || (stat.mode & 0o077) !== 0) {
 		throw new Error(`Not a private proxy lease directory: ${dir}`);
 	}
-	return path.join(dir, `${hashAuthGatewayToken(canonicalRoot)}.lock`);
+	return path.join(dir, `npi-proxy-${hashAuthGatewayToken(canonicalRoot)}.lock`);
 }
 
 export interface GatewayControlRequest {

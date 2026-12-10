@@ -7,6 +7,7 @@ import { readLines } from "@oh-my-pi/pi-utils";
 
 const CLI = path.resolve(import.meta.dir, "../../src/cli.ts");
 const NETWORK_GUARD = path.resolve(import.meta.dir, "../fixtures/proxy-loopback-only.ts");
+const HOST_FIXTURE = path.resolve(import.meta.dir, "../fixtures/proxy-lifecycle-host.ts");
 const MODEL = "claude-sonnet-4-6";
 const DEADLINE = 90_000;
 
@@ -57,11 +58,12 @@ function profile(
 	name: string,
 	broker: { token: string; server: Bun.Server<undefined> },
 	environment: Record<string, string> = {},
+	preload?: string,
 ) {
 	const root = path.join(home, ".omp-proxy-test", "profiles", name);
-	function spawn(args: string[], guarded = false, signal?: AbortSignal) {
+	function spawn(args: string[], signal?: AbortSignal) {
 		return Bun.spawn(
-			[process.execPath, ...(guarded ? ["--preload", NETWORK_GUARD] : []), CLI, "--profile", name, ...args],
+			[process.execPath, ...(preload ? ["--preload", preload] : []), CLI, "--profile", name, ...args],
 			{
 				cwd: home,
 				env: {
@@ -83,7 +85,7 @@ function profile(
 		);
 	}
 	const cmd = async (...args: string[]) => {
-		const proc = spawn(args, false, AbortSignal.timeout(70_000));
+		const proc = spawn(args, AbortSignal.timeout(70_000));
 		const [stdout, stderr, exit] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
 		return { stdout, stderr, exit };
 	};
@@ -182,8 +184,36 @@ test(
 	DEADLINE,
 );
 
+test.skipIf(process.platform === "win32")(
+	"a conflicting shared temp entry does not prevent filesystem-sidecar startup",
+	async () => {
+		const home = await fs.mkdtemp(path.join(os.tmpdir(), "npi-proxy-temp-collision-"));
+		const broker = mockBroker("temp-collision", []);
+		const occupied = path.join(home, `npi-proxy-leases-${process.getuid!()}`);
+		await Bun.write(occupied, "not the gateway's directory");
+		const client = profile(home, "collision", broker, { NPI_TEST_OCCUPIED_TMP_ENTRY: occupied }, HOST_FIXTURE);
+		const proc = client.spawn(["proxy", "start", "--foreground", "--bind=127.0.0.1:0"]);
+		const stderr = proc.stderr.text();
+		try {
+			const url = await waitForListener(proc.stdout).catch(async error => {
+				if (proc.exitCode === null && proc.signalCode === null) proc.kill();
+				throw new Error(`${error}: ${await stderr}`);
+			});
+			expect((await api(url, "/healthz")).ok).toBe(true);
+			expect((await client.cmd("proxy", "stop")).exit).toBe(0);
+			expect(await proc.exited, await stderr).toBe(0);
+			expect(await Bun.file(occupied).text()).toBe("not the gateway's directory");
+		} finally {
+			if (proc.exitCode === null && proc.signalCode === null) proc.kill("SIGKILL");
+			await Promise.all([proc.exited, broker.server.stop(true)]);
+			await fs.rm(home, { recursive: true, force: true });
+		}
+	},
+	DEADLINE,
+);
+
 test(
-	"legacy serves when runtime publication fails, but managed foreground start fails closed",
+	"legacy serves and pairs when runtime publication fails, but managed foreground start fails closed",
 	async () => {
 		const home = await fs.mkdtemp(path.join(os.tmpdir(), "npi-proxy-legacy-runtime-"));
 		const broker = mockBroker("legacy", []);
@@ -200,6 +230,24 @@ test(
 				throw new Error(`${error}: ${await legacyErr}`);
 			});
 			expect((await api(url, "/healthz")).ok).toBe(true);
+			const token = (await Bun.file(path.join(client.root, "auth-gateway.token")).text()).trim();
+			const assertPairing = (reply: { stdout: string; stderr: string; exit: number }, expected: URL) => {
+				expect(reply.exit, reply.stderr).toBe(0);
+				const pairing = JSON.parse(reply.stdout);
+				expect(pairing.running).toBe(true);
+				expect(pairing.url).toBe(expected.origin);
+				expect(new URL(pairing.link).searchParams.get("token")).toBe(token);
+			};
+			const bind = new URL(url);
+			assertPairing(
+				await client.cmd("auth-gateway", "link", "--json", `--bind=${bind.host}`, `--host=${bind.hostname}`),
+				bind,
+			);
+			const implicit = profile(home, "legacy", broker, { NPI_TEST_IMPLICIT_HEALTH_TARGET: url }, HOST_FIXTURE);
+			assertPairing(
+				await implicit.cmd("auth-gateway", "link", "--json", "--host=127.0.0.1"),
+				new URL("http://127.0.0.1:4000"),
+			);
 			legacy.kill();
 			expect(await legacy.exited).toBe(0);
 			const managed = await client.cmd("proxy", "start", "--foreground", "--bind=127.0.0.1:0");
@@ -399,7 +447,7 @@ test(
 				return new Response(stream, { headers: { "Content-Type": "text/event-stream" } });
 			},
 		});
-		const client = profile(home, "stream", broker, { ANTHROPIC_BASE_URL: upstream.url.origin });
+		const client = profile(home, "stream", broker, { ANTHROPIC_BASE_URL: upstream.url.origin }, NETWORK_GUARD);
 		await fs.mkdir(client.root, { recursive: true });
 		const runtime = Bun.file(path.join(client.root, "auth-gateway.runtime.json"));
 		const published = (async () => {
@@ -408,7 +456,7 @@ test(
 			}
 			throw new Error("Runtime watcher stopped before proxy startup.");
 		})();
-		const proc = client.spawn(["auth-gateway", "serve", "--bind=127.0.0.1:0"], true);
+		const proc = client.spawn(["auth-gateway", "serve", "--bind=127.0.0.1:0"]);
 		const stderr = proc.stderr.text();
 		const stdout = proc.stdout.text();
 		try {
