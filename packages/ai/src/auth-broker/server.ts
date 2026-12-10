@@ -12,6 +12,7 @@
 
 import { type Type, type } from "@oh-my-pi/omptype";
 import { logger } from "@oh-my-pi/pi-utils";
+import type { MeterObservation } from "../auth/meter-observation";
 import type { AuthCredentialSnapshotEntry, AuthStorage, StoredCredentialBlock } from "../auth-storage";
 import { parseBind } from "../utils/parse-bind";
 import { resolvePeer } from "../utils/resolve-peer";
@@ -195,7 +196,6 @@ const STATIC_ROUTES: Record<string, true> = {
 	"/v1/snapshot/stream": true,
 	"/v1/snapshot": true,
 	"/v1/usage": true,
-	"/v1/usage/meter-reports": true,
 	"/v1/usage/meter-headers": true,
 	"/v1/usage/history": true,
 	"/v1/usage/observed": true,
@@ -887,20 +887,6 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 				if (req.method === "GET" && pathname === "/v1/snapshot") {
 					return serveSnapshot(req, url, snapshotSource, generationGate, peer);
 				}
-				if (req.method === "GET" && pathname === "/v1/usage/meter-reports") {
-					if (!opts.storage.usage.meterReports) return json(501, { error: "meter reports unavailable" });
-					try {
-						const observations = await opts.storage.usage.meterReports({ signal: req.signal });
-						// Never re-export a clock-aligned estimate as an authoritative broker sample.
-						return json(
-							200,
-							{ observations: observations.filter(observation => observation.timeUncertaintyMs === undefined) },
-							{ "Cache-Control": "no-store", [METER_REPORT_SERVER_TIME_HEADER]: String(Date.now()) },
-						);
-					} catch {
-						return json(502, { error: "meter reports unavailable" });
-					}
-				}
 				if (req.method === "POST" && pathname === "/v1/usage/meter-headers") {
 					if (!opts.storage.usage.observeMeterHeaders) {
 						return json(501, { error: "meter headers unavailable" });
@@ -942,13 +928,34 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 						// Credential selection only needs its own provider. Do not hold
 						// that request behind unrelated providers' cold usage probes.
 						const provider = url.searchParams.get("provider") ?? undefined;
-						const reports = (await opts.storage.usage.reports?.({ provider, signal: req.signal })) ?? [];
+						const includeMeter = url.searchParams.get("meter") === "1";
+						let meterObservations: MeterObservation[] = [];
+						const reports =
+							(await opts.storage.usage.reports?.({
+								provider,
+								signal: req.signal,
+								onMeterObservations: includeMeter
+									? observations => {
+											// A proxy's clock-aligned estimates are not authoritative broker samples.
+											meterObservations = observations.filter(
+												sample => sample.timeUncertaintyMs === undefined,
+											);
+										}
+									: undefined,
+							})) ?? [];
 						// Drop the `raw` field — it's the provider-specific upstream body,
 						// large and unstable. Everything UI-relevant lives in `limits` and
 						// `metadata`.
 						const trimmed = reports.map(({ raw: _raw, ...rest }) => rest);
 						logger.info("auth-broker usage served", { peer, reports: trimmed.length });
-						return json(200, { generatedAt: Date.now(), reports: trimmed });
+						const generatedAt = Date.now();
+						return includeMeter
+							? json(
+									200,
+									{ generatedAt, reports: trimmed, meterObservations },
+									{ "Cache-Control": "no-store", [METER_REPORT_SERVER_TIME_HEADER]: String(generatedAt) },
+								)
+							: json(200, { generatedAt, reports: trimmed });
 					} catch (error) {
 						const message = error instanceof Error ? error.message : String(error);
 						logger.warn("auth-broker usage fetch failed", { peer, error: message });

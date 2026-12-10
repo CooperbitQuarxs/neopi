@@ -54,11 +54,11 @@ import {
 	meterHeadersRequestSchema,
 	meterHeadersResponseSchema,
 	METER_REPORT_SERVER_TIME_HEADER,
-	meterReportsResponseSchema,
 	parseMeterTimestamp,
 	snapshotResponseSchema,
 	snapshotStreamEventSchema,
 	usageHistoryResponseSchema,
+	usageMeterObservationsSchema,
 	usageResponseSchema,
 	usageStaleResponseSchema,
 } from "./wire-schemas";
@@ -75,7 +75,6 @@ const RESPONSE_SCHEMAS = {
 	disabledCredentialsResponseSchema,
 	healthzResponseSchema,
 	meterHeadersResponseSchema,
-	meterReportsResponseSchema,
 	usageHistoryResponseSchema,
 	usageResponseSchema,
 	usageStaleResponseSchema,
@@ -295,8 +294,13 @@ export class AuthBrokerClient {
 	 * Fetch broker usage, optionally for one provider, with a timeout sized
 	 * for serialized same-provider account probes.
 	 */
-	fetchUsage(
-		options: { signal?: AbortSignal; maxAccountsPerProvider?: number; provider?: string } = {},
+	async fetchUsage(
+		options: {
+			signal?: AbortSignal;
+			maxAccountsPerProvider?: number;
+			provider?: string;
+			includeMeter?: boolean;
+		} = {},
 	): Promise<UsageResponse> {
 		const requestedAccountCount = options.maxAccountsPerProvider;
 		const accountCount =
@@ -305,69 +309,33 @@ export class AuthBrokerClient {
 				: 1;
 		const perAccountTimeoutMs = Math.max(DEFAULT_TIMEOUT_MS, this.#timeoutMs);
 		const timeoutMs = perAccountTimeoutMs * (accountCount + 1);
-		const query = options.provider !== undefined ? `?${new URLSearchParams({ provider: options.provider })}` : "";
-		return this.#request<UsageResponse>("GET", `/v1/usage${query}`, {
+		const params = new URLSearchParams();
+		if (options.provider !== undefined) params.set("provider", options.provider);
+		if (options.includeMeter) params.set("meter", "1");
+		const query = params.size > 0 ? `?${params}` : "";
+		const startedAt = options.includeMeter ? this.#now() : 0;
+		let receivedAt = startedAt;
+		let serverTime: number | undefined;
+		const { meterObservations: sidecar, ...response } = await this.#request<
+			Omit<UsageResponse, "meterObservations"> & { meterObservations?: unknown }
+		>("GET", `/v1/usage${query}`, {
 			schema: "usageResponseSchema",
 			signal: options.signal,
 			timeoutMs,
-		});
-	}
-
-	async fetchMeterReports(signal?: AbortSignal): Promise<MeterObservation[]> {
-		try {
-			const startedAt = this.#now();
-			let receivedAt = startedAt;
-			let serverTime: number | undefined;
-			const response = await this.#request<{ observations: MeterObservation[] }>("GET", "/v1/usage/meter-reports", {
-				schema: "meterReportsResponseSchema",
-				signal,
-				timeoutMs: Math.max(DEFAULT_TIMEOUT_MS, this.#timeoutMs) * 2,
-				onResponse: response => {
-					receivedAt = this.#now();
-					serverTime = parseMeterTimestamp(response.headers.get(METER_REPORT_SERVER_TIME_HEADER));
-				},
-			});
-			for (const observation of response.observations) {
-				const { at, report } = observation;
-				const age = report === undefined ? 0 : at - report.fetchedAt;
-				const serverAge = serverTime === undefined ? Infinity : serverTime - at;
-				const aligned =
-					Number.isFinite(serverAge) &&
-					serverAge >= 0 &&
-					at > 0 &&
-					age >= 0 &&
-					(report === undefined || report.fetchedAt > 0) &&
-					receivedAt >= startedAt;
-				// The server stamped the reply somewhere inside the local round trip.
-				// An older peer has no anchor: keep the relative age but forbid attribution.
-				const roundTripMs = receivedAt - startedAt;
-				const timeUncertaintyMs = aligned ? Math.ceil(roundTripMs / 2) + 1 : Infinity;
-				const gatewayAt = aligned ? startedAt + roundTripMs / 2 - serverAge : receivedAt;
-				if (report) {
-					report.fetchedAt = gatewayAt - (Number.isFinite(age) ? Math.max(0, age) : 0);
-					// Claude supplies absolute reset epochs. Other readers (e.g. Codex)
-					// can also derive them from broker time and a relative countdown.
-					// With no provenance, withhold such deadlines when the clocks could
-					// differ by more than the reset timestamps' one-second resolution.
-					if (
-						report.provider !== "anthropic" &&
-						(!aligned || Math.abs(gatewayAt - at) + timeUncertaintyMs > 1_000)
-					) {
-						for (const { window } of report.limits) {
-							if (window) delete window.resetsAt;
-						}
+			onResponse: options.includeMeter
+				? response => {
+						receivedAt = this.#now();
+						serverTime = parseMeterTimestamp(response.headers.get(METER_REPORT_SERVER_TIME_HEADER));
 					}
-				}
-				observation.at = gatewayAt;
-				observation.timeUncertaintyMs = timeUncertaintyMs;
-			}
-			return response.observations;
-		} catch (error) {
-			if (error instanceof AuthBrokerError && (error.status === 404 || error.status === 501)) return [];
-			throw new AuthBrokerError("Auth broker meter reports failed", {
-				status: error instanceof AuthBrokerError ? error.status : undefined,
-			});
-		}
+				: undefined,
+		});
+		if (!options.includeMeter || sidecar === undefined) return response;
+		const observations = usageMeterObservationsSchema(sidecar);
+		if (observations instanceof type.errors) return response;
+		return {
+			...response,
+			meterObservations: alignMeterObservations(observations, startedAt, receivedAt, serverTime),
+		};
 	}
 
 	async observeMeterHeaders(
@@ -657,4 +625,42 @@ export class AuthBrokerClient {
 			cause: lastError,
 		});
 	}
+}
+
+function alignMeterObservations(
+	observations: MeterObservation[],
+	startedAt: number,
+	receivedAt: number,
+	serverTime: number | undefined,
+): MeterObservation[] {
+	for (const observation of observations) {
+		const { at, report } = observation;
+		const age = report === undefined ? 0 : at - report.fetchedAt;
+		const serverAge = serverTime === undefined ? Infinity : serverTime - at;
+		const aligned =
+			Number.isFinite(serverAge) &&
+			serverAge >= 0 &&
+			at > 0 &&
+			age >= 0 &&
+			(report === undefined || report.fetchedAt > 0) &&
+			receivedAt >= startedAt;
+		// The server stamped the reply somewhere inside the local round trip.
+		// Without an anchor, keep the relative age but forbid attribution.
+		const roundTripMs = receivedAt - startedAt;
+		const timeUncertaintyMs = aligned ? Math.ceil(roundTripMs / 2) + 1 : Infinity;
+		const gatewayAt = aligned ? startedAt + roundTripMs / 2 - serverAge : receivedAt;
+		if (report) {
+			report.fetchedAt = gatewayAt - (Number.isFinite(age) ? Math.max(0, age) : 0);
+			// Claude supplies absolute reset epochs. Other readers (e.g. Codex)
+			// can derive them from broker time and a relative countdown.
+			if (report.provider !== "anthropic" && (!aligned || Math.abs(gatewayAt - at) + timeUncertaintyMs > 1_000)) {
+				for (const { window } of report.limits) {
+					if (window) delete window.resetsAt;
+				}
+			}
+		}
+		observation.at = gatewayAt;
+		observation.timeUncertaintyMs = timeUncertaintyMs;
+	}
+	return observations;
 }

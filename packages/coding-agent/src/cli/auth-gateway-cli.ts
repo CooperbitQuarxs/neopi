@@ -38,10 +38,9 @@ import {
 	RemoteAuthCredentialStore,
 	type SnapshotResponse,
 } from "@oh-my-pi/pi-ai/auth-broker";
-import { bindMeterCredential } from "@oh-my-pi/pi-ai/auth/meter-observation";
+import { bindMeterCredential, type MeterObservation } from "@oh-my-pi/pi-ai/auth/meter-observation";
 import {
 	AUTH_GATEWAY_HEALTH_SERVICE,
-	AUTH_GATEWAY_DRAIN_SAMPLE_INTERVAL_MS,
 	AuthGatewayActivity,
 	AuthGatewayDrainMeter,
 	AuthGatewaySpendFileStore,
@@ -603,7 +602,23 @@ async function serveGateway(
 	// Measure-only account drain attribution; a bad state file restarts measurement, never blocks requests.
 	const drain = await AuthGatewayDrainMeter.open({
 		path: path.join(getConfigRootDir(), "auth-gateway.drain.json"),
-		sample: async () => (await storage.usage.meterReports?.({ signal })) ?? null,
+		sample: async () => {
+			if (discoverySignal.aborted) return null;
+			let observations: MeterObservation[] | null = null;
+			try {
+				// One canonical refresh still warms routing and heals blocks when the
+				// broker has no usable meter sidecar.
+				await storage.usage.reports({
+					signal: discoverySignal,
+					onMeterObservations: samples => {
+						observations = samples;
+					},
+				});
+			} catch {
+				if (!discoverySignal.aborted) logger.warn("auth-gateway routing usage refresh failed");
+			}
+			return observations;
+		},
 	});
 	resources.defer(() => drain.close());
 	const schedule = (work: () => Promise<void>): void => {
@@ -640,27 +655,6 @@ async function serveGateway(
 		drain,
 	});
 	resources.defer(() => handle.close());
-	// Keep the normal quota refresh independent of measurement. It warms the
-	// selection cache and reconciles credential blocks even when meter polling fails.
-	let usageRefresh: Promise<void> | undefined;
-	const refreshRoutingUsage = () => {
-		if (usageRefresh || discoverySignal.aborted) return;
-		usageRefresh = track(
-			storage.usage
-				.reports({ signal: discoverySignal })
-				.then(() => {})
-				.catch(() => {
-					if (!discoverySignal.aborted) logger.warn("auth-gateway routing usage refresh failed");
-				})
-				.finally(() => {
-					usageRefresh = undefined;
-				}),
-		);
-	};
-	refreshRoutingUsage();
-	const usageRefreshTimer = setInterval(refreshRoutingUsage, AUTH_GATEWAY_DRAIN_SAMPLE_INTERVAL_MS);
-	usageRefreshTimer.unref();
-	resources.defer(() => clearInterval(usageRefreshTimer));
 	drain.start();
 
 	// `serve` is long-lived: rebuild the catalog periodically so models

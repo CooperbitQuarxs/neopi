@@ -303,9 +303,10 @@ const arkUsageReportSchema = type({
  * keep `raw` optional in the underlying schema so a misconfigured broker that
  * forgot to strip still validates.
  */
-export const usageResponseSchema: Type<UsageResponse, unknown> = type({
+export const usageResponseSchema: Type<Omit<UsageResponse, "meterObservations">, unknown> = type({
 	generatedAt: "number",
 	reports: arkUsageReportSchema.array(),
+	"meterObservations?": "unknown",
 });
 
 export const MAX_METER_HEADERS_BODY_BYTES = 8 * 1024;
@@ -379,7 +380,8 @@ const meterObservationSchema: FluentType<Omit<MeterObservation, "timeUncertainty
 	"report?": meterReportSchema,
 });
 
-export const meterReportsResponseSchema = type({ "+": "reject", observations: meterObservationSchema.array() });
+// Validate separately so an absent or malformed sidecar never loses routing reports.
+export const usageMeterObservationsSchema = meterObservationSchema.array();
 export const meterHeadersResponseSchema = type({ "+": "reject", "observation?": meterObservationSchema });
 
 const usageHistoryEntrySchema = type({

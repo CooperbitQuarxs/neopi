@@ -218,8 +218,11 @@ export interface CredentialUpstream {
 	 *
 	 * `signal` propagates the agent's cancel down to the broker fetch.
 	 */
-	fetchUsageReports(signal?: AbortSignal, provider?: Provider): Promise<UsageReport[] | null>;
-	fetchMeterReports?(signal?: AbortSignal): Promise<MeterObservation[]>;
+	fetchUsageReports(
+		signal?: AbortSignal,
+		provider?: Provider,
+		onMeterObservations?: (observations: MeterObservation[]) => void,
+	): Promise<UsageReport[] | null>;
 	observeMeterHeaders?(
 		binding: CredentialBinding,
 		headers: Record<string, string>,

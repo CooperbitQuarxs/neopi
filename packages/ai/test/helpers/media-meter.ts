@@ -1,15 +1,18 @@
-import { AuthGatewayDrainMeter } from "@oh-my-pi/pi-ai/auth-gateway";
+import { AuthGatewayDrainMeter, type AuthGatewayDrainMeterOptions } from "@oh-my-pi/pi-ai/auth-gateway";
 import type { CredentialBinding } from "@oh-my-pi/pi-ai/auth/types";
 
-export function mediaMeterFixture() {
-	let now = 1_000;
-	const meter = new AuthGatewayDrainMeter({ now: () => now, sample: async () => null });
+export function mediaMeterFixture(
+	start = 1_000,
+	persistence: Pick<AuthGatewayDrainMeterOptions, "path" | "persisted"> = {},
+) {
+	let now = start;
+	const meter = new AuthGatewayDrainMeter({ ...persistence, now: () => now, sample: async () => null });
 	return {
 		meter,
 		tick: () => {
 			now += 1_000;
 		},
-		read(binding: CredentialBinding, usedFraction: number) {
+		read(binding: CredentialBinding, usedFraction: number, fetchedAt = now) {
 			const { provider } = binding;
 			meter.observe({
 				at: now,
@@ -17,7 +20,7 @@ export function mediaMeterFixture() {
 				source: "report",
 				report: {
 					provider,
-					fetchedAt: now,
+					fetchedAt,
 					limits: [
 						{
 							id: "quota",

@@ -53,8 +53,8 @@ export interface AuthGatewayDrainUsage {
 export interface AuthGatewayDrainRecorder {
 	record(usage: AuthGatewayDrainUsage): void;
 	observe(observation: MeterObservation): void;
-	/** Prevent readings during an unsettled turn from being classified as outside usage. */
-	trackTurn?(provider: string, kind?: "unbound"): () => void;
+	/** Suppress attribution while work is unsettled. Unbound work may restore a known dispatch lower bound. */
+	trackTurn?(provider: string, kind?: "unbound", since?: number): () => void;
 }
 
 export type AuthGatewayDrainCalibration = "uncalibrated" | "learning" | "calibrated";
@@ -355,8 +355,10 @@ export class AuthGatewayDrainMeter implements AuthGatewayDrainRecorder {
 		return series;
 	}
 
-	trackTurn(provider: string, kind?: "unbound"): () => void {
-		const startedAt = kind === "unbound" ? this.#now() : undefined;
+	trackTurn(provider: string, kind?: "unbound", since?: number): () => void {
+		const now = kind === "unbound" ? this.#now() : undefined;
+		const startedAt =
+			now === undefined || since === undefined || !Number.isFinite(since) ? now : Math.min(now, since);
 		let active = this.#inFlight.get(provider);
 		if (!active) {
 			if (this.#inFlight.size >= SERIES_LIMIT) active = this.#inFlightOverflow;

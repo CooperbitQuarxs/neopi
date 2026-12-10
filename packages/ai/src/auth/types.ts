@@ -1355,9 +1355,9 @@ export interface UsageApi {
 		provider?: Provider;
 		baseUrlResolver?: (provider: Provider) => string | undefined;
 		signal?: AbortSignal;
+		/** Optional sanitized observations from the same per-row reads, before report deduplication. */
+		onMeterObservations?: (observations: MeterObservation[]) => void;
 	}): Promise<UsageReport[] | null>;
-	/** Exact, measure-only samples from the credential authority, if supported by this backend. */
-	meterReports?(options?: { signal?: AbortSignal }): Promise<MeterObservation[]>;
 	/** Parse provider meter headers without side effects; capturedAt is when the gateway received the response. */
 	observeMeterHeaders?(
 		binding: CredentialBinding,

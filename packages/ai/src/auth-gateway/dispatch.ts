@@ -638,6 +638,8 @@ function gatewaySpendCharge(model: Model<Api>, usage: Usage, settle: GatewayUsag
  * tokens nor cost (pre-flight failures) are skipped. A split judgment
  * reporting partial usage calls this once per report. Chat usage also reaches
  * the measure-only drain meter, using the available binding.
+ * Returns whether the drain meter has coverage from the report. Billing may
+ * accept a report (e.g. a zero bill) with no usable bound meter sample.
  */
 export function recordGatewayUsage(
 	opts: AuthGatewayUsageOptions,
@@ -645,15 +647,16 @@ export function recordGatewayUsage(
 	client: ClientUsageIdentity,
 	usage: Usage,
 	settle: GatewayUsageSettlement = {},
-): void {
+): boolean {
 	const costUsd = usage.cost.total;
+	const tokenCount = usage.input + usage.output + usage.cacheRead + usage.cacheWrite;
 	const emptyUsage =
-		usage.input + usage.output + usage.cacheRead + usage.cacheWrite === 0 &&
+		tokenCount === 0 &&
 		!(usage.totalTokens > 0) &&
 		!(costUsd > 0) &&
 		usage.billedUsd === undefined &&
 		settle.billedUsd === undefined;
-	if (emptyUsage) return;
+	if (emptyUsage) return false;
 	let charge: AuthGatewaySpendCharge | undefined;
 	if (opts.activityRequest || opts.spendReservation || (opts.client && opts.spendLedger)) {
 		charge = gatewaySpendCharge(model, usage, settle);
@@ -681,6 +684,22 @@ export function recordGatewayUsage(
 		const disposition = authGatewayPriceDisposition(model);
 		const estimate =
 			settle.binding && disposition === "priced" ? (charge ?? gatewaySpendCharge(model, usage, settle)) : undefined;
+		const meterCostUsd = estimate
+			? estimate.estimatedInputUsd + estimate.estimatedOutputUsd
+			: disposition === "free"
+				? 0
+				: costUsd;
+		if (
+			settle.binding?.provider === model.provider &&
+			(!Number.isFinite(tokenCount) ||
+				tokens.input < 0 ||
+				tokens.output < 0 ||
+				tokens.cacheRead < 0 ||
+				tokens.cacheWrite < 0 ||
+				(tokenCount === 0 && (disposition === "unknown" || !Number.isFinite(meterCostUsd) || meterCostUsd <= 0)))
+		) {
+			return false;
+		}
 		opts.drain.record({
 			client: opts.client?.name,
 			provider: model.provider,
@@ -689,14 +708,12 @@ export function recordGatewayUsage(
 			at: Date.now(),
 			startedAt: settle.meterStartedAt,
 			tokens,
-			costUsd: estimate
-				? estimate.estimatedInputUsd + estimate.estimatedOutputUsd
-				: disposition === "free"
-					? 0
-					: costUsd,
+			costUsd: meterCostUsd,
 			costDisposition: disposition === "unknown" ? "unknown" : "catalog-estimated",
 		});
+		return true;
 	}
+	return false;
 }
 
 /**

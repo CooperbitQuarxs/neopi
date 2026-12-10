@@ -34,7 +34,7 @@ import { clampThinkingLevelForModel, getSupportedEfforts } from "@oh-my-pi/pi-ca
 import { type ModelKind, modelKind } from "@oh-my-pi/pi-catalog/types";
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import { USAGE_REPORT_TTL_MS } from "../auth/sqlite-credential-store";
-import type { CredentialBinding, StoredAuthCredential } from "../auth/types";
+import type { StoredAuthCredential } from "../auth/types";
 import { isUsageLimitExhausted } from "../auth/usage-report";
 import { classifyGatewayError } from "../error/gateway";
 import * as anthropicMessages from "../providers/anthropic-messages-server";
@@ -354,19 +354,51 @@ function chatUsageSettler(
 	bootOpts: AuthGatewayRouteOptions,
 	model: Model<Api>,
 	client: ClientUsageIdentity,
-	credentialBinding: (id: number | undefined) => CredentialBinding | undefined,
+	options: SimpleStreamOptions,
+	trackSettlement?: (task: Promise<void>) => void,
 ) {
-	const meterStartedAt = bootOpts.drain ? Date.now() : undefined;
+	const { drain } = bootOpts;
+	const meter = gatewayMeterAttempts(bootOpts, model, options, trackSettlement);
+	const meterStartedAt = drain ? Date.now() : undefined;
+	let sentAt: number | undefined;
+	const retainIncomplete = (): void => {
+		const since = sentAt;
+		sentAt = undefined;
+		if (since === undefined) return;
+		try {
+			drain?.trackTurn?.(model.provider, "unbound", since)?.();
+		} catch {
+			// Passive measurement must not affect transport, retry, or settlement.
+		}
+	};
+	const run = <T>(dispatch: () => T): T => {
+		const withResponseTap = () => providerTransportResponseScope.run(meter?.onRequest, dispatch);
+		if (!drain?.trackTurn) return withResponseTap();
+		const countAttempt = providerTransportAttemptScope.getStore();
+		return providerTransportAttemptScope.run(() => {
+			const dispatchedAt = Date.now();
+			countAttempt?.();
+			// Low-level retries may never call onRetriedUsage. A new dispatch
+			// must not allow its report to account for the previous exchange.
+			retainIncomplete();
+			sentAt = dispatchedAt;
+		}, withResponseTap);
+	};
 	let discarded: WeakSet<Usage> | undefined;
 	const settle = (usage: Usage, timestamp: number, credentialId?: number): void => {
 		if (discarded?.has(usage)) return;
-		recordGatewayUsage(bootOpts, model, client, usage, {
+		const covered = recordGatewayUsage(bootOpts, model, client, usage, {
 			at: timestamp || undefined,
 			meterStartedAt,
-			binding: credentialBinding(credentialId),
+			binding: meter?.bindingFor(credentialId),
 		});
+		if (covered) sentAt = undefined;
+		else retainIncomplete();
 	};
 	return {
+		remember: meter?.remember,
+		run,
+		retainIncomplete,
 		settle,
 		retry: (usage: Usage, timestamp: number, credentialId?: number): void => {
 			settle(usage, timestamp, credentialId);
@@ -491,15 +523,14 @@ async function handleFormatEndpoint(
 		client: bootOpts.client?.name,
 	});
 	streamOpts.providerSessionState = lease.states;
-	const meter = gatewayMeterAttempts(bootOpts, model, streamOpts, trackSettlement);
-	meter?.remember(apiKey);
+	const usage = chatUsageSettler(bootOpts, model, client, streamOpts, trackSettlement);
+	usage.remember?.(apiKey);
 	streamOpts.apiKey = replay.wrap(
 		buildGatewayApiKeyResolver(bootOpts, model, sessionId, apiKey, controller.signal, route.label, peer, resolved => {
 			lease.updateAccount(resolveGatewayAccount(resolved));
-			meter?.remember(resolved);
+			usage.remember?.(resolved);
 		}),
 	);
-	const usage = chatUsageSettler(bootOpts, model, client, id => meter?.bindingFor(id));
 	streamOpts.onRetriedUsage = usage.retry;
 
 	logger.info("auth-gateway request", {
@@ -517,7 +548,7 @@ async function handleFormatEndpoint(
 	if (!parsed.stream) {
 		try {
 			if (controller.signal.aborted) return clientClosedResponse(route);
-			const message = await providerTransportResponseScope.run(meter?.onRequest, () =>
+			const message = await usage.run(() =>
 				completeSimple(model, parsed.context, {
 					...streamOpts,
 					onAttempt: result => usage.settle(result.usage, result.timestamp, result.credentialId),
@@ -560,6 +591,7 @@ async function handleFormatEndpoint(
 			// Every non-streaming outcome — answered, upstream error, thrown,
 			// client gone — is done with the provider state here.
 			lease.release();
+			usage.retainIncomplete();
 			releaseMeter?.();
 		}
 	}
@@ -572,6 +604,7 @@ async function handleFormatEndpoint(
 	const spendHold = bootOpts.spendReservation?.retain();
 	const settle = (): void => {
 		lease.release();
+		usage.retainIncomplete();
 		releaseMeter?.();
 		clientHold?.();
 		spendHold?.();
@@ -581,9 +614,7 @@ async function handleFormatEndpoint(
 		let events: AssistantMessageEventStream;
 		try {
 			if (controller.signal.aborted) return clientClosedResponse(route);
-			events = providerTransportResponseScope.run(meter?.onRequest, () =>
-				streamSimple(model, parsed.context, streamOpts),
-			);
+			events = usage.run(() => streamSimple(model, parsed.context, streamOpts));
 		} catch (error) {
 			const classified = classifyGatewayError(error);
 			logger.warn("auth-gateway streamSimple threw", { format: route.label, error: classified.message, peer });
@@ -739,16 +770,15 @@ async function handlePiNative(
 			if (name.toLowerCase() === NEOPROXY_CREDENTIAL_HEADER) delete streamOpts.headers[name];
 		}
 	}
-	const meter = gatewayMeterAttempts(bootOpts, model, streamOpts, trackSettlement);
-	meter?.remember(apiKey);
+	const usage = chatUsageSettler(bootOpts, model, client, streamOpts, trackSettlement);
+	usage.remember?.(apiKey);
 	streamOpts.apiKey = replay.wrap(
 		buildGatewayApiKeyResolver(bootOpts, model, sessionId, apiKey, controller.signal, "pi-native", peer, resolved => {
 			lease.updateAccount(resolveGatewayAccount(resolved));
-			meter?.remember(resolved);
+			usage.remember?.(resolved);
 		}),
 	);
 	streamOpts.sessionId = sessionId;
-	const usage = chatUsageSettler(bootOpts, model, client, id => meter?.bindingFor(id));
 	streamOpts.onRetriedUsage = usage.retry;
 
 	logger.info("auth-gateway request", {
@@ -766,7 +796,7 @@ async function handlePiNative(
 	if (!parsed.stream) {
 		try {
 			if (controller.signal.aborted) return aborted();
-			const message = await providerTransportResponseScope.run(meter?.onRequest, () =>
+			const message = await usage.run(() =>
 				completeSimple(model, parsed.context, {
 					...streamOpts,
 					onAttempt: result => usage.settle(result.usage, result.timestamp, result.credentialId),
@@ -805,6 +835,7 @@ async function handlePiNative(
 			// Every non-streaming outcome — answered, upstream error, thrown,
 			// client gone — is done with the provider state here.
 			lease.release();
+			usage.retainIncomplete();
 			releaseMeter?.();
 		}
 	}
@@ -817,6 +848,7 @@ async function handlePiNative(
 	const spendHold = bootOpts.spendReservation?.retain();
 	const settle = (): void => {
 		lease.release();
+		usage.retainIncomplete();
 		releaseMeter?.();
 		clientHold?.();
 		spendHold?.();
@@ -826,9 +858,7 @@ async function handlePiNative(
 		let events: AssistantMessageEventStream;
 		try {
 			if (controller.signal.aborted) return aborted();
-			events = providerTransportResponseScope.run(meter?.onRequest, () =>
-				streamSimple(model, parsed.context, streamOpts),
-			);
+			events = usage.run(() => streamSimple(model, parsed.context, streamOpts));
 		} catch (error) {
 			const classified = classifyGatewayError(error);
 			logger.warn("auth-gateway streamSimple threw", { format: "pi-native", error: classified.message, peer });

@@ -6,6 +6,7 @@
  * credential expires or a 401 surfaces on a supposedly-fresh credential.
  */
 
+import type { MeterObservation } from "../auth/meter-observation";
 import type {
 	AuthCredential,
 	AuthCredentialSnapshot,
@@ -46,6 +47,8 @@ export interface SnapshotResponse extends Omit<AuthCredentialSnapshot, "credenti
 export interface UsageResponse {
 	generatedAt: number;
 	reports: UsageReport[];
+	/** Present only for opt-in reads; aligned to the client clock by AuthBrokerClient. */
+	meterObservations?: MeterObservation[];
 }
 
 /**

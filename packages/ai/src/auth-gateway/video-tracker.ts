@@ -142,7 +142,7 @@ export class AuthGatewayVideoTracker {
 	start(track?: (task: Promise<void>) => void): void {
 		this.jobs.recoverSubmissions();
 		if (this.host.drain?.trackTurn) {
-			for (const { id, provider } of this.jobs.pendingMeterWork()) this.beginMetering(id, provider);
+			for (const { id, provider, at } of this.jobs.pendingMeterWork()) this.beginMetering(id, provider, at);
 		}
 		this.#timer = setInterval(() => {
 			if (this.#sweep) return;
@@ -174,9 +174,9 @@ export class AuthGatewayVideoTracker {
 		return this.#sweep;
 	}
 
-	beginMetering(id: string, provider: string): void {
+	beginMetering(id: string, provider: string, since?: number): void {
 		if (this.#meterWork.has(id)) return;
-		const release = this.host.drain?.trackTurn?.(provider, "unbound");
+		const release = this.host.drain?.trackTurn?.(provider, "unbound", since);
 		if (release) this.#meterWork.set(id, release);
 	}
 

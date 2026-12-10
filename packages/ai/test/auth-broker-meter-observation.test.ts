@@ -9,30 +9,33 @@ import {
 } from "@oh-my-pi/pi-ai/auth-broker";
 import { METER_HEADERS_CAPTURE_TIME_HEADER, METER_REPORT_SERVER_TIME_HEADER } from "../src/auth-broker/wire-schemas";
 import { AuthGatewayDrainMeter } from "../src/auth-gateway/drain";
-import { bindMeterCredential } from "../src/auth/meter-observation";
-import type { OAuthCredential } from "../src/auth/types";
+import { bindMeterCredential, type MeterObservation } from "../src/auth/meter-observation";
+import type { OAuthCredential, UsageApi } from "../src/auth/types";
 import type { UsageReport } from "../src/usage";
-import { parseClaudeRateLimitHeaders } from "../src/usage/claude";
+import { parseClaudeRateLimitHeaders, parseClaudeUsagePayload } from "../src/usage/claude";
 import { openaiCodexUsageProvider } from "../src/usage/openai-codex";
 
 const provider = "anthropic";
 const token = "broker-test-token";
+let db: Database;
 let store: SqliteAuthCredentialStore;
 let storage: AuthStorage;
 let broker: AuthBrokerServerHandle;
 let client: AuthBrokerClient;
 let remote: RemoteAuthCredentialStore | undefined;
 let gateway: AuthStorage | undefined;
-const refresh = vi.fn(async () => {
-	throw new Error("Meter reads must not mint access tokens");
-});
+const refresh = vi.fn(
+	async (_provider: string, _id: number, _credential: OAuthCredential): Promise<OAuthCredential> => {
+		throw new Error("Unexpected OAuth refresh");
+	},
+);
 
 function oauth(id: string): OAuthCredential {
 	return {
 		type: "oauth",
 		access: `private-bearer-${id}`,
 		refresh: `private-refresh-${id}`,
-		expires: Date.now() + 60_000,
+		expires: Date.now() + 3_600_000,
 		accountId: `private-account-${id}`,
 		email: `${id}@example.test`,
 	};
@@ -57,6 +60,17 @@ function meterReport(fraction: number, fetchedAt = Date.now(), resetsAt = fetche
 	};
 }
 
+async function pollMeter(usage: UsageApi, provider?: string): Promise<MeterObservation[]> {
+	let observations: MeterObservation[] = [];
+	await usage.reports({
+		provider,
+		onMeterObservations: samples => {
+			observations = samples;
+		},
+	});
+	return observations;
+}
+
 async function connect(accountPool?: ReadonlyMap<string, ReadonlySet<string>>) {
 	await storage.credentials.reload();
 	const initial = await client.fetchSnapshot();
@@ -68,13 +82,18 @@ async function connect(accountPool?: ReadonlyMap<string, ReadonlySet<string>>) {
 		accountPool,
 	});
 	gateway = new AuthStorage(remote);
+	await gateway.credentials.reload();
 	return { usage: gateway.usage, snapshot: initial.snapshot };
 }
 
 beforeEach(() => {
-	refresh.mockClear();
-	store = new SqliteAuthCredentialStore(new Database(":memory:"));
-	storage = new AuthStorage(store, { refreshOAuthCredential: refresh });
+	refresh.mockReset();
+	refresh.mockImplementation(async () => {
+		throw new Error("Unexpected OAuth refresh");
+	});
+	db = new Database(":memory:");
+	store = new SqliteAuthCredentialStore(db);
+	storage = new AuthStorage(store, { refreshOAuthCredential: refresh, usageProviderResolver: () => undefined });
 	broker = startAuthBroker({ storage, bind: "127.0.0.1:0", bearerTokens: [token], disableRefresher: true });
 	client = new AuthBrokerClient({ url: broker.url, token });
 });
@@ -150,7 +169,7 @@ test("broker meters authorize exact OAuth and literal API-key rows, forwarding o
 	expect(storage.usage.history()).toEqual(rankingHistory);
 });
 
-test("meter reports are pinned, sanitized and filtered to the remote account pool without refreshing", async () => {
+test("ordinary usage warms exact sanitized pre-dedupe samples, with remote account-pool filtering", async () => {
 	await store.saveOAuth(provider, oauth("a"));
 	await store.saveOAuth(provider, oauth("b"));
 	const tokens: string[] = [];
@@ -158,27 +177,36 @@ test("meter reports are pinned, sanitized and filtered to the remote account poo
 		id: provider,
 		fetchUsage: async ({ credential }) => {
 			tokens.push(credential.accessToken!);
-			expect(credential.refreshToken).toBeUndefined();
-			return meterReport(credential.accessToken === oauth("a").access ? 0.2 : 0.8);
+			const account = credential.email === "a@example.test" ? "a" : "b";
+			return meterReport(account === "a" ? 0.2 : 0.8);
 		},
 	});
+	await storage.credentials.reload();
+	expect(await storage.usage.reports()).toHaveLength(1);
+	expect(await pollMeter(storage.usage)).toHaveLength(2);
+	const legacy = await fetch(`${broker.url}/v1/usage`, { headers: { Authorization: `Bearer ${token}` } });
+	expect(legacy.headers.get(METER_REPORT_SERVER_TIME_HEADER)).toBeNull();
+	const ordinary = (await legacy.json()) as { generatedAt: number; reports: UsageReport[] };
+	expect(ordinary).toEqual({ generatedAt: expect.any(Number), reports: expect.any(Array) });
+	expect(ordinary.reports[0]).not.toHaveProperty("raw");
+	expect((await fetch(`${broker.url}/v1/usage?meter=1`)).status).toBe(401);
 	const { usage, snapshot } = await connect(new Map([[provider, new Set(["email:a@example.test"])]]));
 	const visible = snapshot.credentials.find(entry => entry.identityKey === "email:a@example.test")!;
-	const [first] = await usage.meterReports!();
+	const [first] = await pollMeter(usage);
 	expect(first.binding.credentialId).toBe(visible.id);
 	expect(first.report?.limits[0].amount.usedFraction).toBe(0.2);
 	expect(first.report?.limits[0].scope).toEqual({ provider, windowId: "5h", shared: true });
 	expect(first.report?.metadata).toEqual({ inactiveSharedGates: ["7d"] });
 	expect(JSON.stringify(first.report)).not.toContain("private-");
-	const [cached] = await usage.meterReports!();
+	const [cached] = await pollMeter(usage);
 	expect(cached.binding).toEqual(first.binding);
 	expect(cached.report?.limits).toEqual(first.report?.limits);
 	expect(tokens.sort()).toEqual([oauth("a").access, oauth("b").access]);
 	expect(refresh).not.toHaveBeenCalled();
-	expect(storage.usage.history()).toEqual([]);
+	expect(storage.usage.history()).toHaveLength(2);
 });
 
-test("a report read racing a bearer rotation rejects the old generation instead of relabeling it", async () => {
+test("a report read racing bearer rotation cannot meter the old result or replay it for the new bearer", async () => {
 	const credential = oauth("racing");
 	await store.saveOAuth(provider, credential);
 	const started = Promise.withResolvers<void>();
@@ -195,7 +223,7 @@ test("a report read racing a bearer rotation rejects the old generation instead 
 	const { usage } = await connect();
 	const [row] = remote!.listAuthCredentials(provider);
 	const oldBinding = bindMeterCredential(row)!;
-	const pending = usage.meterReports!();
+	const pending = pollMeter(usage);
 	await started.promise;
 	try {
 		await storage.credentials.upsert(provider, { ...credential, access: "new-bearer" });
@@ -203,14 +231,167 @@ test("a report read racing a bearer rotation rejects the old generation instead 
 	} finally {
 		release.resolve();
 	}
-	expect(await pending).toEqual([
-		{ binding: oldBinding, source: "report", at: expect.any(Number), timeUncertaintyMs: expect.any(Number) },
-	]);
-	const [replacement] = await usage.meterReports!();
+	expect(await pending).toEqual([]);
+	expect(await pollMeter(usage)).toEqual([]);
+	await usage.invalidate(provider);
+	const [replacement] = await pollMeter(storage.usage);
 	expect(replacement.binding).not.toEqual(oldBinding);
 	expect(replacement.binding.credentialId).toBe(row.id);
 	expect(replacement.report?.limits[0].amount.usedFraction).toBe(0.6);
 	expect(refresh).not.toHaveBeenCalled();
+});
+
+test("a cached account report does not meter a same-identity replacement row", async () => {
+	const credential = oauth("replaced");
+	await store.saveOAuth(provider, credential);
+	const fetchUsage = vi.fn(async () => meterReport(0.4));
+	storage.usage.setProvider(provider, { id: provider, fetchUsage });
+	await storage.credentials.reload();
+	const [sample] = await pollMeter(storage.usage);
+	await store.deleteAuthCredential(sample.binding.credentialId, "test replacement");
+	await store.saveOAuth(provider, credential);
+	await storage.credentials.reload();
+	expect(store.listAuthCredentials(provider)[0].id).not.toBe(sample.binding.credentialId);
+	expect(await storage.usage.reports()).toHaveLength(1);
+	expect(await pollMeter(storage.usage)).toEqual([]);
+	expect(fetchUsage).toHaveBeenCalledTimes(1);
+});
+
+test("a near-expiry OAuth usage read meters only the refreshed bearer generation", async () => {
+	const credential = { ...oauth("refresh"), expires: Date.now() + 30_000 };
+	await store.saveOAuth(provider, credential);
+	refresh.mockResolvedValueOnce({ ...oauth("refresh"), access: "new-bearer" });
+	const fetchUsage = vi.fn(async ({ credential }: { credential: { accessToken?: string } }) =>
+		meterReport(credential.accessToken === "new-bearer" ? 0.7 : 0.1),
+	);
+	storage.usage.setProvider(provider, { id: provider, fetchUsage });
+	await storage.credentials.reload();
+	const before = bindMeterCredential(store.listAuthCredentials(provider)[0])!;
+	const [sample] = await pollMeter(storage.usage);
+	const after = bindMeterCredential(store.listAuthCredentials(provider)[0])!;
+	expect(after.credentialId).toBe(before.credentialId);
+	expect(after.fingerprint).not.toBe(before.fingerprint);
+	expect(sample.binding).toEqual(after);
+	expect(sample.report?.limits[0].amount.usedFraction).toBe(0.7);
+	expect(refresh).toHaveBeenCalledTimes(1);
+	expect(fetchUsage).toHaveBeenCalledTimes(1);
+});
+
+test.each(["ordinary", "metered", "malformed sidecar", "legacy broker"] as const)(
+	"%s usage heals a real pre-reset block under the same shared IP budget",
+	async mode => {
+		const accounts = [oauth("a"), oauth("b")];
+		for (const credential of accounts) await store.saveOAuth(provider, credential);
+		const blocked = store
+			.listAuthCredentials(provider)
+			.find(row => row.credential.type === "oauth" && row.credential.email === accounts[0].email)!;
+		const providerKey = `${provider}:oauth`;
+		const resetsAt = Date.now() + 60 * 60_000;
+		store.upsertCredentialBlock({
+			credentialId: blocked.id,
+			providerKey,
+			blockScope: "",
+			blockedUntilMs: resetsAt,
+		});
+		// The quota wall expired upstream early, but its stored deadline hasn't.
+		db.prepare("UPDATE auth_credential_blocks SET updated_at = ?").run(Math.floor(Date.now() / 1000) - 601);
+		store.cleanExpiredCredentialBlocks(Date.now() + 601_000);
+		const requestsByIp = new Map<string, number>();
+		const upstream = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			fetch(req, server) {
+				const ip = server.requestIP(req)?.address;
+				if (!ip || new URL(req.url).pathname !== "/usage") return new Response(null, { status: 400 });
+				const count = (requestsByIp.get(ip) ?? 0) + 1;
+				requestsByIp.set(ip, count);
+				if (count > accounts.length) return new Response(null, { status: 429 });
+				return Response.json({
+					five_hour: { utilization: 20, resets_at: new Date(resetsAt).toISOString() },
+					seven_day: { utilization: 40, resets_at: new Date(resetsAt + 60 * 60_000).toISOString() },
+				});
+			},
+		});
+		try {
+			storage.usage.setProvider(provider, {
+				id: provider,
+				async fetchUsage({ credential }) {
+					const response = await fetch(new URL("/usage", upstream.url), {
+						headers: { Authorization: `Bearer ${credential.accessToken}` },
+					});
+					return response.ok ? parseClaudeUsagePayload(await response.json(), credential) : null;
+				},
+			});
+			const wireUsage: string[] = [];
+			client = new AuthBrokerClient({
+				url: broker.url,
+				token,
+				fetchImpl: (async (input, init) => {
+					const url = new URL(String(input));
+					if (url.pathname !== "/v1/usage") return fetch(input, init);
+					wireUsage.push(url.search);
+					if (mode === "legacy broker") url.searchParams.delete("meter");
+					const response = await fetch(url, init);
+					if (mode !== "malformed sidecar" || !response.ok) return response;
+					const body = await response.json();
+					if (!body || typeof body !== "object" || Array.isArray(body))
+						throw new Error("expected broker usage object");
+					return Response.json({ ...body, meterObservations: [{ report: { raw: "not a meter" } }] });
+				}) as typeof fetch,
+			});
+			const { usage } = await connect();
+			expect(remote!.getCredentialBlock(blocked.id, providerKey, "")).toBe(resetsAt);
+			expect(store.getCredentialBlock(blocked.id, providerKey, "")).toBe(resetsAt);
+			let observations: MeterObservation[] = [];
+			const reports = await usage.reports({
+				onMeterObservations:
+					mode === "ordinary"
+						? undefined
+						: samples => {
+								observations = samples;
+							},
+			});
+			expect(reports).toHaveLength(accounts.length);
+			expect(observations).toHaveLength(mode === "metered" ? accounts.length : 0);
+			// Healing can publish a new snapshot while the first reply is in flight.
+			// The normal epoch retry may fetch the broker cache again, but not the provider.
+			expect(new Set(wireUsage)).toEqual(new Set([mode === "ordinary" ? "" : "?meter=1"]));
+			expect([...requestsByIp.values()]).toEqual([accounts.length]);
+			expect(store.getCredentialBlock(blocked.id, providerKey, "")).toBeUndefined();
+			await remote!.refreshSnapshot();
+			expect(remote!.getCredentialBlock(blocked.id, providerKey, "")).toBeUndefined();
+		} finally {
+			await upstream.stop(true);
+		}
+	},
+);
+
+test("aborting a metered poll does not cancel its shared ordinary routing read", async () => {
+	await store.saveOAuth(provider, oauth("a"));
+	const started = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	const fetchUsage = vi.fn(async () => {
+		started.resolve();
+		await release.promise;
+		return meterReport(0.3);
+	});
+	storage.usage.setProvider(provider, { id: provider, fetchUsage });
+	const { usage } = await connect();
+	const controller = new AbortController();
+	const onMeterObservations = vi.fn();
+	const metered = usage.reports({ signal: controller.signal, onMeterObservations });
+	try {
+		await started.promise;
+		const ordinary = usage.reports();
+		controller.abort();
+		await expect(metered).rejects.toThrow();
+		release.resolve();
+		expect(await ordinary).toHaveLength(1);
+		expect(onMeterObservations).not.toHaveBeenCalled();
+		expect(fetchUsage).toHaveBeenCalledTimes(1);
+	} finally {
+		release.resolve();
+	}
 });
 
 test("a broker six minutes ahead reports gateway-time readings without refreshing cached ages or shifting absolute resets", async () => {
@@ -223,16 +404,15 @@ test("a broker six minutes ahead reports gateway-time readings without refreshin
 	const now = () => Date.now() - skew;
 	client = new AuthBrokerClient({ url: broker.url, token, now });
 	const { usage } = await connect();
-	for (let index = 0; index < 2; index++) {
-		const startedAt = now();
-		const [observation] = await usage.meterReports!();
-		const uncertainty = observation.timeUncertaintyMs!;
-		expect(uncertainty).toBeGreaterThan(0);
-		expect(uncertainty).toBeLessThanOrEqual(Math.ceil((now() - startedAt) / 2) + 1);
-		expect(observation.at).toBeLessThanOrEqual(now());
-		expect(Math.abs(observation.report!.fetchedAt - (fetchedAt - skew))).toBeLessThanOrEqual(uncertainty);
-		expect(observation.report?.limits[0].window?.resetsAt).toBe(resetsAt);
-	}
+	const startedAt = now();
+	const [observation] = await pollMeter(usage);
+	const uncertainty = observation.timeUncertaintyMs!;
+	expect(uncertainty).toBeGreaterThan(0);
+	expect(uncertainty).toBeLessThanOrEqual(Math.ceil((now() - startedAt) / 2) + 1);
+	expect(observation.at).toBeLessThanOrEqual(now());
+	expect(Math.abs(observation.report!.fetchedAt - (fetchedAt - skew))).toBeLessThanOrEqual(uncertainty);
+	expect(observation.report?.limits[0].window?.resetsAt).toBe(resetsAt);
+	expect(await pollMeter(usage)).toEqual([observation]);
 	expect(fetchUsage).toHaveBeenCalledTimes(1);
 });
 
@@ -256,11 +436,12 @@ test("a skewed broker withholds reset deadlines that may have been derived from 
 		...openaiCodexUsageProvider,
 		fetchUsage: params => openaiCodexUsageProvider.fetchUsage(params, { fetch: fetchImpl }),
 	});
-	const [local] = await storage.usage.meterReports!();
+	await storage.credentials.reload();
+	const [local] = await pollMeter(storage.usage);
 	expect(local.report?.limits[0].window?.resetsAt).toBeGreaterThan(Date.now());
 	client = new AuthBrokerClient({ url: broker.url, token, now: () => Date.now() - 6 * 60_000 });
 	const { usage } = await connect();
-	const [remoteObservation] = await usage.meterReports!();
+	const [remoteObservation] = await pollMeter(usage);
 	expect(remoteObservation.report?.limits[0].amount.usedFraction).toBeCloseTo(0.21);
 	expect(remoteObservation.report?.limits[0].window?.resetsAt).toBeUndefined();
 });
@@ -328,7 +509,7 @@ test("legacy brokers cannot supply exact header timing or bounded report timing 
 	});
 	const { usage } = await connect();
 	const binding = bindMeterCredential(remote!.listAuthCredentials(provider)[0])!;
-	const [observation] = await usage.meterReports!();
+	const [observation] = await pollMeter(usage);
 	expect(observation.timeUncertaintyMs).toBe(Infinity);
 	expect(
 		await usage.observeMeterHeaders!(binding, { "anthropic-ratelimit-unified-5h-utilization": "0.3" }, 200),

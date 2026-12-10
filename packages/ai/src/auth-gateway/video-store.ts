@@ -211,10 +211,10 @@ export class AuthGatewayVideoStore {
 	}
 
 	/** Accepted jobs still contributing unbound usage, including those restored on startup. */
-	pendingMeterWork(): { id: string; provider: string }[] {
+	pendingMeterWork(): { id: string; provider: string; at: number }[] {
 		return this.db
-			.query<{ id: string; provider: string }, []>(
-				"SELECT id, provider FROM gateway_video_jobs WHERE state IN ('polling', 'debit')",
+			.query<{ id: string; provider: string; at: number }, []>(
+				"SELECT id, provider, at FROM gateway_video_jobs WHERE state IN ('polling', 'debit')",
 			)
 			.all();
 	}

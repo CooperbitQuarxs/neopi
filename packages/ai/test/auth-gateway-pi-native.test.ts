@@ -4,9 +4,15 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { clearCustomApis } from "@oh-my-pi/pi-ai/api-registry";
-import { type AuthGatewayDrainUsage, createAuthGatewayRouter, startAuthGateway } from "@oh-my-pi/pi-ai/auth-gateway";
+import {
+	AuthGatewayActivity,
+	AuthGatewayDrainMeter,
+	type AuthGatewayDrainUsage,
+	createAuthGatewayRouter,
+	startAuthGateway,
+} from "@oh-my-pi/pi-ai/auth-gateway";
 import { AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai/auth-storage";
-import type { MeterObservation } from "@oh-my-pi/pi-ai/auth/meter-observation";
+import { type MeterObservation, bindMeterCredential } from "@oh-my-pi/pi-ai/auth/meter-observation";
 import * as coworkTransport from "@oh-my-pi/pi-ai/providers/cowork-fetch";
 import { createMockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
 import { noStoreErrorResponse } from "@oh-my-pi/pi-ai/auth-gateway/http";
@@ -458,6 +464,149 @@ it("meters native Claude through its default transport and binds both same-beare
 		upstream.stop(true);
 	}
 });
+
+it.each(["disconnect", "silent retry", "pre-dispatch cancellation"])(
+	"measures quota coverage without inventing usage after %s",
+	async scenario => {
+		const disconnect = scenario === "disconnect";
+		const beforeDispatch = scenario === "pre-dispatch cancellation";
+		const caller = new AbortController();
+		const storage = new AuthStorage(new SqliteAuthCredentialStore(new Database(":memory:")), {
+			usageProviderResolver: () => undefined,
+			rankingStrategyResolver: () => undefined,
+		});
+		const model = buildModel({
+			provider: "anthropic",
+			id: "claude-sonnet-5",
+			name: "Claude Sonnet",
+			api: "anthropic-messages",
+			baseUrl: "https://api.anthropic.com",
+			reasoning: false,
+			input: ["text"],
+			cost: { input: 3, output: 15, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 8192,
+			maxTokens: 128,
+		});
+		let now = Date.now() - 1;
+		const meter = new AuthGatewayDrainMeter({ now: () => now, sample: async () => null });
+		if (beforeDispatch) {
+			const trackTurn = meter.trackTurn.bind(meter);
+			vi.spyOn(meter, "trackTurn").mockImplementation((provider, kind, since) => {
+				const release = trackTurn(provider, kind, since);
+				if (kind === undefined) caller.abort();
+				return release;
+			});
+		}
+		const activity = new AuthGatewayActivity();
+		const pending: Promise<void>[] = [];
+		const submitted = Promise.withResolvers<number>();
+		const lostConnection = Promise.withResolvers<void>();
+		const billing = vi.spyOn(storage.usage, "observe");
+		let attempts = 0;
+		const router = createAuthGatewayRouter(
+			{
+				storage,
+				resolveModel: () => model,
+				drain: meter,
+				activity,
+				fetch: async () => {
+					const first = ++attempts === 1;
+					const headers = { "content-type": "text/event-stream" };
+					if (first) {
+						const capturedAt = Date.now();
+						now = capturedAt + 1_000;
+						submitted.resolve(capturedAt);
+						if (disconnect) {
+							return new Response(
+								new ReadableStream({
+									async pull(controller) {
+										await lostConnection.promise;
+										controller.error(new Error("connection closed before first frame"));
+									},
+								}),
+								{ headers },
+							);
+						}
+					}
+					const frames = first
+						? [JSON.stringify({ type: "error", error: { type: "overloaded_error", message: "Overloaded" } })]
+						: anthropicChunks("retried successfully");
+					const wire = frames.map(chunk => `event: ${JSON.parse(chunk).type}\ndata: ${chunk}\n\n`).join("");
+					return new Response(wire, { headers });
+				},
+			},
+			task => pending.push(task),
+		);
+		try {
+			await storage.credentials.set("anthropic", { type: "api_key", key: "meter-fixture-key" });
+			const binding = bindMeterCredential(storage.credentials.list("anthropic")[0]);
+			if (!binding) throw new Error("missing fixture credential");
+			const observe = (at: number, usedFraction: number): void => {
+				meter.observe({
+					at,
+					binding,
+					source: "report",
+					report: {
+						provider: binding.provider,
+						fetchedAt: at,
+						limits: [
+							{
+								id: "quota",
+								label: "Quota",
+								scope: { provider: binding.provider, shared: true },
+								amount: { unit: "percent", usedFraction },
+							},
+						],
+					},
+				});
+			};
+			observe(now, 0.1);
+			const response = await router.route(
+				new Request("http://gateway.test/v1/pi/stream", {
+					method: "POST",
+					signal: caller.signal,
+					body: JSON.stringify({ modelId: model.id, context: baseContext, stream: disconnect }),
+				}),
+				"test",
+			);
+			expect(response.status).toBe(beforeDispatch ? 499 : 200);
+			if (beforeDispatch) now += 1_000;
+			const capturedAt = beforeDispatch ? now : await submitted.promise;
+			if (disconnect) {
+				await response.body?.cancel();
+				lostConnection.resolve();
+			} else if (!beforeDispatch) {
+				expect(await response.json()).toMatchObject({
+					message: { content: [{ type: "text", text: "retried successfully" }] },
+				});
+			}
+			await Promise.all(pending);
+			// Deliver the quota increase after settlement, even when sampled at dispatch.
+			observe(capturedAt, 0.2);
+			const window = meter.report([binding]).accounts[0]?.windows[0];
+			expect(window?.observations.at(-1)).toMatchObject(
+				beforeDispatch ? { state: "external" } : { state: "stale", reason: "unbound-traffic" },
+			);
+			expect(window?.externalPct).toBeCloseTo(beforeDispatch ? 10 : 0);
+			const expectedAttempts = beforeDispatch ? 0 : disconnect ? 1 : 2;
+			expect(attempts).toBe(expectedAttempts);
+			expect(billing.mock.calls.map(([report]) => report.usage)).toEqual(
+				expectedAttempts === 2 ? [{ input: 7, output: 5, cacheRead: 0, cacheWrite: 0 }] : [],
+			);
+			expect(activity.query({})).toMatchObject([
+				expectedAttempts === 2
+					? { attempts: 2, status: "succeeded", billedUsd: null, tokens: { input: 7, output: 5 } }
+					: { attempts: expectedAttempts, status: "aborted", billedUsd: null, estimatedUsd: null, tokens: null },
+			]);
+		} finally {
+			lostConnection.resolve();
+			billing.mockRestore();
+			router.close();
+			activity.close();
+			storage.close();
+		}
+	},
+);
 
 describe("pi-native gateway reasoning flags", () => {
 	it("delivers a forced reasoning-off to the provider stream", async () => {

@@ -37,6 +37,7 @@ import type {
 	SnapshotEntry,
 	SnapshotResponse,
 	SnapshotStreamEvent,
+	UsageResponse,
 } from "./types";
 
 // Bound both the number of distinct session pins and the size of caller-supplied
@@ -209,7 +210,7 @@ interface UsageCacheEntry {
 	 * for this cycle"), and the same 15s TTL applies so transient broker
 	 * outages don't turn every ranking pass into a broker retry storm.
 	 */
-	reports: UsageReport[] | null;
+	response: UsageResponse | null;
 	fetchedAt: number;
 }
 
@@ -341,7 +342,7 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 	#cacheCharacters = 0;
 	/** `undefined` is the aggregate scope; provider scopes never stand in for it. */
 	#usageCache = new Map<Provider | undefined, UsageCacheEntry>();
-	#usageInflight = new Map<Provider | undefined, Promise<UsageReport[] | null>>();
+	#usageInflight = new Map<Provider | undefined, Promise<UsageResponse | null>>();
 	#credentialBlockReconcileAfter: Map<string, number> = new Map();
 	/** Exact deleted rows suppressed until their old deadline, including snapshots racing the DELETE acknowledgement. */
 	#deletedCredentialBlocks: Map<string, CredentialBlockSnapshot> = new Map();
@@ -1299,7 +1300,7 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 		// connection's cooldown. Keep the flight too: its completion will queue
 		// one current-generation successor instead of overlapping broker calls.
 		for (const [provider, cached] of this.#usageCache) {
-			if (cached.reports !== null) this.#usageCache.delete(provider);
+			if (cached.response !== null) this.#usageCache.delete(provider);
 		}
 		this.#usageCacheEpoch += 1;
 	}
@@ -1374,35 +1375,31 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 	 * to the broker's `/v1/usage` endpoint. Shared per-credential caches and
 	 * cooldowns keep separate clients from multiplying provider probes.
 	 */
-	async fetchUsageReports(signal?: AbortSignal, provider?: Provider): Promise<UsageReport[] | null> {
+	async fetchUsageReports(
+		signal?: AbortSignal,
+		provider?: Provider,
+		onMeterObservations?: (observations: MeterObservation[]) => void,
+	): Promise<UsageReport[] | null> {
 		this.#noteActivity();
-		const reports = await raceSignal(this.#loadUsageReports(provider), signal, "auth-broker request aborted");
-		if (!reports) return null;
-		const visible = this.#filterUsageReports(this.#applyUsageOverlays(reports));
-		return provider === undefined ? visible : visible.filter(report => report.provider === provider);
-	}
-
-	async fetchMeterReports(signal?: AbortSignal): Promise<MeterObservation[]> {
-		this.#noteActivity();
-		const initial = this.#snapshot.credentials;
-		const observations = await this.#client.fetchMeterReports(signal);
-		const visible = new Map(this.listAuthCredentials().map(row => [row.id, row]));
-		return observations.filter(({ binding, source, report }) => {
-			const row = visible.get(binding.credentialId);
-			if (!row || source !== "report" || row.provider !== binding.provider) return false;
-			if (bindMeterCredential(row)?.fingerprint === binding.fingerprint) {
-				return !report || report.provider === binding.provider;
-			}
-			// An SSE rotation can race a broker rejection. Keep that rejection,
-			// but never deliver a meter for a superseded or invisible row.
-			if (report) return false;
-			const previous = initial.find(entry => entry.id === row.id && entry.provider === row.provider);
-			return (
-				previous !== undefined &&
-				bindMeterCredential({ ...row, credential: previous.credential as AuthCredential })?.fingerprint ===
-					binding.fingerprint
+		const response = await raceSignal(
+			this.#loadUsageReports(provider, onMeterObservations !== undefined),
+			signal,
+			"auth-broker request aborted",
+		);
+		if (!response) return null;
+		if (onMeterObservations && response.meterObservations) {
+			onMeterObservations(
+				response.meterObservations.filter(
+					({ binding, source, report }) =>
+						source === "report" &&
+						(provider === undefined || binding.provider === provider) &&
+						report?.provider === binding.provider &&
+						this.#hasVisibleMeterBinding(binding),
+				),
 			);
-		});
+		}
+		const visible = this.#filterUsageReports(this.#applyUsageOverlays(response.reports));
+		return provider === undefined ? visible : visible.filter(report => report.provider === provider);
 	}
 
 	async observeMeterHeaders(
@@ -1455,7 +1452,8 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 		signal?: AbortSignal,
 	): Promise<UsageReport | null> {
 		this.#noteActivity();
-		const reports = await raceSignal(this.#loadUsageReports(provider), signal, "auth-broker request aborted");
+		const reports = (await raceSignal(this.#loadUsageReports(provider), signal, "auth-broker request aborted"))
+			?.reports;
 		const visibleReports = reports ? this.#filterUsageReports(reports) : null;
 		const matched = visibleReports ? matchUsageReport(visibleReports, provider, credential) : null;
 		const overlay = this.#getActiveUsageOverlay(provider, credential);
@@ -1582,9 +1580,11 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 		return maximum;
 	}
 
-	#loadUsageReports(provider?: Provider): Promise<UsageReport[] | null> {
+	#loadUsageReports(provider?: Provider, includeMeter = false): Promise<UsageResponse | null> {
 		// An existing aggregate result covers a provider lookup too. The reverse
 		// is not true: a partial cache must never hide other providers from /usage.
+		// A routing-only cache hit or flight is still sufficient for routing:
+		// never issue another broker read just to fill a missing sidecar.
 		const now = Date.now();
 		let cached = this.#usageCache.get(provider);
 		if (cached && now - cached.fetchedAt >= USAGE_CACHE_TTL_MS) cached = undefined;
@@ -1594,33 +1594,39 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 			aggregate &&
 			now - aggregate.fetchedAt < USAGE_CACHE_TTL_MS &&
 			(!cached ||
-				(aggregate.reports !== null && (cached.reports === null || aggregate.fetchedAt >= cached.fetchedAt)))
+				(aggregate.response !== null && (cached.response === null || aggregate.fetchedAt >= cached.fetchedAt)))
 		) {
 			cached = aggregate;
 		}
-		if (cached) return Promise.resolve(cached.reports);
+		if (cached) return Promise.resolve(cached.response);
 		const existing = this.#usageInflight.get(provider) ?? this.#usageInflight.get(undefined);
 		if (existing) return existing;
 		const epoch = this.#usageCacheEpoch;
 		const inflight = this.#client
-			.fetchUsage({ provider, maxAccountsPerProvider: this.#maxBrokerUsageAccounts(provider) })
+			.fetchUsage({
+				provider,
+				maxAccountsPerProvider: this.#maxBrokerUsageAccounts(provider),
+				...(includeMeter && { includeMeter }),
+			})
 			.then(body => {
 				if (epoch !== this.#usageCacheEpoch) {
 					if (this.#usageInflight.get(provider) === inflight) this.#usageInflight.delete(provider);
-					return this.#loadUsageReports(provider);
+					return this.#loadUsageReports(provider, includeMeter);
 				}
 				// Older brokers ignore the query and still return an aggregate.
 				// Keep it scoped locally; a scoped response is never an aggregate cache.
-				const reports =
-					provider === undefined ? body.reports : body.reports.filter(report => report.provider === provider);
-				this.#usageCache.set(provider, { reports, fetchedAt: Date.now() });
-				return reports;
+				const response =
+					provider === undefined
+						? body
+						: { ...body, reports: body.reports.filter(report => report.provider === provider) };
+				this.#usageCache.set(provider, { response, fetchedAt: Date.now() });
+				return response;
 			})
 			.catch(error => {
 				logger.warn("auth-broker usage fetch failed", { error: String(error) });
 				// Documented 15s TTL fallback, isolated to the requested scope.
 				// Invalidation preserves this cooldown, as it does for aggregate polls.
-				this.#usageCache.set(provider, { reports: null, fetchedAt: Date.now() });
+				this.#usageCache.set(provider, { response: null, fetchedAt: Date.now() });
 				return null;
 			})
 			.finally(() => {
