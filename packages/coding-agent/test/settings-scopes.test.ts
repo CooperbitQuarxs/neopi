@@ -11,7 +11,11 @@ import { cfgAutoResume, cfgColorBlindMode, cfgSettingsDefaultScope } from "../sr
 import { cfgModelRoles } from "../src/config/model-settings";
 import { SESSION_SETTINGS_QUIT_CHOICES, settleSessionSettingsOnQuit } from "../src/config/session-settings-quit";
 import { cfgHindsightApiToken } from "../src/hindsight/settings";
-import { cfgProvidersMaxInFlightRequests } from "../src/session/settings";
+import {
+	cfgCodexResetsAutoRedeemWeekly,
+	cfgProvidersMaxInFlightRequests,
+	resetWindowModes,
+} from "../src/session/settings";
 
 let root: string;
 beforeEach(async () => {
@@ -193,6 +197,49 @@ describe("settings scopes", () => {
 		await fs.rm(project);
 		await settings.recheckSettingsFiles();
 		expect(settings.resolveFileScopeValue(cfgColorBlindMode, "project")).toEqual({ value: true, source: "global" });
+	});
+
+	it("ignores reset consent from legacy project settings, session files, and overrides", async () => {
+		const cwd = path.join(root, "project");
+		const agentDir = path.join(root, "profile");
+		const project = path.join(getProjectAgentDir(cwd), "config.yml");
+		const overlay = path.join(root, "overrides.yml");
+		const transcript = path.join(root, "sessions", "conversation.jsonl");
+		await Bun.write(project, "codexResets:\n  autoRedeem: true\n");
+		await Bun.write(overlay, "codexResets:\n  autoRedeemWeekly: yes\n");
+		await Bun.write(
+			path.join(root, "sessions", "conversation", "settings.yml"),
+			"codexResets:\n  autoRedeemWeekly: yes\n",
+		);
+		const warnings = spyOn(logger, "warn");
+		try {
+			const settings = await Settings.loadReadOnly({ cwd, agentDir, configFiles: [overlay] });
+			await settings.attachSessionFile(transcript);
+			const child = settings.overlay({ "codexResets.autoRedeemWeekly": "yes" });
+
+			expect(resetWindowModes("openai-codex", child)).toEqual({ "5h": "unset", weekly: "unset" });
+			await Bun.write(project, "codexResets:\n  autoRedeem: true\n  keepCredits: 2\n");
+			await settings.recheckSettingsFiles();
+			expect(
+				warnings.mock.calls.filter(
+					([message]) => message === "Settings: ignoring global-only keys in project settings",
+				),
+			).toHaveLength(1);
+
+			await Bun.write(path.join(agentDir, "config.yml"), "codexResets:\n  autoRedeemWeekly: no\n");
+			await settings.recheckSettingsFiles();
+			expect(resetWindowModes("openai-codex", child)).toEqual({ "5h": "unset", weekly: "no" });
+			expect(cfgCodexResetsAutoRedeemWeekly.provenance(child)).toBe("global");
+			const host = createSettingsHost(child, "global");
+			const row = host.entries.find(entry => entry.path === cfgCodexResetsAutoRedeemWeekly.id);
+			expect(row?.condition?.()).toBe(true);
+			host.cycleScope?.();
+			expect(row?.condition?.()).toBe(false);
+			host.cycleScope?.();
+			expect(row?.condition?.()).toBe(false);
+		} finally {
+			warnings.mockRestore();
+		}
 	});
 
 	it("session wins project and global and clear reveals the next scope", async () => {

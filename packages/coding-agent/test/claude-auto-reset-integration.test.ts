@@ -24,10 +24,13 @@ import {
 	createCodexAutoRedeemCoordinator,
 } from "@oh-my-pi/pi-coding-agent/session/codex-auto-reset";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { __resetDirsFromEnvForTests, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
+import {
+	cfgClaudeResetsAutoRedeem5h,
+	cfgClaudeResetsAutoRedeemWeekly,
+	resetWindowModes,
+} from "@oh-my-pi/pi-coding-agent/session/settings";
+import { __resetDirsFromEnvForTests, getProjectAgentDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import { mockSchedulerWaitWithClock } from "./helpers/mock-scheduler-clock";
-
-import { resetWindowModes } from "@oh-my-pi/pi-coding-agent/session/settings";
 
 const ACCOUNT_ID = "claude-account";
 const EMAIL = "claude@example.com";
@@ -144,6 +147,7 @@ describe("Claude saved-reset trigger integration", () => {
 		maxDelayMs?: number;
 		quota?: { restored: boolean };
 		autoRedeem?: "unset" | "yes" | "no";
+		settings?: Settings;
 		salvageHorizonHours?: number;
 		keepCredits?: number;
 		/** Answers the auto-redeem consent prompt; without it the session has no prompt UI. */
@@ -211,16 +215,20 @@ describe("Claude saved-reset trigger integration", () => {
 				return mock.stream(requestedModel, context, streamOptions);
 			},
 		});
-		const settings = Settings.isolated({
-			"compaction.enabled": false,
-			"retry.baseDelayMs": 5,
-			"retry.maxDelayMs": options.maxDelayMs ?? 100,
-			"retry.maxRetries": 1,
-			"codexResets.autoRedeem": "no",
-			"claudeResets.autoRedeem": options.autoRedeem ?? "yes",
-			"claudeResets.salvageHorizonHours": options.salvageHorizonHours ?? 12,
-			"claudeResets.keepCredits": options.keepCredits ?? 0,
-		});
+		const settings =
+			options.settings ??
+			Settings.isolated({
+				"compaction.enabled": false,
+				"retry.baseDelayMs": 5,
+				"retry.maxDelayMs": options.maxDelayMs ?? 100,
+				"retry.maxRetries": 1,
+				"claudeResets.salvageHorizonHours": options.salvageHorizonHours ?? 12,
+				"claudeResets.keepCredits": options.keepCredits ?? 0,
+			});
+		if (!options.settings) {
+			cfgClaudeResetsAutoRedeem5h.set(settings, options.autoRedeem ?? "yes");
+			cfgClaudeResetsAutoRedeemWeekly.set(settings, options.autoRedeem ?? "yes");
+		}
 		settings.setModelRole("default", `${model.provider}/${model.id}`);
 		const sessionManager = SessionManager.inMemory();
 		managers.push(sessionManager);
@@ -883,6 +891,44 @@ describe("Claude saved-reset trigger integration", () => {
 			await session.fetchUsageReports();
 			await coordinator.sweepPromise;
 			expect(targets).toHaveLength(autoRedeem === "yes" ? 1 : 0);
+		},
+	);
+
+	it.each(["blocked account", "expiry sweep"] as const)(
+		"does not spend with only project TOML consent: %s",
+		async trigger => {
+			const cwd = tempDir.join("project");
+			await Bun.write(
+				`${getProjectAgentDir(cwd)}/settings.toml`,
+				'[claudeResets]\nautoRedeem5h = "yes"\nautoRedeemWeekly = "yes"\nautoRedeemFable = "yes"\n',
+			);
+			const settings = await Settings.loadReadOnly({
+				cwd,
+				agentDir: tempDir.join("profile"),
+				overrides: { "compaction.enabled": false, "retry.maxRetries": 1 },
+			});
+			const blocked = trigger === "blocked account";
+			const status = claudeStatus(blocked);
+			const { session, coordinator, targets, listCalls } = buildSession({
+				report: blocked ? claudeReport(1) : withInventory(claudeReport(0.5), status),
+				status,
+				settings,
+				streamErrorFirst: blocked,
+			});
+
+			if (blocked) {
+				mockSchedulerWaitWithClock();
+				await session.prompt("trigger a Claude usage limit");
+				await session.waitForIdle();
+			} else {
+				await session.fetchUsageReports();
+				expect(coordinator.sweepPromise).toBeDefined();
+				await coordinator.sweepPromise;
+			}
+
+			expect(listCalls()).toBe(1);
+			expect(targets).toEqual([]);
+			expect(resetWindowModes("anthropic", settings)).toEqual({ "5h": "unset", weekly: "unset", fable: "unset" });
 		},
 	);
 

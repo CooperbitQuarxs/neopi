@@ -1610,6 +1610,7 @@ export type ResetWindow = "5h" | "weekly" | "fable";
 function resetWindowSetting<const Id extends string>(id: Id, label: string, description: string) {
 	return register({
 		id,
+		globalOnly: true,
 		type: "enum",
 		values: ["unset", "yes", "no"] as const,
 		default: "unset" as const,
@@ -1617,7 +1618,7 @@ function resetWindowSetting<const Id extends string>(id: Id, label: string, desc
 			tab: "providers",
 			group: "Services",
 			label,
-			description: `${description} unset asks before spending and never spends without a prompt; yes spends without asking; no never spends.`,
+			description: `${description} User settings only. unset asks before spending and never spends without a prompt; yes spends without asking; no never spends.`,
 			options: [
 				{ value: "unset", label: "Unset", description: "Ask before spending; never spend without a prompt." },
 				{ value: "yes", label: "Yes", description: "Spend eligible saved resets without asking." },
