@@ -30,6 +30,7 @@ import { MenuHelp, menuHintLines } from "../components/menu-hints";
 import { ScrollView } from "../components/scroll-view";
 import { Text } from "../components/text";
 import { fuzzyFilter } from "../fuzzy";
+import { provenanceColor, uiProvenance, uiProvenanceSuffix } from "../theme/provenance";
 import { theme } from "../theme/theme";
 import { buildJobTree, type JobTreeAgent, type JobTreeRow, jobTreeGuide } from "./job-tree";
 import { describeJobWidget, type JobWidgetView, renderJobWidgetLines } from "../tools/job-widget";
@@ -150,7 +151,10 @@ export class JobsSheet implements Component {
 		size: "lg",
 		anchor: "center",
 		get head() {
-			return t("overlays.jobs_panel.jobs_panel_title");
+			return [
+				span(t("overlays.jobs_panel.jobs_panel_title")),
+				span(uiProvenanceSuffix("features", "jobs-panel"), provenanceColor(uiProvenance("features", "jobs-panel"))),
+			];
 		},
 	} as const;
 	readonly #source: JobsSheetSource;
@@ -253,7 +257,11 @@ export class JobsSheet implements Component {
 		const now = Date.now();
 		const running = jobs.filter(job => job.status === "running").length;
 		const lines = [
-			truncateToWidth(t("overlays.jobs_panel.jobs_panel_running_header", { running: `${running}` }), width),
+			truncateToWidth(
+				t("overlays.jobs_panel.jobs_panel_running_header", { running: `${running}` }) +
+					uiProvenanceSuffix("features", "jobs-panel", true),
+				width,
+			),
 			this.#search.render(width, { muted: text => text }),
 		];
 		const window = this.#viewport.layout(this.#rowCounts, this.#selection.selectedIndex, this.#listRows());

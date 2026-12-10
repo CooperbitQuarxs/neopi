@@ -1,5 +1,5 @@
 import { t } from "@oh-my-pi/pi-utils/i18n";
-import { uiProvenanceSuffix } from "../theme/provenance";
+import { uiProvenance } from "../theme/provenance";
 import { type ComposerStyle, registerComposerStyle } from "../index";
 import type { SubmenuOption } from "./settings-defs";
 
@@ -106,13 +106,17 @@ export function installExtensionComposerShape(definition: ComposerShapeDefinitio
 	};
 }
 
+/** The choice for a shape, with its literal value and plain label intact. */
+export function getComposerShapeOption(value: ComposerShape): SubmenuOption | undefined {
+	const builtin = BUILTIN_COMPOSER_SHAPES.find(shape => shape.value === value);
+	return builtin ? builtinOption(builtin) : extensionComposerShapes.get(value);
+}
+
+function builtinOption(shape: (typeof BUILTIN_COMPOSER_SHAPES)[number]): SubmenuOption {
+	return { ...shape, provenance: uiProvenance("composerShapes", shape.value) };
+}
+
 /** Available built-in and extension composer choices in selector order. */
 export function getComposerShapeOptions(): readonly SubmenuOption[] {
-	return [
-		...BUILTIN_COMPOSER_SHAPES.map(shape => ({
-			...shape,
-			label: shape.label + uiProvenanceSuffix("composerShapes", shape.value),
-		})),
-		...extensionComposerShapes.values(),
-	];
+	return [...BUILTIN_COMPOSER_SHAPES.map(builtinOption), ...extensionComposerShapes.values()];
 }

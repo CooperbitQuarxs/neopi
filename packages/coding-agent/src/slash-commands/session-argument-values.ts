@@ -2,6 +2,7 @@ import { toolWireSchema } from "@oh-my-pi/pi-ai";
 import { getOAuthProviders } from "@oh-my-pi/pi-ai/oauth";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import type { AutocompleteItem } from "@oh-my-pi/pi-tui";
+import { uiProvenanceSuffix } from "@oh-my-pi/pi-tui/theme/provenance";
 import { getProjectDir } from "@oh-my-pi/pi-utils";
 import { t } from "@oh-my-pi/pi-utils/i18n";
 import { IrcBus } from "../irc/bus";
@@ -31,24 +32,29 @@ function matchingRows(rows: AutocompleteItem[], prefix: string, preserveBare = f
 export const activeToolValues: ArgumentValueProvider = (prefix, runtime) =>
 	runtime ? argumentValues(...runtime.ctx.session.getActiveToolNames())(prefix) : null;
 
-export const oauthProviderValues: ArgumentValueProvider = prefix =>
-	matchingRows(
+function oauthProviderValues(prefix: string, showProvenance = false): AutocompleteItem[] | null {
+	return matchingRows(
 		getOAuthProviders().map(provider => ({
 			value: `${provider.id} `,
-			label: provider.id,
+			label:
+				provider.id +
+				(showProvenance && provider.loginFeatureId
+					? uiProvenanceSuffix("features", provider.loginFeatureId, true)
+					: ""),
 			description: oneLine(provider.name),
 		})),
 		prefix,
 		true,
 	);
+}
 
 export function completeLoginArguments(prefix: string, runtime?: TuiSlashCommandRuntime) {
 	if (runtime?.ctx.oauthManualInput.hasPending()) return null;
-	return completeArguments(prefix, runtime, oauthProviderValues);
+	return completeArguments(prefix, runtime, active => oauthProviderValues(active, true));
 }
 
 export function completeLogoutArguments(prefix: string, runtime?: TuiSlashCommandRuntime) {
-	return completeArguments(prefix, runtime, oauthProviderValues);
+	return completeArguments(prefix, runtime, active => oauthProviderValues(active));
 }
 
 export async function completeSessionPinArguments(prefix: string, runtime?: TuiSlashCommandRuntime) {

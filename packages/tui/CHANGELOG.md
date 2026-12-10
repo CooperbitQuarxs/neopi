@@ -81,6 +81,7 @@
 
 ### Fixed
 
+- Corrected moon and star provenance in Settings, slash-command completion, hotkeys, and interactive feature titles. Green moons now require a published stable release; surviving additions from older upstream syncs show bronze stars.
 - Model catalog settings appear under their own heading in the Models tab.
 - On Tern, the models hub sheet keeps its editing scope visible as the first action button (`Scope: project`), moves its preview below the list or hides it on narrower panes so the table keeps its columns, and drops whole low-priority action buttons instead of clipping the bar.
 - Agent editor values on Tern's settings sheet (instructions, tool lists) no longer run past the sheet's edge; the focused row's hint shows the whole value. The /agents roster widens to show long agent names.

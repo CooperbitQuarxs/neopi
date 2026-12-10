@@ -32,6 +32,7 @@ import {
 	type TUI,
 	truncateToWidth,
 } from "../index";
+import { uiProvenanceSuffix } from "../theme/provenance";
 import { getSelectListTheme, theme } from "../theme";
 import { HookEditorComponent } from "./hook-editor";
 import { bottomBorder, divider, dividerSplit, PanelRows, row, topBorder, topBorderSplit } from "../chrome/overlay-box";
@@ -339,12 +340,14 @@ export class PersonaConfigOverlayComponent implements Component {
 							scope: this.#cb.scopeLabel?.() ?? t("overlaysModel.personaConfig.project"),
 						})
 					: t("overlaysModel.personaConfig.personasHeading");
-		const title = t("overlaysModel.personaConfig.title", {
-			heading,
-			active: this.#activeLabel(),
-			unsaved: this.#dirty ? t("overlaysModel.personaConfig.unsavedSuffix") : "",
-			preview: this.#screen === "list" && this.#previewFocused ? t("overlaysModel.personaConfig.previewSuffix") : "",
-		});
+		const title =
+			t("overlaysModel.personaConfig.title", {
+				heading,
+				active: this.#activeLabel(),
+				unsaved: this.#dirty ? t("overlaysModel.personaConfig.unsavedSuffix") : "",
+				preview:
+					this.#screen === "list" && this.#previewFocused ? t("overlaysModel.personaConfig.previewSuffix") : "",
+			}) + (this.#deps.variant === "personality" ? uiProvenanceSuffix("features", "personality-editor", true) : "");
 		this.#split.setNarrowPane(this.#screen === "list" ? undefined : "left");
 		this.#split.setSplitAt(this.#screen === "list" ? 0 : Number.MAX_SAFE_INTEGER);
 		this.#split.setHeight(bodyRows);

@@ -9,12 +9,30 @@ import {
 	type StatusLineEditorDraft,
 	type StatusLineLayout,
 } from "../src/overlays/status-line-config";
-import { initTheme } from "../src/theme";
+import { initTheme, theme } from "../src/theme";
 import { getComposerStyle, getKeybindings, setKeybindings, visibleWidth } from "../src/index";
 import { getComposerShapeOptions, installExtensionComposerShape } from "../src/overlays/composer-shape-registry";
 
 beforeAll(async () => {
 	await initTheme();
+});
+
+it("marks generated quota widgets as stable without marking aggregate Usage", () => {
+	const generated = "usage:acme:w0";
+	const { overlay } = setup(
+		{ usageReports: MANY_WINDOWS },
+		{
+			...ACTIVE,
+			leftSegments: ["usage", generated],
+		},
+	);
+	const lines = overlay.render(160);
+	const quotaRow = lines.find(line => Bun.stripANSI(line).includes(`· ${generated}`));
+	const aggregateRow = lines.find(line => /· usage\s/.test(Bun.stripANSI(line)));
+	const stableMoon = theme.fg("success", theme.symbol("provenance.moon"));
+	expect(quotaRow).toContain(stableMoon);
+	expect(aggregateRow).toBeDefined();
+	expect(aggregateRow).not.toContain(stableMoon);
 });
 
 const ESC = "\x1b";

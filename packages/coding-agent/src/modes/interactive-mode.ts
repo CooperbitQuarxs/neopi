@@ -3898,11 +3898,14 @@ export class InteractiveMode implements InteractiveModeContext {
 		// Convert custom commands (TypeScript) to SlashCommand format
 		const customCommands: SlashCommand[] = this.session.customCommands.map(loaded => {
 			const complete = loaded.command.getArgumentCompletions?.bind(loaded.command);
+			const isMcp = loaded.path.startsWith("mcp:");
 			return {
 				name: loaded.command.name,
 				description: `${loaded.command.description} (${loaded.source})`,
-				icon: getSlashCommandTypeIcon(loaded.path.startsWith("mcp:") ? "mcp" : "prompt"),
-				iconName: loaded.path.startsWith("mcp:") ? "mcp" : "prompt",
+				provenance:
+					loaded.source === "bundled" && !isMcp ? entryProvenance("commands", loaded.command.name) : undefined,
+				icon: getSlashCommandTypeIcon(isMcp ? "mcp" : "prompt"),
+				iconName: isMcp ? "mcp" : "prompt",
 				getArgumentCompletions:
 					complete &&
 					(prefix => {
@@ -3990,6 +3993,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			return {
 				name: cmd.name,
 				description: cmd.description,
+				provenance: cmd.source === "bundled" ? entryProvenance("commands", cmd.name) : undefined,
 				icon: promptIcon,
 				iconName: "prompt",
 				argumentHint,

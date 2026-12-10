@@ -13,7 +13,7 @@ import type { ModelRegistry } from "../config/model-registry";
 import { ModelsConfigFile } from "../config/models-config";
 
 const neoProxy = { id: NEOPROXY_PROVIDER_ID, name: "NeoProxy" } as const;
-const nativeProxy = { id: NATIVE_PROXY_PROVIDER_ID, name: "NeoPi Proxy" } as const;
+const nativeProxy = { id: NATIVE_PROXY_PROVIDER_ID, name: "NeoPi Proxy", loginFeatureId: "proxy-login" } as const;
 type ProxyLoginProvider = typeof neoProxy | typeof nativeProxy;
 
 /** Validate an assigned inference key; ordinary login storage owns credential persistence. */

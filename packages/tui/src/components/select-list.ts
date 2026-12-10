@@ -17,6 +17,7 @@ import { plainLine } from "../native/spans";
 import type { TspProps } from "@oh-my-pi/pi-wire";
 import type { DescribeContext, NativeChild, NativeNode, NativeUiEvent } from "../native/node";
 import type { SymbolTheme } from "../symbols";
+import { type EntryProvenance, provenanceColor, provenanceGlyph, provenanceSuffix } from "../theme/provenance";
 import type { Component } from "../tui";
 import { Ellipsis, padding, replaceTabs, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "../utils";
 import { ScrollView } from "./scroll-view";
@@ -47,6 +48,8 @@ export interface SelectItem {
 	value: string;
 	label: string;
 	description?: string;
+	/** Display-only origin; not included in matching or activation. */
+	provenance?: EntryProvenance;
 	/** Optional type-indicator glyph rendered in an aligned column before the label */
 	icon?: string;
 	/** Named icon a TSP terminal draws from its own set (replaces the {@link icon} glyph natively). */
@@ -437,13 +440,15 @@ export class SelectList implements Component, MouseRoutable {
 		const state = item.state ? plainLine(item.state) : "";
 		const mark = this.#nativeMark ?? "";
 		const marked = mark.length > 0 && label.toLowerCase().startsWith(mark.toLowerCase()) ? mark.length : 0;
+		const glyph = item.provenance ? provenanceGlyph(item.provenance) : "";
 		const signature =
 			`${label}\0${detail}\0${icon}\0${item.iconName}\0${state}\0${marked}\0` +
-			`${item.disabled === true}\0${pending}`;
+			`${item.disabled === true}\0${pending}\0${item.provenance}\0${glyph}`;
 		const cached = item[kNativeItem];
 		if (cached?.signature === signature) return cached.node;
 		const name = marked === 0 ? [span(label)] : [span(label.slice(0, marked), "mark")];
 		if (marked > 0 && marked < label.length) name.push(span(label.slice(marked)));
+		if (glyph) name.push(span(` ${glyph}`, provenanceColor(item.provenance)));
 		const described = node(
 			"item",
 			{
@@ -776,7 +781,8 @@ export class SelectList implements Component, MouseRoutable {
 	}
 
 	#getDisplayValue(item: SelectItem): string {
-		return this.#sanitizedLabel(item);
+		const label = this.#sanitizedLabel(item);
+		return item.provenance ? label + provenanceSuffix(item.provenance) : label;
 	}
 
 	#sanitizedLabel(item: SelectItem): string {

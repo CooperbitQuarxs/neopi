@@ -32,6 +32,7 @@ import {
 	shortenToolArgumentPaths,
 	TRUNCATE_LENGTHS,
 } from "@oh-my-pi/pi-tui/render/render-utils";
+import { provenanceColor, uiProvenance, uiProvenanceSuffix } from "@oh-my-pi/pi-tui/theme/provenance";
 import {
 	describeJobWidget,
 	describeJobWidgetMiniSpark,
@@ -1579,7 +1580,23 @@ export class Tray implements Component {
 		if (this.#caption?.text !== text) {
 			this.#caption = {
 				text,
-				node: node("text", { role: "omp.tray.caption", text, wrap: "none", truncate: "end" }, undefined, "caption"),
+				node: node(
+					"text",
+					{
+						role: "omp.tray.caption",
+						spans: [
+							span(text),
+							span(
+								uiProvenanceSuffix("features", "activity-tray"),
+								provenanceColor(uiProvenance("features", "activity-tray")),
+							),
+						],
+						wrap: "none",
+						truncate: "end",
+					},
+					undefined,
+					"caption",
+				),
 			};
 		}
 		return this.#caption.node;

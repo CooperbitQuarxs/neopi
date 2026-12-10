@@ -4,6 +4,7 @@ import type { Component, TUI } from "../tui";
 import { sanitizeErrorLine } from "../chrome/error-block";
 import { col, keyed, md, node, row, span, text } from "../native/describe";
 import type { NativeChild, NativeNode, NativeUiEvent } from "../native/node";
+import { provenanceColor, uiProvenance, uiProvenanceSuffix } from "../theme/provenance";
 import {
 	type BtwHistoryRecord,
 	type BtwHistoryTurn,
@@ -130,7 +131,12 @@ export class BtwNoteComponent implements Component {
 	#describeFolded(): NativeNode {
 		const menu = this.#host.menu(this.#record, true);
 		const running = getBtwLatestTurn(this.#record).status === "running";
-		const topic: TspSpan[] = [span("btw", "accent"), span("  "), ...topicSpans(getBtwTopicLabel(this.#record))];
+		const topic: TspSpan[] = [
+			span("btw", "accent"),
+			span(uiProvenanceSuffix("features", "btw-note"), provenanceColor(uiProvenance("features", "btw-note"))),
+			span("  "),
+			...topicSpans(getBtwTopicLabel(this.#record)),
+		];
 		return row(
 			[
 				node("icon", { name: "chev-r" }, undefined, "chev"),
@@ -182,7 +188,16 @@ export class BtwNoteComponent implements Component {
 		);
 		const head = row(
 			[
-				text([span("btw", "accent")], { role: "omp.btw.note.tag" }),
+				text(
+					[
+						span("btw", "accent"),
+						span(
+							uiProvenanceSuffix("features", "btw-note"),
+							provenanceColor(uiProvenance("features", "btw-note")),
+						),
+					],
+					{ role: "omp.btw.note.tag" },
+				),
 				// Markdown, so the question's inline code and links render.
 				md(sanitizeDisplayText(getBtwTopicLabel(record)), { role: "omp.btw.note.question" }),
 				row(tools, { role: "omp.btw.note.tools", gap: "xs", align: "center" }),

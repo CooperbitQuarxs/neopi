@@ -25,6 +25,7 @@ import { matchesKey, parseKey } from "../keys";
 import { routeSgrMouseInput } from "../mouse";
 import { extensionLinkLabels } from "../render/extension-links";
 import { LinkHints } from "../render/link-hints";
+import { uiProvenanceSuffix } from "../theme/provenance";
 import { theme } from "../theme/theme";
 import { sliceByColumn } from "../utils";
 import type { Component, TUI } from "../tui";
@@ -287,7 +288,7 @@ export class LinkBrowserComponent implements Component {
 		else body.push(...Array<string>(this.#rowFloor - body.length).fill(""));
 		return {
 			header: [
-				`${theme.bold(t("overlays.link_browser.link_browser_title"))}${theme.sep.dot}${theme.fg("dim", t("overlays.link_browser.link_browser_pick_hint"))}`,
+				`${theme.bold(t("overlays.link_browser.link_browser_title"))}${uiProvenanceSuffix("features", "link-browser", true)}${theme.sep.dot}${theme.fg("dim", t("overlays.link_browser.link_browser_pick_hint"))}`,
 			],
 			body: { lines: body },
 			footer: [hint],

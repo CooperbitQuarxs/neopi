@@ -4892,7 +4892,9 @@ export class ModelHubComponent implements Component {
 				);
 			}
 			const info = this.#settings.getRoleInfo(this.#assigning.role);
-			const label = info.tag ?? info.name ?? this.#assigning.role;
+			const label =
+				theme.bold(info.tag ?? info.name ?? this.#assigning.role) +
+				uiProvenanceSuffix("roles", this.#assigning.role, true);
 			if (this.#assigning.kind === "fallback") {
 				const verb =
 					this.#assigning.index === null
@@ -4903,7 +4905,7 @@ export class ModelHubComponent implements Component {
 						"accent",
 						t("overlaysModel.hub.status.fallbackPicking", {
 							verb,
-							role: theme.bold(label),
+							role: label,
 							enter,
 							cancel,
 						}),
@@ -4915,7 +4917,7 @@ export class ModelHubComponent implements Component {
 				theme.fg(
 					"accent",
 					t("overlaysModel.hub.status.assignTerminal", {
-						role: theme.bold(label),
+						role: label,
 						enter,
 						cancel,
 					}),
@@ -5253,6 +5255,10 @@ export class ModelHubComponent implements Component {
 		return lines.slice(0, rows);
 	}
 
+	get #titleFeature(): string {
+		return this.#taskMode ? "task-model-picker" : "model-hub";
+	}
+
 	get #title(): string {
 		if (this.#sessionOnly)
 			return this.#taskMode ? t("overlaysModel.hub.title.taskModel") : t("overlaysModel.hub.title.sessionModel");
@@ -5293,7 +5299,10 @@ export class ModelHubComponent implements Component {
 			this.#strip || this.#filterEditing
 				? ""
 				: this.#availableFolderActions()
-						.map(({ key, label }) => `${formatKeyHint(key)} ${label}`)
+						.map(
+							({ id, key, label }) =>
+								`${formatKeyHint(key)} ${label}${id === "folderNew" ? uiProvenanceSuffix("features", "model-folders", true) : ""}`,
+						)
 						.join(" · ");
 		const prefix = folders ? `${folders} · ` : "";
 		if (
@@ -5698,7 +5707,7 @@ export class ModelHubComponent implements Component {
 		else this.#frame.chipRanges = [];
 		return this.#help.render(
 			this.#frame.render(width, height, this.#entries, footer, {
-				title: this.#title,
+				title: this.#title + uiProvenanceSuffix("features", this.#titleFeature, true),
 				borderColor: this.#taskMode ? "error" : undefined,
 			}),
 			width,
@@ -5739,7 +5748,13 @@ export class ModelHubComponent implements Component {
 		footer.push(hintsRow(this.#footerHints()));
 		const described = describeHubFrame(
 			"omp.overlay.model-hub",
-			this.#taskMode ? t("overlaysModel.hub.status.taskTitle") : this.#title,
+			[
+				span(this.#taskMode ? t("overlaysModel.hub.status.taskTitle") : this.#title),
+				span(
+					uiProvenanceSuffix("features", this.#titleFeature),
+					provenanceColor(uiProvenance("features", this.#titleFeature)),
+				),
+			],
 			describeHubSidebar(this.#entries, this.#activeEntryId, this.#nativeSidebarStyle, "scopes"),
 			this.#describeBody(),
 			node("col", { gap: "xs" }, footer, "footer"),
@@ -6278,7 +6293,7 @@ export class ModelHubComponent implements Component {
 		)?.error;
 		const props: TspProps<"picker"> = {
 			tone: this.#taskMode ? "error" : undefined,
-			title: this.#title,
+			title: this.#title + uiProvenanceSuffix("features", this.#titleFeature),
 			subtitle: [
 				...(queryError ? [span(queryError, "error")] : []),
 				...(typeof subtitle === "string" ? [span(subtitle)] : (subtitle ?? [])),
@@ -6465,7 +6480,14 @@ export class ModelHubComponent implements Component {
 					: assigning.index === null
 						? t("overlaysModel.hub.status.addFallback")
 						: t("overlaysModel.hub.status.replaceFallback");
-			return [span(`${verb} `), span(label, "strong")];
+			const suffix = uiProvenanceSuffix("roles", assigning.role);
+			return suffix
+				? [
+						span(`${verb} `),
+						span(label, "strong"),
+						span(suffix, provenanceColor(uiProvenance("roles", assigning.role))),
+					]
+				: [span(`${verb} `), span(label, "strong")];
 		}
 		if (this.#configError && entry.kind !== "provider") return [span(this.#configError, "error")];
 		if (entry.kind === "provider" && entry.providerId && this.#refreshingProviders.has(entry.providerId)) {
@@ -6565,8 +6587,9 @@ export class ModelHubComponent implements Component {
 						label:
 							entry.kind === "newModels"
 								? [
+										span(entry.label),
 										span(
-											entry.label + uiProvenanceSuffix("features", "new-models"),
+											uiProvenanceSuffix("features", "new-models"),
 											provenanceColor(uiProvenance("features", "new-models")),
 										),
 									]
@@ -6747,7 +6770,9 @@ export class ModelHubComponent implements Component {
 			this.#scopedModels.length > 0
 				? undefined
 				: pickerAction("refreshAll", t("overlaysModel.hub.action.refreshAll"), "ctrl+r");
-		const folderActions = this.#availableFolderActions().map(({ id, label, key }) => pickerAction(id, label, key));
+		const folderActions = this.#availableFolderActions().map(({ id, label, key }) =>
+			pickerAction(id, label + (id === "folderNew" ? uiProvenanceSuffix("features", "model-folders") : ""), key),
+		);
 		if (this.#assigning !== null) {
 			const label =
 				this.#assigning.kind === "fallback"
@@ -7072,7 +7097,8 @@ export class ModelHubComponent implements Component {
 					break;
 			}
 			const info = this.#settings.getRoleInfo(row.role);
-			const tag = (info.tag ?? info.name ?? row.role) + uiProvenanceSuffix("roles", row.role);
+			const tag = info.tag ?? info.name ?? row.role;
+			const suffix = uiProvenanceSuffix("roles", row.role);
 			const assignment = this.#roles[row.role];
 			const facts: Record<string, string> = {};
 			const budget = this.#settings.getRoleTokenBudget?.(row.role);
@@ -7091,7 +7117,7 @@ export class ModelHubComponent implements Component {
 			const cycleIndex = cycleOrder.indexOf(row.role);
 			items.push({
 				id,
-				label: tag,
+				label: suffix ? [span(tag), span(suffix, provenanceColor(uiProvenance("roles", row.role)))] : tag,
 				detail: [
 					info.name && info.name !== (info.tag ?? info.name ?? row.role) ? info.name : "",
 					this.#settings.getRoleScopeNote?.(row.role) ?? "",
@@ -7205,7 +7231,7 @@ export class ModelHubComponent implements Component {
 					);
 				} else {
 					children.push(
-						text(info.name, { role: "omp.picker.title" }),
+						text(info.name + uiProvenanceSuffix("roles", row.role), { role: "omp.picker.title" }),
 						text([span(t("overlaysModel.hub.role.unassignedNoFit"), "muted")], { wrap: "word" }),
 					);
 				}

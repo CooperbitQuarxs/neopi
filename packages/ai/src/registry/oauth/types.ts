@@ -113,6 +113,8 @@ export interface OAuthProviderInfo {
 	loginKind: OAuthLoginKind;
 	/** Includes custom hooks that implement a device-code exchange. */
 	deviceCode: boolean;
+	/** Optional UI feature declared by this login registration. */
+	loginFeatureId?: string;
 	/**
 	 * Provider id the login stores credentials under, when it differs from `id`
 	 * (e.g. `openai-codex-device` ⇒ `openai-codex`). Lets callers map a login
@@ -153,6 +155,7 @@ export interface OAuthProviderInterface {
 	readonly sourceId?: string;
 	readonly loginKind?: OAuthLoginKind;
 	readonly deviceCode?: boolean;
+	readonly loginFeatureId?: string;
 	login(callbacks: OAuthLoginCallbacks): Promise<OAuthCredentials | string | ApiKeyLoginResult>;
 	/**
 	 * Refresh a stored grant; the signal bounds provider network work to refresh ownership.

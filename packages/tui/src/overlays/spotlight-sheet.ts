@@ -34,6 +34,7 @@ import {
 } from "../chat/spotlight";
 import { matchesSelectCancel } from "../keybinding-matchers";
 import { code, col, compact, node, propNode, row, span, text } from "../native/describe";
+import { provenanceColor, uiProvenance, uiProvenanceSuffix } from "../theme/provenance";
 import type { NativeNode, NativeUiEvent } from "../native/node";
 import { actionBar, actionButton } from "../native/overlay";
 import type { Component } from "../tui";
@@ -524,7 +525,8 @@ function rankLegend(label: string): NativeNode {
 }
 
 export class SpotlightSheet implements Component {
-	readonly nativeOverlay: { role: string; head: string; size: "lg"; anchor: "center" };
+	readonly nativeOverlay: NonNullable<Component["nativeOverlay"]>;
+	readonly #heading: string;
 	readonly #options: SpotlightSheetOptions;
 	/** Every request parameter shown, not only the intent. */
 	#expanded = false;
@@ -547,15 +549,22 @@ export class SpotlightSheet implements Component {
 			: s.gated
 				? t("overlays.spotlight_sheet.kept_for_editing")
 				: "";
+		this.#heading = t("overlays.spotlight_sheet.heading", {
+			heldOut: `${heldOut}`,
+			tool: `${s.tool}`,
+			inChars: `${formatNumber(s.inChars)}`,
+			outChars: `${formatNumber(s.outChars)}`,
+			saved: `${saved}`,
+		});
 		this.nativeOverlay = {
 			role: "omp.overlay.spotlight",
-			head: t("overlays.spotlight_sheet.heading", {
-				heldOut: `${heldOut}`,
-				tool: `${s.tool}`,
-				inChars: `${formatNumber(s.inChars)}`,
-				outChars: `${formatNumber(s.outChars)}`,
-				saved: `${saved}`,
-			}),
+			head: [
+				span(this.#heading),
+				span(
+					uiProvenanceSuffix("features", "spotlight-sheet"),
+					provenanceColor(uiProvenance("features", "spotlight-sheet")),
+				),
+			],
 			size: "lg",
 			anchor: "center",
 		};
@@ -603,7 +612,7 @@ export class SpotlightSheet implements Component {
 
 	render(width: number): string[] {
 		return [
-			truncateToWidth(this.nativeOverlay.head, width),
+			truncateToWidth(this.#heading + uiProvenanceSuffix("features", "spotlight-sheet", true), width),
 			truncateToWidth(t("overlays.spotlight_sheet.esc_closes"), width),
 		];
 	}

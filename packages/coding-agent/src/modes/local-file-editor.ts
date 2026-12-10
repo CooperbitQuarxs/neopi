@@ -1,5 +1,6 @@
 import * as fs from "node:fs/promises";
 import { disambiguateDisplayLabels, replaceTabs, shortenPath } from "@oh-my-pi/pi-tui/render/render-utils";
+import { uiProvenanceSuffix } from "@oh-my-pi/pi-tui/theme/provenance";
 import { formatBytes, sanitizeText } from "@oh-my-pi/pi-utils";
 import { t } from "@oh-my-pi/pi-utils/i18n";
 import { InternalUrlRouter, type LocalFileEntry, type LocalProtocolOptions, listLocalFiles } from "../internal-urls";
@@ -90,7 +91,7 @@ async function pickLocalFile(
 		[],
 	);
 	const choice = await ctx.showHookSelector(
-		PICKER_TITLE,
+		PICKER_TITLE + uiProvenanceSuffix("features", "local-file-picker"),
 		files.map((file, i) => ({ label: displayLabels[i]!, description: formatBytes(file.size) })),
 	);
 	if (!choice) return undefined;

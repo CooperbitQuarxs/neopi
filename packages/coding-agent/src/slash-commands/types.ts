@@ -46,6 +46,7 @@ export interface BuiltinSlashCommand {
 	/** Autocomplete type-indicator icon. Defaults to "action" (generic terminal glyph). */
 	icon?: SlashCommandIconName;
 	provenance?: EntryProvenance;
+	getAliasProvenance?: (alias: string) => EntryProvenance | undefined;
 	/** Whether the command consumes text after the command name. */
 	allowArgs?: boolean;
 	/** Subcommands for dropdown completion (e.g. /mcp add, /mcp list). */
