@@ -152,7 +152,10 @@ or reboot. `status` exits nonzero if the listener is down or its broker cannot
 authenticate. Use `--bind=127.0.0.1:4001` for a different local port. A profile
 allows one listener; `npi auth-gateway serve` runs the same service in the
 foreground, and its existing token, pairing and offline key commands still
-work.
+work. If a legacy foreground service cannot publish its runtime record, it
+keeps serving but must be stopped through that process, not `npi proxy stop`.
+`auth-gateway.runtime.json` is a sensitive, owner-only file: it contains
+the local lifecycle credential. Do not share it or make it group-readable.
 
 In the TUI, use `/proxy start`, `/proxy status` (or `/proxy`), `/proxy admin`,
 `/proxy key …`, and `/proxy stop` in the active profile. Key actions use the

@@ -3,12 +3,12 @@ import { AUTH_GATEWAY_SPEND_PERIODS, DEFAULT_AUTH_GATEWAY_BIND } from "@oh-my-pi
 import { parseBind } from "@oh-my-pi/pi-ai/utils/parse-bind";
 import { APP_NAME } from "@oh-my-pi/pi-utils";
 import { Args, CliUsageError, Command, Flags } from "@oh-my-pi/pi-utils/cli";
-import { runAuthGatewayCommand } from "../cli/auth-gateway-cli";
+import { serveAuthGateway } from "../cli/auth-gateway-cli";
 import { AUTH_GATEWAY_KEY_VERBS, type AuthGatewayKeyFlags, parseAuthGatewayKeyChange } from "../cli/auth-gateway-keys";
 import {
+	checkGatewayBroker,
 	findLiveGateway,
 	GATEWAY_KEYS_PATH,
-	type GatewayBrokerHealth,
 	type GatewayControlRequest,
 	gatewayLocalUrl,
 	requireLiveGateway,
@@ -161,10 +161,7 @@ export default class Proxy extends Command {
 				);
 			}
 			if (flags.foreground) {
-				return await runAuthGatewayCommand({
-					action: "serve",
-					flags: { bind: flags.bind, clients: flags.clients },
-				});
+				return await serveAuthGateway({ bind: flags.bind, clients: flags.clients }, "required");
 			}
 			const listener = await startDetachedGateway(flags.bind, flags.clients);
 			const url = gatewayLocalUrl(listener);
@@ -182,9 +179,7 @@ export default class Proxy extends Command {
 				process.exitCode = 1;
 				return;
 			}
-			const response = await live.request("/broker");
-			if (!response.ok) throw new Error("Proxy stopped responding while checking broker readiness.");
-			const broker = (await response.json()) as GatewayBrokerHealth;
+			const broker = await checkGatewayBroker(live);
 			const url = gatewayLocalUrl(live.runtime);
 			const listener = { url, ...live.runtime };
 			write(

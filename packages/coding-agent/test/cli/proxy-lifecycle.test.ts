@@ -2,13 +2,15 @@ import { expect, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { raceWithSignal } from "@oh-my-pi/pi-ai/utils/abort";
+import { readLines } from "@oh-my-pi/pi-utils";
 
 const CLI = path.resolve(import.meta.dir, "../../src/cli.ts");
 const NETWORK_GUARD = path.resolve(import.meta.dir, "../fixtures/proxy-loopback-only.ts");
 const MODEL = "claude-sonnet-4-6";
 const DEADLINE = 90_000;
 
-function mockBroker(label: string, providers: readonly string[]) {
+function mockBroker(label: string, providers: readonly string[], bootstrapOnly = false) {
 	const token = `${label}-broker-secret`;
 	let ready = true;
 	const server = Bun.serve({
@@ -20,7 +22,8 @@ function mockBroker(label: string, providers: readonly string[]) {
 			}
 			const pathname = new URL(req.url).pathname;
 			const now = Date.now();
-			if (pathname === "/v1/snapshot")
+			if (pathname === "/v1/snapshot") {
+				if (bootstrapOnly) ready = false;
 				return Response.json({
 					generation: 1,
 					generatedAt: now,
@@ -34,6 +37,7 @@ function mockBroker(label: string, providers: readonly string[]) {
 						credential: { type: "api_key", key: `${label}-provider-secret` },
 					})),
 				});
+			}
 			if (pathname === "/v1/usage") return Response.json({ generatedAt: now, reports: [] });
 			if (pathname === "/v1/usage/observed") return Response.json({ ok: true });
 			return new Response(null, { status: 404 });
@@ -55,7 +59,7 @@ function profile(
 	environment: Record<string, string> = {},
 ) {
 	const root = path.join(home, ".omp-proxy-test", "profiles", name);
-	function spawn(args: string[], guarded = false) {
+	function spawn(args: string[], guarded = false, signal?: AbortSignal) {
 		return Bun.spawn(
 			[process.execPath, ...(guarded ? ["--preload", NETWORK_GUARD] : []), CLI, "--profile", name, ...args],
 			{
@@ -72,13 +76,14 @@ function profile(
 					...environment,
 				},
 				stdout: "pipe",
+				signal,
 				stderr: "pipe",
 				stdin: "ignore",
 			},
 		);
 	}
 	const cmd = async (...args: string[]) => {
-		const proc = spawn(args);
+		const proc = spawn(args, false, AbortSignal.timeout(70_000));
 		const [stdout, stderr, exit] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
 		return { stdout, stderr, exit };
 	};
@@ -107,6 +112,129 @@ function api(url: string, route: string, token?: string, init: RequestInit = {})
 		signal: AbortSignal.timeout(10_000),
 	});
 }
+
+/** Read the data listener even when the optional legacy runtime record is unavailable. */
+async function waitForListener(stdout: ReadableStream<Uint8Array>): Promise<string> {
+	const decoder = new TextDecoder();
+	for await (const line of readLines(stdout, AbortSignal.timeout(20_000))) {
+		const url = /http:\/\/127\.0\.0\.1:\d+/.exec(decoder.decode(line))?.[0];
+		if (url) return url;
+	}
+	throw new Error("Gateway exited without opening a listener.");
+}
+
+test(
+	"one foreground lease per canonical profile, without disclosing the nonce in directory entries",
+	async () => {
+		const home = await fs.mkdtemp(path.join(os.tmpdir(), "npi-proxy-alias-"));
+		const broker = mockBroker("aliases", []);
+		const first = profile(home, "office", broker);
+		await fs.mkdir(first.root, { recursive: true });
+		await fs.symlink(path.join(home, ".omp-proxy-test"), path.join(home, ".alias"), "junction");
+		const alias = profile(home, "office", broker, { PI_CONFIG_DIR: ".alias" });
+		const names = new Set<string>();
+		const watch = new AbortController();
+		const watching = (async () => {
+			try {
+				for await (const event of fs.watch(first.root, { signal: watch.signal })) {
+					if (event.filename?.startsWith("auth-gateway.runtime.json.")) names.add(event.filename);
+					if (event.filename === "auth-gateway.runtime.json") return;
+				}
+			} catch (error) {
+				if (!watch.signal.aborted) throw error;
+			}
+		})();
+		const proc = first.spawn(["proxy", "start", "--foreground", "--bind=127.0.0.1:0"]);
+		const stderr = proc.stderr.text();
+		try {
+			const url = await waitForListener(proc.stdout);
+			await watching;
+			const record = await Bun.file(path.join(first.root, "auth-gateway.runtime.json")).json();
+			if (process.platform === "linux") expect(names.size).toBeGreaterThan(0);
+			expect([...names].some(name => name.includes(record.control.nonce))).toBe(false);
+
+			const duplicate = alias.spawn(["proxy", "start", "--foreground", "--bind=127.0.0.1:0"]);
+			const duplicateErr = duplicate.stderr.text();
+			try {
+				const exit = await Promise.race([
+					duplicate.exited,
+					waitForListener(duplicate.stdout).then(
+						() => 0,
+						() => duplicate.exited,
+					),
+				]);
+				expect(exit).toBe(1);
+				expect(await duplicateErr).toContain("already running");
+			} finally {
+				if (duplicate.exitCode === null && duplicate.signalCode === null) duplicate.kill();
+				await duplicate.exited;
+			}
+			expect((await status(alias)).listener.url).toBe(url);
+			expect((await alias.cmd("proxy", "stop")).exit).toBe(0);
+			expect(await proc.exited, await stderr).toBe(0);
+		} finally {
+			watch.abort();
+			if (proc.exitCode === null && proc.signalCode === null) proc.kill("SIGKILL");
+			await Promise.all([proc.exited, watching, broker.server.stop(true)]);
+			await fs.rm(home, { recursive: true, force: true });
+		}
+	},
+	DEADLINE,
+);
+
+test(
+	"legacy serves when runtime publication fails, but managed foreground start fails closed",
+	async () => {
+		const home = await fs.mkdtemp(path.join(os.tmpdir(), "npi-proxy-legacy-runtime-"));
+		const broker = mockBroker("legacy", []);
+		const client = profile(home, "legacy", broker);
+		// Reserve the publication destination without changing the rest of the profile's permissions.
+		const blocked = path.join(client.root, "auth-gateway.runtime.json");
+		await fs.mkdir(blocked, { recursive: true });
+		await Bun.write(path.join(blocked, "keep"), "do not remove");
+		const legacy = client.spawn(["auth-gateway", "serve", "--bind=127.0.0.1:0"]);
+		const legacyErr = legacy.stderr.text();
+		try {
+			const url = await waitForListener(legacy.stdout).catch(async error => {
+				if (legacy.exitCode === null && legacy.signalCode === null) legacy.kill();
+				throw new Error(`${error}: ${await legacyErr}`);
+			});
+			expect((await api(url, "/healthz")).ok).toBe(true);
+			legacy.kill();
+			expect(await legacy.exited).toBe(0);
+			const managed = await client.cmd("proxy", "start", "--foreground", "--bind=127.0.0.1:0");
+			expect(managed.exit).toBe(1);
+			expect(await Bun.file(path.join(blocked, "keep")).text()).toBe("do not remove");
+		} finally {
+			if (legacy.exitCode === null && legacy.signalCode === null) legacy.kill("SIGKILL");
+			await Promise.all([legacy.exited, broker.server.stop(true)]);
+			await fs.rm(home, { recursive: true, force: true });
+		}
+	},
+	DEADLINE,
+);
+
+test(
+	"detached startup rejects a broker that accepted only its bootstrap snapshot",
+	async () => {
+		const home = await fs.mkdtemp(path.join(os.tmpdir(), "npi-proxy-bootstrap-"));
+		const broker = mockBroker("bootstrap-only", [], true);
+		const client = profile(home, "bootstrap", broker);
+		try {
+			const started = await client.cmd("proxy", "start", "--bind=127.0.0.1:0", "--json");
+			expect(started.exit).toBe(1);
+			expect(started.stdout).toBe("");
+			expect(started.stderr).toContain("broker is not ready");
+			expect((await status(client)).running).toBe(false);
+			expect(await Bun.file(path.join(client.root, "auth-gateway.runtime.json")).exists()).toBe(false);
+		} finally {
+			await client.cmd("proxy", "stop");
+			await broker.server.stop(true);
+			await fs.rm(home, { recursive: true, force: true });
+		}
+	},
+	DEADLINE,
+);
 
 test(
 	"detached start, racing start, stale runtime and broker readiness are profile-local",
@@ -207,16 +335,33 @@ test(
 );
 
 test(
-	"stop shuts down foreground legacy serve, aborts provider SSE and flushes metered state",
+	"stop cancels stalled discovery and durably settles the interrupted provider stream",
 	async () => {
 		const home = await fs.mkdtemp(path.join(os.tmpdir(), "npi-proxy-stream-"));
 		const broker = mockBroker("stream", ["anthropic"]);
 		const providerCancelled = Promise.withResolvers<void>();
-		let upstreamTurns = 0;
+		const discoveryOpened = Promise.withResolvers<void>();
+		const discoveryCancelled = Promise.withResolvers<void>();
+		let holdDiscovery = false;
 		const upstream = Bun.serve({
 			hostname: "127.0.0.1",
 			port: 0,
 			async fetch(req) {
+				if (new URL(req.url).pathname === "/v1/models") {
+					if (!holdDiscovery) return Response.json({ data: [] });
+					return new Response(
+						new ReadableStream<Uint8Array>({
+							start(controller) {
+								controller.enqueue(new TextEncoder().encode('{"data":['));
+								discoveryOpened.resolve();
+							},
+							cancel() {
+								discoveryCancelled.resolve();
+							},
+						}),
+						{ headers: { "Content-Type": "application/json" } },
+					);
+				}
 				if (
 					new URL(req.url).pathname !== "/v1/messages" ||
 					req.headers.get("x-api-key") !== "stream-provider-secret"
@@ -224,7 +369,6 @@ test(
 					return new Response(null, { status: 401 });
 				}
 				await req.json();
-				const held = ++upstreamTurns === 2;
 				const stream = new ReadableStream<Uint8Array>({
 					start(controller) {
 						const events: Array<{ type: string; [key: string]: unknown }> = [
@@ -242,22 +386,14 @@ test(
 							{ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
 							{ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "before shutdown" } },
 						];
-						if (!held) {
-							events.push(
-								{ type: "content_block_stop", index: 0 },
-								{ type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 1 } },
-								{ type: "message_stop" },
-							);
-						}
 						controller.enqueue(
 							new TextEncoder().encode(
 								events.map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""),
 							),
 						);
-						if (!held) controller.close();
 					},
 					cancel() {
-						if (held) providerCancelled.resolve();
+						providerCancelled.resolve();
 					},
 				});
 				return new Response(stream, { headers: { "Content-Type": "text/event-stream" } });
@@ -304,8 +440,7 @@ test(
 					messages: [{ role: "user", content: "hello" }],
 				}),
 			};
-			const completed = await api(live.listener.url, "/v1/messages", token, message);
-			expect(await completed.text()).toContain("event: message_stop");
+			// No earlier turn can seed the ledger: only this interrupted turn may be persisted.
 			const response = await api(live.listener.url, "/v1/messages", token, message);
 			if (response.status !== 200) throw new Error(`Proxy returned ${response.status}: ${await response.text()}`);
 			const reader = response.body!.getReader();
@@ -316,6 +451,18 @@ test(
 				if (done) throw new Error(`Proxy stopped the stream without content: ${partial}`);
 				partial += decoder.decode(value, { stream: true });
 			}
+			holdDiscovery = true;
+			const owner = (await Bun.file(path.join(client.root, "auth-gateway.token")).text()).trim();
+			const refresh = api(live.listener.url, "/v1/models/refresh", owner, {
+				method: "POST",
+				body: JSON.stringify({ provider: "anthropic" }),
+			}).then(
+				async reply => {
+					await reply.body?.cancel();
+				},
+				() => {},
+			);
+			await raceWithSignal(discoveryOpened.promise, AbortSignal.timeout(7_000));
 			const closed = (async () => {
 				try {
 					while (!(await reader.read()).done) {
@@ -328,7 +475,12 @@ test(
 			const stopped = await client.cmd("proxy", "stop");
 			expect(stopped.exit, stopped.stderr).toBe(0);
 			expect(await proc.exited, await stderr).toBe(0);
-			await Promise.all([closed, providerCancelled.promise]);
+			await Promise.all([
+				closed,
+				refresh,
+				raceWithSignal(providerCancelled.promise, AbortSignal.timeout(2_000)),
+				raceWithSignal(discoveryCancelled.promise, AbortSignal.timeout(2_000)),
+			]);
 			expect(await Bun.file(path.join(client.root, "auth-gateway.runtime.json")).exists()).toBe(false);
 			const spend = (await Bun.file(path.join(client.root, "auth-gateway.spend.json")).json()) as {
 				windows: { period: string; client: string; enforcedTotalUsd: number }[];
@@ -340,7 +492,7 @@ test(
 			expect(drain.pending).toEqual([
 				{
 					credentialId: 1,
-					requests: expect.arrayContaining([expect.objectContaining({ client: "stream", model: MODEL })]),
+					requests: [expect.objectContaining({ client: "stream", model: MODEL })],
 				},
 			]);
 		} finally {

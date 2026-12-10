@@ -53,12 +53,13 @@ import {
 	parseAuthGatewayClients,
 	startAuthGateway,
 } from "@oh-my-pi/pi-ai/auth-gateway";
+import { raceWithSignal } from "@oh-my-pi/pi-ai/utils/abort";
 import { parseBind } from "@oh-my-pi/pi-ai/utils/parse-bind";
 import { authPolicyFor } from "@oh-my-pi/pi-catalog/compat/auth";
 import { buildModelProviderPriorityRank } from "@oh-my-pi/pi-catalog/identity";
 import { type GeneratedProvider, getBundledModels, getEffectiveTokenCost } from "@oh-my-pi/pi-catalog/models";
 import { apiServesKind, type ModelKind, modelKind } from "@oh-my-pi/pi-catalog/types";
-import { APP_NAME, getConfigRootDir, logger, VERSION } from "@oh-my-pi/pi-utils";
+import { APP_NAME, getConfigRootDir, logger, VERSION, withTimeout, wrapFetchForExtraCa } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
 import { getLocale, t } from "@oh-my-pi/pi-utils/i18n";
 import { buildUnlistedModel, ModelRegistry } from "../config/model-registry";
@@ -523,7 +524,36 @@ async function serveGateway(
 	// a client-requested `model` field into a pi-ai `Model<Api>` before dispatch;
 	// `listModels` powers `/v1/models`. `settings` carries `disabledProviders`, so
 	// discovery skips disabled providers too.
-	const registry = new ModelRegistry(storage, undefined, { ignoreLocalModelConfig: true, settings });
+	const discovery = new AbortController();
+	const discoverySignal = AbortSignal.any([signal, discovery.signal]);
+	const discoveryFetch = wrapFetchForExtraCa(fetch);
+	const registry = new ModelRegistry(storage, undefined, {
+		ignoreLocalModelConfig: true,
+		settings,
+		fetch: async (input, init) => {
+			const requestSignal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
+			return await discoveryFetch(input, {
+				...init,
+				signal: requestSignal ? AbortSignal.any([discoverySignal, requestSignal]) : discoverySignal,
+			});
+		},
+	});
+	const jobs = new Set<Promise<void>>();
+	const track = (job: Promise<void>): Promise<void> => {
+		jobs.add(job);
+		const remove = () => jobs.delete(job);
+		void job.then(remove, remove);
+		return job;
+	};
+	resources.defer(async () => {
+		discovery.abort();
+		if (jobs.size === 0) return;
+		try {
+			await withTimeout(Promise.allSettled(jobs), 2_000, "Proxy catalog and maintenance cleanup timed out");
+		} catch (error) {
+			logger.warn("auth-gateway stopped waiting for maintenance", { error: String(error) });
+		}
+	});
 	let index = indexModelsByRequestId([], new Set());
 	// Rebuild the served catalog (a `registry.refresh()` pass, then re-index
 	// against the current credential set). Credential-triggered rebuilds force
@@ -534,19 +564,25 @@ async function serveGateway(
 	// for up to a cache TTL. Periodic rebuilds stay cached. `POST
 	// /v1/models/refresh` forces `online` discovery of one provider
 	// (`refreshProvider`; the others restore from cache) or of all of them.
-	const rebuildCatalog = createSerializedRebuilder(async (force, providers) => {
+	const rebuild = async (force: boolean, providers?: ReadonlySet<string>): Promise<void> => {
+		discoverySignal.throwIfAborted();
 		if (providers) {
-			for (const provider of providers) await registry.refreshProvider(provider, "online");
+			for (const provider of providers) {
+				discoverySignal.throwIfAborted();
+				await registry.refreshProvider(provider, "online");
+			}
 		} else {
 			await registry.refresh(force ? "online" : "online-if-uncached");
 		}
+		discoverySignal.throwIfAborted();
 		index = indexModelsByRequestId(
 			gatewayRoutableModels(registry),
 			gatewayRoutableProviders(storage, settings),
 			cfgModelProviderOrder.get(settings),
 		);
-	});
-	await rebuildCatalog();
+	};
+	const rebuildCatalog = createSerializedRebuilder((force, providers) => track(rebuild(force, providers)));
+	await raceWithSignal(rebuildCatalog(), discoverySignal);
 	const refreshModels = createGatewayModelRefresher(rebuildCatalog, () => ({
 		models: index.models,
 		providers: index.templates,
@@ -564,15 +600,9 @@ async function serveGateway(
 		sample: () => storage.usage.reports(),
 	});
 	resources.defer(() => drain.close());
-	const jobs = new Set<Promise<void>>();
 	const schedule = (work: () => Promise<void>): void => {
-		if (signal.aborted) return;
-		const job = work().finally(() => jobs.delete(job));
-		jobs.add(job);
+		if (!signal.aborted) track(work());
 	};
-	resources.defer(async () => {
-		await Promise.allSettled(jobs);
-	});
 	signal.throwIfAborted();
 	const handle = startAuthGateway({
 		storage,
@@ -600,17 +630,12 @@ async function serveGateway(
 	// become routable without a restart. A failed rebuild keeps serving the
 	// previous catalog. `unref()` so the timer never keeps the process alive on
 	// its own.
-	const catalogRefresh = setInterval(
-		() =>
-			schedule(() =>
-				rebuildCatalog().catch(error => {
-					logger.warn("auth-gateway catalog refresh failed", {
-						error: error instanceof Error ? error.message : String(error),
-					});
-				}),
-			),
-		CATALOG_REFRESH_INTERVAL_MS,
-	);
+	const catalogRefresh = setInterval(() => {
+		if (!signal.aborted)
+			void rebuildCatalog().catch(error => {
+				if (!signal.aborted) logger.warn("auth-gateway catalog refresh failed", { error: String(error) });
+			});
+	}, CATALOG_REFRESH_INTERVAL_MS);
 	catalogRefresh.unref();
 
 	// Poll the broker-backed store for credential changes made by another
@@ -889,10 +914,17 @@ async function runLink(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
 	if (warning) process.stderr.write(`${chalk.yellow(warning)}\n`);
 }
 
+export async function serveAuthGateway(
+	flags: AuthGatewayCommandArgs["flags"],
+	publication: "required" | "best-effort",
+): Promise<void> {
+	await withGatewayLifetime(lifetime => serveGateway(flags, lifetime), publication);
+}
+
 export async function runAuthGatewayCommand(cmd: AuthGatewayCommandArgs): Promise<void> {
 	switch (cmd.action) {
 		case "serve":
-			await withGatewayLifetime(lifetime => serveGateway(cmd.flags, lifetime));
+			await serveAuthGateway(cmd.flags, "best-effort");
 			return;
 		case "stdio":
 			await runAuthGatewayStdio();

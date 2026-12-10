@@ -43,6 +43,7 @@ import * as piNative from "../providers/pi-native-server";
 import { completeSimple, streamSimple } from "../stream";
 import type { Api, AssistantMessageEventStream, Context, Model, SimpleStreamOptions } from "../types";
 import { resolveUsedFraction } from "../usage";
+import { raceWithSignal } from "../utils/abort";
 import { deterministicUuid } from "../utils/deterministic-id";
 import { parseBind } from "../utils/parse-bind";
 import { resolvePeer } from "../utils/resolve-peer";
@@ -895,7 +896,11 @@ const GATEWAY_REFRESH_ROUTE = "client tokens cannot force gateway-wide model dis
  * named in an optional `{ "provider": "<id>" }` body, or for every served
  * provider, and answer what it rediscovered.
  */
-async function handleModelsRefresh(opts: AuthGatewayRouteOptions, req: Request): Promise<Response> {
+async function handleModelsRefresh(
+	opts: AuthGatewayRouteOptions,
+	req: Request,
+	shutdownSignal?: AbortSignal,
+): Promise<Response> {
 	const { refreshModels } = opts;
 	if (!refreshModels) return json(404, { error: "This gateway does not support model refresh" });
 	const text = await req.text();
@@ -914,9 +919,15 @@ async function handleModelsRefresh(opts: AuthGatewayRouteOptions, req: Request):
 		}
 		provider = value;
 	}
-	const refreshed = await refreshModels(provider);
-	if (!refreshed) return json(404, { error: `Unknown provider: ${provider}` });
-	return json(200, refreshed, { "Cache-Control": "no-store" });
+	try {
+		shutdownSignal?.throwIfAborted();
+		const refreshed = await raceWithSignal(refreshModels(provider), shutdownSignal);
+		if (!refreshed) return json(404, { error: `Unknown provider: ${provider}` });
+		return json(200, refreshed, { "Cache-Control": "no-store" });
+	} catch (error) {
+		if (shutdownSignal?.aborted) return json(503, { error: "Gateway is shutting down" });
+		throw error;
+	}
 }
 
 /** A secret-free, per-row account catalogue for authenticated NeoProxy sources. */
@@ -1108,6 +1119,7 @@ function spendingRouteErrorEncoder(method: string, pathname: string): RouteError
 export function createAuthGatewayRouter(
 	hostOpts: AuthGatewayRouteOptions,
 	trackSettlement?: (task: Promise<void>) => void,
+	shutdownSignal?: AbortSignal,
 ): AuthGatewayRouter {
 	const sessionStates = new AuthGatewaySessionStateStore();
 	const spendLedger = hostOpts.spendLedger ?? new AuthGatewaySpendLedger();
@@ -1270,7 +1282,7 @@ export function createAuthGatewayRouter(
 					refuse(403, "permission_error", GATEWAY_REFRESH_ROUTE);
 					return json(403, { error: GATEWAY_REFRESH_ROUTE });
 				}
-				return await handleModelsRefresh(opts, req);
+				return await handleModelsRefresh(opts, req, shutdownSignal);
 			}
 
 			// Route-table miss: no format module to defer to, so we emit a
@@ -1310,7 +1322,8 @@ export function startAuthGateway(opts: AuthGatewayBootOptions): AuthGatewayServe
 		void task.then(remove, remove);
 		return task;
 	};
-	const router = createAuthGatewayRouter(routeOpts, track);
+	const shutdown = new AbortController();
+	const router = createAuthGatewayRouter(routeOpts, track, shutdown.signal);
 	const setClients = (list: readonly AuthGatewayClient[]): void => {
 		clients.set(list);
 		requireBearer = true;
@@ -1402,6 +1415,7 @@ export function startAuthGateway(opts: AuthGatewayBootOptions): AuthGatewayServe
 		hostname: boundHost,
 		close: () =>
 			(closing ??= (async () => {
+				shutdown.abort();
 				const connectionsClosed = server.stop(true);
 				// Close retained provider sockets as the listener cancels inbound requests.
 				router.close();
