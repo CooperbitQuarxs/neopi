@@ -2,8 +2,8 @@ import type { Api, Model } from "@oh-my-pi/pi-catalog/types";
 import { logger } from "@oh-my-pi/pi-utils";
 import { classifyGatewayError } from "../../error/gateway";
 import * as videoServer from "../../providers/video-server";
-import { downloadVideo, pollVideo, submitVideo } from "../../video";
-import { hashAuthGatewayToken } from "../clients";
+import { downloadVideo, pollVideo, submitVideo, VideoApiError } from "../../video";
+import { authGatewayPriceDisposition } from "../clients";
 import {
 	type AuthGatewayRouteOptions,
 	type GatewayResolvedApiKey,
@@ -27,6 +27,10 @@ function aborted(): Response {
 	return codedErrorResponse(499, "request_aborted", "client closed request");
 }
 
+function videoPrincipal(opts: AuthGatewayRouteOptions): string {
+	return opts.client ? `member:${opts.client.memberId}` : (opts.ownerVideoPrincipal ?? "anonymous");
+}
+
 async function resolveVideoJob(
 	opts: AuthGatewayRouteOptions,
 	req: Request,
@@ -36,7 +40,7 @@ async function resolveVideoJob(
 	if (controller.signal.aborted) return aborted();
 	const tracker = opts.videoTracker;
 	if (!tracker) return codedErrorResponse(503, "api_error", "Video job tracking is unavailable");
-	const job = tracker.jobs.lookup(id, opts.client?.memberId ?? null, Date.now());
+	const job = tracker.jobs.lookup(id, videoPrincipal(opts), Date.now());
 	if (!job) return codedErrorResponse(404, "invalid_request_error", "Video job is not available to this key");
 	const model = tracker.resolveModel(job, opts.resolveModel);
 	if (!model)
@@ -88,18 +92,34 @@ export async function handleVideoSubmit(opts: AuthGatewayRouteOptions, req: Requ
 			"permission_error",
 			"The selected credential could not be bound to this video job",
 		);
+	const baseUrl = URL.parse(model.baseUrl);
+	if (
+		!baseUrl ||
+		!["http:", "https:"].includes(baseUrl.protocol) ||
+		baseUrl.username ||
+		baseUrl.password ||
+		baseUrl.search ||
+		baseUrl.hash
+	) {
+		return codedErrorResponse(503, "api_error", "Video transport cannot be retained safely");
+	}
+	const principal = videoPrincipal(opts);
 	const memberId = opts.client?.memberId ?? null;
 	const now = Date.now();
 	tracker.jobs.expire(now);
 	const ref = tracker.jobs.reserve(
 		{
 			...binding,
+			principal,
 			memberId,
 			keyName: opts.client?.name ?? null,
 			capName: opts.client?.spend ? opts.client.name : null,
+			requestId,
 			provider: model.provider,
 			modelId: model.id,
-			baseUrlHash: hashAuthGatewayToken(model.baseUrl),
+			listedModel: opts.activityRequest?.listedModel ?? null,
+			priceDisposition: authGatewayPriceDisposition(model),
+			baseUrl: model.baseUrl,
 		},
 		now,
 	);
@@ -113,10 +133,11 @@ export async function handleVideoSubmit(opts: AuthGatewayRouteOptions, req: Requ
 		peer,
 		...gatewayRequestLogFields(opts, apiKey),
 	});
+	let acknowledged = false;
+	let confirmedRejected = false;
 	try {
 		if (controller.signal.aborted) return aborted();
-		// Once dispatched, obtain and persist the upstream job id even if the caller disconnects.
-		const signal = tracker.requestSignal();
+		// Persist the acknowledgment independently of the caller's connection.
 		const pinned =
 			binding.credentialId === null
 				? apiKey
@@ -124,10 +145,27 @@ export async function handleVideoSubmit(opts: AuthGatewayRouteOptions, req: Requ
 						...apiKey,
 						credentialPin: { id: binding.credentialId, fingerprint: binding.fingerprint },
 					};
-		const job = await submitVideo(model, parsed.request, videoCallOptions(opts, model, pinned, signal, peer));
-		tracker.jobs.accept(ref, job.id, Date.now() + tracker.interval);
-		const tracked = tracker.jobs.lookup(ref, memberId, Date.now());
-		if (tracked) await tracker.observe(tracked, job, model, opts.activityRequest);
+		const submission = tracker.submit(async signal => {
+			const options = videoCallOptions(opts, model, pinned, signal, peer);
+			const send = options.fetch ?? fetch;
+			let dispatched = false;
+			options.fetch = (input, init) => {
+				signal.throwIfAborted();
+				if (!dispatched) {
+					tracker.jobs.dispatch(ref);
+					dispatched = true;
+				}
+				return send(input, init);
+			};
+			const job = await submitVideo(model, parsed.request, options);
+			tracker.jobs.accept(ref, job.id, Date.now() + tracker.interval);
+			acknowledged = true;
+			const tracked = tracker.jobs.lookup(ref, principal, Date.now());
+			if (tracked) await tracker.observe(tracked, job, model, opts.activityRequest);
+			return job;
+		});
+		if (!submission) return codedErrorResponse(503, "api_error", "Video submission is shutting down");
+		const job = await submission;
 		if (controller.signal.aborted) return aborted();
 		return json(
 			202,
@@ -135,10 +173,12 @@ export async function handleVideoSubmit(opts: AuthGatewayRouteOptions, req: Requ
 			gatewayResponseHeaders(model, { requestId, startedAt }),
 		);
 	} catch (error) {
+		// An explicit provider denial proves rejection; a timeout, reset or
+		// undecodable response after dispatch does not prove no job was created.
+		confirmedRejected = error instanceof VideoApiError && [400, 401, 403, 404, 422].includes(error.status);
 		return controller.signal.aborted ? aborted() : videoError(error, "submit", peer);
 	} finally {
-		// Only a submission never accepted upstream still has a submitting row.
-		tracker.jobs.abandon(ref);
+		if (!acknowledged) tracker.jobs.endSubmission(ref, confirmedRejected);
 	}
 }
 

@@ -218,10 +218,18 @@ export class AuthGatewayActivityRequest {
 	) {}
 
 	selectModel(model: Model<Api>, listed: boolean): void {
-		this.#model = listed ? `${model.provider}/${model.id}` : null;
+		this.selectRecordedModel(
+			model.provider,
+			listed ? `${model.provider}/${model.id}` : null,
+			authGatewayPriceDisposition(model),
+		);
+	}
+
+	selectRecordedModel(provider: string, listedModel: string | null, price: AuthGatewayPriceDisposition): void {
+		this.#model = listedModel;
 		this.#ownerModel = this.#model;
-		this.#provider = model.provider;
-		this.#price = authGatewayPriceDisposition(model);
+		this.#provider = provider;
+		this.#price = price;
 	}
 
 	get listedModel(): string | undefined {

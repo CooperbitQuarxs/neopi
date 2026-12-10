@@ -64,6 +64,7 @@ import {
 	type AuthGatewayClientScope,
 	AuthGatewayClientTable,
 	authGatewayPriceDisposition,
+	hashAuthGatewayToken,
 } from "./clients";
 import {
 	type AuthGatewayBootOptions,
@@ -1053,9 +1054,11 @@ export interface AuthGatewayRouter {
 	 * scoped client the transport admitted, if any. Never rejects: a crashed
 	 * route answers 500.
 	 */
-	route(req: Request, peer: string, client?: AuthGatewayClientScope): Promise<Response>;
+	route(req: Request, peer: string, client?: AuthGatewayClientScope, ownerVideoPrincipal?: string): Promise<Response>;
 	/** Replace active members; retired generations no longer retain private histories or idle spend rows. */
 	setActiveMembers(members: ReadonlySet<string>): void;
+	/** Stop accepting video submissions and wait for dispatched acknowledgments to be tracked. */
+	drainVideoSubmissions(): Promise<void>;
 	/**
 	 * Closes the retained provider session state (Codex WebSockets, GitLab Duo
 	 * workflows), whose sockets and timers would otherwise keep the process alive.
@@ -1216,6 +1219,7 @@ export function createAuthGatewayRouter(
 		encodeError: RouteErrorEncoder | undefined,
 		client: AuthGatewayClientScope | undefined,
 		trace: AuthGatewayActivityRequest | undefined,
+		ownerVideoPrincipal?: string,
 	): Promise<Response> => {
 		const credentialId = req.headers.get(NEOPROXY_CREDENTIAL_HEADER);
 		const refuse = (status: number, type: string, message: string, model?: string): void => {
@@ -1288,6 +1292,7 @@ export function createAuthGatewayRouter(
 			? {
 					...resolvedOpts,
 					activityRequest: trace,
+					ownerVideoPrincipal,
 					fetch:
 						Object.hasOwn(FORMAT_ROUTES, pathname) || pathname === "/v1/pi/stream"
 							? resolvedOpts.fetch
@@ -1425,7 +1430,12 @@ export function createAuthGatewayRouter(
 			spendReservation?.release();
 		}
 	};
-	const route = async (req: Request, peer: string, client?: AuthGatewayClientScope): Promise<Response> => {
+	const route = async (
+		req: Request,
+		peer: string,
+		client?: AuthGatewayClientScope,
+		ownerVideoPrincipal?: string,
+	): Promise<Response> => {
 		const pathname = new URL(req.url).pathname;
 		const encodeError = spendingRouteErrorEncoder(req.method, pathname);
 		const reportsActivity = encodeError || (req.method === "GET" && VIDEO_JOB_PATH.test(pathname));
@@ -1443,7 +1453,7 @@ export function createAuthGatewayRouter(
 						() => trace.attempt(),
 						() => dispatch(req, peer, pathname, encodeError, client, trace),
 					)
-				: await dispatch(req, peer, pathname, encodeError, client, trace);
+				: await dispatch(req, peer, pathname, encodeError, client, trace, ownerVideoPrincipal);
 		return trace ? trace.respond(response) : response;
 	};
 	return {
@@ -1452,6 +1462,7 @@ export function createAuthGatewayRouter(
 			activity.setActiveMembers(members);
 			videoTracker.setActiveMembers(members);
 		},
+		drainVideoSubmissions: () => videoTracker.drainSubmissions(),
 		close: () => {
 			sessionStates.close();
 			const pending = videoTracker.stop();
@@ -1486,12 +1497,20 @@ export function startAuthGateway(opts: AuthGatewayBootOptions): AuthGatewayServe
 	const shutdown = new AbortController();
 	const router = createAuthGatewayRouter(routeOpts, track, shutdown.signal);
 	router.setActiveMembers(clients.memberIds());
-	const setClients = (list: readonly AuthGatewayClient[]): void => {
+	let scopedAdmission = true;
+	const setClients = (list: readonly AuthGatewayClient[] | undefined): void => {
+		if (list === undefined) {
+			requireBearer = true;
+			scopedAdmission = false;
+			return;
+		}
 		clients.set(list);
 		router.setActiveMembers(clients.memberIds());
+		scopedAdmission = true;
 		requireBearer = true;
 	};
-	const ownerAuth = { ownerTokens: tokens, authenticateClient: (token: string) => clients.authenticate(token) };
+	const authenticateClient = (token: string) => (scopedAdmission ? clients.authenticate(token) : undefined);
+	const ownerAuth = { ownerTokens: tokens, authenticateClient };
 	// Admin needs an owner token: with `--no-auth` there is none, so `/admin` is just an unknown route.
 	const admin: AuthGatewayAdminContext | undefined =
 		opts.admin && tokens.size > 0
@@ -1499,7 +1518,7 @@ export function startAuthGateway(opts: AuthGatewayBootOptions): AuthGatewayServe
 					hook: opts.admin,
 					...ownerAuth,
 					activity,
-					clientScope: name => clients.byName(name),
+					clientScope: name => (scopedAdmission ? clients.byName(name) : undefined),
 					applyClients: setClients,
 					spendLedger,
 					refusals,
@@ -1552,9 +1571,10 @@ export function startAuthGateway(opts: AuthGatewayBootOptions): AuthGatewayServe
 			}
 			let client: AuthGatewayClientScope | undefined;
 			let misplaceable: ReadonlySet<string> = tokens;
-			if (requireBearer && !(tokens.size > 0 && isAuthorized(req, tokens))) {
+			const owner = tokens.size > 0 && isAuthorized(req, tokens);
+			if (requireBearer && !owner) {
 				const bearer = readBearerToken(req);
-				client = bearer === undefined ? undefined : clients.authenticate(bearer);
+				client = bearer === undefined ? undefined : authenticateClient(bearer);
 				if (bearer === undefined || client === undefined) {
 					logger.info("auth-gateway request unauthorized", {
 						method: req.method,
@@ -1570,7 +1590,12 @@ export function startAuthGateway(opts: AuthGatewayBootOptions): AuthGatewayServe
 				return withCors(json(400, { error: "gateway bearer token outside Authorization" }), req);
 			}
 			const peer = resolvePeer(req, socketPeer, opts.trustProxyHeaders);
-			if (!client) return withCors(await track(router.route(req, peer)), req);
+			if (!client) {
+				const isVideo = pathname === "/v1/videos" || VIDEO_JOB_PATH.test(pathname);
+				const bearer = isVideo && owner ? readBearerToken(req) : undefined;
+				const principal = bearer === undefined ? undefined : `owner:${hashAuthGatewayToken(bearer)}`;
+				return withCors(await track(router.route(req, peer, undefined, principal)), req);
+			}
 			// Taken in the tick `authenticate` ran, so a reload cannot lift the restriction first.
 			const release = client.retain();
 			try {
@@ -1595,6 +1620,9 @@ export function startAuthGateway(opts: AuthGatewayBootOptions): AuthGatewayServe
 			(closing ??= (async () => {
 				shutdown.abort();
 				const connectionsClosed = server.stop(true);
+				// Video POSTs may already have been accepted upstream. Keep the worker
+				// alive until their bounded, detached acknowledgments have been recorded.
+				await router.drainVideoSubmissions();
 				// Close retained provider sockets as the listener cancels inbound requests.
 				router.close();
 				await connectionsClosed;

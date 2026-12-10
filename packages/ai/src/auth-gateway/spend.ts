@@ -69,6 +69,7 @@
  * Reservations are not persisted; a restart drops only in-flight estimates.
  */
 import * as fs from "node:fs/promises";
+import * as path from "node:path";
 import { isEnoent, isRecord, logger } from "@oh-my-pi/pi-utils";
 import type { GatewayErrorClassification } from "../error/gateway";
 import { AUTH_GATEWAY_SPEND_PERIODS, type AuthGatewaySpendCap } from "./clients";
@@ -351,11 +352,11 @@ function parseSpendFile(text: string): SpendFileState {
  * A JSON file holding every client's window totals, for `serve`.
  *
  * A file rather than SQLite: one gateway process writes it, the state is a few
- * records per capped client, and a whole-file write behind a temporary file and
- * rename never leaves a torn store, takes no lock the request path could wait
- * on, and needs no schema. Saves coalesce: at most one write is in flight and
- * the next carries the latest state, so a crash loses at most the charges made
- * since the last completed write.
+ * records per capped client, and syncing a temporary file before rename avoids
+ * torn snapshots. Syncing the directory after rename makes the replacement
+ * durable before flush resolves. Saves coalesce: at most one write is in
+ * flight and the next carries the latest state, so a crash loses at most the
+ * charges made since the last completed write.
  */
 export class AuthGatewaySpendFileStore implements AuthGatewaySpendStore {
 	readonly path: string;
@@ -425,12 +426,26 @@ export class AuthGatewaySpendFileStore implements AuthGatewaySpendStore {
 
 	async #drain(): Promise<void> {
 		const tempPath = `${this.path}.${process.pid}.tmp`;
+		const dir = path.dirname(this.path);
 		while (this.#pending !== undefined) {
 			const text = this.#pending;
 			this.#pending = undefined;
 			try {
-				await Bun.write(tempPath, text, { mode: 0o600 });
+				await fs.mkdir(dir, { recursive: true });
+				const file = await fs.open(tempPath, "w", 0o600);
+				try {
+					await file.writeFile(text);
+					await file.sync();
+				} finally {
+					await file.close();
+				}
 				await fs.rename(tempPath, this.path);
+				const directory = await fs.open(dir, "r");
+				try {
+					await directory.sync();
+				} finally {
+					await directory.close();
+				}
 				this.#writeFailure = undefined;
 			} catch (error) {
 				this.#writeFailure = new Error("Auth-gateway spend snapshot could not be saved");

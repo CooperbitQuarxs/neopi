@@ -1,3 +1,4 @@
+import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { logger } from "@oh-my-pi/pi-utils";
 import { fingerprintCredential } from "../auth/credential-binding";
 import type { Api, Model, Usage } from "../types";
@@ -60,8 +61,29 @@ export function videoCallOptions(
 	};
 }
 
+/** Reconstruct poll transport from the accepted submission, not current admission policy. */
+function recordedVideoModel(job: GatewayTrackedVideo): Model<Api> {
+	return {
+		...buildModel({
+			api: "openrouter-video",
+			provider: job.provider,
+			id: job.modelId,
+			name: job.modelId,
+			baseUrl: job.baseUrl,
+			reasoning: false,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: null,
+			maxTokens: null,
+		}),
+		baseUrl: job.baseUrl,
+	};
+}
+
 export class AuthGatewayVideoTracker {
 	readonly #controller = new AbortController();
+	readonly #submissions = new Set<Promise<VideoJob>>();
+	#acceptingSubmissions = true;
 	readonly #settling = new Map<string, Promise<void>>();
 	#activeMembers: ReadonlySet<string> | undefined;
 	#timer: NodeJS.Timeout | undefined;
@@ -78,11 +100,22 @@ export class AuthGatewayVideoTracker {
 		return this.activity.videoJobs;
 	}
 
-	requestSignal(): AbortSignal {
-		return AbortSignal.any([this.#controller.signal, AbortSignal.timeout(VIDEO_REQUEST_TIMEOUT_MS)]);
+	submit(run: (signal: AbortSignal) => Promise<VideoJob>): Promise<VideoJob> | undefined {
+		if (!this.#acceptingSubmissions) return undefined;
+		const task = run(AbortSignal.timeout(VIDEO_REQUEST_TIMEOUT_MS));
+		this.#submissions.add(task);
+		const remove = () => this.#submissions.delete(task);
+		void task.then(remove, remove);
+		return task;
+	}
+
+	async drainSubmissions(): Promise<void> {
+		this.#acceptingSubmissions = false;
+		await Promise.allSettled(this.#submissions);
 	}
 
 	start(track?: (task: Promise<void>) => void): void {
+		this.jobs.recoverSubmissions();
 		this.#timer = setInterval(() => {
 			if (this.#sweep) return;
 			const sweep = this.#run()
@@ -112,7 +145,7 @@ export class AuthGatewayVideoTracker {
 		return model?.api === "openrouter-video" &&
 			model.provider === job.provider &&
 			model.id === job.modelId &&
-			hashAuthGatewayToken(model.baseUrl) === job.baseUrlHash
+			model.baseUrl === job.baseUrl
 			? model
 			: undefined;
 	}
@@ -165,7 +198,7 @@ export class AuthGatewayVideoTracker {
 			if (this.jobs.stage(job.id, billedUsd, observedAt)) {
 				await this.#reconcile({ ...job, state: "debit", billedUsd, observedAt }, model, trace);
 			}
-		} else if (job.state === "polling" && this.jobs.finish(job.id, "polling")) {
+		} else if ((job.state === "polling" || job.state === "unreconciled") && this.jobs.finish(job.id, job.state)) {
 			this.#pruneMemberSpend();
 		}
 	}
@@ -177,42 +210,46 @@ export class AuthGatewayVideoTracker {
 		for (const job of this.jobs.ready(now)) {
 			if (this.#controller.signal.aborted) return;
 			this.jobs.postpone(job.id, Date.now() + this.interval);
-			const model = this.resolveModel(job);
 			try {
-				if (job.state === "debit") await this.#reconcile(job, model);
-				else if (model) {
-					const signal = this.requestSignal();
-					const key = await this.credential(job, model, signal);
-					if (!key || signal.aborted) continue;
-					const trace = this.#trace(job, model);
-					const options = videoCallOptions(this.host, model, key, signal, "video-reconciliation");
-					options.fetch = trace.wrapFetch(options.fetch ?? fetch);
-					const result = await pollVideo(model, job.upstreamId, options);
-					await this.observe(job, result, model, trace);
+				const model = recordedVideoModel(job);
+				if (job.state === "debit") {
+					await this.#reconcile(job, model);
+					continue;
 				}
+				const signal = AbortSignal.any([this.#controller.signal, AbortSignal.timeout(VIDEO_REQUEST_TIMEOUT_MS)]);
+				const key = this.host.excludeProviders?.has(job.provider)
+					? undefined
+					: await this.credential(job, model, signal);
+				if (this.#controller.signal.aborted) break;
+				if (!key) {
+					this.jobs.pollIssue(job, "credential_unavailable", Date.now());
+					continue;
+				}
+				const trace = this.#trace(job);
+				const options = videoCallOptions(this.host, model, key, signal, "video-reconciliation");
+				options.fetch = trace.wrapFetch(options.fetch ?? fetch);
+				const result = await pollVideo(model, job.upstreamId, options);
+				this.jobs.pollIssue(job, null, Date.now());
+				await this.observe(job, result, model, trace);
 			} catch {
-				if (!this.#controller.signal.aborted) logger.warn("auth-gateway video settlement remains pending");
+				if (!this.#controller.signal.aborted) {
+					this.jobs.pollIssue(job, "poll_failed", Date.now());
+					logger.warn("auth-gateway video settlement remains pending");
+				}
 			}
 		}
 		this.#pruneMemberSpend();
 	}
 
-	#trace(job: GatewayTrackedVideo, model?: Model<Api>): AuthGatewayActivityRequest {
+	#trace(job: GatewayTrackedVideo): AuthGatewayActivityRequest {
 		const trace = new AuthGatewayActivityRequest(this.activity, BACKGROUND_ROUTE, job.memberId, job.keyName);
-		if (model) {
-			const listed =
-				this.host.isListedModel?.(model) ??
-				Array.from(this.host.listModels?.() ?? []).some(
-					candidate => candidate.provider === model.provider && candidate.id === model.id,
-				);
-			trace.selectModel(model, listed);
-		}
+		trace.selectRecordedModel(job.provider, job.listedModel, job.priceDisposition);
 		return trace;
 	}
 
 	async #reconcile(
 		job: GatewayTrackedVideo,
-		model?: Model<Api>,
+		model: Model<Api>,
 		requestTrace?: AuthGatewayActivityRequest,
 	): Promise<void> {
 		const existing = this.#settling.get(job.id);
@@ -224,7 +261,7 @@ export class AuthGatewayVideoTracker {
 		const pending = (async () => {
 			await this.ledger.settleDelayed(job, job.capName ?? undefined, job.memberId ?? undefined, charge, at);
 			if (!this.jobs.finish(job.id, "debit")) return;
-			const trace = requestTrace ?? this.#trace(job, model);
+			const trace = requestTrace ?? this.#trace(job);
 			const usage: Usage = {
 				input: 0,
 				output: 0,
@@ -236,19 +273,17 @@ export class AuthGatewayVideoTracker {
 			};
 			trace.bill(billedUsd);
 			if (trace.route === BACKGROUND_ROUTE) trace.finish(200);
-			if (model) {
-				recordGatewayUsage(
-					{ storage: this.host.storage, drain: this.host.drain },
-					model,
-					resolveClientIdentity(new Headers()),
-					usage,
-					{
-						at,
-						credentialId: job.credentialId ?? undefined,
-						clientName: job.keyName ?? undefined,
-					},
-				);
-			}
+			recordGatewayUsage(
+				{ storage: this.host.storage, drain: this.host.drain },
+				model,
+				resolveClientIdentity(new Headers()),
+				usage,
+				{
+					at,
+					credentialId: job.credentialId ?? undefined,
+					clientName: job.keyName ?? undefined,
+				},
+			);
 			this.#pruneMemberSpend();
 		})().finally(() => this.#settling.delete(job.id));
 		this.#settling.set(job.id, pending);

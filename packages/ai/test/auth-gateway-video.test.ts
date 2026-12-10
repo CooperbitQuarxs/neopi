@@ -16,6 +16,7 @@ import type { AuthGatewayServerHandle } from "@oh-my-pi/pi-ai/auth-gateway/types
 import { AuthStorage } from "@oh-my-pi/pi-ai/auth-storage";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import type { Api, FetchImpl, Model, ModelSpec } from "@oh-my-pi/pi-catalog/types";
+import { raceWithSignal } from "../src/utils/abort";
 
 const VIDEO_BYTES = new Uint8Array([0, 0, 0, 24, 0x66, 0x74, 0x79, 0x70]);
 
@@ -54,13 +55,22 @@ interface HarnessOptions extends Pick<
 	AuthGatewayBootOptions,
 	"activity" | "clients" | "spendLedger" | "videoPollIntervalMs"
 > {
-	beforeSubmit?: () => Promise<void>;
+	bearerTokens?: AuthGatewayBootOptions["bearerTokens"];
+	beforeSubmit?: (signal: AbortSignal) => Promise<void>;
+	serveVideo?: boolean;
+	upstreamKey?: string;
 }
 
-async function boot({ beforeSubmit, ...options }: HarnessOptions = {}): Promise<Harness> {
+async function boot({
+	beforeSubmit,
+	serveVideo = true,
+	upstreamKey = "openrouter-secret",
+	bearerTokens = ["gw-token"],
+	...options
+}: HarnessOptions = {}): Promise<Harness> {
 	const dir = await fs.mkdtemp(path.join(os.tmpdir(), "gw-video-"));
 	const storage = await AuthStorage.create(path.join(dir, "auth.db"));
-	await storage.credentials.set("openrouter", [{ type: "api_key", source: "login", key: "openrouter-secret" }]);
+	await storage.credentials.set("openrouter", [{ type: "api_key", source: "login", key: upstreamKey }]);
 	const video = model("google/veo-3.1");
 	const wrongApi = model("openrouter/auto", "openrouter", undefined);
 	const upstream: UpstreamRequest[] = [];
@@ -75,7 +85,8 @@ async function boot({ beforeSubmit, ...options }: HarnessOptions = {}): Promise<
 			...(body !== undefined && { body }),
 		});
 		if (url.endsWith("/videos") && method === "POST") {
-			await beforeSubmit?.();
+			if (beforeSubmit && init?.signal) await raceWithSignal(beforeSubmit(init.signal), init.signal);
+			init?.signal?.throwIfAborted();
 			return Response.json(
 				{
 					id: "job-upstream-123",
@@ -105,11 +116,11 @@ async function boot({ beforeSubmit, ...options }: HarnessOptions = {}): Promise<
 	const handle = startAuthGateway({
 		...options,
 		bind: "127.0.0.1:0",
-		bearerTokens: ["gw-token"],
+		bearerTokens,
 		storage,
-		listModels: () => [video, wrongApi],
+		listModels: () => (serveVideo ? [video, wrongApi] : [wrongApi]),
 		resolveModel: id => {
-			if (id === video.id || id === `openrouter/${video.id}`) return video;
+			if (serveVideo && (id === video.id || id === `openrouter/${video.id}`)) return video;
 			if (id === wrongApi.id || id === `openrouter/${wrongApi.id}`) return wrongApi;
 			return undefined;
 		},
@@ -280,6 +291,181 @@ describe("auth-gateway asynchronous video generation", () => {
 			expect(gateway.upstream).toHaveLength(3);
 		} finally {
 			await close(gateway);
+			activity.close();
+		}
+	});
+
+	it("binds a reference to the verified owner bearer, including after restarting without auth", async () => {
+		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "gw-video-owner-"));
+		const activityPath = path.join(dir, "activity.sqlite");
+		const activity = await AuthGatewayActivity.open(activityPath);
+		const first = await boot({ activity, bearerTokens: ["gw-token", "owner-two"] });
+		let ref: string;
+		try {
+			const { response, body } = await submit(first);
+			expect(response.status).toBe(202);
+			ref = String(body.id);
+			for (const suffix of ["", "/content"]) {
+				const endpoint = `${first.url}/v1/videos/${ref}${suffix}`;
+				expect((await fetch(endpoint, { headers: { Authorization: "Bearer owner-two" } })).status).toBe(404);
+			}
+			expect(first.upstream).toHaveLength(1);
+			expect((await fetch(`${first.url}/v1/videos/${ref}`, { headers: gatewayHeaders() })).status).toBe(200);
+		} finally {
+			await close(first);
+			activity.close();
+		}
+		const reopened = await AuthGatewayActivity.open(activityPath);
+		const anonymous = await boot({ activity: reopened, bearerTokens: [] });
+		try {
+			for (const suffix of ["", "/content"]) {
+				expect((await fetch(`${anonymous.url}/v1/videos/${ref}${suffix}`)).status).toBe(404);
+			}
+			expect(anonymous.upstream).toEqual([]);
+		} finally {
+			await close(anonymous);
+			reopened.close();
+			await fs.rm(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("drains a sent POST on shutdown, then reconciles using the recorded transport after catalog removal", async () => {
+		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "gw-video-drain-"));
+		const activityPath = path.join(dir, "activity.sqlite");
+		const activity = await AuthGatewayActivity.open(activityPath);
+		const entered = Promise.withResolvers<AbortSignal>();
+		const acknowledge = Promise.withResolvers<void>();
+		const member = {
+			name: "member",
+			tokenSha256: hashAuthGatewayToken("member-token"),
+			spend: { period: "total", limitUsd: 0.3 },
+		} as const;
+		const first = await boot({
+			activity,
+			clients: [member],
+			videoPollIntervalMs: 100,
+			beforeSubmit: async signal => {
+				entered.resolve(signal);
+				await acknowledge.promise;
+			},
+		});
+		try {
+			const caller = new AbortController();
+			const pending = submit(first, "member-token", caller.signal).catch(() => undefined);
+			const upstreamSignal = await entered.promise;
+			caller.abort();
+			const closing = first.handle.close();
+			expect(upstreamSignal.aborted).toBe(false);
+			acknowledge.resolve();
+			await closing;
+			await pending;
+			expect(first.upstream.map(request => request.method)).toEqual(["POST"]);
+		} finally {
+			acknowledge.resolve();
+			await close(first);
+			activity.close();
+		}
+		const reopened = await AuthGatewayActivity.open(activityPath);
+		const ledger = new AuthGatewaySpendLedger();
+		const second = await boot({
+			activity: reopened,
+			clients: [member],
+			spendLedger: ledger,
+			serveVideo: false,
+			videoPollIntervalMs: 10,
+		});
+		const settled = Promise.withResolvers<void>();
+		vi.spyOn(second.storage.usage, "observe").mockImplementation(() => settled.resolve());
+		try {
+			await settled.promise;
+			expect(second.upstream.map(request => request.url)).toEqual([
+				"https://openrouter.ai/api/v1/videos/job-upstream-123",
+			]);
+			expect(ledger.status("member").windows.total.enforcedTotalUsd).toBe(0.4);
+			const report = await fetch(`${second.url}/admin/api/activity?model=openrouter%2Fgoogle%2Fveo-3.1&key=member`, {
+				headers: gatewayHeaders(),
+			});
+			expect(await report.json()).toMatchObject({
+				activity: expect.arrayContaining([expect.objectContaining({ billedUsd: 0.4, attempts: 1 })]),
+				unreconciledVideo: [],
+			});
+		} finally {
+			await close(second);
+			await ledger.close();
+			reopened.close();
+			await fs.rm(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("keeps an ambiguous acknowledgment owner-visible across restart without resubmitting", async () => {
+		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "gw-video-ambiguous-"));
+		const activityPath = path.join(dir, "activity.sqlite");
+		const activity = await AuthGatewayActivity.open(activityPath);
+		const first = await boot({
+			activity,
+			beforeSubmit: async () => {
+				throw new DOMException("private upstream details", "TimeoutError");
+			},
+		});
+		let requestId: string;
+		try {
+			const { response } = await submit(first);
+			expect(response.status).toBeGreaterThanOrEqual(400);
+			requestId = response.headers.get("x-request-id") ?? "";
+			expect(requestId).not.toBe("");
+			expect(first.upstream).toHaveLength(1);
+		} finally {
+			await close(first);
+			activity.close();
+		}
+		const reopened = await AuthGatewayActivity.open(activityPath);
+		const second = await boot({ activity: reopened, videoPollIntervalMs: 10 });
+		try {
+			const report = await fetch(`${second.url}/admin/api/activity?requestId=${requestId}`, {
+				headers: gatewayHeaders(),
+			});
+			const payload = await report.json();
+			expect(payload).toMatchObject({
+				unreconciledVideo: [{ requestId, model: "openrouter/google/veo-3.1", reason: "acknowledgment_unknown" }],
+			});
+			expect(JSON.stringify(payload)).not.toContain("private upstream details");
+			expect(second.upstream).toEqual([]);
+		} finally {
+			await close(second);
+			reopened.close();
+			await fs.rm(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("surfaces background credential loss to the owner without dispatching under another account", async () => {
+		const activity = new AuthGatewayActivity();
+		const first = await boot({ activity, videoPollIntervalMs: 100 });
+		let requestId: string;
+		try {
+			const { response } = await submit(first);
+			expect(response.status).toBe(202);
+			requestId = response.headers.get("x-request-id") ?? "";
+		} finally {
+			await close(first);
+		}
+		const second = await boot({ activity, upstreamKey: "different-account", videoPollIntervalMs: 10 });
+		const unavailable = Promise.withResolvers<void>();
+		const pollIssue = activity.videoJobs.pollIssue.bind(activity.videoJobs);
+		vi.spyOn(activity.videoJobs, "pollIssue").mockImplementation((job, issue, at) => {
+			pollIssue(job, issue, at);
+			if (issue === "credential_unavailable") unavailable.resolve();
+		});
+		try {
+			await unavailable.promise;
+			const report = await fetch(`${second.url}/admin/api/activity?requestId=${requestId}`, {
+				headers: gatewayHeaders(),
+			});
+			expect(await report.json()).toMatchObject({
+				unreconciledVideo: [{ requestId, reason: "credential_unavailable" }],
+			});
+			expect(second.upstream).toEqual([]);
+		} finally {
+			await close(second);
 			activity.close();
 		}
 	});

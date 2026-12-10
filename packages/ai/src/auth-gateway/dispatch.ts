@@ -113,6 +113,8 @@ export interface AuthGatewayRouteOptions {
 	isListedModel?: (model: Model<Api>) => boolean;
 	/** Per-router video worker and its durable job references; never supplied on the wire. */
 	videoTracker?: AuthGatewayVideoTracker;
+	/** Opaque generation of the verified owner bearer, assigned only by the HTTP admission boundary. */
+	ownerVideoPrincipal?: string;
 	/** Worker cadence override for tests. */
 	videoPollIntervalMs?: number;
 	/** Measure-only account drain meter; every settled request is reported to it, nothing reads it back. */

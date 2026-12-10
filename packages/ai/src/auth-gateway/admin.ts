@@ -314,12 +314,14 @@ export function handleAuthGatewayActivity(req: Request, auth: OwnerAuth, activit
 		}
 	}
 	try {
+		const filters = {
+			requestId: query.get("requestId") ?? undefined,
+			model: query.get("model") ?? undefined,
+			key: query.get("key") ?? undefined,
+		};
 		return apiJson(200, {
-			activity: activity.query({
-				requestId: query.get("requestId") ?? undefined,
-				model: query.get("model") ?? undefined,
-				key: query.get("key") ?? undefined,
-			}),
+			activity: activity.query(filters),
+			unreconciledVideo: activity.videoJobs.unreconciled(filters),
 		});
 	} catch {
 		return apiJson(503, { error: "activity unavailable" });

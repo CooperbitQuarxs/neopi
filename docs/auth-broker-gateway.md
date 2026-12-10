@@ -338,19 +338,30 @@ upstream-reported charge, including zero, is shown separately where available.
 
 Rotation starts a new member-visible usage history; it does not reset the
 existing named key's cap. A retired generation's private spend is removed
-when its pending jobs settle. The owner can still query earlier outcomes by
-key name. Install attribution headers never select a member's data. The
+when its pending jobs settle. A temporarily unreadable or invalid clients
+file disables scoped admission without retiring the last valid roster. The
+owner can still query earlier outcomes by key name. Install attribution
+headers never select a member's data. The
 `auth-gateway.activity.sqlite` journal and the spend file live beside each
 profile's key configuration and should remain owner-only.
 
-Video references are opaque and bound to the submitting bearer generation
-and original upstream credential. A different, rotated, or expired bearer
-reference cannot poll or download the job. The proxy tracks the accepted job
-and collects any provider bill even if the submitter disconnects or never
-polls. A known pending debit blocks admission against stale cap totals until
-the debit and its receipt are saved together. The gateway can replay an
-interrupted debit after restart without charging again. Expired completed job
-references and their receipts are reclaimed; the billed totals remain.
+Video references are opaque and bound to the issuing scoped or owner bearer
+and the original upstream credential. Anonymous jobs have a separate
+namespace, and a reference stops working after 24 hours. The gateway drains
+dispatched video submits on orderly shutdown and uses the recorded transport
+to collect accepted jobs even after a disconnect, rotation, or catalog
+change. A known pending debit blocks stale cap admission until the debit and
+receipt are saved together and synced to disk. The gateway can replay an
+interrupted debit after restart without charging again.
+
+The owner activity response includes `unreconciledVideo`: submissions whose
+acknowledgment was ambiguous and jobs whose original credential or transport
+is unavailable. The list uses the same filters and contains no upstream job
+IDs, URLs, credentials, or raw errors. OpenRouter does not document
+submission idempotency or a job-listing endpoint, so the gateway does not
+automatically resubmit an ambiguous POST. Acknowledged jobs with unavailable
+credentials or failed polls are retried for up to 24 hours beyond reference
+expiry. Jobs still reported as running remain eligible for settlement.
 
 #### Protocol fidelity and limits
 
