@@ -194,7 +194,7 @@ test(
 			const stopped = await raceWithSignal(client.cmd("proxy", "stop"), AbortSignal.timeout(12_000));
 			expect(stopped.exit).toBe(0);
 			expect(await raceWithSignal(first.exited, AbortSignal.timeout(5_000))).toBe(0);
-			expect(broker.usageRequests).toEqual(["/v1/usage?meter=1"]);
+			expect(broker.usageRequests).toEqual(["/v1/usage?meter=1&resetOffers=1"]);
 
 			const next = start();
 			replacement = next;
@@ -740,12 +740,12 @@ test(
 			expect(month?.client).toBe("stream");
 			expect(month?.enforcedTotalUsd ?? 0).toBeGreaterThan(0);
 			const drain = await Bun.file(path.join(client.root, "auth-gateway.drain.json")).json();
-			expect(drain.pending).toEqual([
-				{
-					credentialId: 1,
-					requests: [expect.objectContaining({ client: "stream", model: MODEL })],
-				},
-			]);
+			// The loopback base URL replaces the resolved official Anthropic route.
+			// Save the interrupted attempt's coverage without attributing it to an account.
+			expect(drain).toMatchObject({
+				series: [],
+				unbound: [{ provider: "anthropic", spans: [[expect.any(Number), expect.any(Number)]] }],
+			});
 		} finally {
 			if (proc.exitCode === null && proc.signalCode === null) proc.kill("SIGKILL");
 			await Promise.all([proc.exited, upstream.stop(true), broker.server.stop(true), stdout]);
