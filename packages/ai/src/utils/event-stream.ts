@@ -218,34 +218,36 @@ export class EventStream<T, R = T> implements AsyncIterable<T> {
 type UsageSnapshot = Pick<AssistantMessage, "usage" | "timestamp">;
 
 export class AssistantMessageEventStream extends EventStream<AssistantMessageEvent, AssistantMessage> {
-	#usageMessage: UsageSnapshot | undefined;
 	#reportedUsage: Usage | undefined;
+	#usageTimestamp = 0;
 	#estimatedPremiumRequests = false;
 	#usageDelegate: AssistantMessageEventStream | undefined;
 
 	/** Record normalized usage only after decoding provider evidence, never from content events. */
-	reportProviderUsage(message: UsageSnapshot | undefined, premiumRequests?: "estimated"): void {
-		this.#usageMessage = message;
-		this.#reportedUsage = message?.usage;
+	reportProviderUsage({ usage, timestamp }: UsageSnapshot, premiumRequests?: "estimated"): void {
+		this.#reportedUsage = usage;
+		this.#usageTimestamp = timestamp;
 		this.#estimatedPremiumRequests = premiumRequests === "estimated";
 	}
 
-	/** A wrapper reads its current attempt even when its content events are buffered. */
+	/** Read the active attempt live, but keep its last report when a new attempt starts. */
 	forwardProviderUsageFrom(source: AssistantMessageEventStream): void {
+		const previous = this.#usageDelegate?.providerReportedUsage;
+		if (previous) this.reportProviderUsage(previous);
 		this.#usageDelegate = source;
 	}
 
-	/** Synchronous read for the watchdog; a replacement usage object invalidates the report until decoded. */
+	/** Read the latest real report synchronously, even after the provider resets its output. */
 	get providerReportedUsage(): UsageSnapshot | undefined {
 		const delegated = this.#usageDelegate?.providerReportedUsage;
 		if (delegated) return delegated;
-		const message = this.#usageMessage;
-		if (!message || message.usage !== this.#reportedUsage) return undefined;
-		if (this.#estimatedPremiumRequests && message.usage.premiumRequests !== undefined) {
-			const { premiumRequests: _, ...usage } = message.usage;
-			return { usage, timestamp: message.timestamp };
+		const reported = this.#reportedUsage;
+		if (!reported) return undefined;
+		if (this.#estimatedPremiumRequests && reported.premiumRequests !== undefined) {
+			const { premiumRequests: _, ...usage } = reported;
+			return { usage, timestamp: this.#usageTimestamp };
 		}
-		return message;
+		return { usage: reported, timestamp: this.#usageTimestamp };
 	}
 
 	constructor() {

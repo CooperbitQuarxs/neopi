@@ -380,7 +380,6 @@ export function streamKiro(model: Model, context: Context, options: KiroOptions 
 			const firstEventTimeoutMs = options.streamFirstEventTimeoutMs ?? getStreamFirstEventTimeoutMs(idleTimeoutMs);
 			for (let attemptNumber = 1; ; attemptNumber++) {
 				attempt = new KiroAttempt(model, stream, timestamp);
-				stream.reportProviderUsage(undefined);
 				const watchdog = armPreResponseTimeout(options.signal, firstEventTimeoutMs);
 				// Aborted by the watchdogs and before a retry: the frame decoder holds the
 				// body's reader lock while a read is pending, so only aborting the fetch

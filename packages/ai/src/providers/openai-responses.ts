@@ -1100,6 +1100,7 @@ const streamOpenAIResponsesOnce = (
 				});
 				return true;
 			};
+			const onReportedUsage = () => stream.reportProviderUsage(output, "estimated");
 			const openResponsesStreamWithFallbacks = async (): Promise<AsyncIterable<ResponseStreamEvent>> => {
 				let openaiStream: AsyncIterable<ResponseStreamEvent>;
 				try {
@@ -1226,7 +1227,10 @@ const streamOpenAIResponsesOnce = (
 					}
 				} catch (error) {
 					if (error instanceof OpenAIResponsesRequestRejection) {
-						throwOpenAIResponsesEventError(error.event, output, model.provider);
+						throwOpenAIResponsesEventError(error.event, output, model, {
+							onReportedUsage,
+							requestServiceTier: options?.serviceTier,
+						});
 					}
 					throw error;
 				}
@@ -1235,7 +1239,6 @@ const streamOpenAIResponsesOnce = (
 			let openaiStream = await openResponsesStreamWithFallbacks();
 			if (premiumRequestsTotal !== undefined) output.usage.premiumRequests = premiumRequestsTotal;
 			stream.push({ type: "start", partial: output });
-			const onReportedUsage = () => stream.reportProviderUsage(output, "estimated");
 
 			const nativeOutputItems: Array<Record<string, unknown>> = [];
 			let transientStreamRetryAttempt = 0;
