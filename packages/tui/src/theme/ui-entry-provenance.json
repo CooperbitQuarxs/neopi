@@ -154,8 +154,32 @@
 		},
 		{
 			"version": "18.4.9",
-			"previous": "7853b4e499936f9dcc13c9b64adb55f6b342aabf",
+			"previous": "2b023d1b80133c523d66412602d99b5427408395",
 			"through": "d3a32f6c9e2db84a54741464099422b8f2b2ad51",
+			"entries": {
+				"keybindings": [],
+				"statusSegments": [],
+				"roles": [],
+				"composerShapes": [],
+				"features": []
+			}
+		},
+		{
+			"version": "18.4.4+main.20260930",
+			"previous": "5a4dde457446bfb7dc0c41fcc323afdcdbbe2e05",
+			"through": "2b023d1b80133c523d66412602d99b5427408395",
+			"entries": {
+				"keybindings": [],
+				"statusSegments": [],
+				"roles": [],
+				"composerShapes": [],
+				"features": []
+			}
+		},
+		{
+			"version": "18.4.4+main.20260929",
+			"previous": "7853b4e499936f9dcc13c9b64adb55f6b342aabf",
+			"through": "5a4dde457446bfb7dc0c41fcc323afdcdbbe2e05",
 			"entries": {
 				"keybindings": [],
 				"statusSegments": [],

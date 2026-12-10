@@ -1,5 +1,5 @@
 import { t } from "@oh-my-pi/pi-utils/i18n";
-import { uiProvenanceSuffix } from "../theme/provenance";
+import { provenanceSuffix, uiProvenanceSuffix } from "../theme/provenance";
 import type { UsageReport } from "@oh-my-pi/pi-ai/usage";
 import { bottomBorder, dividerSplit, PanelRows, row, topBorderSplit } from "../chrome/overlay-box";
 import { sanitizeStatusText } from "../chrome/shared";
@@ -987,7 +987,7 @@ export class StatusLineConfigOverlayComponent implements Component {
 				const shape = this.#shapes.find(option => option.value === this.#composerShape);
 				return style(
 					t("overlays.status_line_config.composer_cycle", {
-						label: `${sanitizeStatusText(shape?.label ?? this.#composerShape)}`,
+						label: sanitizeStatusText(shape?.label ?? this.#composerShape) + provenanceSuffix(shape?.provenance),
 					}),
 				);
 			}

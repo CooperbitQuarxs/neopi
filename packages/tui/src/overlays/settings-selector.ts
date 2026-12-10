@@ -1,4 +1,4 @@
-import { provenanceSuffix } from "../theme/provenance";
+import { provenanceGlyph, provenanceSuffix } from "../theme/provenance";
 import { slugify } from "@oh-my-pi/pi-utils";
 import { getLocale, t, type Locale } from "@oh-my-pi/pi-utils/i18n";
 import type { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
@@ -1341,7 +1341,7 @@ export class SettingsSelectorComponent implements Component {
 				}
 				const options = this.#submenuOptions(def).map(o => ({
 					value: o.value,
-					label: o.label,
+					label: o.provenance ? `${o.label} ${provenanceGlyph(o.provenance)}` : o.label,
 					detail: o.description,
 				}));
 				// Few short plain choices segment; described ones and live-previewed ones

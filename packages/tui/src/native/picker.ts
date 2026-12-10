@@ -22,7 +22,8 @@ import type { KeyName } from "../key-hint-format";
 import { getKeybindings, type Keybinding } from "../keybindings";
 import type { Input } from "../components/input";
 import type { SelectItem, SelectList } from "../components/select-list";
-import { col, node } from "./describe";
+import { provenanceColor, provenanceGlyph } from "../theme/provenance";
+import { col, node, span } from "./describe";
 import type { NativeChild, NativeNode, NativeUiEvent } from "./node";
 
 /** The picker sheet; `preview` children fill its preview pane. */
@@ -258,7 +259,9 @@ export function selectListPicker(list: SelectList, o: SelectPickerOptions): TspP
 	const view = list.pickerView();
 	const items: TspPickerItem[] = view.items.map(item => ({
 		id: item.value,
-		label: item.label,
+		label: item.provenance
+			? [span(item.label), span(` ${provenanceGlyph(item.provenance)}`, provenanceColor(item.provenance))]
+			: item.label,
 		...(item.description ? { detail: item.description } : {}),
 		...(item.disabled ? { disabled: true as const } : {}),
 		...o.decorate?.(item),

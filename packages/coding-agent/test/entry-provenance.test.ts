@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { CombinedAutocompleteProvider } from "@oh-my-pi/pi-tui";
+import { getComposerShapeOption } from "@oh-my-pi/pi-tui/overlays/composer-shape-registry";
 import { SettingsSelectorComponent } from "@oh-my-pi/pi-tui/overlays/settings-selector";
 import { createTheme, getBuiltinThemes } from "@oh-my-pi/pi-tui/theme/loader";
 import { ensureThemeSync, setThemeInstance, theme } from "@oh-my-pi/pi-tui/theme/theme";
@@ -91,4 +92,32 @@ test("Session Update Channel help distinguishes local overrides from rollback ho
 	expect(updateChannel.ui!.description).toContain("persisted Global change to a different channel");
 	expect(updateChannel.ui!.description).toContain("successful `npi update stable|nightly`");
 	expect(updateChannel.ui!.description).toContain("Project, Session and process overrides do not");
+});
+
+test("Composer Shape chooser renders bronze names without changing the submitted shape", () => {
+	ensureThemeSync();
+	const edited = Settings.isolated({ "composer.shape": "band" });
+	const host = createSettingsHost(edited);
+	const label = host.entries.find(entry => entry.path === "composer.shape")!.ui!.label;
+	const selector = new SettingsSelectorComponent(
+		{
+			availableThinkingLevels: [],
+			thinkingLevel: undefined,
+			availableThemes: [],
+			providers: [],
+			settings: host,
+			plugins: createPluginSettingsHost(process.cwd()),
+		},
+		{ onChange: () => {}, onCancel: () => {} },
+	);
+	selector.handleInput("/");
+	for (const character of label) selector.handleInput(character);
+	selector.handleInput("\r");
+	selector.handleInput("\r");
+	const mark = theme.fg("provenanceBronze", theme.symbol("provenance.star"));
+	const boxLabel = getComposerShapeOption("box")!.label;
+	expect(selector.render(150).some(line => line.includes(boxLabel) && line.includes(mark))).toBe(true);
+	selector.handleInput("\x1b[B");
+	selector.handleInput("\r");
+	expect(host.get("composer.shape")).toBe("box");
 });

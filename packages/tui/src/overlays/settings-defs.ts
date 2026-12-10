@@ -132,6 +132,8 @@ export type SubmenuOption<V extends string = string> = {
 	value: V;
 	label: string;
 	description?: string;
+	/** Display-only origin; never part of the label or accepted value. */
+	provenance?: EntryProvenance;
 };
 
 export interface UiBase {
