@@ -1,11 +1,21 @@
 import { createHash } from "node:crypto";
-import { $env, isRecord, stableStringifyJson } from "@oh-my-pi/pi-utils";
+import { isOfficialAnthropicApiUrl } from "@oh-my-pi/pi-catalog/compat/anthropic";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { isRecord, stableStringifyJson } from "@oh-my-pi/pi-utils";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import { fingerprintCredential } from "../auth/credential-binding";
 import { type ApiKeyResolver, NO_AUTH_SENTINEL, type ResolvedApiKey } from "../auth-retry";
-import { resolveAnthropicBaseUrl } from "../providers/anthropic-http-options";
-import { isAnthropicMessagesModel, isResponsesFamilyApi } from "../providers/transform-messages";
-import type { Api, AssistantMessage, Context, Model, ProviderPayload, SimpleStreamOptions } from "../types";
+import { servedModelFromAnthropicSignature } from "../providers/anthropic-signature";
+import type {
+	Api,
+	AssistantMessage,
+	Context,
+	Model,
+	ProviderPayload,
+	ReplayTarget,
+	SimpleStreamOptions,
+} from "../types";
+import { isReasoningSourceSignature } from "../utils/reasoning-source";
 import type { AuthGatewayRouteOptions } from "./dispatch";
 
 const MAX_REPLAY_ARTIFACTS = 8192;
@@ -25,7 +35,7 @@ function artifactKey(scope: string, kind: string, value: unknown): string {
 		.digest("hex");
 }
 
-function opaqueArtifact(block: AssistantMessage["content"][number], anthropic: boolean): Artifact | undefined {
+function opaqueArtifact(block: AssistantMessage["content"][number], kind?: ReplayTarget["kind"]): Artifact | undefined {
 	if (block.type === "thinking" && block.thinkingSignature) {
 		try {
 			const value: unknown = JSON.parse(block.thinkingSignature);
@@ -38,7 +48,9 @@ function opaqueArtifact(block: AssistantMessage["content"][number], anthropic: b
 		} catch {
 			// Claude signatures aren't serialized Responses reasoning items.
 		}
-		if (anthropic) return { kind: "anthropic", value: ["thinking", block.thinking, block.thinkingSignature] };
+		if (kind === "anthropic" || !isReasoningSourceSignature(block.thinkingSignature)) {
+			return { kind: "anthropic", value: ["thinking", block.thinking, block.thinkingSignature] };
+		}
 	}
 	if (block.type === "redactedThinking") return { kind: "anthropic", value: ["redacted", block.data] };
 	if (block.type === "anthropicServerTool") return { kind: "anthropic", value: ["server_tool", block.block] };
@@ -59,8 +71,23 @@ function payloadNeedsProof(payload: ProviderPayload | undefined, assistant: bool
 	);
 }
 
+function allowsAnthropicIssuer(target: ReplayTarget, model: Model<Api>, issuer: string): boolean {
+	if (target.wireModel === issuer) return true;
+	// Only accept published alias → dated snapshot pairs on the first-party
+	// route. A pinned snapshot cannot match another snapshot of the same family.
+	return (
+		model.provider === "anthropic" &&
+		isOfficialAnthropicApiUrl(target.endpoint) &&
+		!/-\d{8}$/.test(target.wireModel) &&
+		/-\d{8}$/.test(issuer) &&
+		issuer.slice(0, -9) === target.wireModel &&
+		Boolean(getBundledModel("anthropic", target.wireModel) && getBundledModel("anthropic", issuer))
+	);
+}
+
 function replayScope(
 	model: Model<Api>,
+	target: ReplayTarget,
 	key: ResolvedApiKey,
 	options: SimpleStreamOptions,
 	boot: AuthGatewayRouteOptions,
@@ -68,13 +95,13 @@ function replayScope(
 	if (
 		model.resolveHeaders ||
 		model.transport ||
+		options.onPayload ||
 		key.apiKey === NO_AUTH_SENTINEL ||
 		Object.keys(model.headers ?? {}).some(name => ACCOUNT_HEADER.test(name)) ||
 		Object.keys(options.headers ?? {}).some(name => ACCOUNT_HEADER.test(name))
 	)
 		return undefined;
-	const deployment = isAnthropicMessagesModel(model) ? resolveAnthropicBaseUrl(model, key.apiKey) : model.baseUrl;
-	if (!deployment) return undefined;
+	if (!target.endpoint) return undefined;
 	const row =
 		key.credentialId === undefined
 			? undefined
@@ -85,17 +112,12 @@ function replayScope(
 			? createHash("sha256").update(key.apiKey).digest("hex")
 			: undefined;
 	if (!account) return undefined;
-	const azureOverrides =
-		model.api === "azure-openai-responses"
-			? [$env.AZURE_OPENAI_BASE_URL, $env.AZURE_OPENAI_RESOURCE_NAME]
-			: undefined;
-	return JSON.stringify([
+	return stableStringifyJson([
 		boot.client?.name,
 		model.provider,
 		model.api,
 		model.id,
-		deployment,
-		azureOverrides,
+		target,
 		account,
 		key.oauthIdentity?.inferenceRegion,
 		options.userProfileId,
@@ -107,21 +129,23 @@ export class GatewayReplayProvenance {
 	readonly #issued = new LRUCache<string, true>({ max: MAX_REPLAY_ARTIFACTS });
 
 	bind(options: SimpleStreamOptions, boot: AuthGatewayRouteOptions, responsesIngress = false) {
-		let issuance: { scope: string; model: Model<Api>; anthropic: boolean } | undefined;
+		let issuance: { scope: string; model: Model<Api>; target: ReplayTarget } | undefined;
 		const wrap =
 			(resolve: ApiKeyResolver): ApiKeyResolver =>
 			async input => {
+				issuance = undefined;
 				const key = await resolve(input);
 				if (!key || typeof key === "string") return key;
+				let unprovenRoute = false;
 				return {
 					...key,
-					prepareContext: (context: Context, model: Model<Api>): Context => {
-						// Runs after variant/glyph preparation, on every auth attempt.
-						// A rotated credential never receives context prepared for its predecessor.
-						const anthropic = isAnthropicMessagesModel(model);
-						const responses = isResponsesFamilyApi(model.api);
-						const scope = anthropic || responses ? replayScope(model, key, options, boot) : undefined;
-						issuance = scope === undefined ? undefined : { scope, model, anthropic };
+					prepareReplayContext: (context, model, target) => {
+						// An unproven wrapper cannot opt into receipts by invoking a
+						// known inner adapter later in the same credential attempt.
+						unprovenRoute ||= target === undefined;
+						const scope = target && !unprovenRoute ? replayScope(model, target, key, options, boot) : undefined;
+						issuance = scope !== undefined && target ? { scope, model, target } : undefined;
+						const responses = target?.kind === "responses" && !unprovenRoute;
 						const matches = (kind: string, value: unknown): boolean =>
 							scope !== undefined && this.#issued.get(artifactKey(scope, kind, value)) === true;
 						let messages: Context["messages"] | undefined;
@@ -130,11 +154,10 @@ export class GatewayReplayProvenance {
 								let verified = false;
 								let content: AssistantMessage["content"] | undefined;
 								for (const [blockIndex, block] of message.content.entries()) {
-									const artifact = opaqueArtifact(block, anthropic);
+									const artifact = opaqueArtifact(block, target?.kind);
 									if (
 										!artifact ||
-										((artifact.kind === "responses" ? responses : anthropic) &&
-											matches(artifact.kind, artifact.value))
+										(artifact.kind === target?.kind && matches(artifact.kind, artifact.value))
 									) {
 										verified ||= artifact !== undefined;
 										content?.push(block);
@@ -190,17 +213,20 @@ export class GatewayReplayProvenance {
 					(message.stopReason !== "stop" && message.stopReason !== "toolUse" && message.stopReason !== "length")
 				)
 					return;
-				const { scope, model, anthropic } = issuance;
-				if (
-					message.provider !== model.provider ||
-					message.api !== model.api ||
-					message.model !== model.id ||
-					(message.upstreamModel !== undefined && message.upstreamModel !== model.id)
-				)
-					return;
+				const { scope, model, target } = issuance;
+				if (message.provider !== model.provider || message.api !== model.api || message.model !== model.id) return;
+				if (target.kind === "anthropic") {
+					if (message.upstreamModel && !allowsAnthropicIssuer(target, model, message.upstreamModel)) return;
+					for (const block of message.content) {
+						if (block.type !== "thinking" || !block.thinkingSignature) continue;
+						const issuer = servedModelFromAnthropicSignature(block.thinkingSignature);
+						if (issuer && !allowsAnthropicIssuer(target, model, issuer)) return;
+					}
+				}
 				for (const block of message.content) {
-					const artifact = opaqueArtifact(block, anthropic);
-					if (artifact) this.#issued.set(artifactKey(scope, artifact.kind, artifact.value), true);
+					const artifact = opaqueArtifact(block, target.kind);
+					if (artifact?.kind === target.kind)
+						this.#issued.set(artifactKey(scope, artifact.kind, artifact.value), true);
 				}
 				if (payloadNeedsProof(message.providerPayload, true))
 					this.#issued.set(artifactKey(scope, "payload", message.providerPayload), true);

@@ -516,7 +516,21 @@ export type OpenAIResponseInclude =
 	| "reasoning.encrypted_content"
 	| "message.output_text.logprobs";
 
+/** @internal An adapter's resolved target for account-bound history replay. */
+export interface ReplayTarget {
+	kind: "anthropic" | "responses";
+	endpoint: string;
+	wireModel: string;
+	/** Additional routing that can change the upstream behind a stable model id. */
+	routing?: unknown;
+}
+
+/** @internal Undefined target means dispatch cannot prove where the history will go. */
+export type PrepareReplayContext = (context: Context, model: Model<Api>, target?: ReplayTarget) => Context;
+
 export interface StreamOptions {
+	/** @internal Gateway-only credential attempt hook, never a wire option. */
+	prepareReplayContext?: PrepareReplayContext;
 	temperature?: number;
 	topP?: number;
 	topK?: number;

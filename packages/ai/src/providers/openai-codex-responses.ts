@@ -1390,7 +1390,7 @@ export async function buildTransformedCodexRequestBody(
 ): Promise<RequestBody> {
 	const input = convertMessages(model, context);
 	const params: RequestBody = {
-		model: model.requestModelId ?? model.id,
+		model: codexWireModel(model),
 		input: inputPrefix?.length ? [...inputPrefix, ...input] : input,
 		stream: true,
 		prompt_cache_key: promptCacheKey,
@@ -3228,6 +3228,12 @@ export const streamOpenAICodexResponses: StreamFunction<"openai-codex-responses"
 		let requestContext: CodexRequestContext | undefined;
 
 		try {
+			context =
+				options?.prepareReplayContext?.(context, model, {
+					kind: "responses",
+					endpoint: resolveCodexResponsesUrl(model.baseUrl),
+					wireModel: codexWireModel(model),
+				}) ?? context;
 			requestContext = await buildCodexRequestContext(model, context, options);
 			const initialTransport = await openInitialCodexEventStream(model, options, requestSetup, requestContext);
 			const runtime = new CodexStreamRuntime({
@@ -3341,7 +3347,7 @@ export async function prewarmOpenAICodexResponses(
 	const requestIdentity = createCodexCompatibilityIdentity(metadataSession);
 	const attestation = await getCodexAttestationHeader(accountId);
 	const routedRequest: Pick<RequestBody, "model" | "service_tier"> = {
-		model: model.requestModelId ?? model.id,
+		model: codexWireModel(model),
 	};
 	applyOpenAIServiceTier(routedRequest, options?.serviceTier, model);
 	const headers = logger.time(
@@ -4308,6 +4314,10 @@ function redactHeaders(headers: Headers): Record<string, string> {
 		redacted[key] = value;
 	}
 	return redacted;
+}
+
+function codexWireModel(model: Model<"openai-codex-responses">): string {
+	return model.requestModelId ?? model.id;
 }
 
 /** Resolve a Codex Responses endpoint exactly as the chat and compaction transports do. */

@@ -1034,7 +1034,20 @@ function streamDispatch<TApi extends Api>(
 	// Check custom API registry first (extension-provided APIs like "vertex-claude-api")
 	const customApiProvider = getCustomApi(model.api);
 	if (customApiProvider) {
-		return customApiProvider.stream(model, context, { ...requestOptions, waitForTerminalDrain: limited });
+		return customApiProvider.stream(model, requestOptions.prepareReplayContext?.(context, model) ?? context, {
+			...requestOptions,
+			waitForTerminalDrain: limited,
+		});
+	}
+	if (
+		requestOptions.prepareReplayContext &&
+		(model.provider === "gitlab-duo" ||
+			model.api === "gitlab-duo-agent" ||
+			model.api === "google-vertex" ||
+			model.api === "bedrock-converse-stream" ||
+			model.api === "factory-droid-agent")
+	) {
+		context = requestOptions.prepareReplayContext(context, model);
 	}
 
 	if (model.provider === "gitlab-duo") {
@@ -1098,6 +1111,15 @@ function streamDispatch<TApi extends Api>(
 			context,
 			providerOptions as OptionsForApi<"openai-responses">,
 		);
+	}
+	if (
+		providerOptions.prepareReplayContext &&
+		api !== "anthropic-messages" &&
+		api !== "openai-responses" &&
+		api !== "openai-codex-responses" &&
+		api !== "azure-openai-responses"
+	) {
+		context = providerOptions.prepareReplayContext(context, providerModel);
 	}
 	switch (api) {
 		case "anthropic-messages": {
@@ -1503,13 +1525,13 @@ function streamSimpleRequest<TApi extends Api>(
 					apiKey,
 					credentialId,
 					oauthIdentity,
+					prepareReplayContext: credentialScope?.prepareReplayContext,
 					fetch: wrapFetchForCredentialScope(requestOptions.fetch ?? fetch, credentialScope),
 				};
-				const attemptContext = credentialScope?.prepareContext?.(context, model) ?? context;
 				const inner =
 					observation && canObserve
-						? providerSendScope.run(send, () => streamSimpleRequest(model, attemptContext, attemptOptions))
-						: streamSimpleRequest(model, attemptContext, attemptOptions);
+						? providerSendScope.run(send, () => streamSimpleRequest(model, context, attemptOptions))
+						: streamSimpleRequest(model, context, attemptOptions);
 				for await (const event of inner) {
 					if (credentialId !== undefined) {
 						if ("partial" in event) event.partial.credentialId = credentialId;
@@ -1763,6 +1785,18 @@ function streamSimpleDispatch<TApi extends Api>(
 	context: Context,
 	requestOptions: SimpleStreamOptions,
 ): AssistantMessageEventStream {
+	// These paths bypass the adapters that can attest the resolved replay target.
+	if (
+		requestOptions.prepareReplayContext &&
+		(model.transport === "pi-native" ||
+			model.provider === "gitlab-duo" ||
+			model.api === "gitlab-duo-agent" ||
+			model.provider === "kimi-code" ||
+			model.provider === "synthetic" ||
+			getCustomApi(model.api))
+	) {
+		context = requestOptions.prepareReplayContext(context, model);
+	}
 	// Pi-native transport short-circuits the per-provider dispatch entirely:
 	// the gateway resolves provider + credential server-side, so we don't
 	// need an `apiKey` from `getEnvApiKey` here — `options.apiKey` carries
@@ -2184,6 +2218,7 @@ function mapOptionsForApi<TApi extends Api>(
 		apiKey: apiKey ?? (typeof options?.apiKey === "string" ? options.apiKey : undefined),
 		credentialId: options?.credentialId,
 		oauthIdentity: options?.oauthIdentity,
+		prepareReplayContext: options?.prepareReplayContext,
 		cacheRetention: options?.cacheRetention,
 		headers: options?.headers,
 		initiatorOverride: options?.initiatorOverride,

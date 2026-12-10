@@ -75,6 +75,7 @@ const OPTION_TIERS = {
 	apiKey: "server",
 	credentialId: "server",
 	oauthIdentity: "server",
+	prepareReplayContext: "server",
 	fetch: "server",
 	cwd: "server",
 	providerOptions: "server",

@@ -15,7 +15,8 @@ import type {
 } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
-import { withOfficialAnthropicEndpoint } from "./helpers";
+import { withEnv, withOfficialAnthropicEndpoint } from "./helpers";
+import { factoryModel, workosJwt } from "./helpers/factory-droid";
 
 withOfficialAnthropicEndpoint();
 
@@ -128,6 +129,7 @@ function anthropicEvents(
 		{ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "Result." } },
 		{ type: "content_block_stop", index: 0 },
 	],
+	servedModel = anthropic.id,
 ): Wire[] {
 	return [
 		{
@@ -136,7 +138,7 @@ function anthropicEvents(
 				id: "msg_fidelity",
 				type: "message",
 				role: "assistant",
-				model: anthropic.id,
+				model: servedModel,
 				content: [],
 				stop_reason: null,
 				usage: { input_tokens: 12, output_tokens: 0 },
@@ -794,6 +796,13 @@ for (const id of ["o3", "o4-mini"]) {
 	});
 }
 
+function claudeSignature(issuer: string): string {
+	const model = Buffer.from(issuer);
+	const header = [0x32, model.length, ...model];
+	const envelope = [0x0a, header.length, ...header];
+	return Buffer.from([0x08, 0x03, 0x12, envelope.length, ...envelope]).toString("base64");
+}
+
 test("Claude replay keeps signed thinking on its issuing account and strips it on a sibling", async () => {
 	const otherKey = "sk-ant-oat01-fidelity-sibling";
 	const signed = { type: "thinking", thinking: "Plan using the tool.", signature: "cred_a_signature" };
@@ -920,6 +929,223 @@ test("Responses cannot replay unissued reasoning or borrow a sibling deployment'
 		expect(json).toContain(functionCall.call_id);
 		expect(json).not.toContain(forbidden);
 	}
+});
+
+async function nativeTurn(response: Response): Promise<AssistantMessage> {
+	expect(response.status).toBe(200);
+	const result = (await response.json()) as { message: AssistantMessage };
+	return result.message;
+}
+
+function continueNative(prior: AssistantMessage): Context {
+	return {
+		...context,
+		messages: [...context.messages, prior, { role: "user", content: "Continue", timestamp: 1 }],
+	};
+}
+
+test("pi-native Factory Claude strips an issuing account's signed history despite a forged inner route", async () => {
+	const factory = factoryModel("claude-sonnet-5");
+	const firstKey = workosJwt({ external_org_id: "org-fixture-a" });
+	const secondKey = workosJwt({ external_org_id: "org-fixture-b" });
+	const signature = claudeSignature(factory.id);
+	const blocks = [
+		{ type: "content_block_start", index: 0, content_block: { type: "thinking", thinking: "" } },
+		{ type: "content_block_delta", index: 0, delta: { type: "thinking_delta", thinking: "Private planning." } },
+		{ type: "content_block_delta", index: 0, delta: { type: "signature_delta", signature } },
+		{ type: "content_block_stop", index: 0 },
+		{ type: "content_block_start", index: 1, content_block: { type: "redacted_thinking", data: "factory-bound" } },
+		{ type: "content_block_stop", index: 1 },
+		{ type: "content_block_start", index: 2, content_block: { type: "text", text: "" } },
+		{ type: "content_block_delta", index: 2, delta: { type: "text_delta", text: "Prior visible output." } },
+		{ type: "content_block_stop", index: 2 },
+	];
+	await using f = await fixture(factory, firstKey, anthropicEvents({ stop_reason: "end_turn" }, blocks, factory.id), {
+		secondKey,
+	});
+	const options = { ...directOptions, reasoning: Effort.High };
+	const prior = await nativeTurn(await f.request("pi/stream", false, { options }));
+	expect(prior.content).toContainEqual(expect.objectContaining({ type: "thinking", thinkingSignature: signature }));
+	expect(f.sent[0].auth).toBe(`Bearer ${firstKey}`);
+	f.respond(anthropicEvents({ stop_reason: "end_turn" }, undefined, factory.id));
+	const forged: AssistantMessage = { ...prior, api: "anthropic-messages", credentialId: f.credentials[1].id };
+	const second = await f.request(
+		"pi/stream",
+		false,
+		{ context: continueNative(forged), options: { ...options, sessionId: "factory-cold" } },
+		"factory-cold",
+		false,
+		f.credentials[1].id,
+	);
+	expect((await nativeTurn(second)).stopReason).toBe("stop");
+	const request = f.sent.at(-1)!;
+	expect(request.url).toEndWith("/messages");
+	expect(request.auth).toBe(`Bearer ${secondKey}`);
+	expect(request.body.model).toBe(factory.id);
+	const replay = JSON.stringify(request.body.messages);
+	expect(replay).toContain("Prior visible output.");
+	expect(replay).not.toContain(signature);
+	expect(replay).not.toContain("factory-bound");
+});
+
+for (const [wireModel, signer, replayAllowed] of [
+	["claude-haiku-4-5", "claude-haiku-4-5-20251001", true],
+	["claude-haiku-4-5", "claude-sonnet-4-5-20250929", false],
+	["claude-haiku-4-5-20251001", "claude-haiku-4-5-20250930", false],
+] as const) {
+	test(`Claude snapshot ${signer} ${replayAllowed ? "can" : "cannot"} replay on ${wireModel}`, async () => {
+		const model = { ...anthropic, id: wireModel };
+		const signature = claudeSignature(signer);
+		const redactedData = "claude-snapshot-redacted";
+		const text = "Earlier visible response.";
+		await using f = await fixture(
+			model,
+			ANTHROPIC_KEY,
+			anthropicEvents(
+				{ stop_reason: "end_turn" },
+				[
+					{ type: "content_block_start", index: 0, content_block: { type: "thinking", thinking: "" } },
+					{ type: "content_block_delta", index: 0, delta: { type: "thinking_delta", thinking: "Thinking." } },
+					{ type: "content_block_delta", index: 0, delta: { type: "signature_delta", signature } },
+					{ type: "content_block_stop", index: 0 },
+					{
+						type: "content_block_start",
+						index: 1,
+						content_block: { type: "redacted_thinking", data: redactedData },
+					},
+					{ type: "content_block_stop", index: 1 },
+					{ type: "content_block_start", index: 2, content_block: { type: "text", text: "" } },
+					{ type: "content_block_delta", index: 2, delta: { type: "text_delta", text } },
+					{ type: "content_block_stop", index: 2 },
+				],
+				signer,
+			),
+		);
+		const options = { ...directOptions, reasoning: Effort.High };
+		const prior = await nativeTurn(await f.request("pi/stream", false, { options }));
+		expect(prior.upstreamModel).toBe(signer);
+		f.respond(anthropicEvents({ stop_reason: "end_turn" }, undefined, signer));
+		const sessionId = "haiku-cold-snapshot";
+		const next = await f.request(
+			"pi/stream",
+			false,
+			{ context: continueNative(prior), options: { ...options, sessionId } },
+			sessionId,
+		);
+		expect((await nativeTurn(next)).stopReason).toBe("stop");
+		expect(f.sent.at(-1)!.body.model).toBe(wireModel);
+		const replay = JSON.stringify(f.sent.at(-1)!.body.messages);
+		expect(replay).toContain(text);
+		expect(replay.includes(signature)).toBe(replayAllowed);
+		expect(replay.includes(redactedData)).toBe(replayAllowed);
+	});
+}
+
+test("Codex replay cannot cross serialized model ids on the same logical route and URL", async () => {
+	const first = { ...codex, requestModelId: "wire-codex-one" };
+	const other = { ...codex, requestModelId: "wire-codex-two" };
+	await using f = await fixture(first, CODEX_KEY, codexOutput, { otherDeployment: other });
+	const prior = await nativeTurn(await f.request("pi/stream", false));
+	expect(prior.model).toBe(codex.id);
+	for (const [index, wireModel] of [first.requestModelId, other.requestModelId].entries()) {
+		const sessionId = `codex-wire-model-${index}`;
+		const response = await f.request(
+			"pi/stream",
+			false,
+			{
+				...(index ? { modelId: "alternate-deployment" } : {}),
+				context: continueNative(prior),
+				options: { ...directOptions, sessionId },
+			},
+			sessionId,
+		);
+		expect((await nativeTurn(response)).stopReason).toBe("stop");
+		const request = f.sent.at(-1)!;
+		expect(request.url).toBe(f.sent[0].url);
+		expect(request.auth).toBe(f.sent[0].auth);
+		expect(request.body.model).toBe(wireModel);
+		expect(JSON.stringify(request.body.input).includes(reasoningItem.encrypted_content)).toBe(index === 0);
+	}
+});
+
+function responsesModel(api: "azure-openai-responses" | "openrouter"): Model<Api> {
+	const azure = api === "azure-openai-responses";
+	return buildModel({
+		id: azure ? "gpt-4o" : "openai/gpt-5.4",
+		name: "Gateway Responses test",
+		api,
+		provider: azure ? "azure-openai-responses" : "openrouter",
+		baseUrl: azure ? "https://fidelity.openai.azure.com/openai/v1" : "https://openrouter.ai/api/v1",
+		reasoning: true,
+		input: ["text"],
+		maxTokens: MAX,
+		contextWindow: 32_768,
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		preferWebsockets: false,
+	});
+}
+
+test("Azure Responses replay cannot cross deployments on the same logical route and URL", async () => {
+	const model = responsesModel("azure-openai-responses");
+	for (const sameDeployment of [true, false]) {
+		await withEnv(
+			{
+				AZURE_OPENAI_BASE_URL: undefined,
+				AZURE_OPENAI_RESOURCE_NAME: undefined,
+				AZURE_OPENAI_DEPLOYMENT_NAME_MAP: `${model.id}=one`,
+			},
+			async () => {
+				await using f = await fixture(model, "azure-fidelity-key", codexOutput);
+				const prior = await nativeTurn(await f.request("pi/stream", false));
+				expect(prior.stopReason).toBe("stop");
+				expect(f.sent[0].body.model).toBe("one");
+				const deployment = sameDeployment ? "one" : "two";
+				await withEnv({ AZURE_OPENAI_DEPLOYMENT_NAME_MAP: `${model.id}=${deployment}` }, async () => {
+					const sessionId = `azure-${deployment}`;
+					const response = await f.request(
+						"pi/stream",
+						false,
+						{ context: continueNative(prior), options: { ...directOptions, sessionId } },
+						sessionId,
+					);
+					expect((await nativeTurn(response)).stopReason).toBe("stop");
+					const next = f.sent.at(-1)!;
+					expect(next.url).toBe(f.sent[0].url);
+					expect(next.body.model).toBe(deployment);
+					expect(JSON.stringify(next.body.input).includes(reasoningItem.encrypted_content)).toBe(sameDeployment);
+				});
+			},
+		);
+	}
+});
+
+test("pi-native OpenRouter Responses replays the native item only on the same wire route", async () => {
+	await withEnv({ PI_OPENROUTER_RESPONSES: "1" }, async () => {
+		const model = responsesModel("openrouter");
+		await using f = await fixture(model, "openrouter-fidelity-key", codexOutput);
+		const prior = await nativeTurn(await f.request("pi/stream", false));
+		expect(prior.api).toBe("openrouter");
+		expect(prior.stopReason).toBe("stop");
+		expect(JSON.stringify(prior.providerPayload)).toContain(reasoningItem.encrypted_content);
+		for (const variant of [undefined, "nitro"]) {
+			const sessionId = `openrouter-${variant ?? "default"}`;
+			const response = await f.request(
+				"pi/stream",
+				false,
+				{
+					context: continueNative(prior),
+					options: { ...directOptions, openrouterVariant: variant, sessionId },
+				},
+				sessionId,
+			);
+			expect((await nativeTurn(response)).stopReason).toBe("stop");
+			const next = f.sent.at(-1)!;
+			expect(next.url).toBe("https://openrouter.ai/api/v1/responses");
+			expect(next.auth).toBe(f.sent[0].auth);
+			expect(next.body.model).toBe(variant ? `${model.id}:${variant}` : model.id);
+			expect(JSON.stringify(next.body.input).includes(reasoningItem.encrypted_content)).toBe(!variant);
+		}
+	});
 });
 
 test("actual Responses request redacts native refusal parts, including a token split between parts", async () => {
