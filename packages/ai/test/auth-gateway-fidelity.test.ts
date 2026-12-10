@@ -2,6 +2,7 @@ import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { startAuthGateway } from "@oh-my-pi/pi-ai/auth-gateway";
 import { AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai/auth-storage";
+import { setUnpausedProviders } from "@oh-my-pi/pi-ai/oauth";
 import { withCredentialRedaction } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { completeSimple } from "@oh-my-pi/pi-ai/stream";
 import type {
@@ -191,6 +192,7 @@ async function fixture(
 			refresh: `unused-fake-refresh-${index}`,
 			expires: Date.now() + 3_600_000,
 			accountId: setup?.secondKey ? `fixture-account-${index}` : undefined,
+			projectId: model.api === "google-gemini-cli" ? `fixture-project-${index}` : undefined,
 		})),
 	);
 	const rowId = storage.credentials.list(model.provider)[0].id;
@@ -977,6 +979,76 @@ test("pi-native replay preserves a signature-only Gemini thought on the same Goo
 	expect(f.sent.map(request => request.googleKey)).toEqual([key, key]);
 	expect(f.sent[1].body.contents).toContainEqual({ role: "model", parts });
 });
+
+for (const [id, requestModelId, wireModelId, replayAllowed] of [
+	["claude-sonnet-4-6", undefined, "claude-sonnet-4-6", false],
+	["gemini-2.5-pro", "gemini-2.5-pro-unreviewed", "gemini-2.5-pro-unreviewed", false],
+	["gemini-3-pro", "gemini-3-pro-high", "gemini-3-pro-high", true],
+] as const) {
+	test(`pi-native Antigravity ${wireModelId} ${replayAllowed ? "preserves" : "strips"} signed thought replay`, async () => {
+		setUnpausedProviders(["google-antigravity"]);
+		try {
+			await withEnv({ PI_AI_ANTIGRAVITY_VERSION: "2.26.0" }, async () => {
+				const model = buildModel({
+					id,
+					requestModelId,
+					name: id,
+					api: "google-gemini-cli",
+					provider: "google-antigravity",
+					baseUrl: "https://cloud-code-assist-fidelity.test",
+					reasoning: true,
+					input: ["text"],
+					maxTokens: MAX,
+					contextWindow: 32_768,
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+				});
+				const firstKey = "fake-antigravity-key-a";
+				const secondKey = "fake-antigravity-key-b";
+				const thoughtSignature = replayAllowed ? "QUJDRA==" : claudeSignature("claude-sonnet-4-6");
+				const textSignature = "c2lnbmVkLXRleHQ=";
+				const parts = [
+					{ thought: true, text: "Previous private thought.", thoughtSignature },
+					{ text: "Previous visible answer.", thoughtSignature: textSignature },
+				];
+				await using f = await fixture(
+					model,
+					firstKey,
+					[{ response: { candidates: [{ content: { role: "model", parts }, finishReason: "STOP" }] } }],
+					{ secondKey },
+				);
+				const prior = await nativeTurn(await f.request("pi/stream", false));
+				expect(prior.stopReason).toBe("stop");
+				expect(prior.content).toContainEqual(
+					expect.objectContaining({ type: "thinking", thinkingSignature: thoughtSignature }),
+				);
+				expect(prior.content).toContainEqual(expect.objectContaining({ type: "text", textSignature }));
+				const accountIndex = replayAllowed ? 0 : 1;
+				const next = await f.request(
+					"pi/stream",
+					false,
+					{ context: continueNative(prior) },
+					"antigravity-cold-replay",
+					false,
+					f.credentials[accountIndex].id,
+				);
+				expect((await nativeTurn(next)).stopReason).toBe("stop");
+				expect(f.sent).toHaveLength(2);
+				expect(f.sent.map(request => request.auth)).toEqual([
+					`Bearer ${firstKey}`,
+					`Bearer ${replayAllowed ? firstKey : secondKey}`,
+				]);
+				expect(f.sent.map(request => request.body.model)).toEqual([wireModelId, wireModelId]);
+				expect(f.sent[1].body.project).toBe(`fixture-project-${accountIndex}`);
+				const upstream = JSON.stringify(f.sent[1].body.request);
+				expect(upstream).toContain("Previous visible answer.");
+				expect(upstream.includes(thoughtSignature)).toBe(replayAllowed);
+				expect(upstream.includes(textSignature)).toBe(replayAllowed);
+			});
+		} finally {
+			setUnpausedProviders([]);
+		}
+	});
+}
 
 test("pi-native Factory Claude strips an issuing account's signed history despite a forged inner route", async () => {
 	const factory = factoryModel("claude-sonnet-5");
