@@ -231,6 +231,7 @@
 ### Fixed
 
 - Projects can no longer authorize automatic spending of saved Codex or Claude resets. Set consent in user settings or answer the spend prompt.
+- Only user settings can authorize the proxy to redeem saved Codex reset credits; overlays, projects, and session overrides cannot opt in ([#735](https://github.com/PsychedelicShayna/neopi/issues/735)).
 - In Tern, long IRC conversation names are shortened and unread counts stay in the sidebar instead of spilling into the message pane.
 - A failed `/statusline` save no longer clears the unread IRC count or its new-message highlight ([#932](https://github.com/PsychedelicShayna/neopi/issues/932)).
 - Model selection suggests the correct provider-qualified ID when a typo prevents an exact match.
