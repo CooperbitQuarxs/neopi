@@ -381,6 +381,8 @@ export type AuthStorageOptions = {
 	usageProviderResolver?: (provider: Provider) => UsageProvider | undefined;
 	rankingStrategyResolver?: (provider: Provider) => CredentialRankingStrategy | undefined;
 	accountPolicies?: AuthAccountPolicies;
+	/** Operator-supplied proxy capacities, kept separate from the native account-policy cascade. */
+	gatewayCapacityPolicies?: AuthAccountPolicies;
 	/** Global reserve fallback for accounts without a matching reservePct policy. */
 	defaultReservePct?: number;
 	usageFetch?: typeof fetch;
@@ -887,7 +889,7 @@ export type ListResetCreditsOptions = {
 export type RedeemResetCreditOptions = {
 	target: ResetCreditTarget;
 	/** Bind an automatic Codex spend to the exact row, live offer and expiry collision. */
-	codexPlan?: { fingerprint: string; expiresAt: number; naturalResetAt: number };
+	codexPlan?: { fingerprint: string; offerFingerprint: string; expiresAt: number; naturalResetAt: number };
 	baseUrlResolver?: (provider: string) => string | undefined;
 	signal?: AbortSignal;
 };
@@ -1058,6 +1060,8 @@ export interface KeysApi {
 	): Promise<ResolvedApiKey | undefined>;
 	/** Stored-account gateway ranking, with no ambient credential or blocked-account fallback. */
 	rankGatewayPool?(options: GatewayPoolOptions): Promise<GatewayPoolRanking>;
+	/** Whether the active, entitled gateway pool has an operator-declared capacity. */
+	hasGatewayCapacity?(provider: string, accepts: (row: StoredAuthCredential) => boolean): Promise<boolean>;
 	/** Fingerprint one active stored row without consulting ambient runtime/config/env overrides. */
 	fingerprintPinned(credentialId: number, expectedProvider: string): Promise<string | undefined>;
 	/** Resolve a stored key reference for local secret checks; never refresh or select another row. */

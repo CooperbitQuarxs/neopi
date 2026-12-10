@@ -37,7 +37,7 @@ import { getCustomApi } from "../api-registry";
 import { readStoredCredentialHealth } from "../auth/health";
 import { USAGE_REPORT_TTL_MS } from "../auth/sqlite-credential-store";
 import type { StoredAuthCredential } from "../auth/types";
-import { isUsageLimitExhausted } from "../auth/usage-report";
+import { isUsageLimitExhausted, usageReportForWire } from "../auth/usage-report";
 import { hasAnthropicProbeAmbientAuth } from "../providers/anthropic";
 import { classifyGatewayError } from "../error/gateway";
 import * as anthropicMessages from "../providers/anthropic-messages-server";
@@ -423,9 +423,9 @@ function chatUsageSettler(
 		const withResponseTap = () => providerTransportResponseScope.run(meter?.onRequest, dispatch);
 		if (!drain?.trackTurn) return withResponseTap();
 		const countAttempt = providerTransportAttemptScope.getStore();
-		return providerTransportAttemptScope.run(() => {
+		return providerTransportAttemptScope.run(headers => {
 			const dispatchedAt = Date.now();
-			countAttempt?.();
+			countAttempt?.(headers);
 			// Low-level retries may never call onRetriedUsage. A new dispatch
 			// must not allow its report to account for the previous exchange.
 			retainIncomplete();
@@ -984,7 +984,7 @@ async function handleUsage(opts: AuthGatewayRouteOptions, signal: AbortSignal): 
 	// client struct (Swift widget, llm-git, ...) works against either endpoint.
 	const trimmed = reports
 		.filter(report => !opts.excludeProviders?.has(report.provider))
-		.map(({ raw: _raw, ...rest }) => rest);
+		.map(report => usageReportForWire(report));
 	return json(200, { generatedAt: Date.now(), reports: trimmed });
 }
 
@@ -1575,12 +1575,15 @@ export function createAuthGatewayRouter(
 					encodeError ? pathname : "/v1/videos/:id",
 					client?.memberId ?? null,
 					client?.name ?? null,
+					undefined,
+					undefined,
+					baseOpts.selectionHistory,
 				)
 			: undefined;
 		const response =
 			trace && (Object.hasOwn(FORMAT_ROUTES, pathname) || pathname === "/v1/pi/stream")
 				? await providerTransportAttemptScope.run(
-						() => trace.attempt(),
+						headers => trace.attempt(headers),
 						() => dispatch(req, peer, pathname, encodeError, client, trace),
 					)
 				: await dispatch(req, peer, pathname, encodeError, client, trace, ownerVideoPrincipal);
@@ -1601,6 +1604,7 @@ export function createAuthGatewayRouter(
 				done.resolve({ status, refused });
 			},
 			"owner_probe",
+			baseOpts.selectionHistory,
 		);
 		const diagnostics = new AuthGatewayProbeTrace(journal.id, probe, fingerprint);
 		diagnostics.ok("auth");
@@ -1633,8 +1637,8 @@ export function createAuthGatewayRouter(
 						status => diagnostics.receive(status),
 						() =>
 							providerTransportAttemptScope.run(
-								() => {
-									journal.attempt();
+								headers => {
+									journal.attempt(headers);
 									diagnostics.attempt();
 								},
 								() =>

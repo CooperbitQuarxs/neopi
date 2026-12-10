@@ -130,11 +130,14 @@ export function gatewaySelectionPolicy(storage: AuthStorage, settings: Settings)
 					const confirmed = report && planGatewayCodexReset(model.id, current, report, Date.now());
 					if (
 						!confirmed ||
+						!confirmed.offerFingerprint ||
+						confirmed.offerFingerprint !== planned.offerFingerprint ||
 						confirmed.expiresAt !== planned.expiresAt ||
 						confirmed.naturalResetAt !== planned.naturalResetAt ||
 						confirmed.window !== planned.window
 					)
 						return "not_redeemed";
+					const { offerFingerprint } = confirmed;
 					const { outcome } = await redeem(() =>
 						storage.resets.redeem({
 							target: {
@@ -142,10 +145,10 @@ export function gatewaySelectionPolicy(storage: AuthStorage, settings: Settings)
 								credentialId: row.id,
 								accountId,
 								orgId,
-								creditId: confirmed.creditId,
 							},
 							codexPlan: {
 								fingerprint,
+								offerFingerprint,
 								expiresAt: confirmed.expiresAt,
 								naturalResetAt: confirmed.naturalResetAt,
 							},

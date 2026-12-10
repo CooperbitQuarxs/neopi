@@ -99,6 +99,7 @@ export interface CredentialSelectorDeps {
 	store: AuthCredentialStore;
 	pool: CredentialPool;
 	policies: AccountPolicies;
+	gatewayCapacityPolicies?: AccountPolicies;
 	blocks: CredentialBlocks;
 	affinity: SessionAffinity;
 	usage: UsageService;
@@ -116,6 +117,14 @@ export class CredentialSelector {
 		this.#deps = deps;
 	}
 
+	async hasGatewayCapacity(provider: string, accepts: (row: StoredAuthCredential) => boolean): Promise<boolean> {
+		await this.#deps.pool.adoptExternalChanges();
+		const capacities = this.#deps.gatewayCapacityPolicies ?? this.#deps.policies;
+		return this.#deps.pool
+			.list(provider)
+			.some(row => capacities.forCredential(provider, row.credential)?.capacityClass !== undefined && accepts(row));
+	}
+
 	/** Rank canonical stored rows without borrowing the native session's fallback policy. */
 	async rankGatewayPool(options: GatewayPoolOptions): Promise<GatewayPoolRanking> {
 		const { provider, modelId, signal } = options;
@@ -126,6 +135,12 @@ export class CredentialSelector {
 			provider,
 			rows.map(row => row.credential),
 		);
+		const capacities = this.#deps.gatewayCapacityPolicies ?? this.#deps.policies;
+		if (capacities !== this.#deps.policies)
+			capacities.validateFor(
+				provider,
+				rows.map(row => row.credential),
+			);
 		const strategy = this.#deps.strategies(provider);
 		const context: CredentialRankingContext = { modelId };
 		const blockScopes = credentialBlockScopesForRequest(strategy, context, strategy?.blockScope?.(context));
@@ -174,6 +189,7 @@ export class CredentialSelector {
 			const liveReport = sameBinding && report?.provider === provider ? report : null;
 			const fresh = liveReport !== null && isFreshGatewayQuota(liveReport, at);
 			const policy = this.#deps.policies.forCredential(provider, before.credential);
+			const configuredCapacity = capacities.forCredential(provider, before.credential)?.capacityClass;
 			const observedCapacity = fresh ? claudeUsageCapacityClass(liveReport) : undefined;
 			const limits = liveReport ? reserveUsageLimits(strategy, liveReport, context) : [];
 			const windows: GatewayPoolWindow[] = limits.map(limit => {
@@ -189,13 +205,9 @@ export class CredentialSelector {
 			});
 			const view: GatewayPoolCandidate = {
 				credentialId: before.id,
-				capacityClass: policy?.capacityClass ?? observedCapacity ?? null,
+				capacityClass: configuredCapacity ?? observedCapacity ?? null,
 				capacitySource:
-					policy?.capacityClass !== undefined
-						? "operator"
-						: observedCapacity !== undefined
-							? "provider"
-							: "unknown",
+					configuredCapacity !== undefined ? "operator" : observedCapacity !== undefined ? "provider" : "unknown",
 				quota:
 					liveReport === null
 						? "missing"
@@ -266,7 +278,7 @@ export class CredentialSelector {
 				// Claude OAuth may switch across turns; do not treat an old Claude pin as routing authority.
 				affinity: sticky?.credentialId === row.id && !(provider === "anthropic" && row.credential.type === "oauth"),
 				priority: policy?.priority ?? 0,
-				reset: options.prioritizeReset ? reset : undefined,
+				reset: options.prioritizeReset && reset?.offerFingerprint ? reset : undefined,
 			});
 		}
 		return orderGatewayPool(ranking);

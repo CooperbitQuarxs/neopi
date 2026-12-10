@@ -7,6 +7,7 @@ import type { Api, AssistantMessage, FetchImpl, Model, Usage } from "../types";
 import { safetyStop } from "../utils/provider-stop-details";
 import { type AuthGatewayPriceDisposition, authGatewayPriceDisposition } from "./clients";
 import { setGatewayActivityHeaders } from "./http";
+import { AuthGatewayRequestSelection, type AuthGatewaySelectionHistory } from "./selection";
 import type { AuthGatewaySpendCharge } from "./spend";
 import { AuthGatewayVideoStore, type GatewayTrackedVideo } from "./video-store";
 
@@ -222,6 +223,7 @@ export class AuthGatewayActivity {
 /** Route-scoped accounting. Exactly one terminal record, even when the body outlives its HTTP handler. */
 export class AuthGatewayActivityRequest {
 	readonly id = crypto.randomUUID();
+	readonly selection: AuthGatewayRequestSelection | undefined;
 	readonly #at = Date.now();
 	#model: string | null = null;
 	#ownerModel: string | null = null;
@@ -242,7 +244,10 @@ export class AuthGatewayActivityRequest {
 		readonly key: string | null,
 		readonly onFinish?: (status: number, refused: boolean) => void,
 		readonly source?: StoredOutcome["source"],
-	) {}
+		selectionHistory?: AuthGatewaySelectionHistory,
+	) {
+		if (selectionHistory) this.selection = new AuthGatewayRequestSelection(selectionHistory, this.id, memberId);
+	}
 
 	selectModel(model: Model<Api>, listed: boolean): void {
 		this.selectRecordedModel(
@@ -272,13 +277,15 @@ export class AuthGatewayActivityRequest {
 		this.#reason = reason;
 	}
 
-	attempt(): void {
+	attempt(headers?: RequestInit["headers"]): void {
 		this.#attempts++;
+		this.selection?.attempt(this.#attempts, headers, this.listedModel);
 	}
 
 	wrapFetch(fetchImpl: FetchImpl): FetchImpl {
 		const wrapped: FetchImpl = (input, init) => {
-			if (!(init?.signal ?? (input instanceof Request ? input.signal : undefined))?.aborted) this.attempt();
+			if (!(init?.signal ?? (input instanceof Request ? input.signal : undefined))?.aborted)
+				this.attempt(init?.headers ?? (input instanceof Request ? input.headers : undefined));
 			return fetchImpl(input, init);
 		};
 		wrapped.preconnect = fetchImpl.preconnect;
@@ -324,7 +331,9 @@ export class AuthGatewayActivityRequest {
 		if (this.#finished) return;
 		this.#finished = true;
 		this.onFinish?.(httpStatus, reason === "upstream_refusal");
-		this.journal.record(this.#outcome(httpStatus, reason), this.memberId, this.key, this.#ownerModel);
+		const outcome = this.#outcome(httpStatus, reason);
+		this.selection?.finish(outcome.status, this.listedModel);
+		this.journal.record(outcome, this.memberId, this.key, this.#ownerModel);
 	}
 
 	/** Preserve the exact sanitized outcome alongside an immediate video debit. */

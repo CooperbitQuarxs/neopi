@@ -11,6 +11,19 @@ import type { AuthCredential } from "./types";
 
 const meterScopeId = /^[a-zA-Z0-9][a-zA-Z0-9._:/+ -]{0,127}$/;
 
+/** Common wire projection: raw provider payloads and internal offer references are not display data. */
+export function usageReportForWire({ raw: _raw, ...report }: UsageReport, includeResetOffers = false): UsageReport {
+	const resetCredits = report.resetCredits;
+	const credits = resetCredits?.credits;
+	if (!includeResetOffers && resetCredits && credits?.some(credit => credit.offerFingerprint !== undefined)) {
+		report.resetCredits = {
+			...resetCredits,
+			credits: credits.map(({ offerFingerprint: _offer, ...credit }) => credit),
+		};
+	}
+	return report;
+}
+
 /** Project a native report onto measurement fields, never copying display or account data. */
 export function normalizeMeterReport(report: UsageReport, provider: UsageReport["provider"]): UsageReport | undefined {
 	if (report.provider !== provider || !Number.isFinite(report.fetchedAt)) return undefined;
@@ -371,6 +384,7 @@ export function isFreshGatewayQuota(report: UsageReport, now: number): boolean {
 		Number.isFinite(oldest) &&
 		report.fetchedAt <= now &&
 		now - oldest <= 10 * 60_000 &&
+		report.metadata?.quotaFallback !== true &&
 		// The local legacy header merge has no per-window timestamps.
 		report.metadata?.headersUpdatedAt === undefined
 	);

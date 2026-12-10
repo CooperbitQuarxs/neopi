@@ -296,6 +296,8 @@ export interface RemoteAuthCredentialStoreOptions {
 	 * authorization.
 	 */
 	accountPool?: AuthBrokerAccountPool;
+	/** Broker-backed gateway only: keep opaque reset-offer identities in its private usage cache. */
+	includeResetOffers?: true;
 	/** Flush cadence for batched observed-usage reports. Default 10s. */
 	observedUsageFlushMs?: number;
 	/**
@@ -310,6 +312,7 @@ export interface RemoteAuthCredentialStoreOptions {
 
 export class RemoteAuthCredentialStore implements AuthCredentialStore {
 	readonly #client: AuthBrokerClient;
+	readonly #includeResetOffers: boolean;
 	readonly #streamSnapshots: boolean;
 	readonly #onSnapshot?: (snapshot: SnapshotResponse, generation: number) => void;
 	readonly #accountPool?: ReadonlyMap<string, ResolvedProviderPool>;
@@ -385,6 +388,7 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 
 	constructor(opts: RemoteAuthCredentialStoreOptions) {
 		this.#client = opts.client;
+		this.#includeResetOffers = opts.includeResetOffers === true;
 		this.#streamSnapshots = opts.streamSnapshots ?? true;
 		this.#observedUsageFlushMs = opts.observedUsageFlushMs ?? 10_000;
 		this.#backgroundIdleMs = opts.backgroundIdleMs ?? BACKGROUND_IDLE_MS;
@@ -1649,6 +1653,7 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 				provider,
 				maxAccountsPerProvider: this.#maxBrokerUsageAccounts(provider),
 				...(includeMeter && { includeMeter }),
+				...(this.#includeResetOffers && { includeResetOffers: true }),
 			})
 			.then(body => {
 				if (epoch !== this.#usageCacheEpoch) {

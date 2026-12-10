@@ -2,7 +2,12 @@ import { logger } from "@oh-my-pi/pi-utils";
 import { USAGE_REPORT_TTL_MS } from "./sqlite-credential-store";
 import type { UsageReport } from "../usage";
 import { claudeResetClearedBlockScopes, consumeClaudeResetCredit, listClaudeResetCredits } from "../usage/claude-reset";
-import { consumeCodexResetCredit, listCodexResetCredits, pickSoonestExpiringCredit } from "../usage/openai-codex-reset";
+import {
+	codexResetOfferFingerprint,
+	consumeCodexResetCredit,
+	listCodexResetCredits,
+	pickSoonestExpiringCredit,
+} from "../usage/openai-codex-reset";
 import { deterministicUuid } from "../utils/deterministic-id";
 import type { CredentialBlocks } from "./blocks";
 import { providerTypeKey } from "./blocks";
@@ -38,7 +43,10 @@ export interface ResetCreditsDeps {
 export class ResetCredits implements ResetsApi {
 	#deps: ResetCreditsDeps;
 	/** Manual and automatic attempts on one stored account share a mutation. */
-	#resetInFlight = new Map<string, { creditId?: string; promise: Promise<ResetCreditRedeemOutcome> }>();
+	#resetInFlight = new Map<
+		string,
+		{ creditId?: string; offerFingerprint?: string; promise: Promise<ResetCreditRedeemOutcome> }
+	>();
 	#listInFlight = new Map<string, Promise<ResetCreditAccountStatus[]>>();
 	/** Ambiguous Claude claims retain their idempotency key until reconciled. */
 	#pendingClaudeResets = new Map<
@@ -159,7 +167,8 @@ export class ResetCredits implements ResetsApi {
 		const accountKey = JSON.stringify([provider, baseUrl, target.credentialId]);
 		const inFlight = this.#resetInFlight.get(accountKey);
 		if (inFlight) {
-			if (inFlight.creditId !== creditId) return { ...resolvedIdentity, ok: false, code: "reset_in_progress" };
+			if (inFlight.creditId !== creditId || inFlight.offerFingerprint !== plan?.offerFingerprint)
+				return { ...resolvedIdentity, ok: false, code: "reset_in_progress" };
 			return inFlight.promise;
 		}
 		const promise = this.#redeemAccountReset(provider, match, accountKey, {
@@ -168,7 +177,7 @@ export class ResetCredits implements ResetsApi {
 			signal: options.signal,
 			codexPlan: plan,
 		}).finally(() => this.#resetInFlight.delete(accountKey));
-		this.#resetInFlight.set(accountKey, { creditId, promise });
+		this.#resetInFlight.set(accountKey, { creditId, offerFingerprint: plan?.offerFingerprint, promise });
 		return promise;
 	}
 
@@ -275,7 +284,8 @@ export class ResetCredits implements ResetsApi {
 				const now = Date.now();
 				const live = list.credits.find(
 					credit =>
-						(creditId === undefined || credit.id === creditId) &&
+						access.accountId !== undefined &&
+						codexResetOfferFingerprint(access.accountId, credit.id) === plan.offerFingerprint &&
 						(credit.status ?? "available") === "available" &&
 						credit.expiresAt !== undefined &&
 						Date.parse(credit.expiresAt) === plan.expiresAt,

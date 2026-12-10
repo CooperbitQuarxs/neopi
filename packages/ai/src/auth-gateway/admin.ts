@@ -482,7 +482,7 @@ export async function handleAuthGatewaySelection(
 				: new Response(body, { headers: { ...API_HEADERS, "Content-Type": "application/json; charset=utf-8" } });
 		}
 		const summary = client && history.forMember(id, client.memberId);
-		return summary ? apiJson(200, { requestId: id, ...summary }) : apiJson(404, { error: "selection not found" });
+		return summary ? apiJson(200, summary) : apiJson(404, { error: "selection not found" });
 	}
 	if (!owner) return apiJson(403, { error: "selection preview requires the gateway bearer" });
 	const model = modelId && opts.resolveModel(modelId);

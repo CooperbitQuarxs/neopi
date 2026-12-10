@@ -693,6 +693,10 @@ export function planGatewayCodexReset(
 		reports: [
 			{
 				...report,
+				resetCredits: report.resetCredits && {
+					...report.resetCredits,
+					credits: report.resetCredits.credits?.map(credit => ({ ...credit, id: credit.offerFingerprint })),
+				},
 				metadata: {
 					...report.metadata,
 					accountId: credential.accountId,
@@ -709,7 +713,7 @@ export function planGatewayCodexReset(
 		return undefined;
 	const expiresAt = now + action.expiresInMs;
 	if (expiresAt >= natural) return undefined;
-	return { creditId: action.creditId, expiresAt, naturalResetAt: natural, window: window.window };
+	return { offerFingerprint: action.creditId, expiresAt, naturalResetAt: natural, window: window.window };
 }
 
 /**

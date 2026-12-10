@@ -189,7 +189,9 @@ export type GatewayPoolReason =
 	| "stable_order"
 	| "keyless"
 	| "no_eligible_account"
-	| "pinned";
+	| "pinned"
+	| "native_policy"
+	| "reset_redeemed";
 
 export interface GatewayPoolWindow {
 	id: string;
@@ -201,7 +203,7 @@ export interface GatewayPoolWindow {
 }
 
 export interface GatewayResetPlan {
-	creditId?: string;
+	offerFingerprint?: string;
 	expiresAt: number;
 	naturalResetAt: number;
 	window: "5h" | "weekly";
@@ -217,7 +219,7 @@ export interface GatewayPoolCandidate {
 	block?: GatewayPoolBlock;
 	blockedUntil?: number;
 	comparison?: GatewayPoolReason;
-	reset?: Omit<GatewayResetPlan, "creditId"> & { disposition: "would_redeem_before_natural_reset" };
+	reset?: Omit<GatewayResetPlan, "offerFingerprint"> & { disposition: "would_redeem_before_natural_reset" };
 }
 
 /** Single, secret-free explanation from the gateway's actual picker. */
@@ -287,21 +289,26 @@ export function orderGatewayPool(ranking: GatewayPoolRanking): GatewayPoolRankin
 }
 
 /** Compare against the account actually resolved for dispatch, not a shadow pick. */
-export function explainGatewayPool(model: string, ranking: GatewayPoolRanking): GatewayPoolDecision {
+export function explainGatewayPool(model: string, ranking: GatewayPoolRanking, redeemed?: true): GatewayPoolDecision {
 	const [selected, runnerUp] = ranking.eligible;
 	return {
 		model,
 		at: ranking.at,
 		selected: selected?.view ?? null,
-		reason: selected
-			? runnerUp
-				? compareGatewayRows(selected, runnerUp)[1]
-				: "only_eligible"
-			: "no_eligible_account",
+		reason: redeemed
+			? "reset_redeemed"
+			: selected
+				? runnerUp
+					? compareGatewayRows(selected, runnerUp)[1]
+					: "only_eligible"
+				: "no_eligible_account",
 		eligible: ranking.eligible.map(candidate =>
 			!selected || candidate === selected
 				? candidate.view
-				: { ...candidate.view, comparison: compareGatewayRows(selected, candidate)[1] },
+				: {
+						...candidate.view,
+						comparison: redeemed ? "reset_redeemed" : compareGatewayRows(selected, candidate)[1],
+					},
 		),
 		blocked: ranking.blocked,
 	};

@@ -408,9 +408,11 @@ slots; known debits awaiting persistence stay eligible for replay.
 
 #### Account selection
 
-The HTTP proxy ranks stored, permitted accounts after checking model entitlement
-and active quota/auth blocks. Within that set, a higher capacity class wins.
-Set comparable classes in the proxy profile's `config.toml`:
+The HTTP proxy uses layered selection only when a permitted account has an
+operator-declared capacity class. Unconfigured pools keep the native account
+selector and retry behavior. Within a configured pool, the proxy checks model
+entitlement and active quota/auth blocks before comparing capacity. Set classes
+in the operator's `config.toml`:
 
 ```toml
 [[auth.accountPolicies]]
@@ -428,28 +430,32 @@ not used as capacity. A configured class also takes effect for native session
 ranking; native sessions without classes keep their existing selection.
 
 At equal capacity the proxy considers quota health and reserves, expiring reset
-credits only when redemption is authorized, then observed headroom divided by time to reset. A stale observation,
-elapsed reset, or clockless window cannot create urgency. Account-specific
-thread affinity breaks ties where switching can lose cache; Claude OAuth need
+credits only when redemption is authorized, then observed headroom divided by
+time to reset. Stale observations, last-good quota after a failed poll, elapsed
+resets, and clockless windows cannot create urgency. Account-specific thread
+affinity breaks ties where switching can lose cache; Claude OAuth need
 not stay on one account. Fable/Mythos requests check the scoped and shared
 weekly counters; their percentages are not added together. Meter forecasts
 are diagnostic only.
 
-`GET /v1/selection?model=<provider/id>` previews the same selector using the
+`GET /v1/selection?model=<provider/id>` previews a configured pool using the
 gateway bearer and a listed model. It can read usage but never sends inference
-or redeems a reset. `GET /v1/selection?requestId=<x-request-id>` shows the
-decision for a recent dispatch. The gateway bearer gets row IDs, decisive
-comparisons, available quota and reset evidence, and meter forecasts. A scoped
-bearer gets only its own selected capacity class and a general explanation.
-Receipts are bounded and in memory; they expire by eviction or service restart.
+or redeems a reset. Unconfigured previews report that native policy applies
+without changing pins or rotating accounts. `GET /v1/selection?requestId=<x-request-id>`
+shows decisions attached to actual upstream sends, including owner-pinned
+requests and retries. An attempt without verifiable transport auth is not
+attributed to any account. Scoped bearers see only their own request outcome
+and the plan class of the last attributed attempt (or unknown), without
+comparisons or other accounts. Receipts are bounded and in memory.
 
 By default an eligible, expiring Codex credit is explained but not spent.
 To authorize salvage (a useful credit that expires before the observed natural
 reset), set `redeemCodexResetCredits = true` under `[auth.proxy]` in the
 operator's profile `config.toml`. Project settings cannot authorize spending.
 The proxy revalidates the exact account and live offer under the same
-cross-process account fence as `npi usage reset`. Only a selected Codex chat
-account can spend this way; it never schedules or assumes a future free reset.
+cross-process account fence as `npi usage reset`. It spends once per request
+and keeps the redeemed account if it can still serve. It never schedules or
+assumes a future free reset.
 
 #### Owner diagnostics
 

@@ -23,6 +23,7 @@ import type {
 	LimitsApi,
 	OAuthCredential,
 	OAuthRequestIdentity,
+	StoredAuthCredential,
 } from "./types";
 
 type OAuthKeyEncoder = NonNullable<ProviderDefinition["getApiKey"]>;
@@ -428,6 +429,10 @@ export class KeyCascade implements KeysApi {
 
 	resolveStoredSecret(credential: ApiKeyCredential): string | Promise<string | undefined> {
 		return this.#deps.overrides.resolveStored(credential);
+	}
+
+	hasGatewayCapacity(provider: string, accepts: (row: StoredAuthCredential) => boolean): Promise<boolean> {
+		return this.#deps.selector.hasGatewayCapacity(provider, accepts);
 	}
 
 	rankGatewayPool(options: GatewayPoolOptions): Promise<GatewayPoolRanking> {
