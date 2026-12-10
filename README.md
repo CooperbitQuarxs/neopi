@@ -145,8 +145,9 @@ example `proxy/anthropic/claude-opus-5-5`. The qualified name disambiguates
 models with the same slug on different providers. NeoPi uses the gateway's
 reasoning controls, modalities, limits, and price card, and sends requests
 over its native protocol without using local upstream credentials. Refresh
-the grant list with `npi models refresh proxy`. An empty roster does not fall
-back to direct providers.
+the grant list with `npi models refresh proxy`. An explicit CLI selector
+`--model proxy/<provider>/<model>` reports a missing grant rather than
+falling back to another provider with the same model ID.
 
 For direct gateway API callers, the `id` in `GET /v1/models` is the exact
 request selector. Bare model IDs choose the highest-priority eligible

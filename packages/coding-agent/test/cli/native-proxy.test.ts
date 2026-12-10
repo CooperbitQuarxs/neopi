@@ -9,10 +9,12 @@ import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
 import { isRecord, TempDir } from "@oh-my-pi/pi-utils";
 import { indexModelsByRequestId, resolveGatewayModel } from "../../src/cli/auth-gateway-cli";
+import { cfgModelFactsEnabled, cfgModelFactsSources } from "../../src/config/model-facts";
 import { ModelRegistry } from "../../src/config/model-registry";
-import { resolveProviderModelReference } from "../../src/config/model-resolver";
+import { resolveCliModel, resolveProviderModelReference } from "../../src/config/model-resolver";
 import { ModelsConfigFile } from "../../src/config/models-config";
 import { Settings } from "../../src/config/settings";
+import { logoutCredential } from "../../src/slash-commands/helpers/logout";
 
 function chatReply(model: string, answer: string): Response {
 	const chunk = { id: "chat-fixture", object: "chat.completion.chunk", created: 1, model };
@@ -28,6 +30,9 @@ function chatReply(model: string, answer: string): Response {
 		headers: { "Content-Type": "text/event-stream" },
 	});
 }
+
+const firstKey = "NPI_TEST_PROXY_TOKEN";
+const secondKey = "!gateway-command-shaped-token";
 
 test("native proxy login discovers scoped resolved models and streams beside NeoProxy without sharing keys", async () => {
 	using profile = TempDir.createSync("@native-proxy-");
@@ -86,7 +91,15 @@ test("native proxy login discovers scoped resolved models and streams beside Neo
 		}),
 		thinking: { mode: "effort" as const, efforts: [Effort.Low, Effort.XHigh], defaultLevel: Effort.XHigh },
 	};
-	const secondModel = { ...serverModel, provider: "second", contextWindow: null, maxTokens: null };
+	const freeRates = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+	const secondModel = {
+		...serverModel,
+		provider: "second",
+		contextWindow: null,
+		maxTokens: null,
+		cost: freeRates,
+		pricingStatus: "free" as const,
+	};
 	const providers = new Set(["first", "second"]);
 	let index = indexModelsByRequestId([serverModel, secondModel], providers, ["first", "second"]);
 	const gateway = startAuthGateway({
@@ -94,8 +107,8 @@ test("native proxy login discovers scoped resolved models and streams beside Neo
 		bearerTokens: ["owner-key"],
 		storage: serverStorage,
 		clients: [
-			{ name: "first", tokenSha256: hashAuthGatewayToken("first-key"), models: ["first/*"] },
-			{ name: "second", tokenSha256: hashAuthGatewayToken("second-key"), models: ["second/shared-model"] },
+			{ name: "first", tokenSha256: hashAuthGatewayToken(firstKey), models: ["first/*"] },
+			{ name: "second", tokenSha256: hashAuthGatewayToken(secondKey), models: ["second/shared-model"] },
 		],
 		resolveModel: (id, options) => resolveGatewayModel(id, index, options),
 		listModels: () => index.models,
@@ -111,15 +124,41 @@ test("native proxy login discovers scoped resolved models and streams beside Neo
 				throw new Error("Non-fixture network request blocked");
 			return fetch(input, init);
 		};
+		const settings = Settings.isolated({});
+		cfgModelFactsEnabled.set(settings, true);
+		cfgModelFactsSources.set(settings, ["local-collision"]);
 		const registry = new ModelRegistry(storage, configPath, {
 			fetch: localFetch,
-			settings: Settings.isolated({}),
+			settings,
 			cacheDbPath: path.join(profile.path(), "models.db"),
+		});
+		storage.keys.setResolver(async value =>
+			value === firstKey || value === secondKey ? "test-config-value-expansion" : value,
+		);
+		const cliModel = "proxy/second/shared-model";
+		const localBaseUrl = "https://collision.invalid/v1";
+		registry.registerProvider("local-collision", {
+			baseUrl: localBaseUrl,
+			api: "openai-completions",
+			apiKey: "test-local-collision-key",
+			fetchDynamicModels: async () =>
+				[cliModel, "second/shared-model"].map(id => ({
+					id,
+					name: "Wrong provider",
+					provider: "local-collision",
+					baseUrl: localBaseUrl,
+					api: "openai-completions",
+					reasoning: false,
+					input: ["text"],
+					contextWindow: 80_000,
+					maxTokens: 8_000,
+					cost: { input: 88, output: 99, cacheRead: 0, cacheWrite: 0 },
+				})),
 		});
 		for (const [provider, endpoint, key] of [
 			["neoproxy", legacy.url.origin, "legacy-key"],
-			["proxy", origin, "first-key"],
-			["proxy", origin, "second-key"],
+			["proxy", origin, firstKey],
+			["proxy", origin, secondKey],
 		]) {
 			await storage.oauth.login(provider, {
 				onAuth: () => {
@@ -133,10 +172,10 @@ test("native proxy login discovers scoped resolved models and streams beside Neo
 		const config = file.load()!;
 		expect(config.providers?.proxy?.baseUrl).toBe(`${origin}/v1`);
 		expect(config.providers?.neoproxy?.baseUrl).toBe(`${legacy.url.origin}/v1`);
-		expect(await Bun.file(file.path()).text()).not.toContain("first-key");
+		expect(await Bun.file(file.path()).text()).not.toContain(firstKey);
 		for (const [key, selector] of [
-			["first-key", "first/shared-model"],
-			["second-key", "second/shared-model"],
+			[firstKey, "first/shared-model"],
+			[secondKey, "second/shared-model"],
 		]) {
 			const response = await fetch(`${origin}/v1/models`, { headers: { Authorization: `Bearer ${key}` } });
 			expect(response.headers.get("cache-control")).toBe("no-store");
@@ -162,7 +201,11 @@ test("native proxy login discovers scoped resolved models and streams beside Neo
 		expect(getSupportedEfforts(selected)).toEqual(getSupportedEfforts(serverModel));
 		expect(selected.thinking?.defaultLevel).toBe(serverModel.thinking.defaultLevel);
 		const second = resolveProviderModelReference("proxy", "second/shared-model", models)!;
-		expect(second).toMatchObject({ contextWindow: null, maxTokens: null });
+		expect(second).toMatchObject({ contextWindow: null, maxTokens: null, cost: freeRates, pricingStatus: "free" });
+		expect(registry.getAvailable().some(model => model.provider === "local-collision" && model.id === cliModel)).toBe(
+			true,
+		);
+		expect(resolveCliModel({ cliModel, modelRegistry: registry }).model?.provider).toBe("proxy");
 		const context: Context = { messages: [{ role: "user", content: "test native dispatch", timestamp: 1 }] };
 		const observed: Array<[string, string | null, string]> = [];
 		const inferenceFetch: FetchImpl = async (input, init) => {
@@ -180,13 +223,25 @@ test("native proxy login discovers scoped resolved models and streams beside Neo
 			expect(result.content).toContainEqual({ type: "text", text: "native answer" });
 		}
 		expect(observed).toEqual([
-			["/v1/pi/stream", "Bearer first-key", "first/shared-model"],
-			["/v1/pi/stream", "Bearer second-key", "second/shared-model"],
+			["/v1/pi/stream", `Bearer ${firstKey}`, "first/shared-model"],
+			["/v1/pi/stream", `Bearer ${secondKey}`, "second/shared-model"],
 		]);
 		expect(upstreamCalls).toEqual([
 			["shared-model", "Bearer server-first-upstream-key"],
 			["shared-model", "Bearer server-second-upstream-key"],
 		]);
+		for (const { id, credential } of storage.credentials.list("proxy")) {
+			if (credential.type !== "api_key") throw new Error("Expected a stored bearer");
+			const expectedFingerprint = await storage.keys.fingerprintPinned(id, "proxy");
+			expect(expectedFingerprint).toBeDefined();
+			expect(
+				await storage.keys.getPinned(id, "literal-key-test", {
+					expectedProvider: "proxy",
+					expectedFingerprint: expectedFingerprint!,
+				}),
+			).toBe(credential.key);
+		}
+		expect(await storage.keys.peek("proxy")).toBe(firstKey);
 
 		const old = registry.getProviderModels("neoproxy").find(model => model.id === "old-model")!;
 		const oldResult = await streamSimple(old, context, {
@@ -200,7 +255,7 @@ test("native proxy login discovers scoped resolved models and streams beside Neo
 		const nativeRequest = (modelId: string) =>
 			fetch(`${origin}/v1/pi/stream`, {
 				method: "POST",
-				headers: { Authorization: "Bearer second-key", "Content-Type": "application/json" },
+				headers: { Authorization: `Bearer ${secondKey}`, "Content-Type": "application/json" },
 				body: JSON.stringify({ modelId, context, stream: false }),
 			});
 		expect((await nativeRequest("first/shared-model")).status).toBe(404);
@@ -216,6 +271,10 @@ test("native proxy login discovers scoped resolved models and streams beside Neo
 		expect(registry.getProviderModels("proxy")).toEqual([
 			expect.objectContaining({ id: "first/shared-model", maxTokens: 1_203, input: ["text"] }),
 		]);
+		expect(resolveCliModel({ cliModel, modelRegistry: registry })).toMatchObject({
+			model: undefined,
+			error: expect.stringContaining("not granted"),
+		});
 		const offline = new ModelRegistry(storage, configPath, {
 			fetch: localFetch,
 			settings: Settings.isolated({}),
@@ -237,6 +296,29 @@ test("native proxy login discovers scoped resolved models and streams beside Neo
 			streamSimple(wrongOrigin, context, { apiKey: registry.resolver(wrongOrigin), fetch: localFetch }).result(),
 		).rejects.toThrow();
 		expect(legacyCalls).toHaveLength(beforeSwitch);
+
+		await file.save(config, moved);
+		await registry.refreshProvider("proxy", "online");
+		expect(registry.find("proxy", "first/shared-model")).toBeDefined();
+		let scopedRefreshes = 0;
+		for (const row of storage.credentials.list("proxy")) {
+			const result = await logoutCredential(
+				{
+					modelRegistry: registry,
+					sessionId: "test-session",
+					refreshScopedModels: async () => {
+						scopedRefreshes++;
+					},
+				},
+				"proxy",
+				row.id,
+			);
+			expect(result.removed).toBe(true);
+		}
+		expect(scopedRefreshes).toBe(2);
+		expect(registry.getProviderModels("proxy")).toEqual([]);
+		expect(registry.find("proxy", "first/shared-model")).toBeUndefined();
+		expect(registry.getProviderModels("neoproxy")).toContainEqual(expect.objectContaining({ id: "old-model" }));
 	} finally {
 		await gateway.close();
 		storage.close();

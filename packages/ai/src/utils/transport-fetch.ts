@@ -69,7 +69,13 @@ export function transportFetch(
 		};
 		if (!isRequestDebugEnabled()) return dispatch();
 		const session = await createFetchRequestDebugSession(input, init);
-		return session.wrapResponse(await dispatch());
+		const response = await dispatch();
+		// Request metadata already redacts Authorization. A gateway can echo
+		// its bearer in arbitrary response headers or stream bytes, though.
+		const authenticatedGateway =
+			model.transport === "pi-native" &&
+			new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined)).has("authorization");
+		return authenticatedGateway ? response : session.wrapResponse(response);
 	};
 	if (base.preconnect) fetch.preconnect = base.preconnect;
 	fetch[TRANSPORT_FETCH] = true;
