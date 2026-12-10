@@ -236,6 +236,37 @@ describe("status line IRC unread source", () => {
 		}
 	});
 
+	it("holds tracking while a save publishes a provisional removal, until the save settles", () => {
+		const line = statusLine(["irc_unread"]);
+		try {
+			const tracking: boolean[] = [];
+			line.setIrcUnreadSource({
+				track: enabled => tracking.push(enabled),
+				read: () => ({ count: 300, fresh: true }),
+			});
+			expect(tracking).toEqual([true]);
+			const custom: StatusLineSettings = { preset: "custom", leftSegments: [], separator: "none" };
+
+			// Failed save: live listeners publish the provisional removal, then the rollback.
+			const releaseFailed = line.holdIrcUnreadTracking();
+			line.updateSettings({ ...custom, rightSegments: ["time"] });
+			expect(tracking).toEqual([true]);
+			line.updateSettings({ ...custom, rightSegments: ["irc_unread"] });
+			releaseFailed();
+			expect(tracking).toEqual([true]);
+			expect(Bun.stripANSI(line.getTopBorder(120).content)).toContain("300");
+
+			// Successful save: releasing against the saved removal stops tracking.
+			const releaseSaved = line.holdIrcUnreadTracking();
+			line.updateSettings({ ...custom, rightSegments: ["time"] });
+			expect(tracking).toEqual([true]);
+			releaseSaved();
+			expect(tracking).toEqual([true, false]);
+		} finally {
+			line.dispose();
+		}
+	});
+
 	it("starts a newly attached host counting when a segment already shows the number", () => {
 		const line = statusLine(["irc_unread"]);
 		try {

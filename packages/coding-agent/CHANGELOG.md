@@ -225,6 +225,7 @@
 - Eval `completion()` accepts `provider/model[:effort]` and `@role[:effort]` selectors in addition to the `smol`, `default` and `slow` tiers; bad selectors fail before any request ([#230](https://github.com/PsychedelicShayna/neopi/issues/230)).
 ### Fixed
 
+- A failed `/statusline` save no longer clears the unread IRC count or its new-message highlight ([#932](https://github.com/PsychedelicShayna/neopi/issues/932)).
 - Model selection suggests the correct provider-qualified ID when a typo prevents an exact match.
 - RPC and control slash-command lists no longer expose internal Tab completion providers.
 - `npi prompts check` accepts the bundled project context, IRC invitation and incoming DM, and telemetry templates.
