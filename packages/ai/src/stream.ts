@@ -103,6 +103,7 @@ import { applyGlyphCodec } from "./utils/glyph-codec";
 import { wrapLeakedThinkingStream } from "./utils/leaked-thinking-stream";
 import { withResolvedHeaders } from "./utils/model-headers";
 import { hasSensitiveHttpHeaders } from "./utils/http-inspector";
+import { hasAccountSelectingHeader } from "./auth/account-headers";
 import { withThinkingLoopGuard } from "./utils/thinking-loop";
 import { withTransportFetch } from "./utils/transport-fetch";
 import {
@@ -1536,6 +1537,9 @@ function streamSimpleRequest<TApi extends Api>(
 						? providerSendScope.run(send, () => streamSimpleRequest(model, context, attemptOptions))
 						: streamSimpleRequest(model, context, attemptOptions);
 				const pin = providerWirePinScope.getStore();
+				// Probe adapters must carry the selected bearer as-is. Some OAuth
+				// providers return a JSON envelope (e.g. Copilot enterprise auth).
+				if (pin && apiKey?.trimStart().startsWith("{")) pin.refuse("unsupported_credential_format");
 				const inner = pin ? providerWirePinScope.run({ ...pin, bearer: apiKey }, start) : start();
 				for await (const event of inner) {
 					if (credentialId !== undefined) {
@@ -1726,7 +1730,10 @@ function streamSimpleRequest<TApi extends Api>(
 	const wirePin = providerWirePinScope.getStore();
 	if (
 		wirePin &&
-		(callerAuthOverride || hasSensitiveHttpHeaders(model.headers) || hasSensitiveHttpHeaders(requestOptions.headers))
+		(hasAccountSelectingHeader(model.headers) ||
+			hasAccountSelectingHeader(requestOptions.headers) ||
+			hasSensitiveHttpHeaders(model.headers) ||
+			hasSensitiveHttpHeaders(requestOptions.headers))
 	) {
 		wirePin.refuse();
 	}

@@ -1555,9 +1555,13 @@ export function createAuthGatewayRouter(
 		const response = await logger.withoutDiagnostics(() =>
 			providerWirePinScope.run(
 				{
-					refuse: () => {
-						diagnostics.fail("upstream_request", "credential_override", 403);
-						throw new CredentialScopeError("The outbound bearer does not match the pinned credential.");
+					refuse: reason => {
+						diagnostics.fail("upstream_request", reason ?? "credential_override", reason ? 400 : 403);
+						throw new CredentialScopeError(
+							reason
+								? "This probe does not support structured provider credentials."
+								: "The outbound credential or account selectors do not match the pinned row.",
+						);
 					},
 				},
 				() =>
@@ -1674,7 +1678,7 @@ export function startAuthGateway(opts: AuthGatewayBootOptions): AuthGatewayServe
 				accounts: health.accounts.map(row => {
 					const observation = observations.forRow(opts.storage, row.provider, row.id, row.expiresAt);
 					const status =
-						row.disabled || row.blocks.some(block => block.reason !== "quota")
+						row.disabled || row.blocks.some(block => block.scope === "account" && block.reason !== "quota")
 							? "blocked"
 							: row.paused
 								? "paused"

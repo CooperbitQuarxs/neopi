@@ -9,7 +9,6 @@
  */
 import * as os from "node:os";
 import { getAppName, getInstallId, logger, postmortem } from "@oh-my-pi/pi-utils";
-import { resolveCredentialIdentityKey } from "../auth/sqlite-credential-store";
 import type { AuthCredentialStore } from "../auth/store";
 import {
 	type AuthCredential,
@@ -761,23 +760,16 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 	async listDisabledCredentials(provider?: string, signal?: AbortSignal): Promise<DisabledCredentialSummary[]> {
 		this.#noteActivity();
 		const rows = await this.#client.listDisabledCredentials(provider, signal);
-		if (!this.#accountPool) return rows;
-		return rows.filter(row => {
-			const rule = providerPoolRule(this.#accountPool, row.provider);
-			if (!rule) return true;
-			if (row.type === "api_key") return rule.apiKeys;
-			if (!rule.accounts) return true;
-			const identity = resolveCredentialIdentityKey(row.provider, {
-				type: "oauth",
-				access: "",
-				refresh: "",
-				expires: 0,
-				accountId: row.accountId,
-				email: row.email,
-				orgId: row.orgId,
-			});
-			return identity !== null && rule.accounts.has(identity);
-		});
+		return rows.filter(row =>
+			isCredentialInAccountPool(
+				{
+					provider: row.provider,
+					identityKey: row.identityKey ?? null,
+					credential: { type: row.type },
+				},
+				this.#accountPool,
+			),
+		);
 	}
 
 	async listPausedCredentials(provider?: string, signal?: AbortSignal): Promise<PausedCredentialSummary[]> {

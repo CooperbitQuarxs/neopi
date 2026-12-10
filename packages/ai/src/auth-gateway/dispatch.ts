@@ -27,9 +27,9 @@ import type { ClientUsageIdentity } from "../usage";
 import { deterministicUuid } from "../utils/deterministic-id";
 import type { AuthGatewayActivity, AuthGatewayActivityRequest } from "./activity";
 import type { AuthGatewayClientScope } from "./clients";
+import { type AuthGatewayDrainRecorder, authGatewayDrainMatchKey, UNLISTED_PROBE_MODEL_LABEL } from "./drain";
 import type { AuthGatewayProbePresets, AuthGatewayProbeTrace } from "./probe";
 import type { AuthGatewayRefusalLog } from "./refusals";
-import type { AuthGatewayDrainRecorder } from "./drain";
 import type { AuthGatewaySpendCharge, AuthGatewaySpendLedger, AuthGatewaySpendReservation } from "./spend";
 import type { AuthGatewayServerOptions } from "./types";
 import type { AuthGatewayVideoTracker } from "./video-tracker";
@@ -601,7 +601,8 @@ export function recordGatewayUsage(
 	};
 	// The raw unlisted selector is an owner-supplied string, not a trusted telemetry label.
 	const probe = opts.probe !== undefined;
-	const usageModel = probe && !opts.activityRequest?.listedModel ? "<unlisted-probe>" : model.id;
+	const unlistedProbe = probe && !opts.activityRequest?.listedModel;
+	const usageModel = unlistedProbe ? UNLISTED_PROBE_MODEL_LABEL : model.id;
 	opts.storage.usage.observe({
 		provider: model.provider,
 		model: usageModel,
@@ -615,6 +616,7 @@ export function recordGatewayUsage(
 		...(probe ? { source: "owner_probe" as const } : {}),
 		provider: model.provider,
 		model: usageModel,
+		...(unlistedProbe && { modelScopeKey: authGatewayDrainMatchKey(model.id) }),
 		credentialId: settle.credentialId,
 		at: settle.at,
 		tokens,

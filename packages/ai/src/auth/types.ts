@@ -142,6 +142,8 @@ export interface DisabledCredentialSummary {
 	id: number;
 	provider: string;
 	type: AuthCredential["type"];
+	/** Canonical broker pool identity; internal, never part of owner health or CLI output. */
+	identityKey?: string | null;
 	email?: string;
 	accountId?: string;
 	/** Organization/workspace the credential was scoped to (Anthropic/ChatGPT multi-subscription). */

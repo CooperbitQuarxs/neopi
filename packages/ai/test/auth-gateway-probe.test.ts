@@ -13,6 +13,7 @@ import { OAuthError } from "@oh-my-pi/pi-ai/error";
 import type { Api, FetchImpl, Model } from "@oh-my-pi/pi-ai/types";
 import type { ClientUsageIdentity, ObservedUsageEntry } from "@oh-my-pi/pi-ai/usage";
 import * as authPolicy from "@oh-my-pi/pi-catalog/compat/auth";
+import { getOAuthApiKey } from "@oh-my-pi/pi-ai/registry/oauth";
 import { CredentialScopeError, logger } from "@oh-my-pi/pi-utils";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { completionsChunks } from "./helpers/factory-droid";
@@ -94,6 +95,7 @@ function oauth(id: string, access: string, expires: number): OAuthCredential {
 
 interface CapturedRequest {
 	authorization: string | null;
+	accountId: string | null;
 	body: Record<string, unknown>;
 	path: string;
 }
@@ -139,8 +141,10 @@ async function fixture(presetFile?: string, options: FixtureOptions = {}) {
 	const sent: CapturedRequest[] = [];
 	let responder: (request: CapturedRequest) => Response = completed;
 	const transport: FetchImpl = async (input, init) => {
+		const headers = new Headers(init?.headers);
 		const request = {
-			authorization: new Headers(init?.headers).get("authorization"),
+			authorization: headers.get("authorization"),
+			accountId: headers.get("chatgpt-account-id"),
 			body: JSON.parse(String(init?.body)),
 			path: new URL(input instanceof Request ? input.url : input).pathname,
 		};
@@ -388,6 +392,21 @@ test("health is passive; the expired row refreshes only when probed and receives
 		h.storage.blocks.upsert({
 			credentialId: h.expired,
 			providerKey: "anthropic:oauth",
+			blockScope: "model-policy:private-fixture-slug",
+			blockedUntilMs: until,
+		});
+		const modelBlocked = await readJson<HealthReply>(h.request("GET", healthPath));
+		expect(modelBlocked.accounts).toContainEqual(
+			expect.objectContaining({
+				id: h.expired,
+				status: "working",
+				blocks: [expect.objectContaining({ scope: "model", reason: "model_policy", until })],
+			}),
+		);
+		expect(JSON.stringify(modelBlocked)).not.toContain("private-fixture-slug");
+		h.storage.blocks.upsert({
+			credentialId: h.expired,
+			providerKey: "anthropic:oauth",
 			blockScope: "account-policy",
 			blockedUntilMs: until,
 		});
@@ -403,7 +422,9 @@ test("health is passive; the expired row refreshes only when probed and receives
 				expect.objectContaining({
 					id: h.expired,
 					status: "blocked",
-					blocks: [expect.objectContaining({ scope: "account", reason: "account_policy", until })],
+					blocks: expect.arrayContaining([
+						expect.objectContaining({ scope: "account", reason: "account_policy", until }),
+					]),
 				}),
 				expect.objectContaining({
 					id: h.primary,
@@ -474,6 +495,86 @@ test("dynamic credential headers cannot alter the pinned upstream bearer", async
 		const allowed = await h.request("POST", probePath, probe(h.primary));
 		expect(await allowed.json()).toMatchObject({ ok: true, credentialId: h.primary });
 		expect(h.sent.map(send => send.authorization)).toEqual([`Bearer ${pinnedKey}`]);
+	} finally {
+		await h.close();
+	}
+});
+
+test("a probe rejects static selectors and account selectors synthesized after the stream guard", async () => {
+	const h = await fixture();
+	try {
+		const model = h.models.get(normal)!;
+		for (const configured of [
+			{ ...model, headers: { "OpenAI-Organization": "other-org" } },
+			{ ...model, headers: { "OpenAI-Project": "other-project" } },
+			{ ...model, compat: { ...model.compat, sessionHeader: "OpenAI-Project" } },
+		] as Model<Api>[]) {
+			h.models.set(normal, configured);
+			const refused = await h.request("POST", probePath, probe(h.primary));
+			expect(await refused.json()).toMatchObject({
+				ok: false,
+				credentialId: h.primary,
+				attempts: 0,
+				failedStage: "upstream_request",
+				stages: expect.arrayContaining([stage("upstream_request", "credential_override", 403)]),
+			});
+		}
+		expect(h.sent).toEqual([]);
+	} finally {
+		await h.close();
+	}
+});
+
+test("a probe accepts the Codex account selector derived from the pinned OAuth token", async () => {
+	const h = await fixture();
+	try {
+		const selector = "openai-codex/diagnostic-codex";
+		const accountId = "codex-fixture-workspace";
+		const access = `test.${Buffer.from(
+			JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: accountId } }),
+		).toString("base64url")}.test`;
+		await h.storage.credentials.set("openai-codex", oauth(accountId, access, h.newExpiry));
+		const [{ id }] = h.storage.credentials.list("openai-codex");
+		h.models.set(selector, { ...chatModel(selector), api: "openai-codex-responses" });
+		h.respond(() => Response.json({ error: { message: "fixture rejection" } }, { status: 400 }));
+		const result = await readJson(h.request("POST", probePath, probe(id, selector)));
+		expect(result).toMatchObject({ credentialId: id, failedStage: "upstream_response", upstreamStatus: 400 });
+		expect(h.sent).toEqual([expect.objectContaining({ authorization: `Bearer ${access}`, accountId })]);
+		expect(JSON.stringify(result)).not.toContain(accountId);
+	} finally {
+		await h.close();
+	}
+});
+
+test("a real Copilot OAuth envelope is explicitly unsupported rather than reported as a bearer override", async () => {
+	const h = await fixture();
+	try {
+		const model = "github-copilot/diagnostic-copilot";
+		const credential = {
+			...oauth("copilot-account", "ghu_fixture_copilot_access", h.newExpiry),
+			apiEndpoint: "https://api.business.githubcopilot.com",
+		};
+		await h.storage.credentials.set("github-copilot", credential);
+		const [{ id }] = h.storage.credentials.list("github-copilot");
+		h.models.set(model, chatModel(model));
+		const wireKey = await getOAuthApiKey("github-copilot", { "github-copilot": credential });
+		expect(JSON.parse(wireKey!.apiKey)).toMatchObject({
+			token: credential.access,
+			apiEndpoint: credential.apiEndpoint,
+		});
+		const result = await readJson(h.request("POST", probePath, probe(id, model)));
+		expect(result).toMatchObject({
+			ok: false,
+			credentialId: id,
+			attempts: 0,
+			failedStage: "upstream_request",
+			stages: expect.arrayContaining([
+				{ stage: "credential_selection", state: "ok" },
+				stage("upstream_request", "unsupported_credential_format", 400),
+			]),
+		});
+		expect(h.sent).toEqual([]);
+		expect(JSON.stringify(result)).not.toContain(credential.access);
 	} finally {
 		await h.close();
 	}
@@ -575,7 +676,10 @@ test("paused broker rows stay out of selection but appear in the owner's health"
 		new RemoteAuthCredentialStore({
 			client: new AuthBrokerClient({ url: broker.url, token: brokerToken }),
 			streamSnapshots: false,
-			accountPool: new Map([["fixture-provider-paused", new Set(["account:visible"])]]),
+			accountPool: new Map([
+				["fixture-provider-paused", new Set(["account:visible"])],
+				["fixture-project-provider", new Set(["project:visible-project"])],
+			]),
 		}),
 	);
 	let gateway: AuthGatewayServerHandle | undefined;
@@ -584,6 +688,20 @@ test("paused broker rows stay out of selection but appear in the owner's health"
 			oauth("visible", expiredAccess, h.newExpiry),
 			oauth("hidden", siblingAccess, h.newExpiry),
 		]);
+		const project = (projectId: string): OAuthCredential => ({
+			type: "oauth",
+			access: "fixture-project-access",
+			refresh: refreshSecret,
+			expires: h.newExpiry,
+			projectId,
+		});
+		await h.storage.credentials.set("fixture-project-provider", [
+			project("visible-project"),
+			project("hidden-project"),
+		]);
+		const [visibleProject, hiddenProject] = h.storage.credentials.list("fixture-project-provider");
+		await h.storage.credentials.disable(visibleProject.id, "owner disabled fixture");
+		await h.storage.credentials.disable(hiddenProject.id, "owner disabled fixture");
 		await h.storage.credentials.set("excluded-provider", { type: "api_key", key: pinnedKey });
 		await storage.credentials.revalidate();
 		expect(storage.credentials.list("fixture-provider-paused")).toEqual([]);
@@ -619,6 +737,11 @@ test("paused broker rows stay out of selection but appear in the owner's health"
 		expect(report.accounts).toContainEqual(
 			expect.objectContaining({ provider: "excluded-provider", paused: true, status: "paused" }),
 		);
+		expect(report.accounts).toContainEqual(
+			expect.objectContaining({ id: visibleProject.id, provider: "fixture-project-provider", disabled: true }),
+		);
+		expect(report.accounts).not.toContainEqual(expect.objectContaining({ id: hiddenProject.id }));
+		expect(JSON.stringify(report)).not.toContain("visible-project");
 		assertRedacted(report);
 	} finally {
 		policy.mockRestore();
@@ -789,6 +912,73 @@ test("an unlisted native probe replays after restart; recipes cannot store auth 
 		expect(h.sent).toHaveLength(2);
 		expect((await h.request("DELETE", `${presetsPath}${lookup}&name=hello`)).status).toBe(200);
 		expect((await h.request("POST", replayPath, { name: recipe.name, model: unlisted })).status).toBe(404);
+	} finally {
+		await h.close();
+		await fs.rm(dir, { recursive: true, force: true });
+	}
+});
+
+test("a saved local function request preserves tool definition and choice after restart", async () => {
+	const dir = await fs.mkdtemp(path.join(os.tmpdir(), "proxy-tool-presets-"));
+	const file = path.join(dir, "presets.sqlite");
+	const h = await fixture(file);
+	try {
+		const original = probe(h.primary);
+		const tool = {
+			type: "function",
+			function: {
+				name: "convert_temperature",
+				description: "Convert Celsius to Fahrenheit",
+				parameters: {
+					type: "object",
+					properties: { celsius: { type: "number" } },
+					required: ["celsius"],
+					additionalProperties: false,
+				},
+				strict: true,
+			},
+		};
+		const toolChoice = { type: "function", function: { name: tool.function.name } };
+		const model = h.models.get(normal)!;
+		h.models.set(normal, {
+			...model,
+			compat: { ...model.compat, supportsForcedToolChoice: true, supportsPenaltyAndStopParams: true },
+		} as Model<Api>);
+		const recipe = {
+			...original,
+			name: "local-tool",
+			payload: { ...original.payload, tools: [tool], tool_choice: toolChoice, stop: "Done" },
+		};
+		for (const privateFields of [
+			{ authorization: "opaque-unknown-value" },
+			{ previous_response_id: "opaque-provider-state" },
+			{ [Buffer.from(pinnedKey).toString("base64")]: "disguised property" },
+		]) {
+			const response = await h.request("PUT", presetsPath, {
+				...recipe,
+				payload: {
+					...recipe.payload,
+					tools: [
+						{
+							...tool,
+							function: { ...tool.function, parameters: { ...tool.function.parameters, ...privateFields } },
+						},
+					],
+				},
+			});
+			expect(response.status).toBe(400);
+			expect(await response.json()).toEqual({ error: "secret_field" });
+		}
+		expect((await h.request("PUT", presetsPath, recipe)).status).toBe(200);
+		const run = () => readJson(h.request("POST", replayPath, { name: recipe.name, model: normal }));
+		expect(await run()).toMatchObject({ ok: true, credentialId: h.primary });
+		await h.restart();
+		expect(await run()).toMatchObject({ ok: true, credentialId: h.primary });
+		expect(h.sent).toHaveLength(2);
+		for (const request of h.sent) {
+			expect(request.body).toMatchObject({ tools: [tool], tool_choice: toolChoice, stop: "Done" });
+		}
+		assertRedacted(await Bun.file(file).text());
 	} finally {
 		await h.close();
 		await fs.rm(dir, { recursive: true, force: true });

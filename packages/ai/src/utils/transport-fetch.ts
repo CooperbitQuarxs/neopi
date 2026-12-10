@@ -1,4 +1,6 @@
+import { getCodexAccountId, OPENAI_HEADERS } from "@oh-my-pi/pi-catalog/wire/codex";
 import { hasProviderTlsTrust, resolveExtraCa, withExtraCaInit } from "@oh-my-pi/pi-utils";
+import { ACCOUNT_SELECTING_HEADER } from "../auth/account-headers";
 import { coworkFetch } from "../providers/cowork-fetch";
 import { withInferenceUserAgent } from "../providers/inference-headers";
 import type { Api, FetchImpl, Model } from "../types";
@@ -55,24 +57,23 @@ export function transportFetch(
 		const pin = providerWirePinScope.getStore();
 		if (pin) {
 			const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined));
-			const authorization = headers.get("authorization");
-			const apiKey = headers.get("api-key");
-			const xApiKey = headers.get("x-api-key");
-			const matched =
-				Number(authorization === `Bearer ${pin.bearer}` && pin.bearer !== undefined) +
-				Number(apiKey === pin.bearer) +
-				Number(xApiKey === pin.bearer);
-			const credentialCount = Number(authorization !== null) + Number(apiKey !== null) + Number(xApiKey !== null);
-			if (
-				!pin.bearer ||
-				matched !== 1 ||
-				credentialCount !== 1 ||
-				headers.has("proxy-authorization") ||
-				headers.has("cookie") ||
-				headers.has("x-goog-api-key")
-			) {
-				pin.refuse();
+			const bearer = pin.bearer;
+			if (!bearer) return pin.refuse();
+			const account = model.api === "openai-codex-responses" ? getCodexAccountId(bearer) : undefined;
+			if (headers.get(OPENAI_HEADERS.ACCOUNT_ID) !== (account ?? null)) pin.refuse();
+			let credentials = 0;
+			for (const [name, value] of headers) {
+				if (!ACCOUNT_SELECTING_HEADER.test(name) || name === OPENAI_HEADERS.ACCOUNT_ID) continue;
+				const expected =
+					name === "authorization"
+						? `Bearer ${bearer}`
+						: name === "api-key" || name === "x-api-key"
+							? bearer
+							: null;
+				if (value !== expected) pin.refuse();
+				credentials++;
 			}
+			if (credentials !== 1) pin.refuse();
 			init = { ...init, credentials: "omit", redirect: "manual" };
 		}
 		const dispatch = () => {

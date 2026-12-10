@@ -33,7 +33,7 @@ export const providerTransportResponseScope = new AsyncLocalStorage<(status: num
 /** For an owner probe, pin the final HTTP credential, not just the provisioned model input. */
 export const providerWirePinScope = new AsyncLocalStorage<{
 	bearer?: string;
-	refuse(): never;
+	refuse(reason?: "unsupported_credential_format"): never;
 }>();
 let order = 0;
 

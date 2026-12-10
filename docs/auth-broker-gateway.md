@@ -408,8 +408,9 @@ anonymous callers cannot use them. The existing admin page is unchanged.
   use a supported pinned bearer adapter (OpenAI Chat Completions, Responses,
   Codex, Azure Responses, or Anthropic Messages). The gateway may refresh the
   selected row but never tries a sibling. It replaces both caller session
-  and prompt-cache IDs, uses HTTP, rejects credential overrides and checks
-  the final outbound bearer. Probe logs omit raw requests and responses.
+  and prompt-cache IDs, uses HTTP, and verifies the final outbound bearer
+  and account selectors. Structured OAuth credential envelopes are rejected
+  before adapter dispatch. Probe logs omit raw requests and responses.
   The result contains the gateway request ID, row ID, stages, attempt count
   and last observed upstream HTTP status, even when a later retry never
   receives a response. It never contains bodies or headers. Completed runs
@@ -425,9 +426,10 @@ anonymous callers cannot use them. The existing admin page is unchanged.
   to the saved credential generation: replacing it with another account or
   API key does not silently retarget the recipe. The owner-only
   `auth-gateway.probes.sqlite` database stores up to 64 recipes of at most
-  64 KiB each after serialization. Presets accept self-contained text and
-  simple sampling options, not headers, credentials, tools, or session
-  and replay fields. Known bearer material is rejected in literal, base64,
+  64 KiB each after serialization. Presets accept self-contained text,
+  local function definitions and tool choices, and ordinary inference
+  options. They reject headers, credentials, and session and replay fields.
+  Known bearer material is rejected in literal, base64,
   base64url, URL-encoded, and hex forms. Arbitrary free text cannot be
   guaranteed secret-free: use test prompts, not private transcripts.
 

@@ -17,6 +17,7 @@ import {
 	ACCOUNT_POLICY_BLOCK_SCOPE,
 	AUTH_BLOCK_SCOPE,
 	credentialBlockScopesForRequest,
+	isModelAccountPolicyBlockScope,
 	providerTypeKey,
 } from "./blocks";
 import type { CredentialBlocks } from "./blocks";
@@ -465,8 +466,8 @@ export async function readStoredCredentialHealth(
 	const blocks = new Map<
 		number,
 		{
-			scope: "account" | "scoped";
-			reason: "auth" | "account_policy" | "quota";
+			scope: "account" | "model" | "scoped";
+			reason: "auth" | "account_policy" | "model_policy" | "quota";
 			until: number;
 			updatedAt: number | null;
 		}[]
@@ -478,9 +479,16 @@ export async function readStoredCredentialHealth(
 				? ("auth" as const)
 				: block.blockScope === ACCOUNT_POLICY_BLOCK_SCOPE
 					? ("account_policy" as const)
-					: ("quota" as const);
+					: isModelAccountPolicyBlockScope(block.blockScope)
+						? ("model_policy" as const)
+						: ("quota" as const);
 		const entry = {
-			scope: reason === "quota" && block.blockScope ? ("scoped" as const) : ("account" as const),
+			scope:
+				reason === "model_policy"
+					? ("model" as const)
+					: reason === "quota" && block.blockScope
+						? ("scoped" as const)
+						: ("account" as const),
 			reason,
 			until: block.blockedUntilMs,
 			updatedAt: block.updatedAtMs ?? null,

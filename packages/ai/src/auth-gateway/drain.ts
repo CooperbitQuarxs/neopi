@@ -99,12 +99,20 @@ const CALIBRATION_SAMPLES_RETAINED = 64;
 const CALIBRATED_STEPS = 10;
 const PENDING_MAX_AGE_MS = 86_400_000;
 const PENDING_PER_CREDENTIAL = 4096;
+const MAX_PRIVATE_SCOPES = 4096;
 const WINDOW_RETENTION_MS = 30 * 86_400_000;
 const WEIGHT_EPSILON = 1e-12;
 const DRAIN_FILE_VERSION = 1;
 /** Ledger key of the gateway bearer; scoped client names are never empty. */
 const GATEWAY_CLIENT = "";
 const OWNER_PROBE_CLIENT = "\0owner-probe";
+export const UNLISTED_PROBE_MODEL_LABEL = "<unlisted-probe>";
+
+/** Internal match key for identities that must not be used as usage labels. */
+export function authGatewayDrainMatchKey(value: string): string {
+	// JSON encoding preserves exact string identity, including lone surrogates.
+	return new Bun.CryptoHasher("sha256").update(JSON.stringify(value)).digest("hex");
+}
 
 /** One settled gateway request, as {@link recordGatewayUsage} hands it to the drain recorder. */
 export interface AuthGatewayDrainUsage {
@@ -113,6 +121,8 @@ export interface AuthGatewayDrainUsage {
 	source?: "owner_probe";
 	provider: string;
 	model: string;
+	/** Internal match key for a redacted model label; never used in drain reports. */
+	modelScopeKey?: string;
 	/** Stored credential row the request ran on; without one the request cannot be placed on an account. */
 	credentialId: number | undefined;
 	/** Settlement time in epoch ms; defaults to the meter's clock. */
@@ -213,6 +223,7 @@ interface Reading {
 interface PendingRequest {
 	client: string;
 	model: string;
+	modelScopeKey?: string;
 	weight: number;
 	costUsd: number;
 	at: number;
@@ -240,6 +251,8 @@ interface WindowState {
 	provider: string;
 	credentialIds: number[];
 	limitId: string;
+	/** Stable quota window identity after redaction. */
+	limitKey?: string;
 	label: string;
 	modelId: string | undefined;
 	durationMs: number | undefined;
@@ -268,6 +281,8 @@ interface DrainState {
 	windows: Map<string, WindowState>;
 	pending: Map<number, PendingRequest[]>;
 	accountReadingAt: Map<string, number>;
+	/** Null means no further scope is safe to label, after exceeding the digest cap. */
+	privateScopes: Set<string> | null;
 }
 
 /** Samples account windows and attributes their drain to gateway clients; see the module doc. */
@@ -279,6 +294,7 @@ export class AuthGatewayDrainMeter implements AuthGatewayDrainRecorder {
 	#windows = new Map<string, WindowState>();
 	#pending = new Map<number, PendingRequest[]>();
 	#accountReadingAt = new Map<string, number>();
+	#privateScopes: Set<string> | null = new Set();
 	#timer: NodeJS.Timeout | undefined;
 	#sampling: Promise<void> | undefined;
 	#writeText: string | undefined;
@@ -295,6 +311,7 @@ export class AuthGatewayDrainMeter implements AuthGatewayDrainRecorder {
 				this.#windows = state.windows;
 				this.#pending = state.pending;
 				this.#accountReadingAt = state.accountReadingAt;
+				this.#privateScopes = state.privateScopes;
 			} catch (error) {
 				logger.warn("auth-gateway drain state unreadable; measurement restarts", {
 					path: options.path,
@@ -322,6 +339,21 @@ export class AuthGatewayDrainMeter implements AuthGatewayDrainRecorder {
 
 	record(usage: AuthGatewayDrainUsage): void {
 		if (usage.credentialId === undefined) return;
+		const scopeKey = usage.modelScopeKey;
+		if (scopeKey !== undefined && this.#privateScopes && !this.#privateScopes.has(scopeKey)) {
+			if (this.#privateScopes.size < MAX_PRIVATE_SCOPES) this.#privateScopes.add(scopeKey);
+			else this.#privateScopes = null;
+			// An existing quota window can carry the selector before the probe settles.
+			for (const win of this.#windows.values()) {
+				if (
+					win.limitKey === undefined &&
+					win.modelId !== undefined &&
+					(this.#privateScopes === null || authGatewayDrainMatchKey(win.modelId) === scopeKey)
+				) {
+					redactWindowModel(win, win.modelId, authGatewayDrainMatchKey(win.limitId));
+				}
+			}
+		}
 		const { input, output, cacheRead, cacheWrite } = usage.tokens;
 		const costUsd = Number.isFinite(usage.costUsd) && usage.costUsd > 0 ? usage.costUsd : 0;
 		const weight = costUsd > 0 ? costUsd : (input + output + cacheRead + cacheWrite) * NOMINAL_USD_PER_TOKEN;
@@ -334,6 +366,7 @@ export class AuthGatewayDrainMeter implements AuthGatewayDrainRecorder {
 		list.push({
 			client: usage.source === "owner_probe" ? OWNER_PROBE_CLIENT : (usage.client ?? GATEWAY_CLIENT),
 			model: usage.model,
+			...(usage.modelScopeKey !== undefined && { modelScopeKey: usage.modelScopeKey }),
 			weight,
 			costUsd,
 			at: usage.at ?? this.#now(),
@@ -395,10 +428,23 @@ export class AuthGatewayDrainMeter implements AuthGatewayDrainRecorder {
 			for (const limit of report.limits) {
 				const fraction = resolveUsedFraction(limit);
 				if (fraction === undefined || !Number.isFinite(fraction)) continue;
-				const win = this.#window(account, report.provider, ids, limit);
-				win.sampledAt = now;
 				const modelId = limit.scope.modelId;
-				const scoped = modelId === undefined ? requests : requests.filter(request => request.model === modelId);
+				const scopeKey =
+					modelId !== undefined && (this.#privateScopes === null || this.#privateScopes.size > 0)
+						? authGatewayDrainMatchKey(modelId)
+						: undefined;
+				const privateModel =
+					scopeKey !== undefined && (this.#privateScopes === null || this.#privateScopes.has(scopeKey));
+				const win = this.#window(account, report.provider, ids, limit, privateModel);
+				win.sampledAt = now;
+				const scoped =
+					modelId === undefined
+						? requests
+						: requests.filter(request =>
+								request.modelScopeKey === undefined
+									? request.model === modelId
+									: request.modelScopeKey === scopeKey,
+							);
 				observe(win, { at: readingAt, usedPct: fraction * 100, resetsAt: limit.window?.resetsAt }, scoped);
 			}
 		}
@@ -407,20 +453,24 @@ export class AuthGatewayDrainMeter implements AuthGatewayDrainRecorder {
 	}
 
 	#takePending(ids: readonly number[], until: number): PendingRequest[] {
-		const taken: PendingRequest[] = [];
+		const requests: PendingRequest[] = [];
 		for (const id of ids) {
 			const list = this.#pending.get(id);
 			if (!list) continue;
-			const later = list.filter(request => request.at > until);
-			for (const request of list) if (request.at <= until) taken.push(request);
+			const later: PendingRequest[] = [];
+			for (const request of list) {
+				(request.at <= until ? requests : later).push(request);
+			}
 			if (later.length > 0) this.#pending.set(id, later);
 			else this.#pending.delete(id);
 		}
-		return taken;
+		return requests;
 	}
 
-	#window(account: string, provider: string, ids: number[], limit: UsageLimit): WindowState {
-		const key = `${account}\0${limit.id}`;
+	#window(account: string, provider: string, ids: number[], limit: UsageLimit, privateModel: boolean): WindowState {
+		const modelId = limit.scope.modelId;
+		const limitKey = modelId === undefined ? limit.id : authGatewayDrainMatchKey(limit.id);
+		const key = `${account}\0${modelId === undefined ? "all" : "model"}\0${limitKey}`;
 		let win = this.#windows.get(key);
 		if (!win) {
 			win = {
@@ -443,7 +493,11 @@ export class AuthGatewayDrainMeter implements AuthGatewayDrainRecorder {
 			};
 			this.#windows.set(key, win);
 		}
-		win.label = limit.label;
+		if (modelId !== undefined && privateModel) {
+			if (win.limitKey === undefined) redactWindowModel(win, modelId, limitKey);
+		} else if (win.limitKey === undefined) {
+			win.label = limit.label;
+		}
 		win.durationMs = limit.window?.durationMs ?? win.durationMs;
 		return win;
 	}
@@ -465,10 +519,12 @@ export class AuthGatewayDrainMeter implements AuthGatewayDrainRecorder {
 
 	report(): AuthGatewayDrainReport {
 		const accounts = new Map<string, AuthGatewayDrainAccountReport>();
-		const keys = [...this.#windows.keys()].sort();
-		for (const key of keys) {
-			const win = this.#windows.get(key);
-			if (!win) continue;
+		const windows = [...this.#windows.values()].sort((a, b) => {
+			const left = a.account === b.account ? a.limitId : a.account;
+			const right = a.account === b.account ? b.limitId : b.account;
+			return left < right ? -1 : left > right ? 1 : 0;
+		});
+		for (const win of windows) {
 			let account = accounts.get(win.account);
 			if (!account) {
 				account = {
@@ -491,6 +547,7 @@ export class AuthGatewayDrainMeter implements AuthGatewayDrainRecorder {
 				windows: this.#windows,
 				pending: this.#pending,
 				accountReadingAt: this.#accountReadingAt,
+				privateScopes: this.#privateScopes,
 			}),
 		);
 		this.#writing ??= this.#writeLoop(this.#path);
@@ -512,6 +569,14 @@ export class AuthGatewayDrainMeter implements AuthGatewayDrainRecorder {
 		}
 		this.#writing = undefined;
 	}
+}
+
+/** Provider quota IDs and labels may echo their model scope. */
+function redactWindowModel(win: WindowState, modelId: string, limitKey: string): void {
+	win.limitKey = limitKey;
+	if (modelId) win.limitId = win.limitId.replaceAll(modelId, UNLISTED_PROBE_MODEL_LABEL);
+	win.label = UNLISTED_PROBE_MODEL_LABEL;
+	win.modelId = UNLISTED_PROBE_MODEL_LABEL;
 }
 
 /** Every stored credential row a report covers; merged same-account reports list several. */
@@ -816,6 +881,7 @@ function serializeDrainState(state: DrainState): unknown {
 			provider: win.provider,
 			credentialIds: win.credentialIds,
 			limitId: win.limitId,
+			limitKey: win.limitKey,
 			label: win.label,
 			modelId: win.modelId ?? null,
 			durationMs: win.durationMs ?? null,
@@ -831,6 +897,7 @@ function serializeDrainState(state: DrainState): unknown {
 		})),
 		pending: [...state.pending].map(([credentialId, requests]) => ({ credentialId, requests })),
 		accountReadingAt: [...state.accountReadingAt].map(([account, at]) => ({ account, at })),
+		privateScopes: state.privateScopes === null ? null : [...state.privateScopes],
 	};
 }
 
@@ -888,6 +955,7 @@ function parseDrainFile(text: string): DrainState {
 				Number.isSafeInteger(id) ? (id as number) : fail(`${at}.credentialIds[${i}]`, "an integer"),
 			),
 			limitId: str(entry.limitId, `${at}.limitId`),
+			limitKey: optionalStr(entry.limitKey, `${at}.limitKey`),
 			label: str(entry.label, `${at}.label`),
 			modelId: optionalStr(entry.modelId, `${at}.modelId`),
 			durationMs: optionalNum(entry.durationMs, `${at}.durationMs`),
@@ -932,7 +1000,9 @@ function parseDrainFile(text: string): DrainState {
 			});
 			win.calibration.set(str(model.model, `${field}.model`), samples);
 		});
-		windows.set(`${win.account}\0${win.limitId}`, win);
+		const limitKey =
+			win.limitKey ?? (win.modelId === undefined ? win.limitId : authGatewayDrainMatchKey(win.limitId));
+		windows.set(`${win.account}\0${win.modelId === undefined ? "all" : "model"}\0${limitKey}`, win);
 	});
 	const pending = new Map<number, PendingRequest[]>();
 	list(root.pending, "pending").forEach((raw, index) => {
@@ -949,6 +1019,7 @@ function parseDrainFile(text: string): DrainState {
 				return {
 					client: str(request.client, `${field}.client`),
 					model: str(request.model, `${field}.model`),
+					modelScopeKey: optionalStr(request.modelScopeKey, `${field}.modelScopeKey`),
 					weight: amount(request.weight, `${field}.weight`),
 					costUsd: amount(request.costUsd, `${field}.costUsd`),
 					at: num(request.at, `${field}.at`),
@@ -964,5 +1035,17 @@ function parseDrainFile(text: string): DrainState {
 			num(entry.at, `accountReadingAt[${index}].at`),
 		);
 	});
-	return { windows, pending, accountReadingAt };
+	const scopeKeys = root.privateScopes === null ? null : list(root.privateScopes ?? [], "privateScopes");
+	const privateScopes =
+		scopeKeys === null || scopeKeys.length > MAX_PRIVATE_SCOPES
+			? null
+			: new Set(scopeKeys.map((key, i) => str(key, `privateScopes[${i}]`)));
+	if (privateScopes === null) {
+		for (const win of windows.values()) {
+			if (win.limitKey === undefined && win.modelId !== undefined) {
+				redactWindowModel(win, win.modelId, authGatewayDrainMatchKey(win.limitId));
+			}
+		}
+	}
+	return { windows, pending, accountReadingAt, privateScopes };
 }

@@ -80,39 +80,95 @@ export function readProbeName(value: unknown): string {
 	return value;
 }
 
-// Saved recipes only accept self-contained text and simple sampling controls.
-const DialogMessage = type({ "+": "reject", role: "'user' | 'assistant'", content: "string" });
+// Saved probes have no inherited messages, authentication, or provider replay artifacts.
+// JSON schemas are free-form, but tool envelopes and options admit only local definitions.
+const JsonObject = type({ "[string]": "unknown" });
+const FunctionFields = {
+	name: "string >= 1",
+	"description?": "string",
+	"parameters?": JsonObject,
+	"strict?": "boolean",
+} as const;
+const ToolMode = type("'auto' | 'none' | 'required'");
+const WrappedToolChoice = type({ "+": "reject", type: "'function'", function: { "+": "reject", name: "string >= 1" } });
+const NamedToolChoice = type({ "+": "reject", type: "'tool' | 'function'", name: "string >= 1" });
+const Text = type({ "+": "reject", type: "'text'", text: "string" });
+const TextContent = type("string").or(Text.array());
+const DialogMessage = type({ "+": "reject", role: "'user' | 'assistant'", content: TextContent });
+const ResponsesMessage = type({
+	"+": "reject",
+	"type?": "'message'",
+	role: "'user' | 'assistant' | 'system' | 'developer'",
+	content: type("string").or(type({ "+": "reject", type: "'input_text' | 'output_text'", text: "string" }).array()),
+});
 const SavedPayload = {
 	"/v1/chat/completions": type({
 		"+": "reject",
 		"stream?": "boolean",
+		"stream_options?": { "+": "reject", "include_usage?": "boolean" },
 		"max_tokens?": "number",
 		"max_completion_tokens?": "number",
 		"temperature?": "number",
 		"top_p?": "number",
+		"stop?": "string | string[] <= 4",
+		"presence_penalty?": "number",
+		"frequency_penalty?": "number",
+		"parallel_tool_calls?": "boolean",
+		"reasoning_effort?": "'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max'",
+		"service_tier?": "'auto' | 'default' | 'flex' | 'scale' | 'priority'",
+		"tools?": type({ "+": "reject", type: "'function'", function: { "+": "reject", ...FunctionFields } }).array(),
+		"tool_choice?": ToolMode.or(WrappedToolChoice).or(NamedToolChoice),
 		messages: type({
 			"+": "reject",
 			role: "'user' | 'assistant' | 'system' | 'developer'",
-			content: "string",
+			content: TextContent,
 		}).array(),
 	}),
 	"/v1/messages": type({
 		"+": "reject",
 		"stream?": "boolean",
 		max_tokens: "number",
-		"system?": "string",
+		"system?": TextContent,
 		"temperature?": "number",
 		"top_p?": "number",
+		"top_k?": "number",
+		"stop_sequences?": "string[]",
+		"thinking?": { "+": "reject", type: "'enabled' | 'disabled' | 'adaptive'", "budget_tokens?": "number" },
+		"output_config?": { "+": "reject", "effort?": "'low' | 'medium' | 'high' | 'xhigh' | 'max'" },
+		"tools?": type({
+			"+": "reject",
+			name: "string >= 1",
+			"description?": "string",
+			input_schema: JsonObject,
+		}).array(),
+		"tool_choice?": type({
+			"+": "reject",
+			type: "'auto' | 'any' | 'none'",
+			"disable_parallel_tool_use?": "boolean",
+		}).or({ "+": "reject", type: "'tool'", name: "string >= 1", "disable_parallel_tool_use?": "boolean" }),
 		messages: DialogMessage.array(),
 	}),
 	"/v1/responses": type({
 		"+": "reject",
 		"stream?": "boolean",
-		"max_output_tokens?": "number",
-		"instructions?": "string",
-		"temperature?": "number",
-		"top_p?": "number",
-		input: type("string").or(DialogMessage.array()),
+		"max_output_tokens?": "number | null",
+		"instructions?": "string | null",
+		"temperature?": "number | null",
+		"top_p?": "number | null",
+		"stop?": "string | string[] | null",
+		"reasoning?": type({
+			"+": "reject",
+			"effort?": "string",
+			"summary?": "'auto' | 'concise' | 'detailed' | 'none' | null",
+		}).or("null"),
+		"parallel_tool_calls?": "boolean",
+		"service_tier?": "string",
+		"presence_penalty?": "number",
+		"frequency_penalty?": "number",
+		"text?": JsonObject,
+		"tools?": type({ "+": "reject", type: "'function'", ...FunctionFields }).array(),
+		"tool_choice?": ToolMode.or(NamedToolChoice),
+		input: type("string").or(ResponsesMessage.array()),
 	}),
 	"/v1/pi/stream": type({
 		"+": "reject",
@@ -120,15 +176,53 @@ const SavedPayload = {
 		context: type({
 			"+": "reject",
 			"systemPrompt?": "string[]",
-			messages: type({ "+": "reject", role: "'user'", content: "string", timestamp: "number" }).array(),
+			messages: type({ "+": "reject", role: "'user'", content: TextContent, timestamp: "number" }).array(),
+			"tools?": type({
+				"+": "reject",
+				name: "string >= 1",
+				description: "string",
+				parameters: JsonObject,
+				"strict?": "boolean",
+			}).array(),
 		}),
-		"options?": type({ "+": "reject", "maxTokens?": "number", "temperature?": "number", "topP?": "number" }),
+		"options?": type({
+			"+": "reject",
+			"maxTokens?": "number",
+			"temperature?": "number",
+			"topP?": "number",
+			"topK?": "number",
+			"stopSequences?": "string[]",
+			"parallelToolCalls?": "boolean",
+			"toolChoice?": ToolMode.or("'any'").or(NamedToolChoice).or(WrappedToolChoice),
+		}),
 	}),
 } as const;
 
-function assertSavedPayload(probe: AuthGatewayProbe): void {
+const PRIVATE_RECIPE_FIELD =
+	/^(?:authorization|proxyauthorization|headers|apikey|xapikey|xgoogapikey|cookie|setcookie|bearer|credentials?|credentialid|token|accesstoken|refreshtoken|sessiontoken|password|clientsecret|secret|sessionid|sessionkey|cachekey|promptcachekey|previousresponseid|encryptedcontent|providerpayload|thinkingsignature)$/i;
+
+function assertSavedPayload(probe: AuthGatewayProbe, assertText?: (value: string) => void): void {
 	if (!SavedPayload[probe.endpoint].allows(probe.payload)) throw new ProbeInputError(400, "invalid_request");
+	const visit = (value: unknown, depth: number): void => {
+		if (depth > 48) throw new ProbeInputError(400, "invalid_request");
+		if (typeof value === "string") assertText?.(value);
+		else if (Array.isArray(value)) for (const item of value) visit(item, depth + 1);
+		else if (isRecord(value)) {
+			for (const [key, item] of Object.entries(value)) {
+				if (PRIVATE_RECIPE_FIELD.test(key.replace(/[-_]/g, ""))) throw new ProbeInputError(400, "secret_field");
+				if ((key === "$ref" || key === "$dynamicRef") && (typeof item !== "string" || !item.startsWith("#"))) {
+					throw new ProbeInputError(400, "invalid_request");
+				}
+				assertText?.(key);
+				visit(item, depth + 1);
+			}
+		} else if (typeof value === "number" && !Number.isFinite(value)) {
+			throw new ProbeInputError(400, "invalid_request");
+		}
+	};
+	visit(probe.payload, 0);
 }
+
 const BEARER_TEXT =
 	/\bbearer\s+\S|\b(?:sk-(?:ant-|proj-|svcacct-)?|gh[pousr]_|github_pat_|eyJ[A-Za-z0-9_-]+\.)[A-Za-z0-9_-]{12,}/i;
 
@@ -138,7 +232,6 @@ export function assertPresetSafe(
 	secrets: ReadonlySet<string>,
 	isMemberToken: (value: string) => boolean,
 ): void {
-	assertSavedPayload(probe);
 	const variants = new Set<string>();
 	const hexadecimal = new Set<string>();
 	for (const secret of secrets) {
@@ -181,15 +274,9 @@ export function assertPresetSafe(
 			}
 		}
 	};
-	const visit = (value: unknown): void => {
-		if (typeof value === "string") assertText(value);
-		else if (Array.isArray(value)) for (const entry of value) visit(entry);
-		else if (isRecord(value)) for (const entry of Object.values(value)) visit(entry);
-		else if (typeof value === "number" && !Number.isFinite(value)) throw new ProbeInputError(400, "invalid_request");
-	};
 	assertText(name);
 	assertText(probe.model);
-	visit(probe.payload);
+	assertSavedPayload(probe, assertText);
 }
 
 /** A profile-local, bounded store. A recipe and its immutable row binding are one SQLite write. */
@@ -291,6 +378,7 @@ type ProbeCode =
 	| "binding_changed"
 	| "upstream_auth"
 	| "credential_override"
+	| "unsupported_credential_format"
 	| "upstream_rate_limit"
 	| "upstream_error"
 	| "no_response"
