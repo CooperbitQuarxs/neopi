@@ -3,7 +3,7 @@
  */
 
 import { scheduler } from "node:timers/promises";
-import { calculateCost } from "@oh-my-pi/pi-catalog/models";
+import { calculateCost, getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { fetchWithRetry, readSseJson, type SseEventObserver } from "@oh-my-pi/pi-utils";
 import { renderDemotedThinking } from "../dialect/demotion";
 import { ThinkingFenceStripper } from "../dialect/thinking-fence-strip";
@@ -209,7 +209,17 @@ export class FunctionCallOrder {
 /**
  * Convert internal messages to Gemini Content[] format.
  */
-export function convertMessages<T extends GoogleApiType>(model: Model<T>, context: Context): Content[] {
+export function convertMessages<T extends GoogleApiType>(
+	model: Model<T>,
+	context: Context,
+	options?: StreamOptions,
+	wireModelId = model.id,
+): Content[] {
+	const prepareReplay = options?.prepareReplayContext;
+	const replayThoughtSignatures =
+		!prepareReplay || (!options?.onPayload && isKnownGeminiWireModel(model, wireModelId));
+	if (prepareReplay) context = prepareReplay(context, model, replayThoughtSignatures ? "google" : undefined);
+
 	const contents: Content[] = [];
 	const emittedToolCallNames = new Map<string, string>();
 	const callOrder = new FunctionCallOrder();
@@ -266,6 +276,7 @@ export function convertMessages<T extends GoogleApiType>(model: Model<T>, contex
 			const parts: Part[] = [];
 			// Check if message is from same provider and model - only then keep thinking blocks
 			const isSameProviderAndModel = msg.provider === model.provider && msg.model === model.id;
+			const replaySignaturesForTurn = isSameProviderAndModel && replayThoughtSignatures;
 			const dropsUnsignedThinking = model.compat.dropUnsignedThinking;
 			let isFirstToolCall = true;
 
@@ -273,13 +284,13 @@ export function convertMessages<T extends GoogleApiType>(model: Model<T>, contex
 				if (block.type === "text") {
 					// Skip empty text blocks - they can cause issues with some models (e.g. Claude via Antigravity)
 					if (!block.text || block.text.trim() === "") continue;
-					const thoughtSignature = resolveThoughtSignature(isSameProviderAndModel, block.textSignature);
+					const thoughtSignature = resolveThoughtSignature(replaySignaturesForTurn, block.textSignature);
 					parts.push({
 						text: block.text.toWellFormed(),
 						...(thoughtSignature && { thoughtSignature }),
 					});
 				} else if (block.type === "thinking") {
-					const thoughtSignature = resolveThoughtSignature(isSameProviderAndModel, block.thinkingSignature);
+					const thoughtSignature = resolveThoughtSignature(replaySignaturesForTurn, block.thinkingSignature);
 					// Skip empty thinking unless it carries the signature of a signature-only thought part
 					if ((!block.thinking || block.thinking.trim() === "") && !thoughtSignature) continue;
 					if (dropsUnsignedThinking && !thoughtSignature) continue;
@@ -305,7 +316,7 @@ export function convertMessages<T extends GoogleApiType>(model: Model<T>, contex
 					// Code Assist and Vertex AI require it only when the first call itself is
 					// unsigned; signed-first parallel turns must leave unsigned secondary calls
 					// bare. (#9638, #10602)
-					const thoughtSignature = resolveThoughtSignature(isSameProviderAndModel, block.thoughtSignature);
+					const thoughtSignature = resolveThoughtSignature(replaySignaturesForTurn, block.thoughtSignature);
 					const requiresFallback =
 						model.compat.requiresSkipThoughtSignature ||
 						(isFirstToolCall && model.compat.requiresSkipThoughtSignatureOnFirstFunctionCall);
@@ -1017,6 +1028,18 @@ export async function consumeGoogleStream<T extends GoogleApiType>(args: {
 	}
 }
 
+/** Google adapters can carry other vendors. Trust only wire IDs for known native Gemini routes. */
+function isKnownGeminiWireModel(model: Model, wireModelId: string): boolean {
+	const bundled = getBundledModel(model.provider, model.id);
+	const effortRoutes = bundled?.thinking?.effortRouting;
+	return (
+		bundled?.api === model.api &&
+		bundled.identity.class === "gemini" &&
+		(wireModelId === (bundled.requestModelId ?? bundled.id) ||
+			(effortRoutes !== undefined && Object.values(effortRoutes).includes(wireModelId)))
+	);
+}
+
 /**
  * Build the `GenerateContentParameters` payload for the public Gemini API and Vertex AI.
  * Both surfaces accept the same `GenerateContentConfig` shape — every numeric/string knob,
@@ -1032,7 +1055,7 @@ export function buildGoogleGenerateContentParams<T extends "google-generative-ai
 	options: GoogleSharedStreamOptions,
 ): GenerateContentParameters {
 	const systemPrompts = normalizeSystemPrompts(context.systemPrompt);
-	const contents = convertMessages(model, context);
+	const contents = convertMessages(model, context, options);
 
 	const generationConfig: GenerateContentConfig = {};
 	if (options.temperature !== undefined) generationConfig.temperature = options.temperature;

@@ -49,6 +49,7 @@ import {
 } from "../utils/idle-iterator";
 import { OpenAIHttpError, postOpenAIStream } from "../utils/openai-http";
 import { notifyProviderResponse } from "../utils/provider-response";
+import { readSafetyStopDetails } from "../utils/provider-stop-details";
 import { wrapFetchForRequestCompression } from "../utils/request-compression";
 import {
 	adaptSchemaForStrict,
@@ -1169,22 +1170,29 @@ const streamOpenAICompletionsOnce = (
 				if (currentBlock?.type !== "toolCall") finishCurrentBlock(currentBlock);
 				finishPendingToolCallBlocks();
 			};
-			const appendText = (text: string): void => {
-				if (currentBlock?.type !== "text") {
+			const appendText = (text: string, refusal?: true): void => {
+				if (currentBlock?.type !== "text" || Boolean(currentBlock.refusalParts) !== Boolean(refusal)) {
 					// Leave toolCall blocks pending across text transitions: chunks after
 					// the first typically carry only `index`, so a finished (de-registered)
 					// call would be reborn as a nameless phantom block when its arguments
 					// resume. The stream-end sweep finalizes pending calls.
 					if (currentBlock?.type !== "toolCall") finishCurrentBlock(currentBlock);
-					currentBlock = { type: "text", text: "" };
+					currentBlock = {
+						type: "text",
+						text: "",
+						...(refusal ? { refusalParts: [{ type: "refusal", refusal: "" }] } : {}),
+					};
 					pushContentBlock(currentBlock);
 					stream.push({ type: "text_start", contentIndex: blockIndex(currentBlock), partial: output });
 				}
 				currentBlock.text += text;
+				const part = currentBlock.refusalParts?.[0];
+				if (part?.type === "refusal") part.refusal += text;
 				stream.push({
 					type: "text_delta",
 					contentIndex: blockIndex(currentBlock),
 					delta: text,
+					...(refusal ? { refusal } : {}),
 					partial: output,
 				});
 			};
@@ -1368,6 +1376,7 @@ const streamOpenAICompletionsOnce = (
 			// cache-read details in a trailing usage-only chunk, so only the
 			// no-choice terminal path may break while those details are pending.
 			let streamFinishedAt: number | undefined;
+			let terminalRefusal = "";
 			let sawUsagePayload = false;
 			let awaitTrailingUsageDetails = false;
 			/** Server-declared repetition stop; classified after the finalization sweep. */
@@ -1485,6 +1494,18 @@ const streamOpenAICompletionsOnce = (
 					if (finishReasonResult.errorMessage) {
 						output.errorMessage = finishReasonResult.errorMessage;
 					}
+					if (choice.finish_reason === "content_filter") {
+						const details = readSafetyStopDetails(Reflect.get(choice, "stop_details"));
+						// Ordinary provider content filters are still generic filter errors.
+						// Only the structured gateway stop can carry an Anthropic refusal kind.
+						if (details) {
+							output.stopDetails = details;
+							output.errorMessage = details.explanation ?? (terminalRefusal || finishReasonResult.errorMessage);
+						}
+					}
+					const stopSequence = Reflect.get(choice, "stop_sequence");
+					if (choice.finish_reason === "stop" && typeof stopSequence === "string")
+						output.stopSequence = stopSequence;
 					streamFinishedAt ??= Date.now();
 				}
 
@@ -1577,6 +1598,15 @@ const streamOpenAICompletionsOnce = (
 							}
 						} else {
 							appendProcessedText(normalizedDeltaText);
+						}
+					}
+					if (typeof choice.delta.refusal === "string" && choice.delta.refusal.length > 0) {
+						if (deltaRecord.refusal_terminal === true) {
+							// The gateway supplied a diagnostic, not a model-produced sample.
+							terminalRefusal += choice.delta.refusal;
+						} else {
+							if (!firstTokenTime) firstTokenTime = performance.now();
+							appendText(choice.delta.refusal, true);
 						}
 					}
 

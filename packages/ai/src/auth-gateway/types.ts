@@ -76,7 +76,7 @@ export interface AuthGatewayParsedRequestOptions {
 
 	// ── Tools ─────────────────────────────────────────────────────────────
 	toolChoice?: AuthGatewayToolChoice;
-	/** OpenAI `parallel_tool_calls`. */
+	/** OpenAI `parallel_tool_calls` or the inverse of Anthropic `disable_parallel_tool_use`. */
 	parallelToolCalls?: boolean;
 	/** OpenAI Responses fields requested in the response payload. */
 	include?: OpenAIResponseInclude[];
@@ -113,8 +113,6 @@ export interface AuthGatewayParsedRequestOptions {
 	cacheRetention?: CacheRetention;
 	/** OpenAI Responses `prompt_cache_key`; also seeds provider routing when no separate session id exists. */
 	promptCacheKey?: string;
-	/** OpenAI Responses `previous_response_id` for response chaining. */
-	previousResponseId?: string;
 	/** OpenAI / abuse-tracking `user` field. */
 	user?: string;
 

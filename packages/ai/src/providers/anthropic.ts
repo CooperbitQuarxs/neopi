@@ -2012,6 +2012,15 @@ const streamAnthropicOnce = (
 				output.usage.premiumRequests = copilotDynamicHeaders.premiumRequests;
 			}
 			const baseUrl = copilotBaseUrl ?? resolveAnthropicBaseUrl(model, apiKey) ?? "https://api.anthropic.com";
+			if (options?.prepareReplayContext) {
+				context = options.prepareReplayContext(
+					context,
+					model,
+					transport || options.client
+						? undefined
+						: { kind: "anthropic", endpoint: baseUrl, wireModel: anthropicWireModel(model, options) },
+				);
+			}
 			const supportsEagerToolInputStreaming = resolveEagerToolInputStreamingSupport(model, baseUrl);
 			// A caller-owned client decides the endpoint itself (its `baseURL`, or an
 			// explicit opt-in); it receives the compaction beta per request. A transport
@@ -3244,6 +3253,9 @@ const streamAnthropicOnce = (
 							const rawStopReason = delta?.stop_reason;
 							if (rawStopReason) {
 								output.stopReason = mapStopReason(rawStopReason);
+								if (rawStopReason === "stop_sequence" && typeof delta.stop_sequence === "string") {
+									output.stopSequence = delta.stop_sequence;
+								}
 								sawTerminalEnvelope = true;
 								// On-demand compaction ends with no ordinary assistant content.
 								// A non-compaction stop (e.g. max_tokens) is not a usable summary.
@@ -3254,7 +3266,11 @@ const streamAnthropicOnce = (
 							}
 							if (output.stopReason === "error") {
 								const stopDetails = delta?.stop_details;
-								output.stopDetails = stopDetails ?? (rawStopReason ? { type: rawStopReason } : null);
+								output.stopDetails = stopDetails
+									? { ...stopDetails, type: rawStopReason === "sensitive" ? rawStopReason : stopDetails.type }
+									: rawStopReason
+										? { type: rawStopReason }
+										: null;
 								if (stopDetails?.type === "refusal") {
 									const explanation = stopDetails.explanation?.trim();
 									const category = stopDetails.category;
@@ -5272,6 +5288,10 @@ export function shouldStripThinkingHistory(messages: readonly Message[]): boolea
 	return hasThinkinglessAssistantHistory(messages) || hasNonThinkingTurnAfterLastUser(messages);
 }
 
+function anthropicWireModel(model: Model<"anthropic-messages">, options?: AnthropicOptions): string {
+	return options?.requestModelId ?? model.requestModelId ?? model.id;
+}
+
 function buildParams(
 	model: Model<"anthropic-messages">,
 	context: Context,
@@ -5604,7 +5624,7 @@ function buildParams(
 	// Build params in the canonical field order: model → messages → system → tools →
 	// metadata → max_tokens → thinking → context_management/compaction → output_config → stream.
 	const params: MessageCreateParamsStreaming = {
-		model: options?.requestModelId ?? model.requestModelId ?? model.id,
+		model: anthropicWireModel(model, options),
 		messages: wireMessages,
 		...(systemBlocks && { system: systemBlocks }),
 		...(tools !== undefined && { tools }),
@@ -5682,6 +5702,12 @@ function buildParams(
 		) {
 			params.tool_choice = { type: "auto" };
 		}
+	}
+	if (options?.parallelToolCalls !== undefined && params.tools?.length && params.tool_choice?.type !== "none") {
+		params.tool_choice = {
+			...(params.tool_choice ?? { type: "auto" }),
+			disable_parallel_tool_use: !options.parallelToolCalls,
+		};
 	}
 
 	disableThinkingIfToolChoiceForced(params, model);

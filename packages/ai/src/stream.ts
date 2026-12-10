@@ -25,7 +25,6 @@ import {
 	isEnoent,
 	isPidAlive,
 	logger,
-	type CredentialRequestScope,
 	untilAborted,
 	wrapFetchForCredentialScope,
 } from "@oh-my-pi/pi-utils";
@@ -36,6 +35,7 @@ import {
 	isApiKeyResolver,
 	preferAuthRetryError,
 	resolvedApiKeyBearer,
+	type ResolvedApiKey,
 	resolveNextAuthRetryKey,
 } from "./auth-retry";
 import type { OAuthRequestIdentity } from "./auth/types";
@@ -1034,7 +1034,19 @@ function streamDispatch<TApi extends Api>(
 	// Check custom API registry first (extension-provided APIs like "vertex-claude-api")
 	const customApiProvider = getCustomApi(model.api);
 	if (customApiProvider) {
-		return customApiProvider.stream(model, context, { ...requestOptions, waitForTerminalDrain: limited });
+		return customApiProvider.stream(model, requestOptions.prepareReplayContext?.(context, model) ?? context, {
+			...requestOptions,
+			waitForTerminalDrain: limited,
+		});
+	}
+	if (
+		requestOptions.prepareReplayContext &&
+		(model.provider === "gitlab-duo" ||
+			model.api === "gitlab-duo-agent" ||
+			model.api === "bedrock-converse-stream" ||
+			model.api === "factory-droid-agent")
+	) {
+		context = requestOptions.prepareReplayContext(context, model);
 	}
 
 	if (model.provider === "gitlab-duo") {
@@ -1098,6 +1110,17 @@ function streamDispatch<TApi extends Api>(
 			context,
 			providerOptions as OptionsForApi<"openai-responses">,
 		);
+	}
+	if (
+		providerOptions.prepareReplayContext &&
+		api !== "anthropic-messages" &&
+		api !== "openai-responses" &&
+		api !== "openai-codex-responses" &&
+		api !== "azure-openai-responses" &&
+		api !== "google-generative-ai" &&
+		api !== "google-gemini-cli"
+	) {
+		context = providerOptions.prepareReplayContext(context, providerModel);
 	}
 	switch (api) {
 		case "anthropic-messages": {
@@ -1484,7 +1507,7 @@ function streamSimpleRequest<TApi extends Api>(
 			apiKey?: string,
 			credentialId?: number,
 			oauthIdentity?: OAuthRequestIdentity,
-			credentialScope?: CredentialRequestScope,
+			credentialScope?: ResolvedApiKey,
 		): Promise<AuthRetryFailure | undefined> => {
 			const bufferedEvents: AssistantMessageEvent[] = [];
 			let emittedReplayUnsafeEvent = false;
@@ -1503,6 +1526,7 @@ function streamSimpleRequest<TApi extends Api>(
 					apiKey,
 					credentialId,
 					oauthIdentity,
+					prepareReplayContext: credentialScope?.prepareReplayContext,
 					fetch: wrapFetchForCredentialScope(requestOptions.fetch ?? fetch, credentialScope),
 				};
 				const inner =
@@ -1610,7 +1634,7 @@ function streamSimpleRequest<TApi extends Api>(
 			let lastKey: string | undefined;
 			let credentialId: number | undefined;
 			let oauthIdentity: OAuthRequestIdentity | undefined;
-			let credentialScope: CredentialRequestScope | undefined;
+			let credentialScope: ResolvedApiKey | undefined;
 			try {
 				const resolved = await apiKeyResolver({ lastChance: false, error: undefined, signal });
 				lastKey = resolvedApiKeyBearer(resolved);
@@ -1647,7 +1671,7 @@ function streamSimpleRequest<TApi extends Api>(
 				if (signal?.aborted) break;
 				let nextCredentialId: number | undefined;
 				let nextOAuthIdentity: OAuthRequestIdentity | undefined;
-				let nextScope: CredentialRequestScope | undefined;
+				let nextScope: ResolvedApiKey | undefined;
 				const nextKey = await resolveNextAuthRetryKey(
 					retryState,
 					apiKeyResolver,
@@ -1762,6 +1786,18 @@ function streamSimpleDispatch<TApi extends Api>(
 	context: Context,
 	requestOptions: SimpleStreamOptions,
 ): AssistantMessageEventStream {
+	// These paths bypass the adapters that can attest the resolved replay target.
+	if (
+		requestOptions.prepareReplayContext &&
+		(model.transport === "pi-native" ||
+			model.provider === "gitlab-duo" ||
+			model.api === "gitlab-duo-agent" ||
+			model.provider === "kimi-code" ||
+			model.provider === "synthetic" ||
+			getCustomApi(model.api))
+	) {
+		context = requestOptions.prepareReplayContext(context, model);
+	}
 	// Pi-native transport short-circuits the per-provider dispatch entirely:
 	// the gateway resolves provider + credential server-side, so we don't
 	// need an `apiKey` from `getEnvApiKey` here — `options.apiKey` carries
@@ -2175,6 +2211,7 @@ function mapOptionsForApi<TApi extends Api>(
 		presencePenalty: options?.presencePenalty,
 		repetitionPenalty: options?.repetitionPenalty,
 		stopSequences: options?.stopSequences,
+		parallelToolCalls: options?.parallelToolCalls,
 		frequencyPenalty: options?.frequencyPenalty,
 		maxTokens: options?.maxTokens ?? model.maxTokens ?? undefined,
 		signal: options?.signal,
@@ -2182,6 +2219,7 @@ function mapOptionsForApi<TApi extends Api>(
 		apiKey: apiKey ?? (typeof options?.apiKey === "string" ? options.apiKey : undefined),
 		credentialId: options?.credentialId,
 		oauthIdentity: options?.oauthIdentity,
+		prepareReplayContext: options?.prepareReplayContext,
 		cacheRetention: options?.cacheRetention,
 		headers: options?.headers,
 		initiatorOverride: options?.initiatorOverride,

@@ -77,6 +77,7 @@ import {
 	withCors,
 } from "./http";
 import { AuthGatewayRefusalLog, recordModelRefusals } from "./refusals";
+import { GatewayReplayProvenance } from "./replay-provenance";
 import { handleEmbeddings } from "./routes/embeddings";
 import { handleImageEdits, handleImageGenerations } from "./routes/images";
 import { handleRerank } from "./routes/rerank";
@@ -86,6 +87,7 @@ import { handleTranscriptions } from "./routes/transcriptions";
 import { handleVideoContent, handleVideoPoll, handleVideoSubmit } from "./routes/video";
 import { AuthGatewaySessionStateStore } from "./session-state";
 import { AuthGatewaySpendLedger, type AuthGatewaySpendReservation } from "./spend";
+import { safetyStop } from "../utils/provider-stop-details";
 import type {
 	AuthGatewayAccount,
 	AuthGatewayAccountWindow,
@@ -218,10 +220,14 @@ function buildStreamOptions(parsed: ParsedFormatRequest, model: Model<Api>, sign
 	if (options.topP !== undefined && sampling) opts.topP = options.topP;
 	if (options.topK !== undefined && sampling) opts.topK = options.topK;
 	if (options.minP !== undefined && sampling) opts.minP = options.minP;
-	if (options.stopSequences !== undefined && sampling) opts.stopSequences = options.stopSequences;
+	// Claude can accept a stop string independently of temperature/top_p.
+	if (options.stopSequences !== undefined && (sampling || model.api === "anthropic-messages")) {
+		opts.stopSequences = options.stopSequences;
+	}
 	if (options.presencePenalty !== undefined && sampling) opts.presencePenalty = options.presencePenalty;
 	if (options.frequencyPenalty !== undefined && sampling) opts.frequencyPenalty = options.frequencyPenalty;
 	if (options.repetitionPenalty !== undefined && sampling) opts.repetitionPenalty = options.repetitionPenalty;
+	if (options.parallelToolCalls !== undefined) opts.parallelToolCalls = options.parallelToolCalls;
 	if (options.metadata !== undefined) opts.metadata = options.metadata;
 	if (options.userProfileId !== undefined) opts.userProfileId = options.userProfileId;
 	if (options.headers !== undefined) opts.headers = { ...opts.headers, ...options.headers };
@@ -276,8 +282,6 @@ function buildStreamOptions(parsed: ParsedFormatRequest, model: Model<Api>, sign
 	// re-implement the typed parse to read them back out.
 	// TODO(pi-ai): land first-class fields and replace these blocks.
 	if (
-		options.parallelToolCalls !== undefined ||
-		options.previousResponseId !== undefined ||
 		options.seed !== undefined ||
 		options.logitBias !== undefined ||
 		options.user !== undefined ||
@@ -285,8 +289,6 @@ function buildStreamOptions(parsed: ParsedFormatRequest, model: Model<Api>, sign
 	) {
 		logger.debug("auth-gateway dropped unsupported typed options", {
 			api: model.api,
-			parallelToolCalls: options.parallelToolCalls,
-			previousResponseId: options.previousResponseId,
 			seed: options.seed,
 			hasLogitBias: options.logitBias !== undefined,
 			user: options.user,
@@ -325,12 +327,17 @@ function chatRouteRejection(model: Model<Api>): string | undefined {
 
 // (handlePassthrough removed — see note above.)
 
+function supportsResponsesWire(api: Api): boolean {
+	return api === "openai-responses" || api === "azure-openai-responses" || api === "openai-codex-responses";
+}
+
 async function handleFormatEndpoint(
 	route: FormatRoute,
 	bootOpts: AuthGatewayRouteOptions,
 	req: Request,
 	peer: string,
 	sessionStates: AuthGatewaySessionStateStore,
+	replayProvenance: GatewayReplayProvenance,
 	trackSettlement?: (task: Promise<void>) => void,
 ): Promise<Response> {
 	const startedAt = performance.now();
@@ -383,10 +390,7 @@ async function handleFormatEndpoint(
 	}
 	if (controller.signal.aborted) return clientClosedResponse(route);
 
-	const supportsOpenAIImageFileReferences =
-		model.api === "openai-responses" ||
-		model.api === "azure-openai-responses" ||
-		model.api === "openai-codex-responses";
+	const supportsOpenAIImageFileReferences = supportsResponsesWire(model.api);
 	if (
 		route.label === "openai-responses" &&
 		!supportsOpenAIImageFileReferences &&
@@ -427,6 +431,7 @@ async function handleFormatEndpoint(
 	// request, and the Anthropic encoder answers its `anthropic-beta`.
 	applyCallerTrust(streamOpts, req, bootOpts.client !== undefined);
 	if (bootOpts.fetch) streamOpts.fetch = bootOpts.fetch;
+	const replay = replayProvenance.bind(streamOpts, bootOpts, route.module === openaiResponses);
 	// Per-session provider learning (sticky strict-tools / fast-mode / thinking
 	// fallbacks, Codex transport sessions). Owned by this gateway instance: the
 	// map is non-serializable, so no client can supply it and every turn would
@@ -444,18 +449,11 @@ async function handleFormatEndpoint(
 	streamOpts.providerSessionState = lease.states;
 	// The credential the turn finally ran on, after any rotation, for the drain meter.
 	let ranOn = apiKey.credentialId;
-	streamOpts.apiKey = buildGatewayApiKeyResolver(
-		bootOpts,
-		model,
-		sessionId,
-		apiKey,
-		controller.signal,
-		route.label,
-		peer,
-		resolved => {
+	streamOpts.apiKey = replay.wrap(
+		buildGatewayApiKeyResolver(bootOpts, model, sessionId, apiKey, controller.signal, route.label, peer, resolved => {
 			lease.updateAccount(resolveGatewayAccount(resolved));
 			ranOn = resolved.credentialId;
-		},
+		}),
 	);
 
 	logger.info("auth-gateway request", {
@@ -473,11 +471,12 @@ async function handleFormatEndpoint(
 		try {
 			if (controller.signal.aborted) return clientClosedResponse(route);
 			const message = await completeSimple(model, parsed.context, streamOpts);
+			replay.record(message);
 			recordGatewayUsage(bootOpts, model, client, message.usage, {
 				at: message.timestamp || undefined,
 				credentialId: ranOn,
 			});
-			if (message.stopReason === "aborted" || message.stopReason === "error") {
+			if (message.stopReason === "aborted" || (message.stopReason === "error" && !safetyStop(message))) {
 				const errorMessage =
 					message.errorMessage ??
 					(message.stopReason === "aborted" ? "Request was aborted" : "Upstream request failed");
@@ -539,12 +538,13 @@ async function handleFormatEndpoint(
 		if (controller.signal.aborted) return clientClosedResponse(route);
 		const settlement = events
 			.result()
-			.then(message =>
+			.then(message => {
+				replay.record(message);
 				recordGatewayUsage(bootOpts, model, client, message.usage, {
 					at: message.timestamp || undefined,
 					credentialId: ranOn,
-				}),
-			)
+				});
+			})
 			.catch(() => {})
 			.finally(settle);
 		trackSettlement?.(settlement);
@@ -595,6 +595,7 @@ async function handlePiNative(
 	req: Request,
 	peer: string,
 	sessionStates: AuthGatewaySessionStateStore,
+	replayProvenance: GatewayReplayProvenance,
 	trackSettlement?: (task: Promise<void>) => void,
 ): Promise<Response> {
 	const startedAt = performance.now();
@@ -668,25 +669,19 @@ async function handlePiNative(
 	let ranOn = apiKey.credentialId;
 	normalizeGatewayThinking(model, streamOpts);
 	if (bootOpts.fetch) streamOpts.fetch = bootOpts.fetch;
-	streamOpts.apiKey = buildGatewayApiKeyResolver(
-		bootOpts,
-		model,
-		sessionId,
-		apiKey,
-		controller.signal,
-		"pi-native",
-		peer,
-		resolved => {
+	const replay = replayProvenance.bind(streamOpts, bootOpts);
+	streamOpts.apiKey = replay.wrap(
+		buildGatewayApiKeyResolver(bootOpts, model, sessionId, apiKey, controller.signal, "pi-native", peer, resolved => {
 			lease.updateAccount(resolveGatewayAccount(resolved));
 			ranOn = resolved.credentialId;
-		},
+		}),
 	);
 	if (model.compat && "supportsSamplingParams" in model.compat && model.compat.supportsSamplingParams === false) {
 		delete streamOpts.temperature;
 		delete streamOpts.topP;
 		delete streamOpts.topK;
 		delete streamOpts.minP;
-		delete streamOpts.stopSequences;
+		if (model.api !== "anthropic-messages") delete streamOpts.stopSequences;
 		delete streamOpts.presencePenalty;
 		delete streamOpts.frequencyPenalty;
 		delete streamOpts.repetitionPenalty;
@@ -714,11 +709,12 @@ async function handlePiNative(
 		try {
 			if (controller.signal.aborted) return aborted();
 			const message = await completeSimple(model, parsed.context, streamOpts);
+			replay.record(message);
 			recordGatewayUsage(bootOpts, model, client, message.usage, {
 				at: message.timestamp || undefined,
 				credentialId: ranOn,
 			});
-			if (message.stopReason === "aborted" || message.stopReason === "error") {
+			if (message.stopReason === "aborted" || (message.stopReason === "error" && !safetyStop(message))) {
 				const errorMessage =
 					message.errorMessage ??
 					(message.stopReason === "aborted" ? "Request was aborted" : "Upstream request failed");
@@ -736,7 +732,7 @@ async function handlePiNative(
 			}
 			return json(
 				200,
-				{ message },
+				{ message: piNative.projectMessage(message) },
 				gatewayResponseHeaders(model, { requestId, costUsd: message.usage.cost.total, startedAt }),
 			);
 		} catch (error) {
@@ -776,12 +772,13 @@ async function handlePiNative(
 		if (controller.signal.aborted) return aborted();
 		const settlement = events
 			.result()
-			.then(message =>
+			.then(message => {
+				replay.record(message);
 				recordGatewayUsage(bootOpts, model, client, message.usage, {
 					at: message.timestamp || undefined,
 					credentialId: ranOn,
-				}),
-			)
+				});
+			})
 			.catch(() => {})
 			.finally(settle);
 		trackSettlement?.(settlement);
@@ -1105,6 +1102,7 @@ export function createAuthGatewayRouter(
 	shutdownSignal?: AbortSignal,
 ): AuthGatewayRouter {
 	const sessionStates = new AuthGatewaySessionStateStore();
+	const replayProvenance = new GatewayReplayProvenance();
 	const spendLedger = hostOpts.spendLedger ?? new AuthGatewaySpendLedger();
 	const baseOpts: AuthGatewayRouteOptions = hostOpts.spendLedger ? hostOpts : { ...hostOpts, spendLedger };
 	const route = async (req: Request, peer: string, client?: AuthGatewayClientScope): Promise<Response> => {
@@ -1198,13 +1196,21 @@ export function createAuthGatewayRouter(
 			// Provider-format dispatch.
 			const formatRoute = FORMAT_ROUTES[pathname];
 			if (formatRoute && req.method === "POST") {
-				return await handleFormatEndpoint(formatRoute, opts, req, peer, sessionStates, trackSettlement);
+				return await handleFormatEndpoint(
+					formatRoute,
+					opts,
+					req,
+					peer,
+					sessionStates,
+					replayProvenance,
+					trackSettlement,
+				);
 			}
 
 			// Pi-native fast path. Same auth + provider plumbing as the
 			// foreign-wire routes, just without the wire-format translation.
 			if (req.method === "POST" && pathname === "/v1/pi/stream") {
-				return await handlePiNative(opts, req, peer, sessionStates, trackSettlement);
+				return await handlePiNative(opts, req, peer, sessionStates, replayProvenance, trackSettlement);
 			}
 
 			// TypeSafe System One judgments (jev). TypeSafe SDKs and NeoPi's own

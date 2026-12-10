@@ -1296,8 +1296,9 @@ export function buildRequest(
 	/** Serving credential's account key; selects its discovered Antigravity request constants. */
 	accountKey?: string,
 ): CloudCodeAssistRequest {
+	const wireModelId = options.requestModelId ?? model.requestModelId ?? model.id;
 	const systemPrompts = normalizeSystemPrompts(context.systemPrompt);
-	const contents = convertMessages(model, context);
+	const contents = convertMessages(model, context, options, wireModelId);
 	const generationConfig: CloudCodeAssistRequest["request"]["generationConfig"] = {};
 	if (options.temperature !== undefined) {
 		generationConfig.temperature = options.temperature;
@@ -1402,9 +1403,6 @@ export function buildRequest(
 			},
 		};
 	}
-
-	const wireModelId = options.requestModelId ?? model.requestModelId ?? model.id;
-
 	if (isAntigravity) {
 		// The native client sends each SKU's own constants from the account's
 		// roster: a fixed output cap independent of the thinking budget

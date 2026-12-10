@@ -29,8 +29,9 @@
 
 import { WIRE_OPTION_KEYS } from "../auth-gateway/caller-options";
 import type { AuthGatewayStreamControl } from "../auth-gateway/types";
+import { publicStopDetails } from "../utils/provider-stop-details";
 import * as AIError from "../error";
-import type { AssistantMessageEventStream, Context, SimpleStreamOptions } from "../types";
+import type { AssistantMessage, AssistantMessageEventStream, Context, SimpleStreamOptions } from "../types";
 
 export interface PiNativeParsedRequest {
 	modelId: string;
@@ -110,6 +111,19 @@ export function parseRequest(body: unknown, _headers?: Headers): PiNativeParsedR
 		stream,
 	};
 }
+
+/** Canonical replay data is public; account identity and fallback redemption state are not. */
+export function projectMessage(message: AssistantMessage): AssistantMessage {
+	const {
+		credentialId: _credentialId,
+		fallbackCreditHandle: _fallbackCreditHandle,
+		errorClassificationMessage: _errorClassificationMessage,
+		stopDetails,
+		...rest
+	} = message;
+	const details = publicStopDetails(message);
+	return details ? { ...rest, stopDetails: details } : stopDetails === null ? { ...rest, stopDetails } : rest;
+}
 // ---------------------------------------------------------------------------
 // encodeStream (SSE)
 // ---------------------------------------------------------------------------
@@ -125,10 +139,8 @@ const SSE_KEEPALIVE = SSE_ENCODER.encode(": keepalive\n\n");
 const STREAM_KEEPALIVE_INTERVAL_MS = 15_000;
 
 /**
- * Ship every {@link AssistantMessageEvent} verbatim, SSE-framed.
- *
- * No per-event re-shaping: the pi-native client is pi-ai itself, so the
- * canonical event type IS the wire type. Including the rolling
+ * Ship every {@link AssistantMessageEvent} SSE-framed, omitting server-owned
+ * credential state. Including the rolling
  * `partial: AssistantMessage` on every delta is quadratic in turn length
  * on the wire, but for the loopback / sidecar topology this transport
  * targets (containerized NeoPi → host gateway, robomp slot → npi-auth-gateway
@@ -177,7 +189,13 @@ export function encodeStream(
 				}, STREAM_KEEPALIVE_INTERVAL_MS);
 				for await (const event of events) {
 					if (cancelled) return;
-					controller.enqueue(SSE_ENCODER.encode(`data: ${JSON.stringify(event)}\n\n`));
+					const wire =
+						event.type === "done"
+							? { ...event, message: projectMessage(event.message) }
+							: event.type === "error"
+								? { ...event, error: projectMessage(event.error) }
+								: { ...event, partial: projectMessage(event.partial) };
+					controller.enqueue(SSE_ENCODER.encode(`data: ${JSON.stringify(wire)}\n\n`));
 					if (event.type === "done" || event.type === "error") break;
 				}
 				if (!cancelled) {

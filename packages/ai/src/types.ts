@@ -516,7 +516,21 @@ export type OpenAIResponseInclude =
 	| "reasoning.encrypted_content"
 	| "message.output_text.logprobs";
 
+/** @internal An adapter's resolved target for account-bound history replay. */
+export interface ReplayTarget {
+	kind: "anthropic" | "responses";
+	endpoint: string;
+	wireModel: string;
+	/** Additional routing that can change the upstream behind a stable model id. */
+	routing?: unknown;
+}
+
+/** @internal Use "google" for native Google thought replay, or omit the route for unproven dispatch. */
+export type PrepareReplayContext = (context: Context, model: Model<Api>, route?: ReplayTarget | "google") => Context;
+
 export interface StreamOptions {
+	/** @internal Gateway-only credential attempt hook, never a wire option. */
+	prepareReplayContext?: PrepareReplayContext;
 	temperature?: number;
 	topP?: number;
 	topK?: number;
@@ -530,6 +544,8 @@ export interface StreamOptions {
 	 * provider when present).
 	 */
 	stopSequences?: string[];
+	/** Require/allow parallel tool use on transports with a native control. */
+	parallelToolCalls?: boolean;
 	/**
 	 * Frequency penalty (OpenAI). Penalizes new tokens based on existing frequency
 	 * in the text so far. Range -2.0 to 2.0. Parallel to {@link presencePenalty}.
@@ -963,7 +979,13 @@ export interface TextContent {
 	type: "text";
 	text: string;
 	textSignature?: string; // e.g., for OpenAI responses, message metadata (legacy id string or TextSignatureV1 JSON)
+	/** Typed text/refusal parts when the provider distinguishes them. `text` is their display form. */
+	refusalParts?: RefusalTextPart[];
 }
+
+export type RefusalTextPart =
+	| { type: "output_text"; text: string; annotations: [] }
+	| { type: "refusal"; refusal: string };
 
 export interface ThinkingContent {
 	type: "thinking";
@@ -1464,6 +1486,8 @@ export interface AssistantMessage {
 	 */
 	elidedOutputTokens?: number;
 	stopReason: StopReason;
+	/** Exact delimiter reported by a provider that identifies the matched stop sequence. */
+	stopSequence?: string;
 	stopDetails?: StopDetails | null;
 	errorMessage?: string;
 	/** Stable recovery-classification text when errorMessage includes display-only diagnostics. */
@@ -1841,7 +1865,7 @@ export interface Context {
 export type AssistantMessageEvent =
 	| { type: "start"; contentIndex?: undefined; partial: AssistantMessage }
 	| { type: "text_start"; contentIndex: number; partial: AssistantMessage }
-	| { type: "text_delta"; contentIndex: number; delta: string; partial: AssistantMessage }
+	| { type: "text_delta"; contentIndex: number; delta: string; partial: AssistantMessage; refusal?: true }
 	| { type: "text_end"; contentIndex: number; content: string; partial: AssistantMessage }
 	| { type: "thinking_start"; contentIndex: number; partial: AssistantMessage }
 	| { type: "thinking_delta"; contentIndex: number; delta: string; partial: AssistantMessage }
