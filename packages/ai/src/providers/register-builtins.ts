@@ -101,8 +101,9 @@ function forwardStream<TApi extends Api>(
 	abortTracker: AbortSourceTracker,
 	limits?: StreamLimits,
 ): void {
+	// Built-in streams expose synchronous usage reports and local tool activity.
+	const providerStream = source instanceof EventStreamImpl ? source : undefined;
 	(async () => {
-		let lastPartial: AssistantMessage | undefined;
 		try {
 			const providerHandlesStreamTimeouts = limits?.providerHandlesStreamTimeouts === true;
 			const providerHandlesFirstEventTimeouts = limits?.providerHandlesFirstEventTimeouts === true;
@@ -133,7 +134,6 @@ function forwardStream<TApi extends Api>(
 			// Providers with a server-driven local tool bridge (e.g. the Cursor
 			// exec channel) mark their stream busy while a local tool runs; the
 			// watchdog must not read that silence as a provider stall (#4593).
-			const localWorkSource = source instanceof EventStreamImpl ? source : undefined;
 			const watchedSource = iterateWithIdleTimeout(source, {
 				idleTimeoutMs,
 				firstItemTimeoutMs,
@@ -149,11 +149,10 @@ function forwardStream<TApi extends Api>(
 				// `idleTimeoutMs` while we're still legitimately waiting on the model's
 				// first response (slow first-token from reasoning models, cold proxies, etc.).
 				isProgressItem: event => (event as AssistantMessageEvent).type !== "start",
-				localWork: localWorkSource,
+				localWork: providerStream,
 			});
 
 			for await (const event of watchedSource) {
-				if ("partial" in event) lastPartial = event.partial;
 				target.push(event);
 			}
 			if (hasFinalResult(source)) {
@@ -164,33 +163,16 @@ function forwardStream<TApi extends Api>(
 		} catch (error) {
 			const stopReason = abortTracker.wasCallerAbort() ? "aborted" : "error";
 			const message = createProviderStreamError(model, error, stopReason);
-			if (stopReason === "aborted" && lastPartial && hasReportedUsage(lastPartial.usage)) {
-				// Provider snapshots are cumulative. Copy the last one without waiting for the source to close.
-				message.usage = structuredClone(lastPartial.usage);
-				message.timestamp = lastPartial.timestamp;
+			const report = stopReason === "aborted" ? providerStream?.providerReportedUsage : undefined;
+			if (report) {
+				// Copy the cumulative report without waiting for the source to close.
+				message.usage = structuredClone(report.usage);
+				message.timestamp = report.timestamp;
 			}
 			target.push({ type: "error", reason: stopReason, error: message });
 			target.end(message);
 		}
 	})();
-}
-
-function hasReportedUsage(usage: AssistantMessage["usage"]): boolean {
-	return (
-		usage.totalTokens !== 0 ||
-		usage.input !== 0 ||
-		usage.output !== 0 ||
-		usage.cacheRead !== 0 ||
-		usage.cacheWrite !== 0 ||
-		usage.cost.total !== 0 ||
-		usage.contextTokens !== undefined ||
-		usage.orchestration !== undefined ||
-		usage.premiumRequests !== undefined ||
-		usage.reasoningTokens !== undefined ||
-		usage.cttl !== undefined ||
-		usage.server !== undefined ||
-		usage.credits !== undefined
-	);
 }
 
 function createProviderStreamError<TApi extends Api>(

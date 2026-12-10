@@ -340,7 +340,9 @@ describe("register-builtins lazy streams", () => {
 			},
 		};
 		try {
+			source.reportProviderUsage(first);
 			source.push({ type: "text_delta", contentIndex: 0, delta: "first", partial: first });
+			source.reportProviderUsage(latest);
 			source.push({ type: "text_delta", contentIndex: 0, delta: "second", partial: latest });
 			const deadline = AbortSignal.timeout(2_000);
 			expect((await raceWithSignal(frames.next(), deadline)).value).toMatchObject({ delta: "first" });

@@ -359,6 +359,7 @@ export const streamAppleFoundationModels: StreamFunction<"apple-foundation-model
 						output.usage.input = event.input - event.cachedInput;
 						output.usage.output = event.output;
 						output.usage.totalTokens = event.input + event.output;
+						stream.reportProviderUsage(output);
 						break;
 					case "error":
 						throw new AIError.ProviderResponseError(`${event.message} (${event.code})`, {

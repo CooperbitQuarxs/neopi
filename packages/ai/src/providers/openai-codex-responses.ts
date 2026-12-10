@@ -2658,6 +2658,7 @@ class CodexStreamProcessor {
 			serviceTier,
 			runtime.requestBodyForState.service_tier,
 		);
+		if (usage) this.stream.reportProviderUsage(output);
 		output.stopReason = mapOpenAIResponsesStopReason(steered ? "completed" : status);
 		promoteResponsesToolUseStopReason(
 			output,

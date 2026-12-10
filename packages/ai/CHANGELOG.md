@@ -13,7 +13,7 @@
 
 ### Fixed
 
-- Cancelling a provider stream preserves the latest cumulative usage it already reported, so interrupted turns no longer lose their token and cost totals (found during [#735](https://github.com/PsychedelicShayna/neopi/issues/735)).
+- Cancelling a provider stream preserves the usage it already reported, even before any content arrives, without counting unreported estimates or double-counting resumed Cursor turns (found during [#735](https://github.com/PsychedelicShayna/neopi/issues/735)).
 - Keep Codex prompt-cache reuse available across side requests and reconnects ([#946](https://github.com/PsychedelicShayna/neopi/issues/946), adapted from [@alphastorm](https://github.com/can1357/oh-my-pi/pull/21228)).
 
 - Model requests omit individual unsupported sampling options instead of letting one incompatible setting fail the request ([#759](https://github.com/PsychedelicShayna/neopi/issues/759)).

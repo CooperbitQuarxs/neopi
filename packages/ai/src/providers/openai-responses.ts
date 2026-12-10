@@ -1235,6 +1235,7 @@ const streamOpenAIResponsesOnce = (
 			let openaiStream = await openResponsesStreamWithFallbacks();
 			if (premiumRequestsTotal !== undefined) output.usage.premiumRequests = premiumRequestsTotal;
 			stream.push({ type: "start", partial: output });
+			const onReportedUsage = () => stream.reportProviderUsage(output, "estimated");
 
 			const nativeOutputItems: Array<Record<string, unknown>> = [];
 			let transientStreamRetryAttempt = 0;
@@ -1265,6 +1266,7 @@ const streamOpenAIResponsesOnce = (
 
 				try {
 					await processResponsesStream(observedOpenaiStream, output, attemptStream, model, {
+						onReportedUsage,
 						onFirstToken: () => {
 							if (!firstTokenTime) firstTokenTime = performance.now();
 						},
@@ -1386,6 +1388,7 @@ const streamOpenAIResponsesOnce = (
 									attemptStream,
 									model,
 									{
+										onReportedUsage,
 										onFirstToken: () => {
 											if (!firstTokenTime) firstTokenTime = performance.now();
 										},

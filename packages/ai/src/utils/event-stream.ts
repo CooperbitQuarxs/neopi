@@ -1,5 +1,5 @@
 import * as AIError from "../error";
-import type { AssistantMessage, AssistantMessageEvent } from "../types";
+import type { AssistantMessage, AssistantMessageEvent, Usage } from "../types";
 
 /** Anything a stream watchdog can consult for in-flight consumer-side local work. */
 export interface LocalWorkSource {
@@ -215,7 +215,39 @@ export class EventStream<T, R = T> implements AsyncIterable<T> {
 	}
 }
 
+type UsageSnapshot = Pick<AssistantMessage, "usage" | "timestamp">;
+
 export class AssistantMessageEventStream extends EventStream<AssistantMessageEvent, AssistantMessage> {
+	#usageMessage: UsageSnapshot | undefined;
+	#reportedUsage: Usage | undefined;
+	#estimatedPremiumRequests = false;
+	#usageDelegate: AssistantMessageEventStream | undefined;
+
+	/** Record normalized usage only after decoding provider evidence, never from content events. */
+	reportProviderUsage(message: UsageSnapshot | undefined, premiumRequests?: "estimated"): void {
+		this.#usageMessage = message;
+		this.#reportedUsage = message?.usage;
+		this.#estimatedPremiumRequests = premiumRequests === "estimated";
+	}
+
+	/** A wrapper reads its current attempt even when its content events are buffered. */
+	forwardProviderUsageFrom(source: AssistantMessageEventStream): void {
+		this.#usageDelegate = source;
+	}
+
+	/** Synchronous read for the watchdog; a replacement usage object invalidates the report until decoded. */
+	get providerReportedUsage(): UsageSnapshot | undefined {
+		const delegated = this.#usageDelegate?.providerReportedUsage;
+		if (delegated) return delegated;
+		const message = this.#usageMessage;
+		if (!message || message.usage !== this.#reportedUsage) return undefined;
+		if (this.#estimatedPremiumRequests && message.usage.premiumRequests !== undefined) {
+			const { premiumRequests: _, ...usage } = message.usage;
+			return { usage, timestamp: message.timestamp };
+		}
+		return message;
+	}
+
 	constructor() {
 		super(
 			event => event.type === "done" || event.type === "error",

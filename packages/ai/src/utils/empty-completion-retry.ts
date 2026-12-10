@@ -114,6 +114,7 @@ export function withReplaySafeStreamRetry<M, O extends StreamRetryOptions>(
 				// raised before it creates its stream); surface it on the outer stream
 				// rather than leaking an unhandled rejection that never settles.
 				inner = attempt(model, context, options);
+				outer.forwardProviderUsageFrom(inner);
 				for await (const event of inner) {
 					if (event.type === "done" || event.type === "error") {
 						terminal = event;
