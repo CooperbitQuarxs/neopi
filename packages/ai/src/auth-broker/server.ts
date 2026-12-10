@@ -12,6 +12,8 @@
 
 import { type Type, type } from "@oh-my-pi/omptype";
 import { logger } from "@oh-my-pi/pi-utils";
+import { oauthRefreshFailure } from "../auth/refresh";
+import { ValidationError } from "../error";
 import type { AuthCredentialSnapshotEntry, AuthStorage, StoredCredentialBlock } from "../auth-storage";
 import { parseBind } from "../utils/parse-bind";
 import { resolvePeer } from "../utils/resolve-peer";
@@ -929,7 +931,15 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 				if (req.method === "GET" && pathname === "/v1/credentials/disabled") {
 					const provider = url.searchParams.get("provider") ?? undefined;
 					const disabled = await opts.storage.credentials.listDisabled(provider, req.signal);
-					const body: DisabledCredentialsResponse = { generatedAt: Date.now(), disabled };
+					const paused =
+						url.searchParams.get("includePaused") === "1"
+							? await opts.storage.credentials.listPaused?.(provider, req.signal)
+							: undefined;
+					const body: DisabledCredentialsResponse = {
+						generatedAt: Date.now(),
+						disabled,
+						...(paused && { paused }),
+					};
 					return json(200, body);
 				}
 				const refreshMatch = req.method === "POST" ? pathname.match(REFRESH_ROUTE) : null;
@@ -941,11 +951,13 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 					const parsed = await parseBody(req, credentialRefreshRequestSchema, { allowEmpty: true });
 					if (!parsed.ok) return parsed.response;
 					try {
-						const entry = await opts.storage.oauth.refresh(id, req.signal, {
-							reuseRecentMint: refreshReason === "auth-recovery" || refreshReason === "expiry",
-							reason: refreshReason,
-							rejectedAccess: parsed.data.rejectedAccess,
-						});
+						const entry = await logger.withoutDiagnostics(() =>
+							opts.storage.oauth.refresh(id, req.signal, {
+								reuseRecentMint: refreshReason === "auth-recovery" || refreshReason === "expiry",
+								reason: refreshReason,
+								rejectedAccess: parsed.data.rejectedAccess,
+							}),
+						);
 						const body: CredentialRefreshResponse = { entry };
 						logger.info("auth-broker credential refreshed", {
 							id,
@@ -955,10 +967,19 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 						});
 						return json(200, body);
 					} catch (error) {
-						const message = error instanceof Error ? error.message : String(error);
-						logger.warn("auth-broker refresh failed", { id, peer, error: message });
-						const status = message.includes("No credential with id") ? 404 : 500;
-						return json(status, { error: message });
+						const missing =
+							error instanceof ValidationError && error.message.startsWith("No credential with id=");
+						const failure = oauthRefreshFailure(error);
+						const status = missing ? 404 : 500;
+						const reason = missing ? "credential_not_found" : failure.reason;
+						logger.warn("auth-broker refresh failed", {
+							id,
+							peer,
+							status,
+							reason,
+							upstreamStatus: failure.upstreamStatus,
+						});
+						return json(status, { error: reason });
 					}
 				}
 				const disableMatch = req.method === "POST" ? pathname.match(DISABLE_ROUTE) : null;

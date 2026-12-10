@@ -102,6 +102,7 @@ import { AssistantMessageEventStream } from "./utils/event-stream";
 import { applyGlyphCodec } from "./utils/glyph-codec";
 import { wrapLeakedThinkingStream } from "./utils/leaked-thinking-stream";
 import { withResolvedHeaders } from "./utils/model-headers";
+import { hasSensitiveHttpHeaders } from "./utils/http-inspector";
 import { withThinkingLoopGuard } from "./utils/thinking-loop";
 import { withTransportFetch } from "./utils/transport-fetch";
 import {
@@ -109,6 +110,7 @@ import {
 	providerObservationScope,
 	type ProviderSendReceipt,
 	providerSendScope,
+	providerWirePinScope,
 	stampProviderSettlement,
 } from "./utils/request-receipt";
 import { apiKeyAccountKey } from "./auth/types";
@@ -1529,10 +1531,12 @@ function streamSimpleRequest<TApi extends Api>(
 					prepareReplayContext: credentialScope?.prepareReplayContext,
 					fetch: wrapFetchForCredentialScope(requestOptions.fetch ?? fetch, credentialScope),
 				};
-				const inner =
+				const start = () =>
 					observation && canObserve
 						? providerSendScope.run(send, () => streamSimpleRequest(model, context, attemptOptions))
 						: streamSimpleRequest(model, context, attemptOptions);
+				const pin = providerWirePinScope.getStore();
+				const inner = pin ? providerWirePinScope.run({ ...pin, bearer: apiKey }, start) : start();
 				for await (const event of inner) {
 					if (credentialId !== undefined) {
 						if ("partial" in event) event.partial.credentialId = credentialId;
@@ -1719,6 +1723,13 @@ function streamSimpleRequest<TApi extends Api>(
 	// (e.g. `x-goog-api-key`, `Authorization`), so the selected key is no longer
 	// evidence about who the provider answered.
 	const callerAuthOverride = hasCredentialHeader(model.headers) || hasCredentialHeader(requestOptions.headers);
+	const wirePin = providerWirePinScope.getStore();
+	if (
+		wirePin &&
+		(callerAuthOverride || hasSensitiveHttpHeaders(model.headers) || hasSensitiveHttpHeaders(requestOptions.headers))
+	) {
+		wirePin.refuse();
+	}
 	const outerSend = providerSendScope.getStore();
 	if (outerSend && callerAuthOverride) outerSend.unattributable = true;
 	const observation = providerObservationScope.getStore();

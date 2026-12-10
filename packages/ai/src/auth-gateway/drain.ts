@@ -104,11 +104,13 @@ const WEIGHT_EPSILON = 1e-12;
 const DRAIN_FILE_VERSION = 1;
 /** Ledger key of the gateway bearer; scoped client names are never empty. */
 const GATEWAY_CLIENT = "";
+const OWNER_PROBE_CLIENT = "\0owner-probe";
 
 /** One settled gateway request, as {@link recordGatewayUsage} hands it to the drain recorder. */
 export interface AuthGatewayDrainUsage {
 	/** Scoped client name; `undefined` for the gateway bearer. */
 	client: string | undefined;
+	source?: "owner_probe";
 	provider: string;
 	model: string;
 	/** Stored credential row the request ran on; without one the request cannot be placed on an account. */
@@ -132,6 +134,7 @@ export type AuthGatewayDrainCalibration = "uncalibrated" | "learning" | "calibra
 export interface AuthGatewayDrainClientShare {
 	/** Scoped client name; `null` for the gateway bearer. */
 	client: string | null;
+	source?: "owner_probe";
 	/** Percentage points of the window attributed to this client this cycle. */
 	attributedPct: number;
 	/** ± percentage points. */
@@ -329,7 +332,7 @@ export class AuthGatewayDrainMeter implements AuthGatewayDrainRecorder {
 			this.#pending.set(usage.credentialId, list);
 		}
 		list.push({
-			client: usage.client ?? GATEWAY_CLIENT,
+			client: usage.source === "owner_probe" ? OWNER_PROBE_CLIENT : (usage.client ?? GATEWAY_CLIENT),
 			model: usage.model,
 			weight,
 			costUsd,
@@ -765,7 +768,8 @@ function windowReport(win: WindowState): AuthGatewayDrainWindowReport {
 	for (const [client, entry] of win.clients) {
 		const share = totalWeight > 0 ? entry.weight / totalWeight : 0;
 		clients.push({
-			client: client === GATEWAY_CLIENT ? null : client,
+			client: client === GATEWAY_CLIENT || client === OWNER_PROBE_CLIENT ? null : client,
+			...(client === OWNER_PROBE_CLIENT ? { source: "owner_probe" as const } : {}),
 			attributedPct: entry.pct,
 			uncertaintyPct: entry.systematic + win.granularity * share + (carriedBy.get(client) ?? 0),
 			estimatedUsd: entry.costUsd,

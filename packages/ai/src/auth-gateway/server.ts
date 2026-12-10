@@ -32,7 +32,7 @@
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { clampThinkingLevelForModel, getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
 import { type ModelKind, modelKind } from "@oh-my-pi/pi-catalog/types";
-import { isRecord, logger } from "@oh-my-pi/pi-utils";
+import { CredentialScopeError, isRecord, logger } from "@oh-my-pi/pi-utils";
 import { readStoredCredentialHealth } from "../auth/health";
 import { USAGE_REPORT_TTL_MS } from "../auth/sqlite-credential-store";
 import type { StoredAuthCredential } from "../auth/types";
@@ -48,7 +48,11 @@ import { type ClientUsageIdentity, resolveUsedFraction } from "../usage";
 import { raceWithSignal } from "../utils/abort";
 import { deterministicUuid } from "../utils/deterministic-id";
 import { parseBind } from "../utils/parse-bind";
-import { providerTransportAttemptScope, providerTransportResponseScope } from "../utils/request-receipt";
+import {
+	providerTransportAttemptScope,
+	providerTransportResponseScope,
+	providerWirePinScope,
+} from "../utils/request-receipt";
 import { resolvePeer } from "../utils/resolve-peer";
 import { AuthGatewayActivity, AuthGatewayActivityRequest } from "./activity";
 import {
@@ -368,6 +372,8 @@ function rejectsProbeModel(model: Model<Api>, probe: AuthGatewayProbeTrace | und
 function applyProbeOptions(options: SimpleStreamOptions, probe: AuthGatewayProbeTrace | undefined): void {
 	if (!probe) return;
 	options.preferWebsockets = false;
+	options.sessionId = probe.id;
+	options.promptCacheKey = probe.id;
 }
 
 // (handlePassthrough removed — see note above.)
@@ -1522,9 +1528,16 @@ export function createAuthGatewayRouter(
 		fingerprint?: string,
 	): Promise<AuthGatewayProbeTrace> => {
 		const done = Promise.withResolvers<{ status: number; refused: boolean }>();
-		const journal = new AuthGatewayActivityRequest(activity, probe.endpoint, null, null, (status, refused) => {
-			done.resolve({ status, refused });
-		});
+		const journal = new AuthGatewayActivityRequest(
+			activity,
+			probe.endpoint,
+			null,
+			null,
+			(status, refused) => {
+				done.resolve({ status, refused });
+			},
+			"owner_probe",
+		);
 		const diagnostics = new AuthGatewayProbeTrace(journal.id, probe, fingerprint);
 		diagnostics.ok("auth");
 		const deadline = AbortSignal.any([
@@ -1539,17 +1552,37 @@ export function createAuthGatewayRouter(
 			body: JSON.stringify({ ...probe.payload, [modelField]: probe.model }),
 			signal: deadline,
 		});
-		const response = await providerTransportResponseScope.run(
-			status => diagnostics.receive(status),
-			() =>
-				providerTransportAttemptScope.run(
-					() => {
-						journal.attempt();
-						diagnostics.attempt();
+		const response = await logger.withoutDiagnostics(() =>
+			providerWirePinScope.run(
+				{
+					refuse: () => {
+						diagnostics.fail("upstream_request", "credential_override", 403);
+						throw new CredentialScopeError("The outbound bearer does not match the pinned credential.");
 					},
-					() =>
-						dispatch(req, "owner-probe", probe.endpoint, undefined, undefined, journal, undefined, diagnostics),
-				),
+				},
+				() =>
+					providerTransportResponseScope.run(
+						status => diagnostics.receive(status),
+						() =>
+							providerTransportAttemptScope.run(
+								() => {
+									journal.attempt();
+									diagnostics.attempt();
+								},
+								() =>
+									dispatch(
+										req,
+										"owner-probe",
+										probe.endpoint,
+										undefined,
+										undefined,
+										journal,
+										undefined,
+										diagnostics,
+									),
+							),
+					),
+			),
 		);
 		journal.respond(response);
 		try {
@@ -1629,8 +1662,10 @@ export function startAuthGateway(opts: AuthGatewayBootOptions): AuthGatewayServe
 	const observations = new AuthGatewayProbeObservations();
 	let activeProbes = 0;
 	const diagnostics: AuthGatewayDiagnosticsContext = {
+		isKnownMemberToken: token => clients.authenticate(token) !== undefined,
 		...ownerAuth,
 		presets: opts.probePresets,
+		brokerBearer: opts.probeBrokerBearer,
 		storage: opts.storage,
 		health: async signal => {
 			const health = await readStoredCredentialHealth(opts.storage, opts.excludeProviders, signal);
@@ -1639,13 +1674,15 @@ export function startAuthGateway(opts: AuthGatewayBootOptions): AuthGatewayServe
 				accounts: health.accounts.map(row => {
 					const observation = observations.forRow(opts.storage, row.provider, row.id, row.expiresAt);
 					const status =
-						row.disabled || row.paused
+						row.disabled || row.blocks.some(block => block.reason !== "quota")
 							? "blocked"
-							: row.expired
-								? "expired"
-								: row.blocks.some(block => block.scope === "account")
-									? "rate_limited"
-									: (observation?.status ?? "unknown");
+							: row.paused
+								? "paused"
+								: row.expired
+									? "expired"
+									: row.blocks.some(block => block.scope === "account")
+										? "rate_limited"
+										: (observation?.status ?? "unknown");
 					return { ...row, status, observation };
 				}),
 				keys: Array.from(scopedAdmission ? clients.scopes() : [], key => ({

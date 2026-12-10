@@ -1,5 +1,6 @@
 import { type Database, type Statement } from "bun:sqlite";
 import * as fs from "node:fs/promises";
+import { type } from "@oh-my-pi/omptype";
 import { isRecord, openSqliteDatabase } from "@oh-my-pi/pi-utils";
 import { BoundedJsonReadError, readBoundedJson } from "@oh-my-pi/pi-utils/bounded-json";
 import { fingerprintCredential } from "../auth/credential-binding";
@@ -79,10 +80,55 @@ export function readProbeName(value: unknown): string {
 	return value;
 }
 
-// There is no credential/header/session envelope in the preset contract. Reject rather than strip
-// hidden state (which would change what replays). Free-form prompt text is owner-supplied data.
-const SECRET_FIELD =
-	/authorization|bearer|cookie|apikey|^token$|(?:access|refresh|id|session|broker|owner|client|auth)token|password|secret|session|promptcachekey|headers|previousresponseid|conversation|encryptedcontent|signature|metadata/;
+// Saved recipes only accept self-contained text and simple sampling controls.
+const DialogMessage = type({ "+": "reject", role: "'user' | 'assistant'", content: "string" });
+const SavedPayload = {
+	"/v1/chat/completions": type({
+		"+": "reject",
+		"stream?": "boolean",
+		"max_tokens?": "number",
+		"max_completion_tokens?": "number",
+		"temperature?": "number",
+		"top_p?": "number",
+		messages: type({
+			"+": "reject",
+			role: "'user' | 'assistant' | 'system' | 'developer'",
+			content: "string",
+		}).array(),
+	}),
+	"/v1/messages": type({
+		"+": "reject",
+		"stream?": "boolean",
+		max_tokens: "number",
+		"system?": "string",
+		"temperature?": "number",
+		"top_p?": "number",
+		messages: DialogMessage.array(),
+	}),
+	"/v1/responses": type({
+		"+": "reject",
+		"stream?": "boolean",
+		"max_output_tokens?": "number",
+		"instructions?": "string",
+		"temperature?": "number",
+		"top_p?": "number",
+		input: type("string").or(DialogMessage.array()),
+	}),
+	"/v1/pi/stream": type({
+		"+": "reject",
+		"stream?": "boolean",
+		context: type({
+			"+": "reject",
+			"systemPrompt?": "string[]",
+			messages: type({ "+": "reject", role: "'user'", content: "string", timestamp: "number" }).array(),
+		}),
+		"options?": type({ "+": "reject", "maxTokens?": "number", "temperature?": "number", "topP?": "number" }),
+	}),
+} as const;
+
+function assertSavedPayload(probe: AuthGatewayProbe): void {
+	if (!SavedPayload[probe.endpoint].allows(probe.payload)) throw new ProbeInputError(400, "invalid_request");
+}
 const BEARER_TEXT =
 	/\bbearer\s+\S|\b(?:sk-(?:ant-|proj-|svcacct-)?|gh[pousr]_|github_pat_|eyJ[A-Za-z0-9_-]+\.)[A-Za-z0-9_-]{12,}/i;
 
@@ -92,33 +138,58 @@ export function assertPresetSafe(
 	secrets: ReadonlySet<string>,
 	isMemberToken: (value: string) => boolean,
 ): void {
+	assertSavedPayload(probe);
+	const variants = new Set<string>();
+	const hexadecimal = new Set<string>();
+	for (const secret of secrets) {
+		if (!secret) continue;
+		const bytes = Buffer.from(secret);
+		variants.add(secret);
+		variants.add(bytes.toString("base64"));
+		variants.add(bytes.toString("base64").replace(/=+$/, ""));
+		const url = bytes.toString("base64url");
+		variants.add(url);
+		variants.add(url.padEnd(Math.ceil(bytes.length / 3) * 4, "="));
+		hexadecimal.add(bytes.toString("hex"));
+	}
 	const assertText = (value: string): void => {
-		if (BEARER_TEXT.test(value) || isMemberToken(value)) throw new ProbeInputError(400, "secret_field");
-		for (const secret of secrets) {
-			if (secret && value.includes(secret)) throw new ProbeInputError(400, "secret_field");
-		}
-		// Member bearers are stored as hashes. Also check token-like words in free text without learning those bearers.
-		for (const word of value.matchAll(/[\w+=-]{16,}/g)) {
-			if (word[0] !== value && isMemberToken(word[0])) throw new ProbeInputError(400, "secret_field");
-		}
-	};
-	const visit = (value: unknown, depth: number): void => {
-		if (depth > 32) throw new ProbeInputError(400, "invalid_request");
-		if (typeof value === "string") assertText(value);
-		else if (Array.isArray(value)) for (const entry of value) visit(entry, depth + 1);
-		else if (isRecord(value)) {
-			for (const [key, entry] of Object.entries(value)) {
-				if (SECRET_FIELD.test(key.toLowerCase().replace(/[^a-z\d]/g, ""))) {
+		const decoded = value.replace(/(?:%[a-f\d]{2})+/gi, run =>
+			Buffer.from(run.replaceAll("%", ""), "hex").toString("utf8"),
+		);
+		for (const text of value === decoded ? [value] : [value, decoded]) {
+			if (BEARER_TEXT.test(text) || isMemberToken(text)) throw new ProbeInputError(400, "secret_field");
+			for (const variant of variants) {
+				if (text.includes(variant)) throw new ProbeInputError(400, "secret_field");
+			}
+			const lower = text.toLowerCase();
+			for (const variant of hexadecimal) {
+				if (lower.includes(variant)) throw new ProbeInputError(400, "secret_field");
+			}
+			for (const word of text.matchAll(/[\w-]{16,}/g)) {
+				if (isMemberToken(word[0])) throw new ProbeInputError(400, "secret_field");
+			}
+			// Scoped bearers are stored only as digests; check common encodings at token boundaries.
+			for (const match of text.matchAll(/[\w+/-]{16,}={0,2}/g)) {
+				const token = match[0];
+				if (
+					isMemberToken(token) ||
+					isMemberToken(Buffer.from(token, "base64").toString("utf8")) ||
+					(/^(?:[a-f\d]{2})+$/i.test(token) && isMemberToken(Buffer.from(token, "hex").toString("utf8")))
+				) {
 					throw new ProbeInputError(400, "secret_field");
 				}
-				assertText(key);
-				visit(entry, depth + 1);
 			}
 		}
 	};
+	const visit = (value: unknown): void => {
+		if (typeof value === "string") assertText(value);
+		else if (Array.isArray(value)) for (const entry of value) visit(entry);
+		else if (isRecord(value)) for (const entry of Object.values(value)) visit(entry);
+		else if (typeof value === "number" && !Number.isFinite(value)) throw new ProbeInputError(400, "invalid_request");
+	};
 	assertText(name);
 	assertText(probe.model);
-	visit(probe.payload, 0);
+	visit(probe.payload);
 }
 
 /** A profile-local, bounded store. A recipe and its immutable row binding are one SQLite write. */
@@ -126,7 +197,7 @@ export class AuthGatewayProbePresets {
 	readonly #db: Database;
 	readonly #find: Statement<{ recipe: string; fingerprint: string }, [string, string]>;
 	readonly #list: Statement<{ name: string; recipe: string }, [string]>;
-	readonly #write: (name: string, probe: AuthGatewayProbe, fingerprint: string) => boolean;
+	readonly #write: (name: string, model: string, recipe: string, fingerprint: string) => boolean;
 	readonly #delete: Statement<unknown, [string, string]>;
 
 	constructor(db: Database) {
@@ -141,9 +212,9 @@ export class AuthGatewayProbePresets {
 		const write = db.query(`INSERT INTO gateway_probe_presets VALUES (?1, ?2, ?3, ?4)
 			ON CONFLICT (model, name) DO UPDATE SET recipe = excluded.recipe, fingerprint = excluded.fingerprint`);
 		const count = db.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM gateway_probe_presets");
-		this.#write = db.transaction((name, probe, fingerprint) => {
-			if (count.get()!.count >= MAX_PRESETS && !this.#find.get(probe.model, name)) return false;
-			write.run(probe.model, name, JSON.stringify(probe), fingerprint);
+		this.#write = db.transaction((name, model, recipe, fingerprint) => {
+			if (count.get()!.count >= MAX_PRESETS && !this.#find.get(model, name)) return false;
+			write.run(model, name, recipe, fingerprint);
 			return true;
 		}).immediate;
 	}
@@ -160,7 +231,10 @@ export class AuthGatewayProbePresets {
 	}
 
 	save(name: string, probe: AuthGatewayProbe, fingerprint: string): boolean {
-		return this.#write(name, probe, fingerprint);
+		assertSavedPayload(probe);
+		const recipe = JSON.stringify(probe);
+		if (Buffer.byteLength(recipe) > PROBE_BODY_BYTES) throw new ProbeInputError(413, "invalid_request");
+		return this.#write(name, probe.model, recipe, fingerprint);
 	}
 
 	list(model: string): Omit<ProbePreset, "fingerprint" | "payload">[] {
@@ -194,7 +268,9 @@ function readSavedRecipe(value: string): AuthGatewayProbe {
 	if (Buffer.byteLength(value) > PROBE_BODY_BYTES) throw new Error("Invalid saved probe");
 	const recipe: unknown = JSON.parse(value);
 	if (!isRecord(recipe)) throw new Error("Invalid saved probe");
-	return readProbe(recipe);
+	const probe = readProbe(recipe);
+	assertSavedPayload(probe);
+	return probe;
 }
 
 type Stage =
@@ -214,6 +290,7 @@ type ProbeCode =
 	| "not_entitled"
 	| "binding_changed"
 	| "upstream_auth"
+	| "credential_override"
 	| "upstream_rate_limit"
 	| "upstream_error"
 	| "no_response"
@@ -242,6 +319,7 @@ export class AuthGatewayProbeTrace {
 	refreshed = false;
 	attempts = 0;
 	upstreamStatus: number | null = null;
+	#lastAttemptStatus: number | null = null;
 	#failedStage: Stage | null = null;
 	#finished = false;
 
@@ -270,20 +348,21 @@ export class AuthGatewayProbeTrace {
 	attempt(): void {
 		if (this.#finished) return;
 		this.attempts++;
-		this.upstreamStatus = null;
+		this.#lastAttemptStatus = null;
 		this.ok("upstream_request");
 	}
 
 	receive(status: number): void {
 		if (this.#finished) return;
 		this.upstreamStatus = status;
+		this.#lastAttemptStatus = status;
 	}
 
 	finish(httpStatus: number, refusal: boolean): void {
 		if (this.#finished) return;
 		this.#finished = true;
 		if (this.#failedStage !== null) return;
-		const upstream = this.upstreamStatus;
+		const upstream = this.#lastAttemptStatus;
 		const status = upstream !== null && upstream >= 400 ? upstream : httpStatus;
 		if (httpStatus === 499) {
 			this.fail(
@@ -330,6 +409,10 @@ export class AuthGatewayProbeTrace {
 			stages: STAGES.map(stage => ({ stage, ...(this.#stages[stage] ?? { state: "skipped" }) })),
 		};
 	}
+
+	get terminalHttpStatus(): number | null {
+		return this.#lastAttemptStatus;
+	}
 }
 
 interface ProbeObservation {
@@ -346,7 +429,8 @@ export class AuthGatewayProbeObservations {
 	record(trace: AuthGatewayProbeTrace): void {
 		const id = trace.credentialId;
 		if (id === null || !trace.binding) return;
-		const { ok, failedStage, upstreamStatus } = trace.result();
+		const { ok, failedStage } = trace.result();
+		const upstreamStatus = trace.terminalHttpStatus;
 		const status = ok
 			? "working"
 			: failedStage !== "upstream_response"

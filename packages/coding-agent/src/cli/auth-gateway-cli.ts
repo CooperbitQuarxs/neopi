@@ -631,6 +631,7 @@ async function serveGateway(
 		spendLedger,
 		activity,
 		probePresets,
+		probeBrokerBearer: brokerConfig.token,
 		// The owner's `/admin` page edits the served clients file (or the default one it would create).
 		admin: gatewayToken
 			? createAuthGatewayAdminHook(clientsPath ?? getAuthGatewayClientsPath(), { drainReport: () => drain.report() })

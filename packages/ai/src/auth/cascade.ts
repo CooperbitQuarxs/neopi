@@ -425,6 +425,10 @@ export class KeyCascade implements KeysApi {
 		);
 	}
 
+	resolveStoredSecret(credential: ApiKeyCredential): string | Promise<string | undefined> {
+		return this.#deps.overrides.resolveStored(credential);
+	}
+
 	async getPinned(
 		credentialId: number,
 		sessionId: string,

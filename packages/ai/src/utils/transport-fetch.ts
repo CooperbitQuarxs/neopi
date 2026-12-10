@@ -4,7 +4,12 @@ import { withInferenceUserAgent } from "../providers/inference-headers";
 import type { Api, FetchImpl, Model } from "../types";
 import { getProxyForProvider, withProxyInit } from "./proxy";
 import { createFetchRequestDebugSession, isRequestDebugEnabled } from "./request-debug";
-import { providerSendScope, providerTransportAttemptScope, providerTransportResponseScope } from "./request-receipt";
+import {
+	providerSendScope,
+	providerTransportAttemptScope,
+	providerTransportResponseScope,
+	providerWirePinScope,
+} from "./request-receipt";
 
 /** Stamped on a fetch already built by {@link transportFetch}. */
 const TRANSPORT_FETCH = Symbol("omp.transportFetch");
@@ -47,6 +52,29 @@ export function transportFetch(
 			if (extraCa) init = withExtraCaInit(init, extraCa);
 		}
 		if (proxyUrl) init = withProxyInit(input, init, proxyUrl);
+		const pin = providerWirePinScope.getStore();
+		if (pin) {
+			const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined));
+			const authorization = headers.get("authorization");
+			const apiKey = headers.get("api-key");
+			const xApiKey = headers.get("x-api-key");
+			const matched =
+				Number(authorization === `Bearer ${pin.bearer}` && pin.bearer !== undefined) +
+				Number(apiKey === pin.bearer) +
+				Number(xApiKey === pin.bearer);
+			const credentialCount = Number(authorization !== null) + Number(apiKey !== null) + Number(xApiKey !== null);
+			if (
+				!pin.bearer ||
+				matched !== 1 ||
+				credentialCount !== 1 ||
+				headers.has("proxy-authorization") ||
+				headers.has("cookie") ||
+				headers.has("x-goog-api-key")
+			) {
+				pin.refuse();
+			}
+			init = { ...init, credentials: "omit", redirect: "manual" };
+		}
 		const dispatch = () => {
 			const receipt = providerSendScope.getStore();
 			const post = (init?.method ?? (input instanceof Request ? input.method : "GET")) === "POST";

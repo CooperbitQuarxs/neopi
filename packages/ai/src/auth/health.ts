@@ -13,7 +13,12 @@ import type {
 import type { RankingStrategyResolver } from "../usage/registry";
 import { raceSignal } from "./abort";
 import type { SessionAffinity } from "./affinity";
-import { credentialBlockScopesForRequest, providerTypeKey } from "./blocks";
+import {
+	ACCOUNT_POLICY_BLOCK_SCOPE,
+	AUTH_BLOCK_SCOPE,
+	credentialBlockScopesForRequest,
+	providerTypeKey,
+} from "./blocks";
 import type { CredentialBlocks } from "./blocks";
 import type { KeyCascade, KeyOverrides } from "./cascade";
 import type { AccountPolicies } from "./policy";
@@ -450,13 +455,33 @@ export async function readStoredCredentialHealth(
 		if (signal.aborted) throw error;
 		return null;
 	});
+	const pausedRows = await storage.credentials.listPaused?.(undefined, signal).catch(error => {
+		if (signal.aborted) throw error;
+		return null;
+	});
 	const stored = storage.credentials.list();
+	const pausedIds = new Set(pausedRows?.map(row => row.id));
 	const now = Date.now();
-	const blocks = new Map<number, { scope: "account" | "scoped"; until: number; updatedAt: number | null }[]>();
+	const blocks = new Map<
+		number,
+		{
+			scope: "account" | "scoped";
+			reason: "auth" | "account_policy" | "quota";
+			until: number;
+			updatedAt: number | null;
+		}[]
+	>();
 	for (const block of storage.blocks.list(stored.map(row => row.id))) {
 		if (!Number.isFinite(block.blockedUntilMs) || block.blockedUntilMs <= now) continue;
+		const reason =
+			block.blockScope === AUTH_BLOCK_SCOPE
+				? ("auth" as const)
+				: block.blockScope === ACCOUNT_POLICY_BLOCK_SCOPE
+					? ("account_policy" as const)
+					: ("quota" as const);
 		const entry = {
-			scope: block.blockScope ? ("scoped" as const) : ("account" as const),
+			scope: reason === "quota" && block.blockScope ? ("scoped" as const) : ("account" as const),
+			reason,
 			until: block.blockedUntilMs,
 			updatedAt: block.updatedAtMs ?? null,
 		};
@@ -470,7 +495,10 @@ export async function readStoredCredentialHealth(
 			row.credential.type === "oauth" && Number.isFinite(row.credential.expires) ? row.credential.expires : null;
 		const blocked = blocks.get(row.id) ?? [];
 		const disabled = row.disabledCause !== null;
-		const paused = excludeProviders?.has(row.provider) || providerPauseReason(row.provider) !== undefined;
+		const paused =
+			pausedIds.has(row.id) ||
+			excludeProviders?.has(row.provider) ||
+			providerPauseReason(row.provider) !== undefined;
 		return {
 			id: row.id,
 			provider: row.provider,
@@ -483,6 +511,21 @@ export async function readStoredCredentialHealth(
 			blocks: blocked,
 		};
 	});
+	for (const row of pausedRows ?? []) {
+		if (activeIds.has(row.id)) continue;
+		activeIds.add(row.id);
+		accounts.push({
+			id: row.id,
+			provider: row.provider,
+			type: row.type,
+			expiresAt: row.expiresAt,
+			disabledAt: null,
+			disabled: false,
+			paused: true,
+			expired: row.expiresAt !== null && row.expiresAt <= now,
+			blocks: [],
+		});
+	}
 	for (const row of disabled ?? []) {
 		if (activeIds.has(row.id)) continue;
 		accounts.push({
@@ -497,5 +540,10 @@ export async function readStoredCredentialHealth(
 			blocks: [],
 		});
 	}
-	return { at: now, accounts, disabledRows: disabled === null ? "unavailable" : "reported" };
+	return {
+		at: now,
+		accounts,
+		disabledRows: disabled === null ? "unavailable" : "reported",
+		pausedRows: pausedRows == null ? "unavailable" : "reported",
+	};
 }

@@ -340,6 +340,8 @@ export function isAuthGatewayDiagnosticsPath(path: string): boolean {
 
 export interface AuthGatewayDiagnosticsContext extends OwnerAuth {
 	storage: AuthStorage;
+	isKnownMemberToken(token: string): boolean;
+	brokerBearer?: string;
 	presets?: AuthGatewayProbePresets;
 	health(signal: AbortSignal): Promise<unknown>;
 	run(probe: AuthGatewayProbe, signal: AbortSignal, fingerprint?: string): Promise<AuthGatewayProbeTrace | undefined>;
@@ -383,14 +385,18 @@ export async function handleAuthGatewayDiagnostics(
 				const probe = readProbe(recipe);
 				await ctx.storage.credentials.revalidate();
 				const forbidden = new Set(ctx.ownerTokens);
+				if (ctx.brokerBearer) forbidden.add(ctx.brokerBearer);
 				for (const { credential } of ctx.storage.credentials.list()) {
-					if (credential.type === "api_key") forbidden.add(credential.key);
-					else {
+					if (credential.type === "api_key") {
+						const key = await ctx.storage.keys.resolveStoredSecret?.(credential);
+						if (!key && credential.key) return apiJson(503, { error: "cannot verify preset credential safety" });
+						if (key) forbidden.add(key);
+					} else {
 						forbidden.add(credential.access);
 						forbidden.add(credential.refresh);
 					}
 				}
-				assertPresetSafe(name, probe, forbidden, token => ctx.authenticateClient(token) !== undefined);
+				assertPresetSafe(name, probe, forbidden, ctx.isKnownMemberToken);
 				const provider = probe.model.slice(0, probe.model.indexOf("/"));
 				const fingerprint = await ctx.storage.keys.fingerprintPinned(probe.credentialId, provider);
 				if (!fingerprint) return apiJson(403, { error: "selected credential unavailable" });

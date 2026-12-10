@@ -29,6 +29,12 @@ export const providerObservationScope = new AsyncLocalStorage<ProviderObservatio
 export const providerTransportAttemptScope = new AsyncLocalStorage<() => void>();
 /** Optional HTTP evidence for owner diagnostics. Never carries headers or the response body. */
 export const providerTransportResponseScope = new AsyncLocalStorage<(status: number) => void>();
+
+/** For an owner probe, pin the final HTTP credential, not just the provisioned model input. */
+export const providerWirePinScope = new AsyncLocalStorage<{
+	bearer?: string;
+	refuse(): never;
+}>();
 let order = 0;
 
 export function stampProviderSettlement(): { order: number; at: number } {

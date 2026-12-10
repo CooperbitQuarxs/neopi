@@ -380,11 +380,11 @@ anonymous callers cannot use them. The existing admin page is unchanged.
 - `GET /admin/api/health` shows admitted keys and each key's latest safe outcome
   from its current bearer generation. It shows stored account row IDs, OAuth
   expiry, disabled/paused state, and known account-wide or scoped rate-limit
-  blocks with deadlines. It does not refresh OAuth or send inference. Account
-  status `working`, `rejected`, or `rate_limited` may come from a recent probe
-  on that row; this evidence lasts five minutes in memory. `unknown` means no
-  current evidence, not a bad credential. Scoped blocks alone do not mean
-  that the entire account is rate-limited. Revoked keys are no longer listed.
+  blocks with deadlines. `auth` and `account-policy` blocks apply to the whole
+  account; a model-scoped quota block does not. Provider-paused rows are
+  listed but never selected. Health does not refresh OAuth or send inference.
+  Probe evidence is retained in memory for five minutes; `unknown` means no
+  current evidence, not a broken credential. Revoked keys are no longer listed.
 - `POST /admin/api/would-allow` with `{ "key": "ci", "model": "openai/gpt-5" }`
   previews Chat Completions admission (spend, grants, route kind and price).
   `allowed: true` means policy permits the model now, not that a credential
@@ -407,13 +407,16 @@ anonymous callers cannot use them. The existing admin page is unchanged.
   A qualified `provider/id` may refer to an unlisted model. The upstream must
   use a supported pinned bearer adapter (OpenAI Chat Completions, Responses,
   Codex, Azure Responses, or Anthropic Messages). The gateway may refresh the
-  selected row but never tries a sibling. It starts a fresh request session
-  and uses HTTP for the upstream; request headers are not replayed.
-  The result contains a gateway request ID, row ID, stage outcomes, aggregate
-  attempt count and the last observed upstream HTTP status, not body,
-  headers, completion text, or provider error text. A completed run uses
-  HTTP `200` for its diagnostic envelope, even if the trace reports a failure.
-  The trace omits unlisted model IDs rather than echoing a raw selector.
+  selected row but never tries a sibling. It replaces both caller session
+  and prompt-cache IDs, uses HTTP, rejects credential overrides and checks
+  the final outbound bearer. Probe logs omit raw requests and responses.
+  The result contains the gateway request ID, row ID, stages, attempt count
+  and last observed upstream HTTP status, even when a later retry never
+  receives a response. It never contains bodies or headers. Completed runs
+  use HTTP `200` for the diagnostic envelope, even when the trace reports a
+  failure. Unlisted selectors are not copied into diagnostics or telemetry.
+  Usage reaches owner activity and account drain as `owner_probe`, never a
+  scoped key's cap.
 - `PUT /admin/api/probe-presets` takes the same probe object plus a `name`
   and saves it without doing inference. `GET /admin/api/probe-presets?model=…`
   lists its metadata; `POST /admin/api/probe-presets/replay` with
@@ -422,9 +425,11 @@ anonymous callers cannot use them. The existing admin page is unchanged.
   to the saved credential generation: replacing it with another account or
   API key does not silently retarget the recipe. The owner-only
   `auth-gateway.probes.sqlite` database stores up to 64 recipes of at most
-  64 KiB each. Saved prompts are data on disk: use test text, not private
-  transcripts. Requests containing recognized bearer material, credential
-  fields, session IDs, replay metadata, or headers cannot be saved.
+  64 KiB each after serialization. Presets accept self-contained text and
+  simple sampling options, not headers, credentials, tools, or session
+  and replay fields. Known bearer material is rejected in literal, base64,
+  base64url, URL-encoded, and hex forms. Arbitrary free text cannot be
+  guaranteed secret-free: use test prompts, not private transcripts.
 
 #### Protocol fidelity and limits
 

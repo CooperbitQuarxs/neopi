@@ -129,7 +129,7 @@ export interface AuthGatewayRouteOptions {
 /** The route options settling a request's usage reads. */
 export type AuthGatewayUsageOptions = Pick<
 	AuthGatewayRouteOptions,
-	"storage" | "client" | "spendLedger" | "spendReservation" | "drain" | "activityRequest"
+	"storage" | "client" | "spendLedger" | "spendReservation" | "drain" | "activityRequest" | "probe"
 >;
 
 /** The route options a request's credential lookups read. */
@@ -141,11 +141,15 @@ export type AuthGatewayCredentialOptions = Pick<
 /** The HTTP server's options: the routes' plus its listener and inbound auth. */
 export interface AuthGatewayBootOptions extends AuthGatewayServerOptions, AuthGatewayRouteOptions {
 	probePresets?: AuthGatewayProbePresets;
+	/** A private service bearer to exclude from saved free text, never included in a diagnostic view. */
+	probeBrokerBearer?: string;
 }
 
 /** Server-owned binding retained across provider retries; never accepted from a request body. */
 export interface GatewayResolvedApiKey extends ResolvedApiKey {
 	credentialPin?: { id: number; fingerprint: string };
+	oauthExpiresAt?: number;
+	oauthRenewed?: boolean;
 }
 
 /** An account-scoped catalogue is authoritative when discovery supplied one. */
@@ -169,6 +173,7 @@ export async function resolvePinnedGatewayApiKey(
 	if (signal.aborted) return undefined;
 	const row = storage.credentials.list(model.provider).find(candidate => candidate.id === pin.id);
 	if (!row || !gatewayCredentialAllowsModel(row, model)) return undefined;
+	const before = row.credential.type === "oauth" ? row.credential : undefined;
 	const apiKey = await storage.keys.getPinned(pin.id, deterministicUuid(`neoproxy\u0000${pin.id}\u0000${sessionId}`), {
 		expectedProvider: model.provider,
 		expectedFingerprint: pin.fingerprint,
@@ -194,6 +199,10 @@ export async function resolvePinnedGatewayApiKey(
 		...(credential.type === "oauth"
 			? {
 					oauthAccess: credential.access,
+					oauthExpiresAt: credential.expires,
+					oauthRenewed:
+						before !== undefined &&
+						(credential.access !== before.access || credential.expires !== before.expires),
 					oauthIdentity: {
 						orgId: credential.orgId,
 						region: credential.region,
@@ -296,8 +305,6 @@ export async function resolveGatewayApiKey(
 			await storage.credentials.revalidate();
 			const id = Number(credentialId);
 			const row = opts.probe && storage.credentials.list(model.provider).find(candidate => candidate.id === id);
-			const expires = row && row.credential.type === "oauth" ? row.credential.expires : undefined;
-			const expired = expires !== undefined && expires <= Date.now();
 			if (row && row.disabledCause === null && !gatewayCredentialAllowsModel(row, model)) {
 				opts.probe?.fail("credential_selection", "not_entitled", 403);
 			}
@@ -308,10 +315,8 @@ export async function resolveGatewayApiKey(
 			} else if (fingerprint !== undefined && (!row || gatewayCredentialAllowsModel(row, model))) {
 				apiKey = await resolvePinnedGatewayApiKey(storage, model, sessionId, signal, { id, fingerprint });
 				if (apiKey && opts.probe) {
-					const latest = storage.credentials.list(model.provider).find(candidate => candidate.id === id);
-					const expiresAt = latest?.credential.type === "oauth" ? latest.credential.expires : null;
-					opts.probe.binding = { fingerprint, expiresAt };
-					opts.probe.refreshed = expired && expiresAt !== null && expiresAt > Date.now();
+					opts.probe.binding = { fingerprint, expiresAt: apiKey.oauthExpiresAt ?? null };
+					opts.probe.refreshed = apiKey.oauthRenewed === true;
 					opts.probe.ok("credential_selection");
 				}
 			}
@@ -449,12 +454,9 @@ export function buildGatewayApiKeyResolver(
 			if (!pinned && error === undefined) {
 				throw new AIError.MissingApiKeyError(model.provider, "Selected credential became unavailable");
 			}
-			if (pinned && opts.probe && error !== undefined && pinned.apiKey !== previousKey) {
-				opts.probe.refreshed = true;
-				const latest = storage.credentials.list(model.provider).find(row => row.id === pinned.credentialId);
-				if (opts.probe.binding && latest?.credential.type === "oauth") {
-					opts.probe.binding.expiresAt = latest.credential.expires;
-				}
+			if (pinned && opts.probe && opts.probe.binding) {
+				opts.probe.refreshed ||= pinned.oauthRenewed === true;
+				opts.probe.binding.expiresAt = pinned.oauthExpiresAt ?? null;
 			}
 			provenance.record(pinned);
 			if (pinned) onResolvedKey?.(pinned);
@@ -597,18 +599,22 @@ export function recordGatewayUsage(
 		cacheRead: usage.cacheRead,
 		cacheWrite: usage.cacheWrite,
 	};
+	// The raw unlisted selector is an owner-supplied string, not a trusted telemetry label.
+	const probe = opts.probe !== undefined;
+	const usageModel = probe && !opts.activityRequest?.listedModel ? "<unlisted-probe>" : model.id;
 	opts.storage.usage.observe({
 		provider: model.provider,
-		model: model.id,
+		model: usageModel,
 		at: settle.at,
 		usage: tokens,
 		costUsd,
-		client,
+		client: probe ? { ...client, app: "proxy-owner-probe" } : client,
 	});
 	opts.drain?.record({
 		client: settle.clientName ?? opts.client?.name,
+		...(probe ? { source: "owner_probe" as const } : {}),
 		provider: model.provider,
-		model: model.id,
+		model: usageModel,
 		credentialId: settle.credentialId,
 		at: settle.at,
 		tokens,

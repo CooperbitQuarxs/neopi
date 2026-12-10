@@ -39,6 +39,7 @@ const StoredOutcome = type({
 	route: "string",
 	model: "string | null",
 	provider: "string | null",
+	"source?": "'owner_probe'",
 	status: "'succeeded' | 'refused' | 'error' | 'aborted'",
 	httpStatus: "number.integer",
 	reason: type.enumerated(...(Object.keys(REASONS) as Reason[])).or("null"),
@@ -240,6 +241,7 @@ export class AuthGatewayActivityRequest {
 		readonly memberId: string | null,
 		readonly key: string | null,
 		readonly onFinish?: (status: number, refused: boolean) => void,
+		readonly source?: StoredOutcome["source"],
 	) {}
 
 	selectModel(model: Model<Api>, listed: boolean): void {
@@ -341,6 +343,7 @@ export class AuthGatewayActivityRequest {
 			route: this.route,
 			model: this.#model,
 			provider: this.#provider,
+			...(this.source ? { source: this.source } : {}),
 			status,
 			httpStatus,
 			reason: reason ?? null,

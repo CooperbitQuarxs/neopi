@@ -15,6 +15,7 @@ import type {
 	DisabledCredentialSummary,
 	OAuthCredential,
 	OAuthRefreshReason,
+	PausedCredentialSummary,
 	StoredAuthCredential,
 	StoredCredentialBlock,
 } from "./types";
@@ -53,6 +54,7 @@ export interface CredentialRowStore {
 	 * endpoint); stores without tombstones omit it.
 	 */
 	listDisabledCredentials?(provider?: string, signal?: AbortSignal): Promise<DisabledCredentialSummary[]>;
+	listPausedCredentials?(provider?: string, signal?: AbortSignal): Promise<PausedCredentialSummary[]>;
 	updateAuthCredential(id: number, credential: AuthCredential): void;
 	/**
 	 * Disable one active row; return false if it was already absent or disabled.

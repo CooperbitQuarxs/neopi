@@ -381,6 +381,17 @@ export function withoutContext<T>(fn: () => T): T {
 	return logContextStorage.exit(fn);
 }
 
+const suppressedDiagnostics = new AsyncLocalStorage<true>();
+
+/** Untrusted diagnostics may include prompts, tokens or arbitrary encoded echoes. */
+export function withoutDiagnostics<T>(fn: () => T): T {
+	return suppressedDiagnostics.run(true, fn);
+}
+
+export function diagnosticsSuppressed(): boolean {
+	return suppressedDiagnostics.getStore() === true;
+}
+
 /**
  * Serialize one log record: timestamp, level, pid, message, then the `scoped`
  * ({@link withContext}) fields and the context fields.
@@ -557,6 +568,7 @@ export function setTransports(opts: { console?: boolean; file?: boolean | string
  * @param context - The context to log.
  */
 export function error(message: string, context?: Record<string, unknown>): void {
+	if (diagnosticsSuppressed()) return;
 	if (logForwarder) return forwardRecord(logForwarder, "error", message, context);
 	try {
 		emitLocally("error", message, context);
@@ -572,6 +584,7 @@ export function error(message: string, context?: Record<string, unknown>): void 
  * @param context - The context to log.
  */
 export function warn(message: string, context?: Record<string, unknown>): void {
+	if (diagnosticsSuppressed()) return;
 	if (logForwarder) return forwardRecord(logForwarder, "warn", message, context);
 	try {
 		emitLocally("warn", message, context);
@@ -587,6 +600,7 @@ export function warn(message: string, context?: Record<string, unknown>): void {
  * @param context - The context to log.
  */
 export function info(message: string, context?: Record<string, unknown>): void {
+	if (diagnosticsSuppressed()) return;
 	if (logForwarder) return forwardRecord(logForwarder, "info", message, context);
 	try {
 		emitLocally("info", message, context);
@@ -602,6 +616,7 @@ export function info(message: string, context?: Record<string, unknown>): void {
  * @param context - The context to log.
  */
 export function debug(message: string, context?: Record<string, unknown>): void {
+	if (diagnosticsSuppressed()) return;
 	if (logForwarder) return forwardRecord(logForwarder, "debug", message, context);
 	try {
 		emitLocally("debug", message, context);

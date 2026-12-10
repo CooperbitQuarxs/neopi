@@ -37,6 +37,14 @@ import {
  * the rotation cadence by <4%.
  */
 export const OAUTH_REFRESH_SKEW_MS = 60_000;
+
+/** Safe at log, persistence and broker boundaries; never copy a provider's error text. */
+export function oauthRefreshFailure(error: unknown) {
+	return {
+		reason: AIError.isDefinitiveOAuthFailure(error) ? "invalid_grant" : "refresh_failed",
+		upstreamStatus: AIError.status(error),
+	};
+}
 /**
  * How long auth recovery may reuse a token minted moments ago — by this
  * refresher or, through the shared store, by another process.
@@ -751,7 +759,8 @@ export class OAuthRefresher {
 						),
 					};
 				}
-				const disabledCause = options.disabledCause?.(error) ?? `oauth refresh failed: ${String(error)}`;
+				const disabledCause =
+					options.disabledCause?.(error) ?? `oauth refresh failed: ${oauthRefreshFailure(error).reason}`;
 				const disabled = this.#deps.store.tryDisableAuthCredentialIfMatches(
 					row.id,
 					serializedData,
@@ -866,7 +875,6 @@ export class OAuthRefresher {
 		credentialId: number | undefined,
 		attemptedCredential: OAuthCredential,
 		index: number,
-		errorMsg: string,
 	): Promise<"disabled" | "peer-rotated" | "cas-lost"> {
 		// The credential at this index may have been rotated by another process between
 		// our in-memory snapshot and the refresh attempt: Anthropic rotates refresh
@@ -900,7 +908,7 @@ export class OAuthRefresher {
 			provider,
 			credentialId,
 			attemptedCredential,
-			`oauth refresh failed: ${errorMsg}`,
+			"oauth refresh failed: invalid_grant",
 		);
 		if (!disabled) {
 			logger.debug("OAuth refresh disable lost CAS; reloading after peer rotation", { provider, index });
@@ -1026,7 +1034,7 @@ export class OAuthRefresher {
 				// A usage probe is advisory: leave a dead grant for an interactive request to disable.
 				isDefinitiveFailure:
 					reason === "usage-probe" ? undefined : error => AIError.isDefinitiveOAuthFailure(error),
-				disabledCause: error => `oauth refresh failed: ${String(error)}`,
+				disabledCause: error => `oauth refresh failed: ${oauthRefreshFailure(error).reason}`,
 			});
 			if (result.credential) {
 				if (result.refreshed) {
@@ -1053,6 +1061,7 @@ export class OAuthRefresher {
 			throw new AIError.OAuthError(`OAuth credential no longer exists for provider: ${provider}`, {
 				kind: "token-refresh",
 				provider,
+				definitive: result.removed,
 			});
 		}
 		return this.#requestOAuthCredentialRefresh(
@@ -1075,28 +1084,25 @@ export class OAuthRefresher {
 		timeoutMs: number | undefined,
 		rejectedAccess: string | undefined,
 	): Promise<OAuthCredentials> {
-		let refreshPromise: Promise<OAuthCredentials>;
 		// Caller override > store-level hook > local per-provider refresh.
 		// `RemoteAuthCredentialStore` exposes the hook so a broker-backed gateway
 		// routes refresh through the broker without explicit wiring.
 		const storeRefresh = this.#deps.store.refreshOAuthCredential?.bind(this.#deps.store);
 		const overrideRefresh = this.#deps.override ?? storeRefresh;
-		if (overrideRefresh && credentialId !== undefined) {
-			refreshPromise = overrideRefresh(provider, credentialId, credential, signal, reason, rejectedAccess);
-		} else {
-			const customProvider = getOAuthProvider(provider);
-			if (customProvider) {
-				if (!customProvider.refreshToken) {
-					throw new AIError.OAuthError(`OAuth provider "${provider}" does not support token refresh`, {
-						kind: "configuration",
-						provider,
-					});
-				}
-				refreshPromise = customProvider.refreshToken(credential, signal, reason);
-			} else {
-				refreshPromise = refreshOAuthToken(provider as OAuthProvider, credential, signal, reason);
+		const refreshPromise = logger.withoutDiagnostics(() => {
+			if (overrideRefresh && credentialId !== undefined) {
+				return overrideRefresh(provider, credentialId, credential, signal, reason, rejectedAccess);
 			}
-		}
+			const customProvider = getOAuthProvider(provider);
+			if (!customProvider) return refreshOAuthToken(provider as OAuthProvider, credential, signal, reason);
+			if (!customProvider.refreshToken) {
+				throw new AIError.OAuthError(`OAuth provider "${provider}" does not support token refresh`, {
+					kind: "configuration",
+					provider,
+				});
+			}
+			return customProvider.refreshToken(credential, signal, reason);
+		});
 		// Stop awaiting after `timeoutMs` or on `signal`. Leased exchanges pass no
 		// timeout: `refreshStored` stops its caller waiting without dropping the
 		// result, and only its backstop signal ends the exchange itself.
@@ -1225,9 +1231,7 @@ export class OAuthRefresher {
 					// CAS-loss (false) means a peer/login rotated the row mid-refresh, so
 					// our #data copy is stale — reload so the next caller serves the
 					// freshly-rotated credential rather than the dead token we attempted.
-					if (
-						!this.#deps.pool.disableIfMatches(provider, id, attempted, `oauth refresh failed: ${String(error)}`)
-					) {
+					if (!this.#deps.pool.disableIfMatches(provider, id, attempted, "oauth refresh failed: invalid_grant")) {
 						await this.#deps.pool.reload();
 					}
 				}

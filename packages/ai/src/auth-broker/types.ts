@@ -11,6 +11,7 @@ import type {
 	AuthCredentialSnapshot,
 	AuthCredentialSnapshotEntry,
 	DisabledCredentialSummary,
+	PausedCredentialSummary,
 	StoredCredentialBlock,
 } from "../auth-storage";
 import type { ClientUsageClientSummary, ClientUsageReport, UsageHistoryEntry, UsageReport } from "../usage";
@@ -96,6 +97,7 @@ export interface CredentialDisableResponse {
 export interface DisabledCredentialsResponse {
 	generatedAt: number;
 	disabled: DisabledCredentialSummary[];
+	paused?: PausedCredentialSummary[];
 }
 
 /** POST /v1/credential/:id/block request body. */
