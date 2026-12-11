@@ -22,6 +22,15 @@ Text input is the exception. Focused fields keep printable keys and editing bind
 
 Before binding a single printable key on a menu surface, check the table: a surface action that collides with a navigation key moves to another key rather than shadowing navigation. Leave a key unbound where its meaning would be nonsensical for that surface instead of forcing parity, and record the decision in the issue's menu inventory. Opening a single-instance menu goes through `SelectorController`'s menu registry so the menu history can return to it with its state.
 
+## Editable configuration scopes
+
+Use `ScopeSection` for menus that edit **User → Project → Session** configuration (`SettingsFileScope` IDs: `global`, `project`, `session`). Give it its own row under the title and above the body, separated by a rule. Show the active scope even on narrow layouts. Keep keyboard shortcuts in the footer, never in the title. Read-only filters and temporary destinations are not configuration scopes.
+
+- Start in the roster or main navigation; don't insert the scope row into the Tab order. Ctrl+S advances one scope and Ctrl+Shift+S goes back, wrapping in both directions. If the row supports focus, reach it with Up from the first roster row and cycle with Left/Right there, not globally. Terminals that send both chords as the same bytes advance on those bytes; use the arrows or click a scope to go back.
+- The host owns `ScopeView`: `scope`, `isLocked`, `lockReason`, `requestScope(scope)`, and `cycleScope(delta)`. `cycleScope` delegates to the same guarded `requestScope` used by pointer and native scope intents. Route focused input, nested screens, and field-local shortcuts before scope keys. While editing, filtering, confirming, generating, using an external editor, or persisting, reject scope intents even if a stale control is still actionable. A dirty draft stays bound to its original scope and concrete target until saved or discarded.
+- Native pickers use the horizontal tabs and footer actions from `ScopeSection`; native compositions use its row and place a rule beneath it. Both feed `handleNativeEvent`. For async hosts, commit new rows and scope together only on success; ignore stale results after close or target change.
+- Keep Session visible without a durable session. Explain unavailable writes or explicitly temporary settings; never redirect to another scope. Keep owned definitions, built-ins, and effective/inherited state distinct. Show legacy Project files as labeled paths, not extra scopes. Scope navigation must not migrate files, implicitly copy a definition, or change what is active.
+
 ## TUI Sanitization
 
 All text displayed in tool renderers must be sanitized. Raw content (file contents, error messages, tool output) breaks terminal rendering: tabs → visual holes, long lines → overflow, paths → leak home directory.

@@ -4,6 +4,11 @@ import type { TUI } from "../src/tui";
 import type { TspPickerProps } from "@oh-my-pi/pi-wire";
 import type { DescribeContext, NativeNode } from "../src/native/node";
 import type {
+	AdvisorActivationSetScope,
+	AdvisorActivationSetSource,
+	AdvisorActivationSetState,
+} from "../src/overlays/advisor-activation-sets";
+import type {
 	AdvisorConfig,
 	AdvisorConfigCallbacks,
 	AdvisorConfigDeps,
@@ -32,11 +37,15 @@ const deps: AdvisorConfigDeps = {
 	availableToolNames: ["read"],
 };
 const cx: DescribeContext = { cols: 200, reduceMotion: false, dark: true, supports: () => true, feature: () => true };
-const strip = (overlay: AdvisorScopeOverlayComponent) =>
-	overlay
-		.render(240)
-		.join("\n")
-		.replace(/\x1b\[[0-9;]*m/g, "");
+const NEXT_SCOPE = "\x13"; // Legacy Ctrl+S (also how some terminals report the shifted chord).
+const PREVIOUS_SCOPE = "\x1b[115;6u"; // Kitty Ctrl+Shift+S.
+const undecorated = (line: string) => line.replace(/\x1b\[[0-9;]*m/g, "");
+const strip = (overlay: AdvisorScopeOverlayComponent) => overlay.render(240).map(undecorated).join("\n");
+function scopeClick(overlay: AdvisorScopeOverlayComponent, label: string): string {
+	const col = undecorated(overlay.render(240)[1]!).indexOf(label);
+	expect(col).toBeGreaterThanOrEqual(0);
+	return `\x1b[<0;${col + 1};2M`;
+}
 const settle = () => Bun.sleep(0);
 function pickerProps(node: NativeNode): TspPickerProps {
 	if (node.k === "picker") return node.p!;
@@ -53,13 +62,26 @@ function pickerProps(node: NativeNode): TspPickerProps {
 function fixture(
 	userDoc: WatchdogConfigDoc = { advisors: [{ name: "User" }] },
 	generateAdvisor?: AdvisorConfigCallbacks["generateAdvisor"],
+	options: {
+		withoutSession?: boolean;
+		activationSets?: AdvisorActivationSetSource;
+		beforeLoad?: () => Promise<void>;
+	} = {},
 ) {
 	const files: AdvisorConfigFile[] = [
 		{ path: "/user/WATCHDOG.yaml", scope: "user", doc: userDoc },
 		{ path: "/project/WATCHDOG.yml", scope: "project", doc: { advisors: [{ name: "Root", enabled: false }] } },
 		{ path: "/project/nested/WATCHDOG.yml", scope: "project", doc: { advisors: [{ name: "Nested" }] } },
 		{ path: "/project/.omp/WATCHDOG.yml", scope: "project-omp", doc: { advisors: [{ name: "Native" }] } },
-		{ path: "/sessions/one/WATCHDOG.yml", scope: "session", doc: { advisors: [{ name: "Session" }] } },
+		...(options.withoutSession
+			? []
+			: [
+					{
+						path: "/sessions/one/WATCHDOG.yml",
+						scope: "session" as const,
+						doc: { advisors: [{ name: "Session" }] },
+					},
+				]),
 	];
 	const disk = new Map(files.map(file => [file.path, structuredClone(file.doc)]));
 	const writes: string[] = [];
@@ -67,7 +89,10 @@ function fixture(
 	let closes = 0;
 	const prompts: string[] = [];
 	const overlay = new AdvisorScopeOverlayComponent({} as TUI, deps, files, {
-		loadFile: async path => structuredClone(disk.get(path)!),
+		loadFile: async path => {
+			await options.beforeLoad?.();
+			return structuredClone(disk.get(path)!);
+		},
 		saveFile: async (path, doc) => {
 			disk.set(path, structuredClone(doc));
 			writes.push(path);
@@ -84,9 +109,11 @@ function fixture(
 			prompts.push(prompt);
 		},
 		generateAdvisor,
+		activationSets: options.activationSets,
 	});
-	overlay.handleInput("j"); // Leave the first, initially focused scope row.
 	const action = (act: string) => overlay.handleNativeEvent({ type: "action", key: "", act, mods: [] });
+	const nativeScope = (value: string) =>
+		overlay.handleNativeEvent({ type: "action", key: "", act: "tab", value, mods: [] });
 	const select = (item: string) => overlay.handleNativeEvent({ type: "select", key: "", item });
 	const activate = (item: string) => overlay.handleNativeEvent({ type: "activate", key: "", item });
 	return {
@@ -96,6 +123,7 @@ function fixture(
 		writes,
 		prompts,
 		action,
+		nativeScope,
 		select,
 		activate,
 		applies: () => applies,
@@ -110,38 +138,206 @@ beforeAll(async () => {
 });
 
 describe("advisor file scopes", () => {
-	it("cycles every scope with h/l and arrows immediately and labels both project sources", () => {
+	it("cycles both directions from roster focus, with arrows as a legacy fallback", () => {
 		const { overlay } = fixture();
-		expect(strip(overlay)).toContain("● enabled User");
-		overlay.handleInput("k");
-		overlay.handleInput("l");
-		expect(
-			pickerProps(overlay.describe(cx))
-				.items?.map(item => item.detail)
-				.filter(Boolean),
-		).toContain("/project/WATCHDOG.yml");
-		expect(strip(overlay)).toContain("○ disabled Root");
-		overlay.handleInput("\x1b[C");
-		expect(strip(overlay)).toContain("/project/.omp/WATCHDOG.yml");
-		expect(strip(overlay)).toContain("● enabled Native");
-		overlay.handleInput("l");
-		expect(strip(overlay)).toContain("● enabled Session");
+		const scope = () => pickerProps(overlay.describe(cx)).tab;
+		expect(scope()).toBe("global");
+		expect(undecorated(overlay.render(240)[1]!)).not.toContain("›");
+		for (const target of ["project", "session", "global"]) {
+			overlay.handleInput(NEXT_SCOPE);
+			expect(scope()).toBe(target);
+		}
+		for (const target of ["session", "project", "global"]) {
+			overlay.handleInput(PREVIOUS_SCOPE);
+			expect(scope()).toBe(target);
+		}
+		setMenuSearchVimMode(false);
+		overlay.handleInput("\t");
+		overlay.handleInput("\x1b[C"); // Tab and Right navigate panes, not scope.
+		expect(scope()).toBe("global");
 		overlay.handleInput("\x1b[D");
-		expect(strip(overlay)).toContain("● enabled Native");
+		overlay.handleInput("\x1b[A");
+		overlay.handleInput("\x1b[D");
+		expect(scope()).toBe("session");
+		overlay.handleInput("\x1b[C");
+		expect(scope()).toBe("global");
+		setMenuSearchVimMode(true);
+		overlay.handleInput("l");
+		expect(scope()).toBe("project");
 		overlay.handleInput("h");
-		expect(strip(overlay)).toContain("○ disabled Root");
+		expect(scope()).toBe("global");
+	});
+
+	it("selects the same scopes by ANSI click, native tab, and native footer intents", () => {
+		const f = fixture();
+		const scope = () => pickerProps(f.overlay.describe(cx)).tab;
+		f.overlay.handleInput(scopeClick(f.overlay, "Session"));
+		expect(scope()).toBe("session");
+		f.nativeScope("project");
+		expect(scope()).toBe("project");
+		f.overlay.handleNativeEvent({ type: "select", key: "scope/tabs", item: "global" });
+		expect(scope()).toBe("global");
+		f.action("scope-previous");
+		expect(scope()).toBe("session");
+		f.action("scope-next");
+		expect(scope()).toBe("global");
+		f.nativeScope("project-omp");
+		expect(scope()).toBe("global");
+		expect(f.writes).toEqual([]);
+		expect(f.applies()).toBe(0);
+	});
+
+	it("labels exact Project paths and opens the same files without applying or moving anything", async () => {
+		const f = fixture();
+		f.overlay.handleInput(NEXT_SCOPE);
+		const projectFiles = [f.files[1], f.files[2], f.files[3]];
+		const items = pickerProps(f.overlay.describe(cx)).items!;
+		expect(items.filter(item => item.detail).map(item => [item.label, item.id])).toEqual(
+			projectFiles.map((file, i) => [i === 2 ? "● Project .omp" : "● Project root", file.path]),
+		);
+		expect(strip(f.overlay)).toContain("○ disabled Root");
+		for (const [file, name] of [
+			[f.files[1], "Root"],
+			[f.files[3], "Native"],
+		] as const) {
+			f.activate(file.path);
+			await settle();
+			const editor = strip(f.overlay);
+			expect(editor).toContain(file.path);
+			expect(editor).toContain(name);
+			f.overlay.handleInput("\x1b");
+		}
+		expect(f.writes).toEqual([]);
+		expect(f.applies()).toBe(0);
+	});
+
+	it("keeps Session visible without artifacts and does not offer file writes there", async () => {
+		const f = fixture(undefined, undefined, { withoutSession: true });
+		const available = pickerProps(f.overlay.describe(cx)).tabs;
+		expect(available?.map(tab => tab.label)).toEqual(["User", "Project", "Session"]);
+		f.overlay.handleInput(PREVIOUS_SCOPE);
+		const session = pickerProps(f.overlay.describe(cx));
+		expect(session.tab).toBe("session");
+		expect(session.items).toContainEqual(
+			expect.objectContaining({ label: expect.stringContaining("No saved session"), disabled: true }),
+		);
+		expect(session.items?.map(item => item.id)).not.toContain("disable");
+		expect(session.actions?.map(action => action.id)).not.toContain("toggle");
+		f.action("toggle");
+		await settle();
+		expect(f.writes).toEqual([]);
+	});
+
+	it("keeps the active scope visible on a narrow terminal", () => {
+		const { overlay } = fixture();
+		overlay.handleInput(PREVIOUS_SCOPE);
+		const row = undecorated(overlay.render(20)[1]!);
+		expect(row).toContain("[ Session ]");
+	});
+
+	it("locks both key chords and pointer/native scope intents while filtering or in help", () => {
+		const f = fixture();
+		const click = scopeClick(f.overlay, "Project");
+		const tryScopeChanges = () => {
+			f.overlay.handleInput(NEXT_SCOPE);
+			f.overlay.handleInput(PREVIOUS_SCOPE);
+			f.overlay.handleInput(click);
+			f.nativeScope("project");
+			f.action("scope-previous");
+		};
+		f.overlay.handleInput("/");
+		f.overlay.handleInput("U");
+		tryScopeChanges();
+		expect(pickerProps(f.overlay.describe(cx))).toMatchObject({ tab: "global", query: "U" });
+		f.overlay.handleInput("\r");
+		f.overlay.handleInput("?");
+		tryScopeChanges();
+		f.overlay.handleInput("?");
+		expect(pickerProps(f.overlay.describe(cx))).toMatchObject({ tab: "global", query: "U" });
+	});
+
+	it("keeps scope pinned while loading or editing an exact file", async () => {
+		const gate = Promise.withResolvers<void>();
+		const f = fixture(undefined, undefined, { beforeLoad: () => gate.promise });
+		const click = scopeClick(f.overlay, "Project");
+		const tryScopeChanges = () => {
+			f.overlay.handleInput(NEXT_SCOPE);
+			f.overlay.handleInput(PREVIOUS_SCOPE);
+			f.nativeScope("project");
+			f.action("scope-next");
+		};
+		f.overlay.handleInput("\r"); // Immediate roster activation; no focus step.
+		tryScopeChanges();
+		f.overlay.handleInput(click);
+		const loading = pickerProps(f.overlay.describe(cx));
+		expect(loading.tab).toBe("global");
+		expect(loading.actions?.map(action => action.id)).not.toContain("scope-next");
+		gate.resolve();
+		await settle();
+		expect(strip(f.overlay)).toContain(f.files[0].path);
+		tryScopeChanges();
+		f.overlay.handleInput("\x1b");
+		expect(pickerProps(f.overlay.describe(cx)).tab).toBe("global");
+		f.overlay.handleInput(NEXT_SCOPE);
+		expect(pickerProps(f.overlay.describe(cx)).tab).toBe("project");
+	});
+
+	it("pins Project role sets to .omp and retains volatile Session role settings", async () => {
+		const loads: AdvisorActivationSetScope[] = [];
+		const saves: AdvisorActivationSetScope[] = [];
+		const state: AdvisorActivationSetState = {
+			ids: null,
+			entries: [],
+			globalEnabled: true,
+			inherited: false,
+			source: "per-advisor flags",
+		};
+		const f = fixture(undefined, undefined, {
+			withoutSession: true,
+			activationSets: {
+				getRoles: () => [{ id: "default", label: "Default" }],
+				getActiveRole: () => "default",
+				getActiveScope: () => "project-omp",
+				getOverrideNote: () => undefined,
+				load: async (_role, scope) => {
+					loads.push(scope);
+					return state;
+				},
+				save: async (_role, scope) => {
+					saves.push(scope);
+					return [];
+				},
+			},
+		});
+		f.nativeScope("project");
+		expect(strip(f.overlay)).toContain("Role activation sets · .omp/config.yml");
+		f.activate("role:default");
+		await settle();
+		expect(loads).toEqual(["project-omp"]);
+		f.overlay.handleInput(NEXT_SCOPE);
+		f.nativeScope("session");
+		f.overlay.handleInput("c");
+		f.overlay.handleInput("s");
+		await settle();
+		expect(saves).toEqual(["project-omp"]);
+		f.overlay.handleInput("\x1b");
+		expect(pickerProps(f.overlay.describe(cx)).tab).toBe("project");
+		f.overlay.handleInput(NEXT_SCOPE);
+		expect(strip(f.overlay)).toContain("temporary session settings");
+		f.activate("role:default");
+		await settle();
+		expect(loads.at(-1)).toBe("session");
+		expect(f.writes).toEqual([]);
 	});
 
 	it("previews the hovered file without entering its editor", () => {
 		const { overlay } = fixture();
-		overlay.handleInput("k");
-		overlay.handleInput("l");
-		overlay.handleInput("j");
+		overlay.handleInput(NEXT_SCOPE);
 		const rendered = overlay.render(240);
-		const line = rendered.findIndex(value => value.includes("/project/WATCHDOG.yml"));
+		const line = rendered.findIndex(value => value.includes("/project/.omp/WATCHDOG.yml"));
 		expect(line).toBeGreaterThan(0);
 		overlay.handleInput(`\x1b[<35;5;${line + 1}M`);
-		expect(strip(overlay)).toContain("○ disabled Root");
+		expect(strip(overlay)).toContain("● enabled Native");
 	});
 
 	it("persists a file toggle without changing entries, applies on request, and restores on toggle", async () => {
@@ -161,9 +357,7 @@ describe("advisor file scopes", () => {
 
 	it("opens a disabled nested file and clones there without a user/project switch", async () => {
 		const f = fixture();
-		f.overlay.handleInput("k");
-		f.overlay.handleInput("l");
-		f.overlay.handleInput("j");
+		f.overlay.handleInput(NEXT_SCOPE);
 		f.select(f.files[2].path);
 		f.action("toggle");
 		await settle();
@@ -186,10 +380,8 @@ describe("advisor file scopes", () => {
 		root.enabled = false;
 		root.advisors.push({ name: "Root enabled", enabled: true });
 		f.disk.get(f.files[2].path)!.enabled = true;
-		const untouched = [0, 3, 4].map(index => structuredClone(f.disk.get(f.files[index].path)));
-		f.overlay.handleInput("k");
-		f.overlay.handleInput("l"); // Project root, retained when an action row is selected.
-		f.overlay.handleInput("j");
+		const untouched = [0, 4].map(index => structuredClone(f.disk.get(f.files[index].path)));
+		f.overlay.handleInput(NEXT_SCOPE);
 		f.activate("invert");
 		await settle();
 		expect(f.disk.get(f.files[1].path)).toEqual({
@@ -203,29 +395,30 @@ describe("advisor file scopes", () => {
 			enabled: true,
 			advisors: [{ name: "Nested", enabled: false }],
 		});
+		expect(f.disk.get(f.files[3].path)).toEqual({ advisors: [{ name: "Native", enabled: false }] });
 		f.activate("disable");
 		await settle();
 		expect(
-			[1, 2].flatMap(index => f.disk.get(f.files[index].path)!.advisors).map(advisor => advisor.enabled),
-		).toEqual([false, false, false]);
+			[1, 2, 3].flatMap(index => f.disk.get(f.files[index].path)!.advisors).map(advisor => advisor.enabled),
+		).toEqual([false, false, false, false]);
 		f.action("toggle"); // The action row is not a whole-file toggle target.
 		await settle();
 		f.activate("enable");
 		await settle();
 		expect(
-			[1, 2].flatMap(index => f.disk.get(f.files[index].path)!.advisors).map(advisor => advisor.enabled),
-		).toEqual([undefined, undefined, undefined]);
+			[1, 2, 3].flatMap(index => f.disk.get(f.files[index].path)!.advisors).map(advisor => advisor.enabled),
+		).toEqual([undefined, undefined, undefined, undefined]);
 		expect(f.disk.get(f.files[1].path)?.enabled).toBe(false);
 		expect(f.disk.get(f.files[2].path)?.enabled).toBe(true);
-		expect([0, 3, 4].map(index => f.disk.get(f.files[index].path))).toEqual(untouched);
-		expect(f.writes).toEqual([1, 2, 1, 1, 2].map(index => f.files[index].path));
+		expect([0, 4].map(index => f.disk.get(f.files[index].path))).toEqual(untouched);
+		expect(f.writes).toEqual([1, 2, 3, 1, 1, 2, 3].map(index => f.files[index].path));
 		expect(f.applies()).toBe(0);
 		// Moving to a different scope changes the bulk target, not the previous selection.
-		f.overlay.handleNativeEvent({ type: "select", key: "scope/Scope", item: "2" });
+		f.nativeScope("session");
 		f.activate("disable");
 		await settle();
-		expect(f.disk.get(f.files[3].path)?.advisors).toEqual([{ name: "Native", enabled: false }]);
-		expect(f.writes.at(-1)).toBe(f.files[3].path);
+		expect(f.disk.get(f.files[4].path)?.advisors).toEqual([{ name: "Session", enabled: false }]);
+		expect(f.writes.at(-1)).toBe(f.files[4].path);
 		expect(f.disk.get(f.files[1].path)?.advisors[0].enabled).toBeUndefined();
 	});
 
@@ -240,9 +433,7 @@ describe("advisor file scopes", () => {
 		expect(pickerProps(f.overlay.describe(cx)).query).toBe("j ");
 		f.overlay.handleInput("\x1b"); // Normal -> navigation, cancelling the draft.
 		expect(pickerProps(f.overlay.describe(cx)).query).toBe("");
-		f.overlay.handleInput("k");
-		f.overlay.handleInput("l");
-		f.overlay.handleInput("j");
+		f.overlay.handleInput(NEXT_SCOPE);
 		f.select(f.files[1].path);
 		f.action("confirm");
 		await settle();
@@ -276,14 +467,13 @@ describe("advisor file scopes", () => {
 		overlay.restoreNavigation(snapshot);
 		expect(strip(overlay)).toContain("Reader-99");
 		overlay.handleInput("h");
-		overlay.handleInput("k");
-		overlay.handleInput("l");
-		overlay.handleInput("j");
+		overlay.handleInput(NEXT_SCOPE);
 		expect(strip(overlay)).toContain("○ disabled Root");
 	});
 
 	it("copies an advisor into another scope with a new identity and copies its prompt", async () => {
-		const f = fixture({ advisors: [{ id: "original", name: "User", instructions: "Review changes" }] });
+		const original = { advisors: [{ id: "original", name: "User", instructions: "Review changes" }] };
+		const f = fixture(original);
 		f.action("confirm");
 		await settle();
 		f.overlay.handleNativeEvent({ type: "action", key: "", act: "edit", value: "copyPrompt", mods: [] });
@@ -291,15 +481,23 @@ describe("advisor file scopes", () => {
 		expect(f.prompts).toEqual(["Baseline\n\nReview changes"]);
 		f.overlay.handleNativeEvent({ type: "action", key: "", act: "edit", value: "copy", mods: [] });
 		await settle();
+		f.overlay.handleInput(NEXT_SCOPE);
+		f.overlay.handleInput(PREVIOUS_SCOPE);
+		f.nativeScope("session");
+		f.overlay.handleInput("\x1b[B");
+		f.overlay.handleInput("\x1b[B");
 		f.overlay.handleInput("\r");
 		await settle();
-		const copied = f.disk.get(f.files[1].path)?.advisors.find(advisor => advisor.name === "User (copy)");
+		const copied = f.disk.get(f.files[3].path)?.advisors.find(advisor => advisor.name === "User (copy)");
 		expect(copied?.instructions).toBe("Review changes");
 		expect(copied?.id).toBeDefined();
 		expect(copied?.id).not.toBe("original");
-		expect(f.disk.get(f.files[0].path)?.advisors).toHaveLength(1);
+		expect(f.disk.get(f.files[0].path)).toEqual(original);
+		expect(f.writes).toEqual([f.files[3].path]);
+		expect(f.applies()).toBe(0);
 		f.overlay.handleInput("\x1b");
 		f.overlay.handleInput("\x1b");
+		expect(pickerProps(f.overlay.describe(cx)).tab).toBe("global");
 		f.overlay.handleInput("\x1b");
 		expect(f.closes()).toBe(1);
 	});
