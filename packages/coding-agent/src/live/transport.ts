@@ -113,11 +113,15 @@ export interface LiveTransportCallbacks {
 /**
  * Event-delivery changes worth showing:
  * - `gap`: reception moved to another connection, so server events between `since` (epoch ms, the
- *   last frame the old sideband delivered) and now may be missing;
+ *   last frame the old sideband delivered) and now may be missing. `failover` marks the move to the
+ *   data channel, where copies of events the sideband already delivered may still be in flight;
  * - `failed`: the sideband is proven dead and could not be reconnected;
  * - `restored`: transcripts or delegations arrive again after `failed`.
  */
-export type LiveDeliveryNotice = { kind: "gap"; since: number } | { kind: "failed" } | { kind: "restored" };
+export type LiveDeliveryNotice =
+	| { kind: "gap"; since: number; failover: boolean }
+	| { kind: "failed" }
+	| { kind: "restored" };
 
 /** A channel that carries the call's server events. */
 type EventChannel = "sideband" | "data";
@@ -257,7 +261,10 @@ function abortReason(signal: AbortSignal | undefined): Error {
  *
  * Nothing is replayed across a switch; the gap is reported instead. Copies of events already
  * delivered by the sideband may still be in flight on the data channel at the switch and are then
- * delivered again: delegations are deduplicated by id downstream, but turns carry no identity.
+ * delivered again. Downstream, delegations are deduplicated by id, and the controller drops a
+ * re-created operator turn that exactly repeats accepted speech within 3 s of the failover; a copy
+ * arriving later is processed again. Heartbeats carry a per-ping payload, and only a pong echoing
+ * it counts as an answer.
  */
 export class LiveTransport {
 	readonly #options: LiveTransportOptions;
@@ -286,8 +293,12 @@ export class LiveTransport {
 	/** Which kind of server the call reached, for canary-readable lifecycle logs. */
 	#route: "codex" | "neoproxy" | "custom" = "custom";
 	#heartbeatSentAt = 0;
-	/** The first heartbeat's outcome is logged once per call. */
-	#firstHeartbeatLogged = false;
+	/** Payload of the heartbeat in flight; only a pong echoing it counts as an answer. */
+	#heartbeatToken = "";
+	#heartbeatCount = 0;
+	/** The first answered heartbeat is logged once per call, and so is a first timeout before any answer. */
+	#answeredHeartbeatLogged = false;
+	#unansweredHeartbeatLogged = false;
 	#state: Lifecycle = "idle";
 	#connectPromise: Promise<void> | undefined;
 	#closePromise: Promise<void> | undefined;
@@ -639,16 +650,22 @@ export class LiveTransport {
 			this.#sendHeartbeat();
 			resolve();
 		};
-		socket.addEventListener("pong", () => {
+		socket.addEventListener("pong", (event: Event) => {
 			if (this.#sideband !== socket) return;
+			// RFC 6455 allows unsolicited pongs; only the echo of our own ping proves request and reply.
+			const data = (event as MessageEvent).data;
+			const echo = typeof data === "string" ? data : data ? Buffer.from(data as Uint8Array).toString() : "";
+			if (!this.#heartbeatToken || echo !== this.#heartbeatToken) return;
+			this.#heartbeatToken = "";
 			this.#routeAnswersHeartbeat = true;
 			this.#missedHeartbeatLogged = false;
-			if (!this.#firstHeartbeatLogged) {
-				this.#firstHeartbeatLogged = true;
+			if (!this.#answeredHeartbeatLogged) {
+				this.#answeredHeartbeatLogged = true;
 				logger.info("Live sideband heartbeat answered", {
 					route: this.#route,
 					rttMs: Date.now() - this.#heartbeatSentAt,
 					...this.#heartbeatScope(),
+					...(this.#unansweredHeartbeatLogged ? { note: "an earlier heartbeat timed out" } : {}),
 				});
 			}
 			this.#noteSidebandFrame();
@@ -736,9 +753,10 @@ export class LiveTransport {
 	/** Data-channel events count only once the data channel receives, or before any sideband opened. */
 	#acceptDataPayload(payload: string): void {
 		if (this.#state === "closing" || this.#state === "closed") return;
-		if (this.#receiver !== "data" && (this.#state !== "connecting" || this.#sideband)) return;
+		const receiving = this.#receiver === "data" || (this.#state === "connecting" && !this.#sideband);
 		const event = parseLiveServerEvent(payload);
-		if (event) this.#deliver(event);
+		// A server error is surfaced from either channel, as before this transport chose one receiver.
+		if (event && (receiving || event.type === "error")) this.#deliver(event);
 	}
 
 	#noteSidebandFrame(): void {
@@ -762,10 +780,11 @@ export class LiveTransport {
 				return;
 			}
 			if (!this.#routeAnswersHeartbeat) {
-				if (this.#firstHeartbeatLogged) return;
-				this.#firstHeartbeatLogged = true;
+				if (this.#unansweredHeartbeatLogged) return;
+				this.#unansweredHeartbeatLogged = true;
 				logger.info("Live sideband heartbeat unanswered; liveness unavailable on this route", {
 					route: this.#route,
+					note: "provisional: a later answer is logged and enables recovery on direct Codex",
 				});
 				return;
 			}
@@ -778,7 +797,9 @@ export class LiveTransport {
 		}, SIDEBAND_HEARTBEAT_TIMEOUT_MS);
 		this.#heartbeatTimeout.unref?.();
 		this.#heartbeatSentAt = Date.now();
-		socket.ping();
+		this.#heartbeatCount += 1;
+		this.#heartbeatToken = `npi-heartbeat-${this.#heartbeatCount}`;
+		socket.ping(this.#heartbeatToken);
 	}
 
 	/** What a heartbeat answer proves on this route; NeoProxy answers pings itself. */
@@ -812,7 +833,7 @@ export class LiveTransport {
 		this.#dropSideband();
 		this.#receiver = "data";
 		logger.info("Live events and sends now use the data channel", { route: this.#route, reason });
-		this.#notify({ kind: "gap", since });
+		this.#notify({ kind: "gap", since, failover: true });
 	}
 
 	#startRecovery(reason: string, since: number): void {
@@ -829,7 +850,7 @@ export class LiveTransport {
 				() => {
 					if (this.#state !== "connected") return;
 					logger.info("Live sideband reconnected", { route: this.#route, reason });
-					this.#notify({ kind: "gap", since });
+					this.#notify({ kind: "gap", since, failover: false });
 				},
 				cause => {
 					if (abort.signal.aborted || this.#state !== "connected") return;

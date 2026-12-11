@@ -91,6 +91,8 @@ class FakeSideband {
 	static hang = false;
 	/** New connections belong to a server that never answers pings. */
 	static ignoresPings = false;
+	/** New connections leave this many first pings unanswered. */
+	static missFirstPings = 0;
 	readyState = 0;
 	binaryType = "arraybuffer";
 	onopen: (() => void) | null = null;
@@ -102,7 +104,8 @@ class FakeSideband {
 	readonly answersPings = !FakeSideband.ignoresPings;
 	terminated = false;
 	#alive = true;
-	readonly #pongListeners: Array<() => void> = [];
+	#pingsToMiss = FakeSideband.missFirstPings;
+	readonly #pongListeners: Array<(event: { data: unknown }) => void> = [];
 
 	constructor() {
 		FakeSideband.instances.push(this);
@@ -119,18 +122,25 @@ class FakeSideband {
 		});
 	}
 
-	addEventListener(type: string, listener: () => void): void {
+	addEventListener(type: string, listener: (event: { data: unknown }) => void): void {
 		if (type === "pong") this.#pongListeners.push(listener);
 	}
 	send(data: string): void {
 		if (this.#alive) this.sent.push(JSON.parse(data));
 	}
-	ping(): void {
+	/** A solicited pong echoes the ping's payload (RFC 6455). */
+	ping(data = ""): void {
 		this.pings += 1;
 		if (!this.#alive || !this.answersPings) return;
-		queueMicrotask(() => {
-			for (const listener of this.#pongListeners) listener();
-		});
+		if (this.#pingsToMiss > 0) {
+			this.#pingsToMiss -= 1;
+			return;
+		}
+		queueMicrotask(() => this.pong(data));
+	}
+	/** A pong frame; sent on its own, it is unsolicited. */
+	pong(data = ""): void {
+		for (const listener of this.#pongListeners) listener({ data: Buffer.from(data) });
 	}
 	close(code = 1000, reason = ""): void {
 		if (this.readyState === SOCKET_CLOSED) return;
@@ -311,6 +321,7 @@ afterEach(() => {
 	FakeSideband.refuse = false;
 	FakeSideband.hang = false;
 	FakeSideband.ignoresPings = false;
+	FakeSideband.missFirstPings = 0;
 });
 
 describe("live calls whose sideband goes half-open", () => {
@@ -332,7 +343,9 @@ describe("live calls whose sideband goes half-open", () => {
 			expect(h.deliveries.join("\n")).toContain(REQUEST);
 			expect(h.notices.map(notice => notice.kind)).toEqual(["gap", "failed", "restored"]);
 			// The voice model hears about the gap over the data channel, which now carries sends.
-			expect(spokenNotices(peer.sent).join("\n")).toContain("delegate it again");
+			expect(spokenNotices(peer.sent).join("\n")).toContain(
+				"ask them to check whether the agent picked it up before you delegate it again",
+			);
 			expect(h.terminal).toEqual([]);
 		} finally {
 			await h.controller.stop();
@@ -349,7 +362,7 @@ describe("live calls whose sideband goes half-open", () => {
 		await elapse(1_000);
 		expect(call.sideband.terminated).toBe(true);
 		const replacement = FakeSideband.instances[1]!;
-		expect(call.notices).toEqual([{ kind: "gap", since: lastFrame }]);
+		expect(call.notices).toEqual([{ kind: "gap", since: lastFrame, failover: false }]);
 
 		replacement.emit(userDelta);
 		const reply = buildSessionContextAppend("The suites passed.");
@@ -386,7 +399,7 @@ describe("live calls whose sideband goes half-open", () => {
 });
 
 describe("events in flight when a direct Codex call switches channels", () => {
-	test("delayed data copies crossing the switch are delivered again, but a delegation dispatches once", async () => {
+	test("delayed copies crossing the switch never reach the next handoff, and later repeats are heard", async () => {
 		vi.useFakeTimers();
 		installFakes();
 		const h = liveHarness();
@@ -404,9 +417,29 @@ describe("events in flight when a direct Codex call switches channels", () => {
 			const peer = FakePeer.instances[0]!;
 			for (const event of [userDelta, userDone, delegation]) peer.emit(event);
 			await settle();
-			// The delegation carries an id, so it is never dispatched twice. Turns carry none (documented risk).
+			// The delegation carries an id, so it is never dispatched twice; the re-created turn is dropped
+			// because it exactly repeats accepted speech within the in-flight window.
 			expect(h.deliveries).toHaveLength(1);
 			expect(h.notices.map(notice => notice.kind)).toEqual(["gap", "failed", "restored"]);
+
+			// The next, distinct handoff carries only the new request.
+			const next = "Now open the pull request.";
+			peer.emit({ type: "input_transcript.added", item: { text: next } });
+			peer.emit({ type: "turn.done", turn: { role: "user", transcript: next } });
+			peer.emit({ ...delegation, item: { ...delegation.item, id: "dlg-next" } });
+			await settle();
+			expect(h.deliveries).toHaveLength(2);
+			expect(h.deliveries[1]).toContain(next);
+			expect(h.deliveries[1]).not.toContain(REQUEST);
+
+			// Outside the window, an operator who repeats themselves is heard.
+			await elapse(3_000);
+			peer.emit(userDelta);
+			peer.emit(userDone);
+			peer.emit({ ...delegation, item: { ...delegation.item, id: "dlg-again" } });
+			await settle();
+			expect(h.deliveries).toHaveLength(3);
+			expect(h.deliveries[2]).toContain(REQUEST);
 		} finally {
 			await h.controller.stop();
 		}
@@ -455,7 +488,10 @@ describe("live sideband heartbeat", () => {
 		expect(call.sideband.sent).toEqual([reply]);
 		expect(call.notices).toEqual([]);
 		expect(info.mock.calls.filter(([message]) => message.includes("liveness unavailable"))).toEqual([
-			["Live sideband heartbeat unanswered; liveness unavailable on this route", { route: "codex" }],
+			[
+				"Live sideband heartbeat unanswered; liveness unavailable on this route",
+				{ route: "codex", note: "provisional: a later answer is logged and enables recovery on direct Codex" },
+			],
 		]);
 		await call.transport.close();
 	});
@@ -532,6 +568,54 @@ describe("canary logs", () => {
 		);
 		await call.transport.close();
 	});
+});
+
+describe("heartbeat correlation", () => {
+	test("a later answered heartbeat is logged after a first timeout, and enables Codex recovery", async () => {
+		vi.useFakeTimers();
+		FakeSideband.missFirstPings = 1;
+		const info = vi.spyOn(logger, "info");
+		const call = await connectedTransport();
+		await elapse(16_000);
+		const heartbeats = info.mock.calls.filter(([message]) => message.startsWith("Live sideband heartbeat"));
+		expect(heartbeats.map(([message]) => message)).toEqual([
+			"Live sideband heartbeat unanswered; liveness unavailable on this route",
+			"Live sideband heartbeat answered",
+		]);
+		expect(heartbeats[1]![1]).toEqual(expect.objectContaining({ note: "an earlier heartbeat timed out" }));
+		call.sideband.stall();
+		await elapse(25_000);
+		expect(call.sideband.terminated).toBe(true);
+		expect(FakeSideband.instances).toHaveLength(2);
+		await call.transport.close();
+	});
+
+	test("an unsolicited pong never opts a call into recovery", async () => {
+		vi.useFakeTimers();
+		FakeSideband.ignoresPings = true;
+		const info = vi.spyOn(logger, "info");
+		const call = await connectedTransport();
+		call.sideband.pong();
+		call.sideband.pong("npi-heartbeat-999");
+		call.sideband.stall();
+		await elapse(60_000, 5_000);
+		expect(call.sideband.terminated).toBe(false);
+		expect(FakeSideband.instances).toHaveLength(1);
+		expect(info.mock.calls.some(([message]) => message === "Live sideband heartbeat answered")).toBe(false);
+		await call.transport.close();
+	});
+});
+
+describe("server errors on the data channel", () => {
+	for (const route of ["codex", "neoproxy", "custom"] as const) {
+		test(`surfaces a data-only error while the ${route} sideband is open`, async () => {
+			const call = await connectedTransport({ route });
+			call.peer!.emit({ type: "error", error: { message: "quota exhausted" } });
+			expect(call.events).toEqual([{ type: "error", message: "quota exhausted" }] as LiveServerEvent[]);
+			expect(call.sideband.readyState).toBe(SOCKET_OPEN);
+			await call.transport.close();
+		});
+	}
 });
 
 describe("routes without a verified fallback", () => {
