@@ -808,6 +808,16 @@ const streamOpenAIResponsesOnce = (
 			const providerSessionState = getOpenAIResponsesProviderSessionState(model, options?.providerSessionState);
 			const resolvedBaseUrl = (baseUrl ?? "https://api.openai.com/v1").replace(/\/+$/, "");
 			const requestUrl = `${resolvedBaseUrl}/responses`;
+			context =
+				options?.prepareReplayContext?.(context, model, {
+					kind: "responses",
+					endpoint: requestUrl,
+					wireModel: responsesWireModel(model, options),
+					routing: [
+						model.compat.isOpenRouterHost ? model.compat.openRouterRouting : undefined,
+						model.compat.isVercelGatewayHost ? model.compat.vercelGatewayRouting : undefined,
+					],
+				}) ?? context;
 			let transportSessions = providerSessionState?.transports;
 			attemptContext.mode ??= resolveResponsesWebSocketPreference(model, options?.preferWebsockets)
 				? "websocket"
@@ -1100,6 +1110,7 @@ const streamOpenAIResponsesOnce = (
 				});
 				return true;
 			};
+			const onReportedUsage = () => stream.reportProviderUsage(output, "estimated");
 			const openResponsesStreamWithFallbacks = async (): Promise<AsyncIterable<ResponseStreamEvent>> => {
 				let openaiStream: AsyncIterable<ResponseStreamEvent>;
 				try {
@@ -1226,7 +1237,10 @@ const streamOpenAIResponsesOnce = (
 					}
 				} catch (error) {
 					if (error instanceof OpenAIResponsesRequestRejection) {
-						throwOpenAIResponsesEventError(error.event, output, model.provider);
+						throwOpenAIResponsesEventError(error.event, output, model, {
+							onReportedUsage,
+							requestServiceTier: options?.serviceTier,
+						});
 					}
 					throw error;
 				}
@@ -1265,6 +1279,7 @@ const streamOpenAIResponsesOnce = (
 
 				try {
 					await processResponsesStream(observedOpenaiStream, output, attemptStream, model, {
+						onReportedUsage,
 						onFirstToken: () => {
 							if (!firstTokenTime) firstTokenTime = performance.now();
 						},
@@ -1386,6 +1401,7 @@ const streamOpenAIResponsesOnce = (
 									attemptStream,
 									model,
 									{
+										onReportedUsage,
 										onFirstToken: () => {
 											if (!firstTokenTime) firstTokenTime = performance.now();
 										},
@@ -1465,6 +1481,11 @@ const streamOpenAIResponsesOnce = (
 							attempt: transientStreamRetryAttempt,
 							error: streamFailure instanceof Error ? streamFailure.message : String(streamFailure),
 						});
+					}
+					if (options?.onRetriedUsage) {
+						const report = stream.providerReportedUsage;
+						stream.clearProviderUsage();
+						if (report) options.onRetriedUsage(report.usage, report.timestamp);
 					}
 					const retryOutput = createInitialResponsesAssistantMessage(model.api, model.provider, model.id);
 					output.content.length = 0;
@@ -1817,6 +1838,14 @@ function applyOpenAIResponsesPromptCachePolicy(
 		markLatestStableResponsesCacheBreakpoint(params.input, statefulCacheBaseline);
 }
 
+function responsesWireModel(model: Model<"openai-responses">, options?: OpenAIResponsesOptions): string {
+	return applyWireModelIdTransform(
+		model.requestModelId ?? model.id,
+		model.compat.wireModelIdMode,
+		options?.openrouterVariant,
+	);
+}
+
 export function buildParams(
 	model: Model<"openai-responses">,
 	context: Context,
@@ -1893,13 +1922,8 @@ export function buildParams(
 
 	const cacheRetention = resolveCacheRetention(options?.cacheRetention);
 	const promptCacheKey = getOpenAIPromptCacheKey(options);
-	const modelId = applyWireModelIdTransform(
-		model.requestModelId ?? model.id,
-		model.compat.wireModelIdMode,
-		options?.openrouterVariant,
-	);
 	const params: OpenAIResponsesSamplingParams = {
-		model: modelId,
+		model: responsesWireModel(model, options),
 		input: messages,
 		instructions: systemInstructions,
 		stream: true,

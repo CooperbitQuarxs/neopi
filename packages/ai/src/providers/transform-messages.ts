@@ -11,6 +11,7 @@ import type {
 	KnownApi,
 	Message,
 	Model,
+	TextContent,
 	ToolCall,
 	ToolResultMessage,
 	UserMessage,
@@ -810,6 +811,33 @@ export function redactSensitiveInObject(val: unknown): { result: unknown; change
 	return { result: val, changed: false };
 }
 
+/**
+ * Transform both views of a text block. If a change spans native part
+ * boundaries, the display string is the only safe replay representation.
+ */
+export function mapAssistantText(block: TextContent, transform: (text: string) => string): TextContent {
+	const text = transform(block.text);
+	if (!block.refusalParts) return text === block.text ? block : { ...block, text };
+	let combined = "";
+	let changed = false;
+	const parts = block.refusalParts.map(part => {
+		if (part.type === "refusal") {
+			const refusal = transform(part.refusal);
+			combined += refusal;
+			if (refusal === part.refusal) return part;
+			changed = true;
+			return { ...part, refusal };
+		}
+		const next = transform(part.text);
+		combined += next;
+		if (next === part.text) return part;
+		changed = true;
+		return { ...part, text: next };
+	});
+	if (combined !== text) return { ...block, text, refusalParts: undefined };
+	return changed || text !== block.text ? { ...block, text, refusalParts: parts } : block;
+}
+
 function redactSensitiveCredentialsInMessages(messages: Message[]): Message[] {
 	if (!isCredentialRedactionActive()) return messages;
 	return messages.map((msg): Message => {
@@ -856,11 +884,9 @@ function redactSensitiveCredentialsInMessages(messages: Message[]): Message[] {
 			let changed = false;
 			const content = assistantMsg.content.map((block): AssistantMessage["content"][number] => {
 				if (block.type === "text") {
-					const redacted = redactSensitiveCredentials(block.text);
-					if (redacted !== block.text) {
-						changed = true;
-						return { ...block, text: redacted };
-					}
+					const redacted = mapAssistantText(block, redactSensitiveCredentials);
+					if (redacted !== block) changed = true;
+					return redacted;
 				} else if (block.type === "thinking") {
 					const redacted = redactSensitiveCredentials(block.thinking);
 					if (redacted !== block.thinking) {

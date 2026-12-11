@@ -19,8 +19,10 @@ import {
 	truncateToWidth,
 	visibleWidth,
 } from "../index";
-import { type ComposerShape, getComposerShapeOptions } from "./composer-shape-registry";
+import { type ComposerShape, getComposerShapeOption } from "./composer-shape-registry";
 import { theme } from "../theme/theme";
+import { provenanceColor, provenanceGlyph, provenanceSuffix } from "../theme/provenance";
+import { sanitizeDisplaySingleLine } from "./extensions/display-text";
 import type { NativeNode } from "../native/node";
 import { col, node, span, text } from "../native/describe";
 
@@ -147,8 +149,10 @@ export class ComposerShapePreview implements Component {
 	describe(): NativeNode {
 		const memo = this.#native;
 		if (memo?.shape === this.#shape) return memo.node;
-		const option = getComposerShapeOptions().find(candidate => candidate.value === this.#shape);
+		const option = getComposerShapeOption(this.#shape);
 		const caption = [span(option?.label ?? this.#shape, "strong")];
+		if (option?.provenance)
+			caption.push(span(` ${provenanceGlyph(option.provenance)}`, provenanceColor(option.provenance)));
 		if (option?.description) caption.push(span(` · ${option.description}`, "muted"));
 		const described = col(
 			[
@@ -168,6 +172,10 @@ export class ComposerShapePreview implements Component {
 
 	render(width: number): readonly string[] {
 		const lines = renderComposerShapePreview(this.#shape, width, this.#options.status);
-		return ["", theme.fg("muted", t("tui.components.form.preview")), ...lines];
+		const option = getComposerShapeOption(this.#shape);
+		const label = sanitizeDisplaySingleLine(option?.label ?? this.#shape);
+		const caption =
+			theme.fg("muted", `${t("tui.components.form.preview")} ${label}`) + provenanceSuffix(option?.provenance);
+		return ["", truncateToWidth(caption, width), ...lines];
 	}
 }

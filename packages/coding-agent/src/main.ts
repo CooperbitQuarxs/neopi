@@ -8,8 +8,10 @@ import * as fsSync from "node:fs";
 import * as os from "node:os";
 import type { ThinkingLevel } from "@oh-my-pi/pi-agent-core/thinking";
 import type { ImageContent, Model } from "@oh-my-pi/pi-ai";
+import { NATIVE_PROXY_PROVIDER_ID } from "@oh-my-pi/pi-ai/auth-gateway/catalog";
 import { getModelPricingStatus } from "@oh-my-pi/pi-catalog/models";
 import { ensureSqliteLockShim, isEnoent, isEnotdir } from "@oh-my-pi/pi-utils";
+import { t } from "@oh-my-pi/pi-utils/i18n";
 import { bindAgentMesh } from "./irc/mesh";
 import { bindSessionIrc } from "./irc/session-binding";
 import {
@@ -1676,14 +1678,25 @@ export async function buildSessionOptions(
 	// scoped thinking-level seed below must be deferred along with the model.
 	let deferredDefaultRole = false;
 	if (parsed.model) {
-		const resolved = resolveCliModel({
+		const cliModelOptions = {
 			cliProvider: parsed.provider,
 			cliModel: parsed.model,
 			modelRegistry,
 			availableModels: modelRegistry.getAvailable(),
 			settings: activeSettings,
 			preferences: modelMatchPreferences,
-		});
+		};
+		let resolved = resolveCliModel(cliModelOptions);
+		if (resolved.nativeProxy && !resolved.model) {
+			// Give a cold proxy catalog one scoped refresh, without passing a
+			// missing grant to the generic startup model fallback.
+			await modelRegistry.refreshProvider(NATIVE_PROXY_PROVIDER_ID, "online");
+			resolved = resolveCliModel({ ...cliModelOptions, availableModels: modelRegistry.getAvailable() });
+			if (!resolved.model) {
+				process.stderr.write(`${chalk.red(resolved.error)}\n`);
+				process.exit(1);
+			}
+		}
 		const requestedEffortSuffix = parseConfiguredThinkingLevel(parsed.model.slice(parsed.model.lastIndexOf(":") + 1));
 		if (
 			!parsed.thinking &&
@@ -2509,14 +2522,20 @@ export async function runRootCommand(
 		// and the deferred persistence check below (after extension flag ownership is
 		// resolved) rejects a native --resume, so the picker must not run first.
 		if (parsedArgs.resume === true && !parsedArgs.fork && !parsedArgs.noSession) {
-			const folder = await logger.time(
-				"SessionManager.listForPicker",
-				SessionManager.listForPicker,
-				cwd,
-				parsedArgs.sessionDir,
-				undefined,
-				cfgSessionWorktreeScope.get(settingsInstance),
-			);
+			const folder = await logger
+				.time(
+					"SessionManager.listForPicker",
+					SessionManager.listForPicker,
+					cwd,
+					parsedArgs.sessionDir,
+					undefined,
+					cfgSessionWorktreeScope.get(settingsInstance),
+				)
+				.catch((error: unknown) => ({
+					sessions: [],
+					complete: undefined,
+					readError: error instanceof Error ? error.message : String(error),
+				}));
 			let preloadedAllSessions: PickerListing | undefined;
 			// Preliminary rows are never empty while the full scan has sessions:
 			// with nothing indexed, the listing waits for the scan.
@@ -2526,12 +2545,11 @@ export async function runRootCommand(
 				// silently surfaced other projects' history when the cwd was empty
 				// (issue #3099). The preloaded list also makes the user's Tab switch
 				// instant on the way in.
-				preloadedAllSessions = await logger.time(
-					"SessionManager.listAllForPicker",
-					SessionManager.listAllForPicker,
-				);
-				if (preloadedAllSessions.sessions.length === 0) {
-					writeStartupNotice(parsedArgs, `${chalk.dim("No sessions found")}\n`);
+				preloadedAllSessions = await logger
+					.time("SessionManager.listAllForPicker", SessionManager.listAllForPicker)
+					.catch(() => undefined);
+				if (!folder.readError && preloadedAllSessions?.sessions.length === 0 && !preloadedAllSessions.readError) {
+					writeStartupNotice(parsedArgs, `${chalk.dim(t("overlays.session_selector.no_sessions_yet"))}\n`);
 					stopStartupWatchdog();
 					process.exit(0);
 				}
@@ -2540,6 +2558,7 @@ export async function runRootCommand(
 			const selectSessionImpl = deps.selectSession ?? (await loadSessionPicker());
 			const picked = await logger.time("selectSession", selectSessionImpl, folder.sessions, {
 				completeSessions: folder.complete,
+				folderReadError: folder.readError,
 				allSessions: preloadedAllSessions,
 			});
 			resumeStartupWatchdog();

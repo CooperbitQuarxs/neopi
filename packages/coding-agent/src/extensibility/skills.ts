@@ -36,6 +36,7 @@ import autoloadTemplate from "../prompts/skills/autoload.md" with { type: "text"
 import userInvocationTemplate from "../prompts/skills/user-invocation.md" with { type: "text" };
 import { SKILLSHARE_PROVIDER_ID } from "../discovery/skillshare";
 import type { SkillPromptDetails } from "../session/messages";
+import { readSlashCommandTags } from "../slash-commands/helpers/parse";
 import { expandTilde } from "../tools/path-utils";
 
 export { allowsSkillTokens, SKILL_TOKEN_RE };
@@ -46,6 +47,7 @@ const CUSTOM_DIR_PROVIDER_ID = "custom";
 export interface Skill {
 	name: string;
 	description: string;
+	tags?: readonly string[];
 	filePath: string;
 	baseDir: string;
 	source: string;
@@ -273,6 +275,7 @@ export async function loadSkillsFromDir(options: LoadSkillsFromDirOptions): Prom
 		skills: result.items.map(capSkill => ({
 			name: capSkill.name,
 			description: typeof capSkill.frontmatter?.description === "string" ? capSkill.frontmatter.description : "",
+			tags: readSlashCommandTags(capSkill.frontmatter),
 			filePath: capSkill.path,
 			baseDir: capSkill.path.replace(/[\\/]SKILL\.md$/, ""),
 			source: options.source,
@@ -472,6 +475,7 @@ export async function loadSkills(options: LoadSkillsOptions = {}): Promise<LoadS
 		const skill: Skill = {
 			name: capSkill.name,
 			description: typeof capSkill.frontmatter?.description === "string" ? capSkill.frontmatter.description : "",
+			tags: readSlashCommandTags(capSkill.frontmatter),
 			filePath: capSkill.path,
 			baseDir: capSkill.path.replace(/[\\/]SKILL\.md$/, ""),
 			source: `${capSkill._source.provider}:${capSkill.level}`,
@@ -515,6 +519,7 @@ export async function loadSkills(options: LoadSkillsOptions = {}): Promise<LoadS
 					name: capSkill.name,
 					description:
 						typeof capSkill.frontmatter?.description === "string" ? capSkill.frontmatter.description : "",
+					tags: readSlashCommandTags(capSkill.frontmatter),
 					filePath: capSkill.path,
 					baseDir: capSkill.path.replace(/[\\/]SKILL\.md$/, ""),
 					source: "custom:user",
@@ -598,6 +603,7 @@ export async function loadSkills(options: LoadSkillsOptions = {}): Promise<LoadS
 		skillMap.set(capSkill.name, {
 			name: capSkill.name,
 			description: sanitizeManagedDescription(rawDescription),
+			tags: readSlashCommandTags(capSkill.frontmatter),
 			filePath: capSkill.path,
 			baseDir: capSkill.path.replace(/[\\/]SKILL\.md$/, ""),
 			source: `${capSkill._source.provider}:${capSkill.level}`,

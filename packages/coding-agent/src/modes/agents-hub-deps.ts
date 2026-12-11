@@ -2,6 +2,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { Model, ServiceTier } from "@oh-my-pi/pi-ai";
 import type { AgentsHubDeps } from "@oh-my-pi/pi-tui/overlays/agents-hub";
+import type { AuthorGenerationDeps } from "@oh-my-pi/pi-tui/overlays/author-generation";
 import type { AgentDefinitionDraft, NamedAgentAdvisor } from "@oh-my-pi/pi-tui/overlays/agent-definition-fields";
 import { agentDefinitionFieldSchema } from "@oh-my-pi/pi-tui/overlays/agent-definition-fields";
 import { shortenPath } from "@oh-my-pi/pi-tui/render/render-utils";
@@ -57,6 +58,9 @@ export function createAgentsHubDeps(
 		skills?: () => readonly { name: string; description?: string; filePath?: string; containRoot?: string }[];
 		promptTemplates?: () => readonly PromptTemplate[];
 		externalEditor?: (text: string) => Promise<string | null>;
+		author?: AuthorGenerationDeps;
+		assertTarget?: () => void;
+		sessionProvider?: () => string | undefined;
 	},
 ): AgentsHubDeps {
 	const tools = () => listAgentDefinitionTools(editorContext?.tools() ?? []);
@@ -105,9 +109,8 @@ export function createAgentsHubDeps(
 	const generator = createAgentFieldGenerator({
 		settings,
 		modelRegistry,
+		sessionProvider: editorContext?.sessionProvider,
 		cwd,
-		activeModelPattern,
-		defaultModelPattern,
 		schema: () => agentDefinitionFieldSchema,
 		tools,
 		advisors: listAdvisors,
@@ -200,6 +203,7 @@ export function createAgentsHubDeps(
 				}),
 			parse: parseAgentDefinitionDocument,
 			serialize: serializeAgentDefinitionDocument,
+			author: editorContext?.author,
 			generate: request => generator.generateAgentFields(request),
 			externalEditor: editorContext?.externalEditor,
 			outputSchemaDialect: schema => (isJTDSchema(schema) ? "jtd" : "json-schema"),
@@ -260,6 +264,7 @@ export function createAgentsHubDeps(
 					if (!isEnoent(error)) throw error;
 				}
 			}
+			editorContext?.assertTarget?.();
 			// A TOML sidecar beside an existing file receives the metadata; the Markdown keeps its fence.
 			await saveFrontmatterFile(filePath, {
 				frontmatter: agentDefinitionMetadata(definition),

@@ -11,6 +11,7 @@ import {
 	type ModelRole,
 } from "@oh-my-pi/pi-tui/overlays/model-browser";
 import { isValidThemeColor } from "@oh-my-pi/pi-tui/theme";
+import { t } from "@oh-my-pi/pi-utils/i18n";
 import type { Settings } from "./settings";
 
 import { cfgCycleOrder, cfgModelTags, type ModelTagsSettings } from "./model-settings";
@@ -125,7 +126,8 @@ const ROLE_DESCRIPTIONS: Record<ModelRole, string> = {
 	slow: "Reasoning model for thorough analysis.",
 	vision: "Reads images when the active model cannot.",
 	plan: "Writes and reviews plans in plan mode.",
-	"agent-author": "Authors agent definition prose, wherever agents can be generated.",
+	"agent-author":
+		"Writes generated personas, personalities, agents and advisors. Uses its own saved effort; a single run can choose another model and effort.",
 	compaction: "Summarizes session history during soft compaction.",
 	commit: "Writes commit messages.",
 	tiny: "Small model for lightweight background jobs.",
@@ -197,7 +199,12 @@ export function getKnownRoleIds(settings: Settings): string[] {
  * Configured metadata overrides built-in defaults when present.
  */
 export function getRoleInfo(role: string, settings: Settings): RoleInfo {
-	const builtIn = isModelRole(role) ? MODEL_ROLES[role] : undefined;
+	const stored = isModelRole(role) ? MODEL_ROLES[role] : undefined;
+	// Translated per read so a language change applies without restarting.
+	const builtIn =
+		stored && role === "agent-author"
+			? { ...stored, name: t("overlaysModel.author.role"), description: t("overlaysModel.author.roleDescription") }
+			: stored;
 	const configuredTags = cfgModelTags.get(settings);
 	const configured = Object.hasOwn(configuredTags, role) ? configuredTags[role] : undefined;
 

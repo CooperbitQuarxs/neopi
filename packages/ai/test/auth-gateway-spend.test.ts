@@ -189,9 +189,9 @@ async function settled(ledger: AuthGatewaySpendLedger, client: string): Promise<
 	for (let i = 0; i < 1000 && ledger.status(client).reservations > 0; i++) await Promise.resolve();
 }
 
-/** A turn whose cost the upstream billed: a total with no priced components. */
+/** A turn with an explicit upstream USD charge. */
 function chatTurn(costUsd: number) {
-	return { content: ["ok"], usage: { input: 10, output: 5, cost: { total: costUsd } } };
+	return { content: ["ok"], usage: { input: 10, output: 5, billedUsd: costUsd, cost: { total: costUsd } } };
 }
 
 /** A turn priced from the catalog: the estimate per component, no billed total. */
@@ -451,7 +451,7 @@ describe("auth-gateway input, output and billed spend", () => {
 		return response.status;
 	}
 
-	it("refuses on each limited side by itself, naming the side, period, spend and limit, before calling upstream", async () => {
+	it("refuses on each limited side, naming the side, period and limit without revealing the cap's ledger", async () => {
 		harness = await boot([cappedWith({ period: "day", inputLimitUsd: 0.5, outputLimitUsd: 0.5 })]);
 		// Output-heavy turns: the output side fills while input stays far below its limit.
 		for (let i = 0; i < 4; i++) harness.chat.push(estimatedTurn({ input: 0.01, output: 0.2 }));
@@ -466,7 +466,7 @@ describe("auth-gateway input, output and billed spend", () => {
 		expect(await refused.json()).toEqual({
 			error: {
 				type: "insufficient_quota",
-				message: "Spend cap reached: $0.6 spent of the $0.5 output limit per day",
+				message: "Spend cap reached: $0.5 output limit per day",
 			},
 		});
 		expect(harness.chat.calls).toHaveLength(3);
@@ -485,7 +485,7 @@ describe("auth-gateway input, output and billed spend", () => {
 			error: {
 				code: 429,
 				type: "insufficient_quota",
-				message: "Spend cap reached: $0.64 spent of the $0.5 input limit per day",
+				message: "Spend cap reached: $0.5 input limit per day",
 			},
 		});
 		expect(harness.fetches).toHaveLength(0);
@@ -500,7 +500,7 @@ describe("auth-gateway input, output and billed spend", () => {
 		expect(await refused.json()).toEqual({
 			error: {
 				type: "insufficient_quota",
-				message: "Spend cap reached: $0.6 spent of the $0.5 total limit per week",
+				message: "Spend cap reached: $0.5 total limit per week",
 			},
 		});
 		expect(harness.chat.calls).toHaveLength(2);
@@ -578,7 +578,7 @@ describe("auth-gateway input, output and billed spend", () => {
 	it("counts a billed total with no estimate in full against each side", async () => {
 		harness = await boot([cappedWith({ period: "day", outputLimitUsd: 0.3 })]);
 		// No tokens, so nothing to estimate from: only the billed total is known.
-		harness.chat.push({ content: ["ok"], usage: { cost: { total: 0.3 } } });
+		harness.chat.push({ content: ["ok"], usage: { billedUsd: 0.3, cost: { total: 0.3 } } });
 		expect(await serveChat()).toBe(200);
 		expect(day()).toMatchObject({
 			estimatedInputUsd: 0,

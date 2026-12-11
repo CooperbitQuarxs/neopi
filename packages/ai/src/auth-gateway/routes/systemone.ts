@@ -40,11 +40,10 @@ function recordJudgmentUsage(
 	model: Model<Api>,
 	client: ClientUsageIdentity,
 	usage: Usage,
-	credentialId: number | undefined,
 ): void {
 	const billedUsd = usage.cost.total > 0 ? usage.cost.total : undefined;
 	if (billedUsd === undefined) calculateCost(model, usage);
-	recordGatewayUsage(bootOpts, model, client, usage, { billedUsd, credentialId });
+	recordGatewayUsage(bootOpts, model, client, usage, { billedUsd });
 }
 
 export async function handleSystemOne(
@@ -53,7 +52,7 @@ export async function handleSystemOne(
 	peer: string,
 ): Promise<Response> {
 	const startedAt = performance.now();
-	const requestId = crypto.randomUUID();
+	const requestId = bootOpts.activityRequest?.id ?? crypto.randomUUID();
 	const controller = mirrorRequestAbort(req);
 	const aborted = (): Response => noStoreErrorResponse(499, "request_aborted", "client closed request");
 	if (controller.signal.aborted) return aborted();
@@ -119,18 +118,19 @@ export async function handleSystemOne(
 		...gatewayRequestLogFields(bootOpts, apiKey),
 	});
 
+	const releaseMeter = bootOpts.drain?.trackTurn?.(model.provider, "unbound");
 	try {
 		const result = await judge.judge(parsed.request, {
 			signal: controller.signal,
 			imageAssets: parsed.imageAssets,
 			// A split judgment that fails still billed the chunks that succeeded.
-			onPartialUsage: usage => recordJudgmentUsage(bootOpts, model, client, usage, apiKey.credentialId),
+			onPartialUsage: usage => recordJudgmentUsage(bootOpts, model, client, usage),
 		});
 		// Encode before pricing: the body's `cost` means "upstream billed this"
 		// (OpenRouter), while the header and ledger carry the catalog estimate
 		// when the upstream reported tokens only (TypeSafe).
 		const body = systemOne.encodeResponse(result);
-		recordJudgmentUsage(bootOpts, model, client, result.usage, apiKey.credentialId);
+		recordJudgmentUsage(bootOpts, model, client, result.usage);
 		return json(200, body, gatewayResponseHeaders(model, { requestId, costUsd: result.usage.cost.total, startedAt }));
 	} catch (error) {
 		if (controller.signal.aborted) return aborted();
@@ -141,5 +141,7 @@ export async function handleSystemOne(
 				: classifyGatewayError(error);
 		logger.warn("auth-gateway judgment failed", { format: "systemone", error: classified.message, peer });
 		return noStoreErrorResponse(classified.status, classified.type, classified.message);
+	} finally {
+		releaseMeter?.();
 	}
 }

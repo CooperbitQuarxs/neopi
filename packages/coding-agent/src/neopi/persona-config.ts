@@ -70,22 +70,6 @@ export async function personaNameItems(sessionId: string | undefined): Promise<P
 	}));
 }
 
-/** Live personas for the `/settings` Live Persona picker, built-ins first. */
-export async function livePersonaOptions(
-	settings: Settings,
-): Promise<Array<{ value: string; label: string; description: string }>> {
-	const data = await createLivePersonaFeature(undefined, settings).data();
-	return data.items.map(item => ({
-		value: item.name,
-		label: item.name,
-		description: item.editableBuiltin
-			? "Optional built-in persona with its own model and voice"
-			: item.builtin
-				? "Built-in live voice instructions"
-				: firstLine(item.instructions),
-	}));
-}
-
 export interface ParsedPersonaCommand {
 	verb: string;
 	args: string[];
@@ -190,6 +174,7 @@ export async function savePersonaConfigDoc(
 	doc: PersonaConfigDoc,
 	host: PersonaHost,
 	selection?: LivePersonaSelectionScope,
+	beforeSelectionWrite?: () => void,
 ): Promise<string> {
 	if (scope === "live") {
 		const personas: Record<string, { instructions: string; ingest: LiveIngestPersonaSettings }> = {};
@@ -206,10 +191,10 @@ export async function savePersonaConfigDoc(
 		}
 		const live = createLivePersonaFeature(undefined, selection?.settings);
 		const saved = await live.saveAll(personas, defaultIngest, codex);
-		if (!selection) return saved;
+		if (!selection || doc.inheritSelection) return saved;
 		const next = doc.active ?? DEFAULT_LIVE_PERSONA;
 		if ((await live.data(selection.scope)).active === next) return saved;
-		return `${saved} ${await live.use(next, selection.scope)}`;
+		return `${saved} ${await live.use(next, selection.scope, beforeSelectionWrite)}`;
 	}
 	const personas: Record<string, PersonaDefinition> = {};
 	const renames = new Map<string, string>();

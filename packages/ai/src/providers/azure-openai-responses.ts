@@ -128,6 +128,12 @@ const streamAzureOpenAIResponsesOnce = (
 			const apiKey = options?.apiKey || getEnvApiKey(model.provider) || "";
 			const { url, headers, baseUrl } = buildAzureResponsesRequest(model, apiKey, options);
 			const requestModel = modelForAzureEndpoint(model, baseUrl);
+			context =
+				options?.prepareReplayContext?.(context, requestModel, {
+					kind: "responses",
+					endpoint: url,
+					wireModel: deploymentName,
+				}) ?? context;
 			let params = buildParams(requestModel, context, options, deploymentName);
 			const replacementPayload = await options?.onPayload?.(params, requestModel);
 			if (replacementPayload !== undefined) {
@@ -209,6 +215,7 @@ const streamAzureOpenAIResponsesOnce = (
 			});
 			let sawTerminalResponseEvent = false;
 			await processResponsesStream(timedOpenaiStream, output, stream, model, {
+				onReportedUsage: () => stream.reportProviderUsage(output),
 				onFirstToken: () => {
 					if (!firstTokenTime) firstTokenTime = performance.now();
 				},

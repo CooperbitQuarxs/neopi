@@ -1411,7 +1411,9 @@ export function formatUsageJson(view: UsageView, nowMs = Date.now()): UsageJsonP
 		const stats = computeProviderWindowStats(reports.filter(peer => peer.provider === report.provider));
 		if (stats.length > 0) capacity[report.provider] = stats;
 	}
-	let disabledForJson = disabled.filter(summary => isActionableDisable(summary, accounts));
+	let disabledForJson = disabled
+		.filter(summary => isActionableDisable(summary, accounts))
+		.map(({ identityKey: _identityKey, ...summary }) => summary);
 	if (redaction) {
 		disabledForJson = disabledForJson.map(summary => ({
 			...summary,

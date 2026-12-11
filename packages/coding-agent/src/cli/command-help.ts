@@ -30,6 +30,10 @@ export const authGatewayHelp = {
 		"Run an auth-gateway: an HTTP forward proxy backed by the configured broker, or JSON lines on stdio with your own credentials; `link` prints one connection link to share it; `key` manages scoped client keys with model grants and spend caps",
 } satisfies CommandMetadata;
 
+export const proxyHelp = {
+	description: "Start, stop, and manage NeoPi's broker-backed loopback proxy and its scoped keys",
+} satisfies CommandMetadata;
+
 export const benchHelp = {
 	description:
 		"Benchmark models: TTFT/prefill vs decode throughput with p50/p95, across chat, prefill, generation, and prompt-cache workloads, or single-user vs parallel load (--detailed)",

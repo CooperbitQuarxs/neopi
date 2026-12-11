@@ -162,6 +162,7 @@ export const BUILTIN_CONTROL_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 				get description() {
 					return t("commands.control.liveModelDescription");
 				},
+				provenance: entryProvenance("commands", "live model"),
 				usage: "[slug]",
 				arguments: [
 					prefix => liveModelValues(prefix)?.map(item => ({ ...item, preserveInputOnSubmit: true })) ?? null,

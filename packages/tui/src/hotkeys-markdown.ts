@@ -1,6 +1,6 @@
-import { uiProvenanceSuffix } from "./theme/provenance";
+import { type EntryProvenance, provenanceColor, uiProvenance, uiProvenanceSuffix } from "./theme/provenance";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
-import { formatKeyHint, type KeybindingsManager, keyHintPlatform } from "./app-keybindings";
+import { formatKeyHint, KEYBINDINGS, type KeybindingsManager, keyHintPlatform } from "./app-keybindings";
 import { Markdown } from "./components/markdown";
 import { getMenuSearchVimMode, MenuKeyReader, menuScrollBy } from "./components/menu-navigation";
 import { MenuHelp, menuHintLines } from "./components/menu-hints";
@@ -173,32 +173,43 @@ function hotkeyGroups(bindings: HotkeysMarkdownBindings): HotkeyGroup[] {
 			],
 		},
 	];
-	return groups.map(group => ({
-		...group,
-		rows: group.rows.map(row => ({
-			...row,
-			action:
-				row.action +
-				[
-					...new Set(
-						row.keys.flatMap(part =>
-							"action" in part && part.action ? [uiProvenanceSuffix("keybindings", part.action)] : [],
-						),
-					),
-				].join(""),
-		})),
-	}));
+	const listed = new Set(
+		groups.flatMap(group =>
+			group.rows.flatMap(row => row.keys.flatMap(part => ("action" in part && part.action ? [part.action] : []))),
+		),
+	);
+	groups.push({
+		title: "Other registered bindings",
+		rows: (Object.keys(KEYBINDINGS) as Keybinding[])
+			.filter(action => !listed.has(action))
+			.map(action => ({ keys: [act(action)], action: KEYBINDINGS[action].description })),
+	});
+	return groups;
+}
+
+/** One marker per tier, even when a shortcut row describes more than one action. */
+function markedActions(parts: readonly HotkeyPart[]): Map<EntryProvenance, Keybinding> {
+	const marked = new Map<EntryProvenance, Keybinding>();
+	for (const part of parts) {
+		if (!("action" in part) || !part.action) continue;
+		const provenance = uiProvenance("keybindings", part.action);
+		if (provenance) marked.set(provenance, part.action);
+	}
+	return marked;
 }
 
 /** Build the platform-aware Markdown reference for effective application hotkeys. */
-export function buildHotkeysMarkdown(bindings: HotkeysMarkdownBindings): string {
+export function buildHotkeysMarkdown(bindings: HotkeysMarkdownBindings, colored = false): string {
 	const lines: string[] = [];
 	for (const [index, group] of hotkeyGroups(bindings).entries()) {
 		if (index > 0) lines.push("");
 		lines.push(`**${group.title}**`, "| Key | Action |", "|-----|--------|");
 		for (const row of group.rows) {
 			const keys = row.keys.map(part => markdownPart(bindings, part)).join("");
-			lines.push(`| ${keys} | ${row.action} |`);
+			const marks = [...markedActions(row.keys).values()]
+				.map(action => uiProvenanceSuffix("keybindings", action, colored))
+				.join("");
+			lines.push(`| ${keys} | ${row.action}${marks} |`);
 		}
 	}
 	return lines.join("\n");
@@ -229,11 +240,15 @@ function keySpans(parts: readonly HotkeyPart[]): TspSpan[] {
 }
 
 /** Inline markdown (backticks) of an action description as spans: code runs mono, the rest plain. */
-function actionSpans(action: string): TspSpan[] {
-	return action.split(/(`[^`]+`)/).flatMap(piece => {
+function actionSpans(row: HotkeyRow): TspSpan[] {
+	const spans = row.action.split(/(`[^`]+`)/).flatMap(piece => {
 		if (piece === "") return [];
 		return piece.startsWith("`") && piece.endsWith("`") ? [span(piece.slice(1, -1), "code")] : [span(piece)];
 	});
+	for (const [provenance, action] of markedActions(row.keys)) {
+		spans.push(span(uiProvenanceSuffix("keybindings", action), provenanceColor(provenance)));
+	}
+	return spans;
 }
 
 /**
@@ -288,7 +303,7 @@ export class HotkeysSheetComponent implements Component {
 						],
 						rows: group.rows.map((row, rowIndex) => ({
 							id: String(rowIndex),
-							cells: { keys: keySpans(row.keys), action: actionSpans(row.action) },
+							cells: { keys: keySpans(row.keys), action: actionSpans(row) },
 						})),
 					}),
 				],
@@ -323,7 +338,7 @@ export class HotkeysSheetComponent implements Component {
 	/** The markdown reference, for a terminal that falls back to rows. */
 	render(width: number): readonly string[] {
 		this.#syncVimMode();
-		this.#markdown ??= new Markdown(buildHotkeysMarkdown(this.#bindings), 1, 1, getMarkdownTheme());
+		this.#markdown ??= new Markdown(buildHotkeysMarkdown(this.#bindings, true), 1, 1, getMarkdownTheme());
 		const footer = menuHintLines("Esc close · ? help", width, this.#help.vim);
 		this.#viewport.setHeight(Math.max(1, this.getHeight() - 4 - footer.length));
 		this.#viewport.setLines(this.#markdown.render(Math.max(1, width - 1)));

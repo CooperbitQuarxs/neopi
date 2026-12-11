@@ -37,6 +37,7 @@ import { clockTime } from "@oh-my-pi/pi-tui/overlays/irc-viewer";
 import { type IrcLogEntry, ircRemotePartyLabel, ircRemoteSessionLabel } from "@oh-my-pi/pi-tui/tools/irc";
 import { CustomEditor } from "@oh-my-pi/pi-tui/prompt/custom-editor";
 import { getEditorTheme, theme } from "@oh-my-pi/pi-tui/theme";
+import { provenanceColor, uiProvenance, uiProvenanceSuffix } from "@oh-my-pi/pi-tui/theme/provenance";
 import { t, type TranslationValues } from "@oh-my-pi/pi-utils/i18n";
 import {
 	IRC_NOTIFICATION_LEVELS,
@@ -135,6 +136,7 @@ const FILTERS = ["all", "joined", "not_joined", "pinned", "unread"] as const;
 const SORTS = ["activity", "name", "members"] as const;
 const SEARCH_THEME = { muted: (text: string) => theme.fg("muted", text) };
 const MIN_PANE_WIDTH = 16;
+const NATIVE_SIDEBAR_MAX = "30ch";
 const RECENT_DMS = 6;
 
 function label(key: string, values?: TranslationValues): string {
@@ -1142,7 +1144,7 @@ export class IrcClientComponent implements Component {
 		const edges = Array.from({ length: columns.length + 1 }, (_, edge) =>
 			activeColumn >= 0 && (edge === activeColumn || edge === activeColumn + 1) ? activeVertical : vertical,
 		);
-		const lines = [topBorder(width, "IRC")];
+		const lines = [topBorder(width, `IRC${uiProvenanceSuffix("features", "irc-client", true)}`)];
 		for (let i = 0; i < mainRows; i++) {
 			let line = edges[0]!;
 			for (let index = 0; index < columns.length; index++) {
@@ -1223,7 +1225,21 @@ export class IrcClientComponent implements Component {
 			? t("tui.components.search.invalid_regex", { error: regexError })
 			: (this.#error ?? (this.#busy ? label("working") : this.#notice));
 		return node("col", { role: "omp.irc.client", gap: "sm", grow: 1 }, [
-			node("row", { justify: "between", align: "center" }, [text([span("IRC", "title")]), escCloseButton()], "head"),
+			node(
+				"row",
+				{ justify: "between", align: "center" },
+				[
+					text([
+						span("IRC", "title"),
+						span(
+							uiProvenanceSuffix("features", "irc-client"),
+							provenanceColor(uiProvenance("features", "irc-client")),
+						),
+					]),
+					escCloseButton(),
+				],
+				"head",
+			),
 			...(search.focused
 				? [
 						node(
@@ -1292,12 +1308,14 @@ export class IrcClientComponent implements Component {
 					empty: [span(label("no_dms"), "dim")],
 					actions: { click: "select", dblclick: "activate" },
 					grow: 1,
+					// Bound the list itself so Tern can ellipsize labels before laying out unread counts.
+					max: { w: NATIVE_SIDEBAR_MAX },
 				},
 				"sidebar",
 			),
 		];
 		return keyed(
-			col(children, { gap: "xs", min: { w: "22ch" }, max: { w: "30ch" }, role: "omp.irc.sidebar" }),
+			col(children, { gap: "xs", min: { w: "22ch" }, max: { w: NATIVE_SIDEBAR_MAX }, role: "omp.irc.sidebar" }),
 			"side",
 		);
 	}

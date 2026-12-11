@@ -55,6 +55,7 @@ import type { JobWidgetView } from "@oh-my-pi/pi-tui/tools/job-widget";
 import type { SystemPromptSources } from "@oh-my-pi/pi-tui/status-line/context-usage";
 import type { ToolSession } from "../tools";
 import type { XdevState } from "../tools/xdev";
+import type { ToolUnavailableReason } from "../tools/tool-availability";
 import type { CodexAutoRedeemCoordinator } from "./codex-auto-reset";
 import type { SettingsGatedToolDelta, SystemPromptRebuilder } from "./session-tools";
 import type { AdvisorToolFactory } from "./session-advisors";
@@ -351,6 +352,11 @@ export interface AgentSessionConfig {
 	builtInToolNames?: Iterable<string>;
 	/** MCP names whose initial registry entries came from the manager snapshot. */
 	mcpManagerToolNames?: Iterable<string>;
+	/** Initial MCP placeholders, distinct from any later implementation of the same name. */
+	pendingMcpToolNames?: ReadonlySet<string>;
+	/** SDK-managed tool instances whose own Settings controls can add or remove them. */
+	settingsManagedTools?: ReadonlyMap<string, AgentTool>;
+	toolUnavailableReasons?: ReadonlyMap<string, ToolUnavailableReason>;
 	/** Reconcile browser MCP connections after browser prelude availability changes. */
 	reconcileBrowserMcpFilter?: (enabled: boolean) => Promise<CustomTool[]>;
 	/** Updates tool-session predicates from the live active tool set. */

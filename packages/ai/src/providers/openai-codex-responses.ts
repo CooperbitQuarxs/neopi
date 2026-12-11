@@ -148,6 +148,7 @@ import {
 	escapeReplayedControlTokens,
 	finalizeCustomToolCallInputDone,
 	finalizeMessageText,
+	captureMessageRefusalParts,
 	finalizePendingResponsesToolCalls,
 	isOpenAIResponsesStalePreviousResponseError,
 	finalizeReasoningThinking,
@@ -1389,7 +1390,7 @@ export async function buildTransformedCodexRequestBody(
 ): Promise<RequestBody> {
 	const input = convertMessages(model, context);
 	const params: RequestBody = {
-		model: model.requestModelId ?? model.id,
+		model: codexWireModel(model),
 		input: inputPrefix?.length ? [...inputPrefix, ...input] : input,
 		stream: true,
 		prompt_cache_key: promptCacheKey,
@@ -2496,6 +2497,10 @@ class CodexStreamProcessor {
 
 		if (item.type === "message" && block?.type === "text") {
 			block.text = finalizeMessageText(item, block.text);
+			captureMessageRefusalParts(
+				item.content?.length ? item : entry?.item.type === "message" ? entry.item : item,
+				block,
+			);
 			const phase = parseAssistantMessagePhase(item.phase);
 			block.textSignature = encodeTextSignatureV1(item.id, phase);
 			stream.push({
@@ -2658,7 +2663,14 @@ class CodexStreamProcessor {
 			serviceTier,
 			runtime.requestBodyForState.service_tier,
 		);
+		if (usage) this.stream.reportProviderUsage(output);
 		output.stopReason = mapOpenAIResponsesStopReason(steered ? "completed" : status);
+		if (status === "incomplete" && incompleteReason === "content_filter") {
+			output.stopReason = "error";
+			output.stopDetails = { type: "content_filter" };
+			output.errorMessage = "incomplete: content_filter";
+			return;
+		}
 		promoteResponsesToolUseStopReason(
 			output,
 			endTurn === true ? true : endTurn === false ? false : undefined,
@@ -3217,6 +3229,12 @@ export const streamOpenAICodexResponses: StreamFunction<"openai-codex-responses"
 		let requestContext: CodexRequestContext | undefined;
 
 		try {
+			context =
+				options?.prepareReplayContext?.(context, model, {
+					kind: "responses",
+					endpoint: resolveCodexResponsesUrl(model.baseUrl),
+					wireModel: codexWireModel(model),
+				}) ?? context;
 			requestContext = await buildCodexRequestContext(model, context, options);
 			const initialTransport = await openInitialCodexEventStream(model, options, requestSetup, requestContext);
 			const runtime = new CodexStreamRuntime({
@@ -3330,7 +3348,7 @@ export async function prewarmOpenAICodexResponses(
 	const requestIdentity = createCodexCompatibilityIdentity(metadataSession);
 	const attestation = await getCodexAttestationHeader(accountId);
 	const routedRequest: Pick<RequestBody, "model" | "service_tier"> = {
-		model: model.requestModelId ?? model.id,
+		model: codexWireModel(model),
 	};
 	applyOpenAIServiceTier(routedRequest, options?.serviceTier, model);
 	const headers = logger.time(
@@ -4297,6 +4315,10 @@ function redactHeaders(headers: Headers): Record<string, string> {
 		redacted[key] = value;
 	}
 	return redacted;
+}
+
+function codexWireModel(model: Model<"openai-codex-responses">): string {
+	return model.requestModelId ?? model.id;
 }
 
 /** Resolve a Codex Responses endpoint exactly as the chat and compaction transports do. */

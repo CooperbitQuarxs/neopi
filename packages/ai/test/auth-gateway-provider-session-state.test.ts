@@ -16,10 +16,15 @@ import * as path from "node:path";
 import { clearCustomApis } from "@oh-my-pi/pi-ai/api-registry";
 import {
 	AUTH_GATEWAY_MAX_SESSION_STATES,
+	AUTH_GATEWAY_SELECTION_PATH,
 	AuthGatewaySessionStateStore,
 	startAuthGateway,
 } from "@oh-my-pi/pi-ai/auth-gateway";
-import type { AuthGatewayServerHandle, AuthGatewaySessionStateRequest } from "@oh-my-pi/pi-ai/auth-gateway";
+import type {
+	AuthGatewayServerHandle,
+	AuthGatewaySelectionReceipt,
+	AuthGatewaySessionStateRequest,
+} from "@oh-my-pi/pi-ai/auth-gateway";
 import { type AuthCredentialStore, AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai/auth-storage";
 import { ProviderHttpError } from "@oh-my-pi/pi-ai/error";
 import { createMockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
@@ -394,7 +399,17 @@ describe("auth-gateway provider session state", () => {
 			throw new Error("A model 404 must not mark an OAuth credential suspect");
 		};
 		const suspect = spyOn(store, "markCredentialSuspect");
-		const storage = new AuthStorage(store, { usageProviderResolver: () => undefined });
+		const storage = new AuthStorage(store, {
+			usageProviderResolver: () => undefined,
+			gatewayCapacityPolicies:
+				retryAfterMs === undefined
+					? undefined
+					: ["A", "B"].map((suffix, index) => ({
+							provider: "anthropic",
+							account: { accountId: `test-account-${suffix}` },
+							capacityClass: 2 - index,
+						})),
+		});
 		const invalidate = spyOn(storage.limits, "invalidateMatching");
 		const usageLimit = spyOn(storage.limits, "markReached");
 		await storage.credentials.set(
@@ -444,6 +459,7 @@ describe("auth-gateway provider session state", () => {
 			bind: "127.0.0.1:0",
 			bearerTokens: ["test-token"],
 			storage,
+			selection: retryAfterMs === undefined ? undefined : {},
 			resolveModel: () => model,
 			fetch: async (input, init) => {
 				const response = await success(input, init);
@@ -508,6 +524,27 @@ describe("auth-gateway provider session state", () => {
 				]),
 			);
 			if (retryAfterMs !== undefined) {
+				const id = response.headers.get("x-request-id");
+				const receipt = await fetch(`${gateway.url}${AUTH_GATEWAY_SELECTION_PATH}?requestId=${id}`, {
+					headers: { Authorization: "Bearer test-token" },
+				});
+				expect(receipt.status).toBe(200);
+				const { attempts } = (await receipt.json()) as AuthGatewaySelectionReceipt;
+				const [a, b] = rows;
+				expect(attempts).toHaveLength(3);
+				expect(attempts[0]?.selection).toMatchObject({
+					reason: "capacity_class",
+					eligible: [{ credentialId: a!.id }, { credentialId: b!.id }],
+				});
+				expect(attempts[2]).toMatchObject({
+					number: 3,
+					selection: {
+						reason: "only_eligible",
+						selected: { credentialId: a!.id, capacityClass: 2 },
+						eligible: [{ credentialId: a!.id }],
+						blocked: [{ credentialId: b!.id }],
+					},
+				});
 				expect(usageLimit).toHaveBeenCalledTimes(1);
 				expect(usageLimit.mock.calls[0]?.[2]).toMatchObject({
 					retryAfterMs,

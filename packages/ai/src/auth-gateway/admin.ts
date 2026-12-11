@@ -16,8 +16,9 @@
  * model resolution narrowed by `client.allows`.
  */
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
-import type { GatewayErrorClassification } from "../error/gateway";
+import type { AuthStorage } from "../auth-storage";
 import type { Api, Model } from "../types";
+import type { AuthGatewayActivity } from "./activity";
 import adminPage from "./admin.html" with { type: "text" };
 import {
 	type AuthGatewayClient,
@@ -25,8 +26,21 @@ import {
 	type AuthGatewaySpendCap,
 	isAuthGatewaySpendPeriod,
 } from "./clients";
+import { type AuthGatewayRouteOptions, previewGatewaySelection } from "./dispatch";
 import { isAuthorized, json, readBearerToken } from "./http";
+import {
+	type AuthGatewayProbe,
+	type AuthGatewayProbePresets,
+	AuthGatewayProbeTrace,
+	ProbeInputError,
+	assertPresetSafe,
+	readProbe,
+	readProbeBody,
+	readProbeModel,
+	readProbeName,
+} from "./probe";
 import type { AuthGatewayRefusalLog } from "./refusals";
+import type { AuthGatewaySelectionHistory } from "./selection";
 import type { AuthGatewaySpendLedger } from "./spend";
 
 /** What an admin edit sets on a key; an absent field is left as it is. */
@@ -77,9 +91,11 @@ export interface AuthGatewayAdminContext {
 	/** Admit `clients` now, without waiting for the file reload. */
 	applyClients(clients: readonly AuthGatewayClient[]): void;
 	spendLedger: AuthGatewaySpendLedger;
+	activity: AuthGatewayActivity;
 	refusals: AuthGatewayRefusalLog;
 	/** Resolve `modelId` for `client` exactly as the router's scoped resolver does. */
 	resolveForClient(client: AuthGatewayClientScope, modelId: string): Model<Api> | undefined;
+	rejectModelKind(model: Model<Api>): string | undefined;
 	listModels?: () => Iterable<Model<Api>>;
 }
 
@@ -206,18 +222,34 @@ async function edit(action: () => Promise<AuthGatewayAdminKeyResult>): Promise<A
 /** The router's decision for a chat request from key `name` naming `modelId`, in its order. */
 function wouldAllow(ctx: AuthGatewayAdminContext, name: string, modelId: string) {
 	const client = ctx.clientScope(name);
+	const preflight = { credential: "not_checked", upstream: "not_checked", endpoint: "/v1/chat/completions" } as const;
 	if (!client) throw new AdminRequestError(404, `key ${name} is not admitted by the running gateway`);
 	if (client.spend) {
-		const refusal = ctx.spendLedger.check(client.name, client.spend);
-		if (refusal) return { allowed: false, ...refusal };
+		const refusal = ctx.spendLedger.check(client.name, client.spend, ctx.activity.videoJobs.blocksCap(client.name));
+		if (refusal) return { ...preflight, allowed: false, ...refusal };
 	}
 	const model = ctx.resolveForClient(client, modelId);
 	if (!model) {
-		return { allowed: false, status: 404, type: "invalid_request_error", message: `Unknown model: ${modelId}` };
+		return {
+			...preflight,
+			allowed: false,
+			status: 404,
+			type: "invalid_request_error",
+			message: "Unknown or ungranted model",
+		};
+	}
+	const routeRejection = ctx.rejectModelKind(model);
+	if (routeRejection) {
+		return { ...preflight, allowed: false, status: 400, type: "invalid_request_error", message: routeRejection };
 	}
 	const unpriced = client.unpricedRefusal(model);
-	if (unpriced) return { allowed: false, ...unpriced };
-	return { allowed: true, model: `${model.provider}/${model.id}` };
+	if (unpriced) return { ...preflight, allowed: false, ...unpriced };
+	return {
+		...preflight,
+		allowed: true,
+		model: `${model.provider}/${model.id}`,
+		message: "Gateway policy allows this model; upstream credentials and availability were not checked.",
+	};
 }
 
 async function routeApi(req: Request, pathname: string, ctx: AuthGatewayAdminContext): Promise<Response> {
@@ -286,6 +318,186 @@ async function routeApi(req: Request, pathname: string, ctx: AuthGatewayAdminCon
 	return apiJson(404, { error: `No admin route: ${req.method} ${pathname}` });
 }
 
+export const AUTH_GATEWAY_ACTIVITY_PATH = "/admin/api/activity";
+
+type OwnerAuth = Pick<AuthGatewayAdminContext, "ownerTokens" | "authenticateClient">;
+
+function denyUnlessOwner(req: Request, auth: OwnerAuth): Response | undefined {
+	if (auth.ownerTokens.size > 0 && isAuthorized(req, auth.ownerTokens)) return undefined;
+	const bearer = readBearerToken(req);
+	if (bearer !== undefined && auth.authenticateClient(bearer)) {
+		return apiJson(403, { error: "the admin API requires the gateway bearer, not a client key" });
+	}
+	return apiJson(401, { error: "unauthorized" });
+}
+
+const HEALTH_PATH = "/admin/api/health";
+const PROBE_PATH = "/admin/api/probe";
+const PRESETS_PATH = "/admin/api/probe-presets";
+const REPLAY_PATH = `${PRESETS_PATH}/replay`;
+
+export function isAuthGatewayDiagnosticsPath(path: string): boolean {
+	return path === HEALTH_PATH || path === PROBE_PATH || path === PRESETS_PATH || path === REPLAY_PATH;
+}
+
+export interface AuthGatewayDiagnosticsContext extends OwnerAuth {
+	storage: AuthStorage;
+	isKnownMemberToken(token: string): boolean;
+	brokerBearer?: string;
+	presets?: AuthGatewayProbePresets;
+	health(signal: AbortSignal): Promise<unknown>;
+	run(probe: AuthGatewayProbe, signal: AbortSignal, fingerprint?: string): Promise<AuthGatewayProbeTrace | undefined>;
+}
+
+/** The diagnostics API does not depend on the host offering writable key administration. */
+export async function handleAuthGatewayDiagnostics(
+	req: Request,
+	path: string,
+	ctx: AuthGatewayDiagnosticsContext,
+): Promise<Response> {
+	const isRun = req.method === "POST" && (path === PROBE_PATH || path === REPLAY_PATH);
+	const denied = denyUnlessOwner(req, ctx);
+	if (denied) {
+		if (!isRun) return denied;
+		const trace = new AuthGatewayProbeTrace();
+		trace.fail("auth", denied.status === 403 ? "owner_required" : "unauthorized", denied.status);
+		return apiJson(denied.status, trace.result());
+	}
+	try {
+		if (path === HEALTH_PATH && req.method === "GET") {
+			return apiJson(200, await ctx.health(req.signal));
+		}
+		const run = async (probe: AuthGatewayProbe, fingerprint?: string) => {
+			const trace = await ctx.run(probe, req.signal, fingerprint);
+			return trace ? apiJson(200, trace.result()) : apiJson(429, { error: "too many running probes" });
+		};
+		if (path === PROBE_PATH && isRun) return await run(readProbe(await readProbeBody(req)));
+		if (path === PRESETS_PATH || path === REPLAY_PATH) {
+			const { presets } = ctx;
+			if (!presets) return apiJson(503, { error: "probe presets unavailable" });
+			if (isRun) {
+				const { name, model, ...extra } = await readProbeBody(req);
+				if (Object.keys(extra).length !== 0) throw new ProbeInputError(400, "invalid_request");
+				const recipe = presets.get(readProbeModel(model), readProbeName(name));
+				return recipe ? await run(recipe, recipe.fingerprint) : apiJson(404, { error: "probe preset not found" });
+			}
+			if (path === PRESETS_PATH && req.method === "PUT") {
+				const { name: rawName, ...recipe } = await readProbeBody(req);
+				const name = readProbeName(rawName);
+				const probe = readProbe(recipe);
+				await ctx.storage.credentials.revalidate();
+				const forbidden = new Set(ctx.ownerTokens);
+				if (ctx.brokerBearer) forbidden.add(ctx.brokerBearer);
+				for (const { credential } of ctx.storage.credentials.list()) {
+					if (credential.type === "api_key") {
+						const key = await ctx.storage.keys.resolveStoredSecret?.(credential);
+						if (!key && credential.key) return apiJson(503, { error: "cannot verify preset credential safety" });
+						if (key) forbidden.add(key);
+					} else {
+						forbidden.add(credential.access);
+						forbidden.add(credential.refresh);
+					}
+				}
+				assertPresetSafe(name, probe, forbidden, ctx.isKnownMemberToken);
+				const provider = probe.model.slice(0, probe.model.indexOf("/"));
+				const fingerprint = await ctx.storage.keys.fingerprintPinned(probe.credentialId, provider);
+				if (!fingerprint) return apiJson(403, { error: "selected credential unavailable" });
+				return presets.save(name, probe, fingerprint)
+					? apiJson(200, { saved: true })
+					: apiJson(409, { error: "probe preset limit reached" });
+			}
+			if (path === PRESETS_PATH && (req.method === "GET" || req.method === "DELETE")) {
+				const query = new URL(req.url).searchParams;
+				const model = readProbeModel(query.get("model"));
+				if (query.getAll("model").length !== 1) throw new ProbeInputError(400, "invalid_request");
+				if (req.method === "GET") return apiJson(200, { presets: presets.list(model) });
+				const name = readProbeName(query.get("name"));
+				if (query.getAll("name").length !== 1) throw new ProbeInputError(400, "invalid_request");
+				return presets.delete(model, name)
+					? apiJson(200, { deleted: true })
+					: apiJson(404, { error: "probe preset not found" });
+			}
+		}
+		return apiJson(405, { error: "method not allowed" });
+	} catch (error) {
+		if (error instanceof ProbeInputError) {
+			if (!isRun) return apiJson(error.status, { error: error.code });
+			const trace = new AuthGatewayProbeTrace();
+			trace.ok("auth");
+			trace.fail("ingress", error.code, error.status);
+			return apiJson(error.status, trace.result());
+		}
+		return apiJson(503, { error: "diagnostics unavailable" });
+	}
+}
+
+/** Read the safe activity projection, even on hosts without a writable key administration hook. */
+export function handleAuthGatewayActivity(req: Request, auth: OwnerAuth, activity: AuthGatewayActivity): Response {
+	const denied = denyUnlessOwner(req, auth);
+	if (denied) return denied;
+	if (req.method !== "GET") return apiJson(405, { error: "method not allowed" });
+	const query = new URL(req.url).searchParams;
+	for (const field of ["requestId", "model", "key"]) {
+		const values = query.getAll(field);
+		if (values.length > 1 || (values.length === 1 && !values[0])) {
+			return apiJson(400, { error: "activity filters must each have a single non-empty value" });
+		}
+	}
+	try {
+		const filters = {
+			requestId: query.get("requestId") ?? undefined,
+			model: query.get("model") ?? undefined,
+			key: query.get("key") ?? undefined,
+		};
+		return apiJson(200, {
+			activity: activity.query(filters),
+			unreconciledVideo: activity.videoJobs.unreconciled(filters),
+		});
+	} catch {
+		return apiJson(503, { error: "activity unavailable" });
+	}
+}
+
+export const AUTH_GATEWAY_SELECTION_PATH = "/v1/selection";
+
+/** Owner-only preview and full receipts; scoped keys can retrieve only their own redacted receipt. */
+export async function handleAuthGatewaySelection(
+	req: Request,
+	opts: AuthGatewayRouteOptions,
+	history: AuthGatewaySelectionHistory,
+	owner: boolean,
+	client: AuthGatewayClientScope | undefined,
+): Promise<Response> {
+	if (!owner && !client) return apiJson(401, { error: "unauthorized" });
+	if (req.method !== "GET") return apiJson(405, { error: "method not allowed" });
+	const query = new URL(req.url).searchParams;
+	const id = query.get("requestId");
+	const modelId = query.get("model");
+	if (query.size !== 1 || (!id && !modelId)) return apiJson(400, { error: "supply one requestId or model" });
+	if (id) {
+		if (owner) {
+			const body = history.forOwner(id);
+			return body === undefined
+				? apiJson(404, { error: "selection not found" })
+				: new Response(body, { headers: { ...API_HEADERS, "Content-Type": "application/json; charset=utf-8" } });
+		}
+		const summary = client && history.forMember(id, client.memberId);
+		return summary ? apiJson(200, summary) : apiJson(404, { error: "selection not found" });
+	}
+	if (!owner) return apiJson(403, { error: "selection preview requires the gateway bearer" });
+	const model = modelId && opts.resolveModel(modelId);
+	if (!model || opts.excludeProviders?.has(model.provider)) return apiJson(404, { error: "model not found" });
+	const listed =
+		opts.isListedModel?.(model) ??
+		Array.from(opts.listModels?.() ?? []).some(entry => entry.provider === model.provider && entry.id === model.id);
+	if (!listed) return apiJson(404, { error: "model not found" });
+	try {
+		return apiJson(200, { preview: true, ...(await previewGatewaySelection(opts, model, req.signal)) });
+	} catch {
+		return apiJson(503, { error: "selection preview unavailable" });
+	}
+}
+
 /** Answer one admin request; `pathname` satisfies {@link isAuthGatewayAdminPath}. */
 export async function handleAuthGatewayAdmin(
 	req: Request,
@@ -297,13 +509,8 @@ export async function handleAuthGatewayAdmin(
 		return new Response(ADMIN_PAGE, { headers: PAGE_HEADERS });
 	}
 	if (!pathname.startsWith("/admin/api/")) return apiJson(404, { error: "not found" });
-	if (!isAuthorized(req, ctx.ownerTokens)) {
-		const bearer = readBearerToken(req);
-		if (bearer !== undefined && ctx.authenticateClient(bearer)) {
-			return apiJson(403, { error: "the admin API requires the gateway bearer, not a client key" });
-		}
-		return apiJson(401, { error: "unauthorized" });
-	}
+	const denied = denyUnlessOwner(req, ctx);
+	if (denied) return denied;
 	try {
 		return await routeApi(req, pathname, ctx);
 	} catch (error) {

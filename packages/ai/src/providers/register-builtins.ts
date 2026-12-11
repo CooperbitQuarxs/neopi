@@ -101,6 +101,8 @@ function forwardStream<TApi extends Api>(
 	abortTracker: AbortSourceTracker,
 	limits?: StreamLimits,
 ): void {
+	// Built-in streams expose synchronous usage reports and local tool activity.
+	const providerStream = source instanceof EventStreamImpl ? source : undefined;
 	(async () => {
 		try {
 			const providerHandlesStreamTimeouts = limits?.providerHandlesStreamTimeouts === true;
@@ -132,7 +134,6 @@ function forwardStream<TApi extends Api>(
 			// Providers with a server-driven local tool bridge (e.g. the Cursor
 			// exec channel) mark their stream busy while a local tool runs; the
 			// watchdog must not read that silence as a provider stall (#4593).
-			const localWorkSource = source instanceof EventStreamImpl ? source : undefined;
 			const watchedSource = iterateWithIdleTimeout(source, {
 				idleTimeoutMs,
 				firstItemTimeoutMs,
@@ -148,7 +149,7 @@ function forwardStream<TApi extends Api>(
 				// `idleTimeoutMs` while we're still legitimately waiting on the model's
 				// first response (slow first-token from reasoning models, cold proxies, etc.).
 				isProgressItem: event => (event as AssistantMessageEvent).type !== "start",
-				localWork: localWorkSource,
+				localWork: providerStream,
 			});
 
 			for await (const event of watchedSource) {
@@ -162,6 +163,12 @@ function forwardStream<TApi extends Api>(
 		} catch (error) {
 			const stopReason = abortTracker.wasCallerAbort() ? "aborted" : "error";
 			const message = createProviderStreamError(model, error, stopReason);
+			const report = providerStream?.providerReportedUsage;
+			if (report) {
+				// Copy the cumulative report without waiting for the source to close.
+				message.usage = structuredClone(report.usage);
+				message.timestamp = report.timestamp;
+			}
 			target.push({ type: "error", reason: stopReason, error: message });
 			target.end(message);
 		}

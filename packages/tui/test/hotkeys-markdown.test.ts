@@ -1,9 +1,14 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from "bun:test";
-import { KeybindingsManager as AppKeybindingsManager, setKeyHintPlatform } from "@oh-my-pi/pi-tui/app-keybindings";
+import {
+	KEYBINDINGS,
+	KeybindingsManager as AppKeybindingsManager,
+	setKeyHintPlatform,
+} from "@oh-my-pi/pi-tui/app-keybindings";
 import { buildHotkeysMarkdown, HotkeysSheetComponent } from "@oh-my-pi/pi-tui/hotkeys-markdown";
 import { KeybindingsManager, setKeybindings, TUI_KEYBINDINGS } from "@oh-my-pi/pi-tui/keybindings";
-import { initTheme } from "@oh-my-pi/pi-tui/theme/theme";
+import { initTheme, theme } from "@oh-my-pi/pi-tui/theme/theme";
 import { getMenuSearchVimMode, setMenuSearchVimMode } from "../src/components/menu-navigation";
+import { activeThemeSymbol } from "../src/theme/active-symbols";
 
 let previousVimMode = false;
 beforeEach(() => {
@@ -74,7 +79,9 @@ describe("buildHotkeysMarkdown", () => {
 		expect(markdown).toContain("| `Alt+L` | Reset terminal display |");
 		expect(markdown).toContain("| `Ctrl+L` | Start/stop live voice mode (/live) |");
 		expect(markdown).toContain("| `Ctrl+Alt+R` | Retry last failed assistant turn |");
-		expect(markdown).toContain("| `Alt+R` | Quick reply to an IRC message [neopi] |");
+		expect(markdown).toContain(
+			`| \`Alt+R\` | Quick reply to an IRC message ${activeThemeSymbol("provenance.moon")} |`,
+		);
 		expect(markdown).toContain("| `Alt+Shift+P` | Toggle plan mode |");
 		expect(markdown).toContain("| `Ctrl+Shift+O` | Toggle tool activity visibility |");
 		expect(markdown).toContain("| `Ctrl+C` | Cancel active work without clearing the draft or quitting |");
@@ -151,6 +158,17 @@ describe("hotkeys sheet navigation", () => {
 	});
 	beforeEach(() => setKeybindings(new KeybindingsManager(TUI_KEYBINDINGS)));
 	afterEach(() => setKeybindings(new KeybindingsManager(TUI_KEYBINDINGS)));
+
+	it("renders unlisted keybinding provenance in ANSI and in native spans", () => {
+		const bindings = { keybindings: AppKeybindingsManager.inMemory() };
+		const description = KEYBINDINGS["tui.select.scrollDown"].description;
+		const glyph = theme.symbol("provenance.moon");
+		expect(buildHotkeysMarkdown(bindings)).toContain(`${description} ${glyph}`);
+		expect(buildHotkeysMarkdown(bindings, true)).toContain(`${description} ${theme.fg("success", glyph)}`);
+		const native = JSON.stringify(new HotkeysSheetComponent(bindings, () => {}).describe());
+		expect(native).toContain(JSON.stringify([{ t: description }, { t: ` ${glyph}`, s: "success" }]));
+		expect(native).not.toContain("\\u001b");
+	});
 
 	it("scrolls the ANSI viewer, restores its viewport, and forwards supported native motions", () => {
 		let closed = false;

@@ -1066,9 +1066,16 @@ write one. `D` edits the selected role's description in
 `modelTags.<role>.description`. The top row shows it on one truncated line.
 An empty description hides the text without restoring the default.
 
-The `agent-author` role authors agent definition prose wherever agents can be generated (today the
-`/agents` definition editor). Until assigned, agent creation keeps using the foreground model. The `compaction` role overrides
-the summarizer used by soft compaction without switching the foreground model.
+The `agent-author` role supplies the model and reasoning effort when you generate a persona, live persona,
+personality, agent definition, or advisor. When unassigned, it inherits the Default role.
+A provider-qualified assignment does not switch providers if that route is unavailable, even if the
+provider's catalog no longer lists the model. Agent and advisor drafts need a model that can call tools.
+If the role's model cannot, choose a different author model. In offline mode, both the author and any
+Auto effort classifier stay on the current session's provider.
+**Change model & effort for this run** remembers the last successful override for each kind of draft in the
+current session, but the next run starts with Agent author again. Generating a draft does not save it or make it active.
+
+The `compaction` role overrides the summarizer used by soft compaction without switching the foreground model.
 Until assigned, compaction keeps its existing model-specific and active-model
 fallback order.
 

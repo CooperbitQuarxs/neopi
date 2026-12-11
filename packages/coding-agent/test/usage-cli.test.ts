@@ -24,6 +24,7 @@ import {
 	type UsageResetExpiryOptions,
 } from "@oh-my-pi/pi-coding-agent/cli/usage-cli";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { lookup } from "@oh-my-pi/pi-coding-agent/config/registry";
 import * as sdkModule from "@oh-my-pi/pi-coding-agent/sdk";
 import { resetAccountLockKey } from "@oh-my-pi/pi-coding-agent/session/codex-auto-reset";
 import { claimResetExpiryNotice } from "@oh-my-pi/pi-coding-agent/session/reset-expiry";
@@ -165,8 +166,14 @@ function claudeResetReport(nowMs: number, usage: Record<string, number>, grants:
 	};
 }
 
-function resetExpiryOptions(overrides: Record<string, unknown> = {}): UsageResetExpiryOptions {
-	return { settings: Settings.isolated(overrides), accounts: () => [] };
+function resetExpiryOptions(values: Record<string, unknown> = {}): UsageResetExpiryOptions {
+	const settings = Settings.isolated();
+	for (const [id, value] of Object.entries(values)) {
+		const setting = lookup(id);
+		if (!setting) throw new Error(`Unknown test setting: ${id}`);
+		setting.set(settings, value);
+	}
+	return { settings, accounts: () => [] };
 }
 
 describe("buildRedactionMap", () => {

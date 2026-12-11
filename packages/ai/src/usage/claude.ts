@@ -440,6 +440,12 @@ export function claudeProfilePlan(profile: unknown): string | undefined {
 	return typeof type === "string" ? CLAUDE_ORGANIZATION_PLANS[type.toLowerCase()] : undefined;
 }
 
+/** Only genuine provider rate-limit tier evidence; labels from the last-good display report are not capacity. */
+export function claudeUsageCapacityClass(report: UsageReport): number | undefined {
+	const value = report.provider === "anthropic" && report.metadata?.profileCapacityClass;
+	return value === 5 || value === 20 ? value : undefined;
+}
+
 function extractProfileIdentity(profile: ClaudeProfile | null): { accountId?: string; email?: string } {
 	if (!profile || !isRecord(profile)) return {};
 	const account = isRecord(profile.account) ? profile.account : undefined;
@@ -763,7 +769,9 @@ async function fetchClaudeUsage(params: UsageFetchParams, ctx: UsageFetchContext
 	// (upgrade, downgrade), and `/usage` never reports it. A failed probe keeps
 	// the plan the previous report carried.
 	const profile = await fetchProfile(baseUrl, headers, ctx, params.signal);
-	const plan = claudeProfilePlan(profile) ?? usageSubscriptionPlan(ctx.previousReport);
+	const observedPlan = claudeProfilePlan(profile);
+	const plan = observedPlan ?? usageSubscriptionPlan(ctx.previousReport);
+	const profileCapacityClass = observedPlan === "Max 5x" ? 5 : observedPlan === "Max 20x" ? 20 : undefined;
 	if (!accountId || !email) {
 		const profileIdentity = extractProfileIdentity(profile);
 		accountId ??= profileIdentity.accountId;
@@ -785,6 +793,7 @@ async function fetchClaudeUsage(params: UsageFetchParams, ctx: UsageFetchContext
 		...(email ? { email } : {}),
 		...(credential.orgId ? { orgId: credential.orgId } : {}),
 		...(plan ? { subscriptionPlan: plan } : {}),
+		...(profileCapacityClass ? { profileCapacityClass } : {}),
 	};
 	return result;
 }
@@ -904,6 +913,11 @@ function isScopedWeeklyRow(limit: UsageLimit): boolean {
 	if (limit.scope.shared === true || !isScopedWeeklyKind(limit.scope.tier)) return false;
 	const windowId = limit.scope.windowId ?? limit.window?.id;
 	return windowId === undefined || windowId === "7d";
+}
+
+/** The known umbrella meter affected by a reset of the Fable/Mythos weekly counter. */
+export function claudeCoupledWeeklyMeter(limit: UsageLimit): string | undefined {
+	return limit.scope.provider === "anthropic" && isScopedWeeklyRow(limit) ? "anthropic:7d" : undefined;
 }
 
 /** Claude families metered by the shared model-scoped weekly counter. */

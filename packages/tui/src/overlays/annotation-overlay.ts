@@ -28,6 +28,7 @@ import {
 	MenuViewport,
 } from "../components/menu-navigation";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
+import { provenanceColor, uiProvenance, uiProvenanceSuffix } from "../theme/provenance";
 import { type Theme } from "../theme/theme";
 import type {
 	AnnotationOverlayDraft,
@@ -1582,6 +1583,10 @@ export class AnnotationOverlay implements Focusable {
 							? t("overlays.annotation_overlay.text_sheet_title")
 							: t("overlays.annotation_overlay.review_sheet_title"),
 					),
+					span(
+						uiProvenanceSuffix("features", "annotation-overlay"),
+						provenanceColor(uiProvenance("features", "annotation-overlay")),
+					),
 					...subtitle,
 				],
 			};
@@ -2205,31 +2210,21 @@ export class AnnotationOverlay implements Focusable {
 		}
 		const body = this.#scrollView.render(bodyWidth);
 		const output: string[] = [];
+		const title =
+			(this.#textSource
+				? t("overlays.annotation_overlay.annotate_title")
+				: t("overlays.annotation_overlay.review_title")) +
+			uiProvenanceSuffix("features", "annotation-overlay", true);
 		if (this.#sidebarShown) {
 			const sidebar = this.#renderSidebar(this.#bodyHeight + 1, sidebarWidth);
-			output.push(
-				topBorderSplit(
-					width,
-					this.#textSource
-						? t("overlays.annotation_overlay.annotate_title")
-						: t("overlays.annotation_overlay.review_title"),
-					sidebarWidth,
-				),
-			);
+			output.push(topBorderSplit(width, title, sidebarWidth));
 			output.push(splitRow(sidebar[0] ?? "", this.#renderCurrentFileHeader(bodyWidth), width, sidebarWidth));
 			for (let index = 0; index < this.#bodyHeight; index++) {
 				output.push(splitRow(sidebar[index + 1] ?? "", body[index] ?? "", width, sidebarWidth));
 			}
 			output.push(dividerSplit(width, sidebarWidth));
 		} else {
-			output.push(
-				topBorder(
-					width,
-					this.#textSource
-						? t("overlays.annotation_overlay.annotate_title")
-						: t("overlays.annotation_overlay.review_title"),
-				),
-			);
+			output.push(topBorder(width, title));
 			output.push(row(this.#renderCurrentFileHeader(innerWidth), width));
 			for (const bodyLine of body) output.push(row(bodyLine, width));
 			output.push(divider(width));

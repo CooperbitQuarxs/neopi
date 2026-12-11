@@ -92,6 +92,8 @@ export type ProtocolHost = "rpc" | "acp";
 interface DefinitionBase {
 	/** Dotted setting path as written in config files, e.g. `"lsp.diagnosticsOnWrite"`. */
 	id: string;
+	/** Resolve only from user settings, never from workspace, session, or override layers. */
+	globalOnly?: true;
 	/** May be overridden by a persistent roleSettings entry while that role is active. */
 	roleScoped?: true;
 	/** Additional constraints for a role value, without rejecting legacy global configuration. */
@@ -582,7 +584,7 @@ export class Setting<T, Id extends string = string> extends Derived<T> {
 
 	/** Value supplied by the environment variable, or `undefined` when unset or unparseable. */
 	envValue(): T | undefined {
-		if (!this.envName || !this.#parseEnv) return undefined;
+		if (this.definition.globalOnly || !this.envName || !this.#parseEnv) return undefined;
 		const raw = Bun.env[this.envName];
 		if (raw === undefined) return undefined;
 		if (raw !== this.#envRaw) {

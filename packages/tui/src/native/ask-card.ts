@@ -70,6 +70,7 @@ export interface FoldedQuestion {
  * questions that sending the composer's draft skips them, and dims them.
  */
 export function askCard(parts: {
+	tag: readonly TspSpan[];
 	progress?: string | undefined;
 	body: readonly NativeChild[];
 	skip?: string | undefined;
@@ -77,7 +78,7 @@ export function askCard(parts: {
 }): NativeNode {
 	const head = row(
 		[
-			text([span("ask", "accent")], { role: "omp.ask.card.tag" }),
+			text(parts.tag, { role: "omp.ask.card.tag" }),
 			...(parts.progress ? [text([span(parts.progress, "muted")], { role: "omp.ask.card.progress" })] : []),
 		],
 		{ role: "omp.ask.card.head", gap: "sm", align: "baseline", justify: "between" },

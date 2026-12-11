@@ -1618,6 +1618,8 @@ The event observer does not claim that those are session-bus signals.
 
 #### Saved reset auto-consumption
 
+Set saved-reset consent in your user settings or answer the spend prompt. Project settings, session settings, and config or runtime overrides cannot grant or change consent.
+
 `codexResets.autoRedeem5h` / `autoRedeemWeekly` and `claudeResets.autoRedeem5h` / `autoRedeemWeekly` / `autoRedeemFable` control saved-reset spending per window: `yes` spends automatically, `no` never spends, and `unset` asks first and never spends without a prompt (a session with no prompt UI, such as `omp -p`, only shows a notice pointing at `/usage reset`). Each spend is governed by one window: a restore by the weekly key when any blocked window is weekly (for Claude, any covered limit other than `anthropic:5h`), otherwise by the 5h key; a salvage by the fullest window it restores. A Codex block known only from a 429 wait of 6 hours or less could be either window, so it needs both Codex keys. When several accounts could be restored, one whose key is `yes` goes before one that needs a prompt. A prompt answer is saved to the governing keys that are still `unset`. An older single `autoRedeem` migrates into the 5h and weekly keys; Fable starts `unset`.
 
 A Claude Fable launch reset restores Fable weekly usage (its 5h clear is incidental), so `claudeResets.autoRedeemFable` alone governs it, it restores a block only when the block includes the Fable weekly cap, and its salvage is judged on reported Fable usage alone: it is never spent, nor warned about, while Fable usage is zero or the report has no Fable row.

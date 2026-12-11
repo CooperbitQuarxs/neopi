@@ -25,6 +25,16 @@ export interface ProviderSendReceipt {
 }
 export const providerSendScope = new AsyncLocalStorage<ProviderSendReceipt>();
 export const providerObservationScope = new AsyncLocalStorage<ProviderObservation>();
+/** Observe a real inference send; transport credentials are available only synchronously at the boundary. */
+export const providerTransportAttemptScope = new AsyncLocalStorage<(headers?: RequestInit["headers"]) => void>();
+/** Optional HTTP evidence for owner diagnostics. Never carries headers or the response body. */
+export const providerProbeResponseScope = new AsyncLocalStorage<(status: number) => void>();
+
+/** For an owner probe, pin the final HTTP credential, not just the provisioned model input. */
+export const providerWirePinScope = new AsyncLocalStorage<{
+	bearer?: string;
+	refuse(reason?: "unsupported_adapter"): never;
+}>();
 let order = 0;
 
 export function stampProviderSettlement(): { order: number; at: number } {

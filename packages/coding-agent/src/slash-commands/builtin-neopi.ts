@@ -11,6 +11,7 @@ import {
 	runWithoutDetachedDraft,
 } from "@oh-my-pi/pi-tui/draft-scope";
 import { formatVisionMarker } from "@oh-my-pi/pi-tui/prompt/composer-attachments";
+import { uiProvenanceSuffix } from "@oh-my-pi/pi-tui/theme/provenance";
 import { logger } from "@oh-my-pi/pi-utils";
 import { currentControlActor } from "../control/actor";
 import * as prompt from "@oh-my-pi/pi-utils/prompt";
@@ -63,6 +64,7 @@ import { lookupBuiltinSlashCommand } from "./builtin-registry";
 import { focusedCommandRoute } from "./focused-command-effects";
 import { clearSubmittedText, restoreDetachedDraft } from "./helpers/draft";
 import { commandConsumed, errorMessage, parseSlashCommand, parseSubcommand, usage } from "./helpers/parse";
+import { runProxySlash } from "./proxy";
 import type { SlashCommandSpec, SubcommandDef, TuiSlashCommandRuntime } from "./types";
 
 const deferCancelValues = argumentValues("cancel");
@@ -866,6 +868,34 @@ export const BUILTIN_NEOPI_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		},
 	},
 	{
+		name: "proxy",
+		icon: "signIn",
+		description: "Start, stop, and manage NeoPi's local inference proxy",
+		subcommands: [
+			{ name: "start", description: "Start the proxy in the background" },
+			{ name: "stop", description: "Stop the running proxy" },
+			{ name: "status", description: "Show the listener and broker readiness" },
+			{ name: "admin", description: "Show the owner admin link" },
+			{ name: "key", description: "List, create, set, or revoke a scoped key" },
+		],
+		subcommandOptional: true,
+		allowArgs: true,
+		handleTui: async (command, runtime) => {
+			clearSubmittedText(runtime);
+			try {
+				const status = await runProxySlash(command.args);
+				const { verb } = parseSubcommand(command.args);
+				runtime.ctx.showStatus(
+					verb === "admin"
+						? `Auth gateway admin${uiProvenanceSuffix("features", "proxy-admin", true)}\n${status}`
+						: status,
+				);
+			} catch (error) {
+				runtime.ctx.showError(errorMessage(error));
+			}
+		},
+	},
+	{
 		name: "neoproxy",
 		icon: "signIn",
 		get description() {
@@ -888,7 +918,9 @@ export const BUILTIN_NEOPI_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			ctx.editor.setText("");
 			const { verb, rest } = parseSubcommand(command.args);
 			if (verb === "" || verb === "status") {
-				ctx.showStatus(describeNeoProxy(ctx.session.modelRegistry));
+				const status = describeNeoProxy(ctx.session.modelRegistry);
+				const marker = uiProvenanceSuffix("features", "neoproxy-panel", true);
+				ctx.showStatus(status.replace("NeoProxy", `NeoProxy${marker}`));
 				return;
 			}
 			if (verb === "url" && rest.trim()) {

@@ -15,7 +15,7 @@ export interface AuthGatewayRefusal {
 	at: number;
 	/** The scoped client's name. */
 	client: string;
-	/** Model id the request named, when the refusal concerns one. */
+	/** Verified catalog id, if available. Never the model string from the request. */
 	model?: string;
 	/** Route path, or `<unrouted>` for a path that may carry secrets. */
 	route: string;
@@ -27,7 +27,7 @@ export interface AuthGatewayRefusal {
 
 /** Refusals the ring keeps by default. */
 const DEFAULT_CAPACITY = 200;
-/** Longest model id the log keeps verbatim; a request controls it. */
+/** Longest catalog id the log keeps verbatim. */
 const MODEL_ID_LIMIT = 200;
 
 /** Bounded log of the most recent scoped-client refusals. */
@@ -72,17 +72,17 @@ export class AuthGatewayRefusalLog {
 export function recordModelRefusals(
 	scoped: ModelResolver,
 	unscoped: ModelResolver,
-	record: (model: string, message: string) => void,
+	isListed: (model: Model<Api>) => boolean,
+	record: (model: string | undefined, message: string) => void,
 ): ModelResolver {
 	return (id: string, options?: ModelResolveOptions): Model<Api> | undefined => {
 		const model = scoped(id, options);
 		if (model) return model;
 		const served = unscoped(id, options);
+		const known = served && isListed(served) ? `${served.provider}/${served.id}` : undefined;
 		record(
-			id,
-			served
-				? `Unknown model: ${id} (${served.provider}/${served.id} is served but not granted to this key)`
-				: `Unknown model: ${id}`,
+			known,
+			known ? `Unknown model: ${known} (${known} is served but not granted to this key)` : "Unknown model",
 		);
 		return undefined;
 	};

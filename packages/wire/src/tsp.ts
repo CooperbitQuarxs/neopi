@@ -155,6 +155,8 @@ export type TspMenuEntry =
 /** Props every node accepts. */
 export interface TspCommonProps {
 	role?: string;
+	/** Placement when a node is a Preferences child: `section:<id>`, `editor`, or `search`. */
+	slot?: string;
 	key?: string;
 	tone?: TspTone;
 	hidden?: boolean;
@@ -550,7 +552,7 @@ export interface TspListProps {
 	selected?: string | null;
 	filter?: string;
 	empty?: TspText;
-	max?: { lines: number } | number;
+	max?: (TspCommonProps["max"] & { lines?: number }) | number;
 	virtual?: boolean;
 }
 export interface TspItemProps {

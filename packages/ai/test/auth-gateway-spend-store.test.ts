@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -133,11 +133,14 @@ describe("spend reservations", () => {
 		expect(ledger.check("ci", { period: "day", inputLimitUsd: 0.1 })).toBeUndefined();
 	});
 
-	it("charges an unreserved cost once per once-key", () => {
+	it("charges an unreserved cost once per retained settlement receipt", async () => {
 		const ledger = new AuthGatewaySpendLedger();
-		ledger.charge("ci", cost(0.4), "video\u0000ci\u0000job-1");
-		ledger.charge("ci", cost(0.4), "video\u0000ci\u0000job-1");
-		ledger.charge("ci", cost(0.4), "video\u0000ci\u0000job-2");
+		const at = Date.now();
+		const expiresAt = at + 86_400_000;
+		const receipt = { id: "job-1", expiresAt };
+		await ledger.settleDelayed(receipt, "ci", undefined, cost(0.4), at);
+		await ledger.settleDelayed(receipt, "ci", undefined, cost(0.4), at);
+		await ledger.settleDelayed({ id: "job-2", expiresAt }, "ci", undefined, cost(0.4), at);
 		expect(ledger.status("ci").windows.total.enforcedTotalUsd).toBeCloseTo(0.8, 10);
 	});
 });
@@ -165,6 +168,53 @@ describe("spend persistence", () => {
 		expect(reopened.status("ci").windows.day.enforcedTotalUsd).toBeCloseTo(1, 10);
 		expect(reopened.admit("ci", DAY)).toMatchObject({ status: 429, type: "insufficient_quota" });
 		expect(reopened.admit("ci", { limitUsd: 2, period: "day" })).not.toHaveProperty("status");
+	});
+
+	it("does not acknowledge a delayed debit when syncing the renamed snapshot's directory fails", async () => {
+		const storePath = path.join(dir, "spend.json");
+		const tempPath = `${storePath}.${process.pid}.tmp`;
+		const ledger = new AuthGatewaySpendLedger({ store: await AuthGatewaySpendFileStore.open(storePath) });
+		const now = Date.now();
+		const receipt = { id: "video-debit", expiresAt: now + 60_000 };
+		let staged: string | undefined;
+		let renamed: string | undefined;
+		const open = fs.open;
+		const syncSpies: Array<{ mockRestore(): void }> = [];
+		const openSpy = vi.spyOn(fs, "open").mockImplementation(async (...args) => {
+			const handle = await open(...args);
+			if (args[0] === tempPath) {
+				const sync = handle.sync.bind(handle);
+				syncSpies.push(
+					vi.spyOn(handle, "sync").mockImplementation(async () => {
+						staged = await Bun.file(tempPath).text();
+						await sync();
+					}),
+				);
+			} else if (args[0] === dir) {
+				syncSpies.push(
+					vi.spyOn(handle, "sync").mockImplementation(async () => {
+						renamed = await Bun.file(storePath).text();
+						throw new Error("fixture: parent directory sync failed");
+					}),
+				);
+			}
+			return handle;
+		});
+		try {
+			await expect(ledger.settleDelayed(receipt, "ci", undefined, cost(0.5), now)).rejects.toThrow(
+				"Auth-gateway spend snapshot could not be saved",
+			);
+			const published = await Bun.file(storePath).text();
+			expect(staged).toBe(published);
+			expect(renamed).toBe(published);
+			expect(JSON.parse(published)).toMatchObject({
+				delayed: [receipt],
+				windows: expect.arrayContaining([expect.objectContaining({ client: "ci", enforcedTotalUsd: 0.5 })]),
+			});
+		} finally {
+			openSpy.mockRestore();
+			for (const spy of syncSpies) spy.mockRestore();
+		}
 	});
 
 	it("starts empty when the store does not exist yet", async () => {
