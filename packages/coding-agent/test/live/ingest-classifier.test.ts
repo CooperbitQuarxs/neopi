@@ -16,6 +16,7 @@ import {
 	type ClassifierInput,
 	type ClassifierSelection,
 } from "../../src/live/ingest-classifier";
+import { CostGate } from "../../src/session/cost-gate";
 import { LIVE_DELEGATION_MESSAGE_TYPE } from "../../src/session/messages";
 import systemPrompt from "../../src/live/prompts/subagent-importance.md" with { type: "text" };
 import { asGlobalFetch } from "../helpers/fetch-mock";
@@ -366,7 +367,9 @@ describe("classifier model selection and budget", () => {
 
 describe("classifier one-shot Agent invocation", () => {
 	function harness(response: string) {
-		const model = createMockModel({ responses: [{ content: [response] }] });
+		const model = createMockModel({
+			responses: [{ content: [response], usage: { input: 12, cost: { total: 0.02 } } }],
+		});
 		const selected: ClassifierSelection = {
 			model,
 			thinkingLevel: "medium" as ClassifierSelection["thinkingLevel"],
@@ -391,6 +394,9 @@ describe("classifier one-shot Agent invocation", () => {
 			'```json\n{"scores":{"A":"invalid","B":1.7},"depthWeights":{"1":0},"alerts":{"A":{"authorized":true,"reason":"operator explicitly requested max"}}}\n```';
 		const { model, selected, registry, settings } = harness(response);
 		let started = 0;
+		const costGate = new CostGate(settings, 0, () => {});
+		const admit = spyOn(costGate, "admit");
+		const recorded: number[] = [];
 		const result = await classifySubagentImportance(data, {
 			settings,
 			modelRegistry: registry,
@@ -398,10 +404,21 @@ describe("classifier one-shot Agent invocation", () => {
 			signal: new AbortController().signal,
 			streamFn: model.stream,
 			onPromptStart: () => started++,
+			judgment: {
+				costGate,
+				onUsage: attempt => {
+					recorded.push(attempt.usage.input);
+				},
+				metadataResolver: () => ({ user_id: "owning-session" }),
+			},
 		});
 		expect(started).toBe(1);
 		expect(model.calls).toHaveLength(1);
 		expect(model.calls[0].context.systemPrompt).toEqual([systemPrompt]);
+		expect(model.calls[0].options?.metadata).toEqual({ user_id: "owning-session" });
+		expect(admit).toHaveBeenCalledTimes(1);
+		expect(costGate.spent).toBe(0.02);
+		expect(recorded).toEqual([12]);
 		expect(model.calls[0].context.tools).toEqual([]);
 		expect(model.calls[0].context.messages).toHaveLength(1);
 		const user = model.calls[0].context.messages[0];
@@ -421,6 +438,35 @@ describe("classifier one-shot Agent invocation", () => {
 		expect([...result.alerts!]).toEqual([["A", { authorized: true, reason: "operator explicitly requested max" }]]);
 	});
 
+	it("uses the permitted Judge Auto level and carries it to a chat fallback", async () => {
+		const sonnet = getBundledModel("anthropic", "claude-sonnet-4-5");
+		if (!sonnet) throw new Error("Bundled Sonnet model unavailable");
+		const settings = Settings.isolated({
+			modelRoles: { judge: `anthropic/${haiku.id}` },
+			roleEffortSelections: { judge: { mode: "auto", allowed: [ThinkingLevel.Low] } },
+			"retry.fallbackChains": { judge: [`anthropic/${sonnet.id}`] },
+		});
+		const registry = {
+			getAvailable: () => [haiku, sonnet],
+			standardContextWindow: () => 200_000,
+			resolver: () => async () => "test-key",
+		} as unknown as ModelRegistry;
+		const selections = resolveClassifierSelections(settings, registry);
+		expect(selections.map(entry => entry.model.id)).toEqual([haiku.id, sonnet.id]);
+		for (const selection of selections) {
+			const { model } = harness('{"scores":{"A":1}}');
+			const result = await classifySubagentImportance(input(), {
+				settings,
+				modelRegistry: registry,
+				selection,
+				signal: new AbortController().signal,
+				streamFn: model.stream,
+			});
+			expect(result.scores.get("A")).toBe(1);
+			expect(model.calls[0]?.options?.reasoning).toBe(Effort.Low);
+		}
+	});
+
 	it("classifies operator prose ending in protocol lines using the JEV decision reply", async () => {
 		const jev = getBundledModel("typesafe", "jev-1.14.0");
 		if (!jev) throw new Error("Bundled JEV model unavailable");
@@ -428,6 +474,7 @@ describe("classifier one-shot Agent invocation", () => {
 		const history = renderClassifierProse([message({ role: "user", content: operator })]);
 		const data = { ...input(), proseBlocks: history.blocks, proseMode: "seed" as const, historyComplete: true };
 		data.alertCandidates.push(candidate("C"));
+		data.alertCandidates.push(candidate("D"));
 		const local = { ...haiku, provider: "local", id: "tiny", api: "local-inference" } as const;
 		const settings = Settings.isolated({
 			modelRoles: { judge: "typesafe/jev-1.14.0", tiny: "local/tiny" },
@@ -471,6 +518,12 @@ describe("classifier one-shot Agent invocation", () => {
 							probabilities: { authorized: 0.36, unauthorized: 0.33, uncertain: 0.31 },
 							confidence: 0.36,
 						},
+						"alert:D": {
+							type: "choice",
+							choice: "authorized",
+							probabilities: { authorized: 2 },
+							confidence: 1,
+						},
 					},
 					usage: { input_tokens: 5, output_tokens: 1 },
 				});
@@ -503,6 +556,7 @@ describe("classifier one-shot Agent invocation", () => {
 			expect(result.alerts?.get("A")?.authorized).toBe(true);
 			expect(result.alerts?.get("B")?.authorized).toBe(false);
 			expect(result.alerts?.has("C")).toBe(false);
+			expect(result.alerts?.has("D")).toBe(false);
 			expect(timeout).toBe(777);
 			expect(tokens).toBe(5);
 			for (const flag of ["models.noJudge", "models.offline"]) {

@@ -9,14 +9,20 @@ import {
 	type Model,
 	type ProviderSessionState,
 } from "@oh-my-pi/pi-ai";
-import { resolveThinkingLevelForModel, shouldDisableReasoning, toReasoningEffort } from "@oh-my-pi/pi-tui/thinking";
+import { concreteThinkingLevel, shouldDisableReasoning, toReasoningEffort } from "@oh-my-pi/pi-tui/thinking";
+import { getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
+import type { EffortOrigin, EffortSelection } from "../config/effort-policy";
 import type { Settings } from "../config/settings";
 import type { ModelRegistry } from "../config/model-registry";
-import { resolveRoleChain } from "../config/model-resolver";
+import { resolveRoleChain, type RoleChainCandidate } from "../config/model-resolver";
 import { roleCandidatePool } from "../config/model-roles";
 import { cfgJudgmentAttemptTimeoutMs } from "../config/model-settings";
 import {
-	configuredJudgmentEffort,
+	chatJudgmentAttemptReporter,
+	initialJudgmentEffortCarry,
+	judgmentCandidateEffort,
+	judgmentChatEffort,
+	type JudgmentChatEffortDeps,
 	connectNativeJudge,
 	judgeProviderRestriction,
 	judgmentRejectionOf,
@@ -94,6 +100,12 @@ export interface ClassifierSelection {
 	tokenizer: Tokenizer;
 	window: number;
 	effectiveOutputAllowance: number | undefined;
+	judgeEffort?: {
+		candidate: RoleChainCandidate;
+		selection?: EffortSelection;
+		origin: EffortOrigin;
+		allowedProvider?: string;
+	};
 }
 
 export interface ClassifierResult {
@@ -198,25 +210,30 @@ export function resolveClassifierSelections(
 		model => model.api !== "local-inference" && (provider === undefined || model.provider === provider),
 	);
 	// Unlike calibrated ChainJudge callers, live ingest intentionally tries chat after native failure.
-	let inherited: ThinkingLevel | undefined;
+	let carried = initialJudgmentEffortCarry("judge");
 	return resolveRoleChain("judge", settings, pool).map(candidate => {
-		const { selection } = configuredJudgmentEffort(settings, "judge", candidate);
-		if (selection?.mode === "fixed") inherited = selection.level;
-		else if (selection?.mode === "auto") inherited = ThinkingLevel.Medium;
-		const requested = inherited ?? ThinkingLevel.Medium;
-		const thinkingLevel = resolveThinkingLevelForModel(candidate.model, requested) ?? ThinkingLevel.Inherit;
-		const options = {
-			reasoning: toReasoningEffort(thinkingLevel),
-			disableReasoning: shouldDisableReasoning(thinkingLevel),
-		};
+		const { selection, origin, carried: next } = judgmentCandidateEffort(settings, "judge", candidate, carried);
+		carried = next;
+		const judgeEffort = { candidate, selection, origin, allowedProvider: provider };
+		const native = isJudgmentApi(candidate.model.api);
+		const effort = native ? undefined : judgmentChatEffort({ settings, registry }, candidate, selection, origin);
+		const thinkingLevel = concreteThinkingLevel(effort?.reasoning) ?? ThinkingLevel.Inherit;
+		const output = native ? 0 : getSimpleStreamMaxTokens(candidate.model, { reasoning: effort?.reasoning });
+		const effectiveOutputAllowance = effort?.resolveReasoning
+			? Math.max(
+					output ?? 0,
+					...getSupportedEfforts(candidate.model).map(
+						reasoning => getSimpleStreamMaxTokens(candidate.model, { reasoning }) ?? 0,
+					),
+				)
+			: output;
 		return {
 			model: candidate.model,
 			thinkingLevel,
 			tokenizer: new Tokenizer(candidate.model),
 			window: registry.standardContextWindow(candidate.model, LIVE_INGEST_FALLBACK_WINDOW_TOKENS),
-			effectiveOutputAllowance: isJudgmentApi(candidate.model.api)
-				? 0
-				: getSimpleStreamMaxTokens(candidate.model, options),
+			effectiveOutputAllowance,
+			judgeEffort,
 		};
 	});
 }
@@ -355,7 +372,8 @@ export function parseClassifierReply(
 export interface ClassifierDependencies {
 	settings: Settings;
 	modelRegistry: ModelRegistry;
-	judgment?: Pick<JudgeDeps, "costGate" | "onUsage" | "telemetry" | "sessionId">;
+	judgment?: Pick<JudgeDeps, "costGate" | "onUsage" | "telemetry" | "sessionId"> &
+		Pick<JudgmentChatEffortDeps, "sessionManager" | "metadataResolver" | "onEffortDisclosure">;
 	providerSessionState?: Map<string, ProviderSessionState>;
 	preferWebsockets?: boolean;
 	signal: AbortSignal;
@@ -439,7 +457,8 @@ async function classifyNatively(
 	for (const candidate of input.alertCandidates) {
 		const decision = answers[`alert:${candidate.token}`];
 		if (decision?.type !== "choice") continue;
-		if (decision.choice === "authorized" && decision.probabilities?.authorized >= 0.5) {
+		const probability = decision.probabilities?.authorized;
+		if (decision.choice === "authorized" && Number.isFinite(probability) && probability >= 0.5 && probability <= 1) {
 			alerts.set(candidate.token, { authorized: true, reason: "Judge found explicit operator authorization." });
 		} else if (decision.choice === "unauthorized" && snapshot.authorizationHistoryComplete === true) {
 			alerts.set(candidate.token, { authorized: false, reason: "Judge found no explicit operator authorization." });
@@ -495,14 +514,37 @@ export async function classifySubagentImportance(
 		const snapshot: Record<string, JsonValue> = JSON.parse(finalJson);
 		if (questions) {
 			const judged = await classifyNatively(input, snapshot, rubric, questions, deps, sessionId, signal);
+			if (judged.scores.size || judged.depthWeights?.size || judged.alerts?.size) {
+				return timeout.signal.aborted ? { ...judged, failure: timeoutFailure.failure } : judged;
+			}
 			if (deps.signal.aborted) return result;
 			return timeout.signal.aborted ? timeoutFailure : judged;
+		}
+		const config = deps.selection.judgeEffort;
+		let thinkingLevel = deps.selection.thinkingLevel;
+		if (config) {
+			const effort = judgmentChatEffort(
+				{
+					settings: deps.settings,
+					registry: deps.modelRegistry,
+					...deps.judgment,
+					allowedProvider: config.allowedProvider,
+				},
+				config.candidate,
+				config.selection,
+				config.origin,
+			);
+			const resolved = effort?.resolveReasoning
+				? await effort.resolveReasoning({ system: rubric, user: finalJson }, { signal })
+				: effort?.reasoning;
+			thinkingLevel = concreteThinkingLevel(resolved) ?? ThinkingLevel.Inherit;
+			signal.throwIfAborted();
 		}
 		agent = new Agent({
 			initialState: {
 				systemPrompt: [rubric],
 				model: deps.selection.model,
-				thinkingLevel: toReasoningEffort(deps.selection.thinkingLevel),
+				thinkingLevel: toReasoningEffort(thinkingLevel),
 				tools: [],
 			},
 			sessionId,
@@ -513,13 +555,17 @@ export async function classifySubagentImportance(
 			streamFn: deps.streamFn ?? streamSimple,
 			intentTracing: false,
 		});
-		agent.setDisableReasoning(shouldDisableReasoning(deps.selection.thinkingLevel));
+		if (deps.judgment?.metadataResolver) agent.setMetadataResolver(deps.judgment.metadataResolver);
+		agent.setDisableReasoning(shouldDisableReasoning(thinkingLevel));
 		deps.onPromptStart?.();
 		await agent.prompt([{ role: "user", content: [{ type: "text", text: finalJson }], timestamp: Date.now() }]);
+		const reply = agent.state.messages.findLast(message => message.role === "assistant");
+		if (reply?.role === "assistant") {
+			chatJudgmentAttemptReporter({ purpose: "live-subagent-importance", ...deps.judgment })(reply);
+		}
 		if (deps.signal.aborted) return result;
 		if (timeout.signal.aborted) return timeoutFailure;
 		if (agent.state.error) return { ...result, failure: agent.state.error };
-		const reply = [...agent.state.messages].reverse().find(message => message.role === "assistant");
 		if (!reply || reply.role !== "assistant") return { ...result, failure: "classifier returned no assistant reply" };
 		if (reply.stopReason === "aborted" || reply.stopReason === "error")
 			return { ...result, failure: reply.errorMessage ?? `classifier response ${reply.stopReason}` };

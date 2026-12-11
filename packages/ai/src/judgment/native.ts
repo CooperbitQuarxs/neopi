@@ -466,7 +466,9 @@ export class NativeJudge implements Judge {
 	 * Answer `request` in requests of at most `cap` questions each, {@link CHUNK_PARALLEL} at a time;
 	 * answers merge and usage sums. The first failing chunk aborts its in-flight siblings and stops
 	 * dispatch, so a doomed judgment stops spending; once every chunk settles, the usage of those that
-	 * succeeded goes to `onPartialUsage` before the judgment rejects.
+	 * succeeded goes to `onPartialUsage` before the judgment rejects. A partial judgment interrupted by
+	 * the caller's signal (deadline or abort) instead returns the chunks that had completed, with the
+	 * interruption as `chunkFailure`; it still rejects when none had.
 	 */
 	async #judgeChunked<Q extends Questions>(
 		request: JudgmentRequest<Q>,
@@ -524,8 +526,9 @@ export class NativeJudge implements Judge {
 			output += result.usage.output;
 			cost += result.usage.cost.total;
 		}
-		// Every chunk failure aborts `failed`, so `signal` carries the first failure or the caller's abort.
-		if (signal.aborted) {
+		// Every strict chunk failure aborts `failed`, so `signal` carries the first failure or the caller's
+		// abort. Partial chunk failures never abort `failed` first, so there it is always the caller's.
+		if (signal.aborted && !(partial && settled > 0)) {
 			if (settled > 0) options?.onPartialUsage?.(tokenUsage(input, output, cost));
 			throw signal.reason;
 		}
@@ -536,7 +539,8 @@ export class NativeJudge implements Judge {
 			model: results.find(result => result !== undefined)?.model ?? this.model,
 			answers: answers as PartialNativeJudgment<Q>["answers"],
 			usage: tokenUsage(input, output, cost),
-			chunkFailure,
+			// A terminal failure explains the missing answers; otherwise the interruption does.
+			chunkFailure: signal.aborted && !terminalFailure ? signal.reason : chunkFailure,
 		};
 	}
 

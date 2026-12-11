@@ -1444,6 +1444,9 @@ export class LiveIngest {
 				sessionId: sessionManager?.getSessionId(),
 				costGate: this.#deps.session.costGate,
 				telemetry: this.#deps.session.agent?.telemetry,
+				sessionManager,
+				metadataResolver: (provider: string) => this.#deps.session.agent?.metadataForProvider?.(provider),
+				onEffortDisclosure: (message: string) => this.#deps.notify?.("warning", message),
 			};
 			candidates: for (const selection of selections) {
 				if (controller.signal.aborted || sourceEpoch !== this.#sourceEpoch) break;
@@ -1494,8 +1497,8 @@ export class LiveIngest {
 					} catch (error) {
 						result = { scores: new Map(), failure: error instanceof Error ? error.message : String(error) };
 					}
-					if (sourceEpoch !== this.#sourceEpoch || controller.signal.aborted) break;
-					if (needsScores() && !result.scores.size)
+					if (sourceEpoch !== this.#sourceEpoch) break candidates;
+					if (!controller.signal.aborted && needsScores() && !result.scores.size)
 						recordFailure(selection, result.failure ?? "response contained no usable importance scores");
 					if (needsScores() && (result.scores.size > 0 || roster.length === 0)) {
 						applied = true;
@@ -1510,19 +1513,19 @@ export class LiveIngest {
 							this.#rememberSettled(record);
 							if (!decision.authorized) this.#speakAlert(record, true);
 						}
-					if (result.stopBatch) break candidates;
+					if (controller.signal.aborted || result.stopBatch) break candidates;
 					if (result.skipCandidate) break;
 				}
 				if (!remaining.size && !needsScores()) break;
 			}
-			if (alertRevision === this.#alertRevision && this.#alerts())
+			if (!controller.signal.aborted && alertRevision === this.#alertRevision && this.#alerts())
 				for (const record of remaining.values()) {
 					if (this.#judgingAlerts.get(record.token) !== record) continue;
 					this.#judgingAlerts.delete(record.token);
 					this.#rememberSettled(record);
 					this.#speakAlert(record, false);
 				}
-			if (scoring && !applied && !this.#oneTimeNotices.has("classifier")) {
+			if (!controller.signal.aborted && scoring && !applied && !this.#oneTimeNotices.has("classifier")) {
 				this.#oneTimeNotices.add("classifier");
 				const reason = sanitizeErrorLine(firstFailure ?? "no available classifier model");
 				this.#deps.notify?.(

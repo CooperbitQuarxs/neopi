@@ -180,12 +180,7 @@ import {
 import { expandPromptTemplate, type PromptTemplate } from "../config/prompt-templates";
 import { buildServiceTierByFamily, isServiceTierForFamily, serviceTierSettingToTier } from "../config/service-tier";
 import { combine, type SettingsScope } from "../config/registry";
-import {
-	migrateClassifierSelector,
-	normalizeRuntimeModelOverrides,
-	Settings,
-	withActiveSettings,
-} from "../config/settings";
+import { Settings, withActiveSettings } from "../config/settings";
 import { controlActorForOrigin, runAsControlCommand } from "../control/actor";
 import { RawSseDebugBuffer } from "@oh-my-pi/pi-tui/apps/debug/raw-sse-buffer";
 import { getEditStore } from "../edit/store";
@@ -3681,6 +3676,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.addDisposer(
 			this.settings.onPersistedLayersChange(() => this.#emit({ type: "models_configuration_changed" })),
 		);
+		this.addDisposer(this.settings.onConfigWarning(() => this.#emit({ type: "config_warnings_changed" })));
 		for (const setting of [cfgModelRoles, cfgRoleEffortSelections, cfgEffortRules]) {
 			setting.listen(this, () => this.#emit({ type: "models_configuration_changed" }));
 		}
@@ -14856,11 +14852,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 		let targetModel = this.model;
 		if (loadout) {
-			loadout = {
-				...loadout,
-				...normalizeRuntimeModelOverrides(loadout),
-				mainModel: migrateClassifierSelector(loadout.mainModel),
-			};
+			loadout = this.settings.normalizeRuntimeModelLoadout(loadout);
 			const candidateSettings = Settings.isolated({
 				modelRoles: loadout.modelRoles,
 				"retry.fallbackChains": loadout.retryFallbackChains,
