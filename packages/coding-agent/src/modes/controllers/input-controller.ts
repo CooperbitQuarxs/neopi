@@ -70,7 +70,7 @@ import type { DequeuedMessage, RestoredQueuedMessage } from "../../session/agent
 import { USER_INTERRUPT_LABEL } from "../../session/messages";
 import { PINNED_HUD_TOGGLE_ID } from "../../task/output-manager";
 import { pickRecentFocusableAgentId } from "./session-focus-controller";
-import { executeBuiltinSlashCommand, lookupBuiltinSlashCommand } from "../../slash-commands/builtin-registry";
+import { executeBuiltinSlashCommand, resolveTuiBuiltinName } from "../../slash-commands/builtin-registry";
 import { focusedCommandRoute, type FocusedCommandEffect } from "../../slash-commands/focused-command-effects";
 import { restoreDetachedDraft } from "../../slash-commands/helpers/draft";
 import { sendOperatorDms } from "../../slash-commands/helpers/irc";
@@ -106,7 +106,7 @@ import { blobExtensionForImageMimeType } from "@oh-my-pi/pi-tui/prompt/image-for
 import { VideoError, buildVideoContactSheetPng, probeVideo } from "../../utils/video";
 import { isVideoPath } from "@oh-my-pi/pi-tui/prompt/video";
 import { resizeImage } from "../../utils/image-resize";
-import { findUnknownSlashCommand } from "../utils/unknown-slash-command";
+import { findUnknownSlashCommand, type UnknownSlashCommand } from "../utils/unknown-slash-command";
 import { isReplBypass } from "../../neopi/repl";
 import { parseReplEvalInput } from "./repl-input";
 
@@ -1585,25 +1585,12 @@ export class InputController {
 					: undefined;
 			if (unknownSlash) {
 				this.#unknownSlashWarned = text;
-				const hint = unknownSlash.suggestion
-					? translate("overlays.input_controller.command_suggestion", { suggestion: `${unknownSlash.suggestion}` })
-					: "";
-				if (this.ctx.editor.getText()) {
+				const newerDraft = Boolean(this.ctx.editor.getText());
+				this.#showUnknownSlashWarning(unknownSlash, newerDraft ? undefined : "Enter");
+				if (newerDraft) {
 					// An input hook may have awaited while the operator started a new draft.
 					this.ctx.editor.addToHistory(text);
-					this.ctx.showWarning(
-						translate("overlays.input_controller.unknown_command_draft", {
-							name: `${unknownSlash.name}`,
-							hint: `${hint}`,
-						}),
-					);
 				} else {
-					this.ctx.showWarning(
-						translate("overlays.input_controller.unknown_command_confirm", {
-							name: `${unknownSlash.name}`,
-							hint: `${hint}`,
-						}),
-					);
 					if (!this.ctx.editor.restoreSubmittedDraft()) this.ctx.editor.setCollapsedText(text);
 				}
 				if (forceChain) this.#chainNextSubmit = true;
@@ -2253,6 +2240,20 @@ export class InputController {
 		return picked;
 	}
 
+	#showUnknownSlashWarning(command: UnknownSlashCommand, confirmKey?: string): void {
+		const hint = command.suggestion
+			? translate("overlays.input_controller.command_suggestion", { suggestion: command.suggestion })
+			: "";
+		this.ctx.showWarning(
+			translate(
+				confirmKey
+					? "overlays.input_controller.unknown_command_confirm"
+					: "overlays.input_controller.unknown_command_draft",
+				{ name: command.name, hint, key: confirmKey ?? "" },
+			),
+		);
+	}
+
 	/**
 	 * Map a bare command word (no leading `/`) to its slash form, or return
 	 * `undefined` to leave the submission as a prompt. The whole submitted input
@@ -2293,7 +2294,7 @@ export class InputController {
 		}
 		if (!isSettingsInitialized() || !cfgBareSlashCommands.get(settings)) return undefined;
 		for (const token of folded === text ? [text] : [text, folded]) {
-			if (lookupBuiltinSlashCommand(token) || this.#isKnownNonBuiltinSlashCommandToken(token)) {
+			if (resolveTuiBuiltinName(token) || this.#isKnownNonBuiltinSlashCommandToken(token)) {
 				return { command: `/${token}`, confirm: !emptySession && armed !== text };
 			}
 		}
@@ -2372,7 +2373,7 @@ export class InputController {
 	#matchesBuiltinSlashCommand(text: string): boolean {
 		const parsed = parseSlashCommand(text);
 		if (!parsed) return false;
-		const builtin = lookupBuiltinSlashCommand(parsed.name);
+		const builtin = resolveTuiBuiltinName(parsed.name);
 		return builtin !== undefined && (builtin.allowArgs === true || !parsed.args);
 	}
 
@@ -2468,7 +2469,7 @@ export class InputController {
 				}
 				return;
 			}
-			const builtin = parsed && lookupBuiltinSlashCommand(parsed.name);
+			const builtin = parsed && resolveTuiBuiltinName(parsed.name);
 			if (parsed && builtin && (builtin.allowArgs || !parsed.args)) {
 				const route = focusedCommandRoute(builtin.name, parsed.args);
 				if (route.effect) {
@@ -3233,6 +3234,10 @@ export class InputController {
 			return;
 		}
 
+		const warnedSlashText = this.#unknownSlashWarned;
+		this.#unknownSlashWarned = undefined;
+		const submitted = { text, images, imageLinks };
+
 		// Detach before the first await: another Ctrl+Enter cannot submit the
 		// same draft, and later typing belongs to the next submission.
 		this.ctx.editor.clearDraft();
@@ -3276,6 +3281,19 @@ export class InputController {
 				}
 			} finally {
 				hooksDone.resolve();
+			}
+			// The final command token is known only after deferred extensions and input hooks.
+			if (!this.ctx.collabGuest && text !== warnedSlashText) {
+				const unknown = findUnknownSlashCommand(text, this.ctx.slashCommandNames, { tagsOnly: true });
+				if (unknown && !this.ctx.isKnownSlashCommand(text) && !isKnownSkillCommand(this.ctx, text)) {
+					this.#unknownSlashWarned = text;
+					restoreDetachedDraft(this.ctx.editor, submitted.text, submitted.images, submitted.imageLinks);
+					this.#showUnknownSlashWarning(
+						unknown,
+						this.ctx.keybindings.getDisplayString("app.message.followUp") || "Ctrl+Enter",
+					);
+					return;
+				}
 			}
 			await this.#dispatchFollowUp(text, images, imageLinks, origin, admitted, draft);
 		} finally {
@@ -4231,13 +4249,18 @@ export class InputController {
 		if (!text.startsWith("/")) return;
 		const token = text.slice(1).split(/\s+/, 1)[0] ?? "";
 		if (!token) return;
-		if (this.#isKnownNonBuiltinSlashCommandToken(token)) {
+		const parsed = parseSlashCommand(text);
+		const builtin = parsed && resolveTuiBuiltinName(parsed.name);
+		if (
+			parsed &&
+			builtin &&
+			(builtin.allowArgs || !parsed.args) &&
+			(parsed.name === token || !this.#isKnownNonBuiltinSlashCommandToken(token))
+		) {
+			commandUsage.record(builtin.name);
+		} else if (this.#isKnownNonBuiltinSlashCommandToken(token)) {
 			commandUsage.record(token);
-			return;
 		}
-		const parsedName = parseSlashCommand(text)?.name;
-		const builtin = parsedName ? lookupBuiltinSlashCommand(parsedName) : undefined;
-		if (builtin) commandUsage.record(builtin.name);
 	}
 
 	createAutocompleteProvider(commands: SlashCommand[], basePath: string): AutocompleteProvider {

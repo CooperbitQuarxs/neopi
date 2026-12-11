@@ -337,8 +337,6 @@ export interface AgentGenerationSource {
 }
 
 export interface AgentEditorDeps {
-	/** Render the detail screen in a parent pane rather than as a standalone editor. */
-	embedded?: boolean;
 	tools: readonly { name: string; description?: string }[];
 	/** Built-in tools the harness classifies as read-only; drives the Read-only preset. */
 	readOnlyTools?: readonly string[];

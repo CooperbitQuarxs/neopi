@@ -8909,10 +8909,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/** Slash discovery uses the same enabled instances as tool://. */
-	getToolCatalogEntries(): { name: string; description: string }[] {
+	getToolCatalogEntries(): { name: string; description: string; tags?: readonly string[] }[] {
 		return listEnabledTools(this.#toolCatalogSource()).map(tool => ({
 			name: tool.name,
 			description: toolSummary(tool),
+			tags: tool.slashCommandTags,
 		}));
 	}
 

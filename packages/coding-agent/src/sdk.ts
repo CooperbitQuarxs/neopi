@@ -1935,6 +1935,7 @@ const CAPTURE_ADVERTISED_KEYS = [
 	"hidden",
 	"loadMode",
 	"summary",
+	"slashCommandTags",
 	"intent",
 	"readsSkillUris",
 	"deferrable",

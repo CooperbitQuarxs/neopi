@@ -970,6 +970,8 @@ export class Editor implements Component, Focusable {
 	#autocompletePrefix: string = "";
 	/** Empty argument prefixes match every suffix; retain their whole input to reject stale rows. */
 	#autocompleteEmptyArgumentAnchor: string | undefined;
+	/** Escape opts this revision of a slash draft out of automatic Enter completion. */
+	#dismissedSlashCompletionRevision: number | undefined;
 	/** The line a prediction insert (Tab, Right, or the alternatives list) left in the buffer; any later edit clears it. */
 	#insertedPrediction: string | undefined;
 	/** False when untouched rows opt out of Enter acceptance; Enter submits the typed text. */
@@ -1128,7 +1130,15 @@ export class Editor implements Component, Focusable {
 	}
 
 	setAutocompleteProvider(provider: AutocompleteProvider): void {
+		if (this.#autocompleteProvider === provider) return;
 		this.#autocompleteProvider = provider;
+		// A locale change can replace invocable names while an old popup is open.
+		// Recompute the live slash list, or discard any rows from the old provider.
+		if (this.#autocompleteState === "assist" || this.#refreshSlashCommandListSync()) return;
+		if (this.#autocompleteState || this.#autocompleteRequestRunning) {
+			this.#cancelAutocomplete();
+			this.onAutocompleteUpdate?.();
+		}
 	}
 
 	/** Install prose assistance without changing command/file autocomplete. */
@@ -2300,6 +2310,14 @@ export class Editor implements Component, Focusable {
 			// falls through: the user never saw anything to dismiss.
 			if (kb.matchesCanonical(canonical, "tui.select.cancel")) {
 				const visible = this.isShowingAutocomplete();
+				if (
+					visible &&
+					(this.#autocompleteList.items[0] as AutocompleteItem | undefined)?.tagMatch &&
+					findLeadingSlashCommandStart(this.#autocompletePrefix) !== null &&
+					this.#isInSubmittedSlashCommandContext()
+				) {
+					this.#dismissedSlashCompletionRevision = this.#textRevision;
+				}
 				this.#cancelAutocomplete(true);
 				if (visible) return;
 			}
@@ -2585,7 +2603,7 @@ export class Editor implements Component, Focusable {
 			// Synchronous slash command completion for the race condition where
 			// async autocomplete hasn't resolved yet (user types /q quickly + Enter).
 			// Match the existing selected-item behavior when autocomplete IS showing.
-			if (!this.#autocompleteState) {
+			if (!this.#autocompleteState && this.#dismissedSlashCompletionRevision !== this.#textRevision) {
 				const currentLine = this.#state.lines[this.#state.cursorLine] ?? "";
 				const textBeforeCursor = currentLine.slice(0, this.#state.cursorCol);
 				if (
@@ -3568,6 +3586,7 @@ export class Editor implements Component, Focusable {
 				atoms: Map<string, string>;
 				pasteCounter: number;
 				speechSpans: SpeechSpan[];
+				slashCompletionDismissed: boolean;
 		  }
 		| undefined;
 
@@ -3591,6 +3610,7 @@ export class Editor implements Component, Focusable {
 		this.#historyIndex = -1;
 		this.#lastAction = null;
 		this.#notifyChange();
+		this.#dismissedSlashCompletionRevision = draft.slashCompletionDismissed ? this.#textRevision : undefined;
 		return true;
 	}
 
@@ -4609,6 +4629,7 @@ export class Editor implements Component, Focusable {
 			atoms: new Map(this.#atoms),
 			pasteCounter: this.#pasteCounter,
 			speechSpans: this.#speechSpans.map(span => ({ ...span })),
+			slashCompletionDismissed: this.#dismissedSlashCompletionRevision === this.#textRevision,
 		};
 
 		this.#state = { lines: [""], cursorLine: 0, cursorCol: 0 };
@@ -6069,6 +6090,7 @@ export class Editor implements Component, Focusable {
 		state: "regular" | "force",
 	): void {
 		this.#autocompletePrefix = suggestions.prefix;
+		this.#dismissedSlashCompletionRevision = undefined;
 		this.#autocompleteEmptyArgumentAnchor =
 			state === "regular" && suggestions.prefix === "" && this.#isInSubmittedSlashCommandContext()
 				? (this.#state.lines[this.#state.cursorLine] ?? "").slice(0, this.#state.cursorCol)

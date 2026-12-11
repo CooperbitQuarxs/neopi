@@ -89,6 +89,7 @@ export class RegisteredToolAdapter implements AgentTool<any, any, any> {
 	}
 	declare parameters: any;
 	declare label: string;
+	declare slashCommandTags?: readonly string[];
 	declare strict: boolean;
 
 	renderCall?: (args: any, options: any, theme: any) => any;

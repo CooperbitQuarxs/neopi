@@ -1,5 +1,8 @@
 import { getMenuSearchVimMode, setMenuSearchVimMode } from "@oh-my-pi/pi-tui/components/menu-navigation";
-import { beforeAll, describe, expect, it, beforeEach, afterEach } from "bun:test";
+import { beforeAll, afterAll, describe, expect, it, beforeEach, afterEach } from "bun:test";
+import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
+import { createModelBrowserSource } from "@oh-my-pi/pi-coding-agent/modes/model-browser-source";
+import { AdvisorScopeOverlayComponent, type AdvisorConfigFile } from "@oh-my-pi/pi-tui/overlays/advisor-scopes";
 import {
 	SelectorController,
 	type MenuHost,
@@ -7,7 +10,12 @@ import {
 } from "@oh-my-pi/pi-coding-agent/modes/controllers/selector-controller";
 import { SettingsList, type SettingsListTheme } from "@oh-my-pi/pi-tui/components/settings-list";
 import type { Component, OverlayHandle, OverlayOptions, TUI } from "@oh-my-pi/pi-tui";
+import type { DescribeContext, NativeUiEvent } from "@oh-my-pi/pi-tui/native/node";
 import { ModelHubComponent, type ModelHubSource } from "@oh-my-pi/pi-tui/overlays/model-hub";
+import { PersonaConfigOverlayComponent } from "@oh-my-pi/pi-tui/overlays/persona-config";
+import { SettingsSelectorComponent } from "@oh-my-pi/pi-tui/overlays/settings-selector";
+import { executeBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
+import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { initTheme } from "@oh-my-pi/pi-tui/theme";
 import { createInteractiveModeContext, type SessionOverrides } from "./helpers/interactive-mode-context";
 
@@ -23,12 +31,21 @@ function harness(session?: SessionOverrides) {
 	const overlayStack: TUI["overlayStack"] = [];
 	let focused: Component | null = null;
 	const status: string[] = [];
+	const inputListeners: Parameters<TUI["addInputListener"]>[0][] = [];
 	const shown: Component[] = [];
+	let onMount: ((component: Component) => void) | undefined;
+	const nextMount = () => {
+		const mounted = Promise.withResolvers<Component>();
+		onMount = mounted.resolve;
+		return mounted.promise;
+	};
 	const showOverlay = (component: Component, options?: OverlayOptions): OverlayHandle => {
 		const entry = { component, options, preFocus: focused, hidden: false, released: false };
 		overlayStack.push(entry);
 		shown.push(component);
 		focused = component;
+		onMount?.(component);
+		onMount = undefined;
 		return {
 			hide: () => {
 				const at = overlayStack.indexOf(entry);
@@ -43,13 +60,20 @@ function harness(session?: SessionOverrides) {
 	};
 	const ctx = createInteractiveModeContext({
 		session,
+		statusLine: { updateSettings: () => {} },
 		ui: {
 			overlayStack,
 			showOverlay,
 			getFocused: () => focused,
+			hasOverlay: () => overlayStack.some(entry => !entry.hidden),
 			setFocus: component => {
 				focused = component;
 			},
+			addInputListener: listener => {
+				inputListeners.push(listener);
+				return () => {};
+			},
+			addStartListener: () => () => {},
 		},
 		showStatus: message => {
 			status.push(message);
@@ -99,11 +123,177 @@ function harness(session?: SessionOverrides) {
 			return handle;
 		});
 	};
-	return { controller, ctx, open, menus, closes, shown, status, overlayStack, showOverlay, focused: () => focused };
+	return {
+		controller,
+		ctx,
+		open,
+		menus,
+		closes,
+		shown,
+		status,
+		overlayStack,
+		showOverlay,
+		inputListeners,
+		focused: () => focused,
+		nextMount,
+	};
 }
 
 beforeAll(async () => {
+	await Settings.init({ inMemory: true });
 	await initTheme(false);
+});
+
+afterAll(() => {
+	resetSettingsForTest();
+});
+
+it("Ctrl+O / Alt+O cannot move a dirty Advisor draft to a roster or another scope", async () => {
+	const h = harness();
+	Object.assign(h.ctx.editor, {
+		setActionKeys: () => {},
+		clearCustomKeyHandlers: () => {},
+		setCustomKeyHandler: () => {},
+		spaceHold: {},
+	});
+	h.ctx.dictationSpaceHold = () => ({ enabled: () => false, onStart: () => {}, onEnd: () => {} });
+	h.ctx.navigateMenuHistory = direction => h.controller.navigateMenuHistory(direction);
+	new InputController(h.ctx).setupKeyHandlers();
+	const host = h.controller.openMenu("advisor-config", () => {});
+	if (!host) throw new Error("expected Advisor history host");
+	const file: AdvisorConfigFile = {
+		path: "/config/WATCHDOG.yml",
+		scope: "user",
+		doc: { advisors: [{ name: "Review" }] },
+	};
+	let rendered: (() => void) | undefined;
+	let saves = 0;
+	const overlay = new AdvisorScopeOverlayComponent(
+		h.ctx.ui,
+		{
+			getDefaultSystemPrompt: () => "Baseline",
+			getAvailableModels: () => [],
+			browserSource: createModelBrowserSource(h.ctx.settings),
+			defaultToolNames: new Set(),
+			scopedModels: [],
+			availableToolNames: [],
+		},
+		[file],
+		{
+			loadFile: async () => structuredClone(file.doc),
+			saveFile: async (_path, doc) => {
+				file.doc = structuredClone(doc);
+				saves++;
+			},
+			activationSets: {
+				getRoles: () => [{ id: "default", label: "Default" }],
+				getActiveRole: () => "default",
+				getActiveScope: () => "user",
+				load: async () => ({ ids: null, inherited: false, source: "User", globalEnabled: true, entries: [] }),
+				save: async () => [],
+				getOverrideNote: () => undefined,
+			},
+			apply: async () => {},
+			close: () => {
+				host.close();
+			},
+			notify: () => {},
+			requestRender: () => {
+				if (!overlay.blocksMenuHistory) rendered?.();
+			},
+		},
+	);
+	host.mount(overlay, () => h.showOverlay(overlay));
+	const press = (data: string) => {
+		for (const listener of h.inputListeners) if (listener(data)?.consume) return;
+		h.focused()?.handleInput?.(data);
+	};
+	const pressAndRender = async (data: string | NativeUiEvent) => {
+		const next = Promise.withResolvers<void>();
+		const expectedSaves = saves + (data === "s" ? 1 : 0);
+		rendered = () => {
+			if (saves === expectedSaves) next.resolve();
+		};
+		if (typeof data === "string") press(data);
+		else overlay.handleNativeEvent(data);
+		await next.promise;
+		rendered = undefined;
+	};
+	const screen = () =>
+		overlay
+			.render(180)
+			.join("\n")
+			.replace(/\x1b\[[0-9;]*m/g, "");
+	const back = "\x0f"; // Ctrl+O.
+	const forward = "\x1bo"; // Alt+O.
+	const native: DescribeContext = {
+		cols: 120,
+		dark: true,
+		reduceMotion: false,
+		feature: () => false,
+		supports: () => true,
+	};
+	const fallback: DescribeContext = { ...native, supports: kind => kind !== "prefs" && kind !== "picker" };
+	const dirtyReason = "Save or discard advisor changes first.";
+
+	await pressAndRender("\r");
+	expect(screen()).toContain(file.path);
+	press("\r");
+	expect(screen()).toMatch(/Name +Review/);
+	press(back);
+	expect(screen()).not.toMatch(/Name +Review/);
+	press(forward);
+	expect(screen()).toMatch(/Name +Review/);
+	press(back);
+
+	press(" ");
+	expect(overlay.nativeSheet(native)).toBe(false); // No `aside`: only the fullscreen editor is visible.
+	const beforeVeto = overlay.describe(native);
+	if (beforeVeto.k !== "prefs") throw new Error("expected the fullscreen native file editor");
+	expect(beforeVeto.p?.lead).not.toBe(dirtyReason);
+	expect(overlay.describe(fallback).k).toBe("card");
+	press(back);
+	expect(screen()).toContain(file.path);
+	expect(screen()).not.toContain("Scope:");
+	expect(screen()).toContain("Save or discard");
+	expect(overlay.describe(native)).toMatchObject({ k: "prefs", p: { lead: dirtyReason } });
+	expect(overlay.describe(fallback).c).toContainEqual(
+		expect.objectContaining({ k: "text", p: expect.objectContaining({ spans: [{ t: dirtyReason, s: "warning" }] }) }),
+	);
+	await pressAndRender("s");
+	const afterSave = overlay.describe(native);
+	expect(afterSave.k === "prefs" && afterSave.p?.lead).toBe(beforeVeto.p?.lead);
+	press(back);
+	expect(screen()).toContain("[ User ]");
+	press("\x13"); // Ctrl+S: Project on the unlocked roster.
+	expect(screen()).toContain("[ Project ]");
+	press(forward);
+	expect(screen()).toContain(file.path);
+	press(" ");
+	press(back);
+	expect(screen()).not.toContain("Scope:");
+	expect(screen()).toContain("unsaved");
+	expect(screen()).toContain("Save or discard");
+	await pressAndRender("s");
+	press(back);
+	expect(screen()).not.toContain("Scope:");
+	expect(screen()).toContain("Return to the roster before changing scope");
+	press("\x1b"); // Explicitly unwind the file editor to its own scope.
+	expect(screen()).toContain("[ User ]");
+
+	await pressAndRender({ type: "activate", key: "", item: "role:default" });
+	expect(overlay.nativeSheet(fallback)).toBe(false);
+	const noticesBeforeBack = h.status.length;
+	press(back);
+	expect(h.status).toHaveLength(noticesBeforeBack + 1);
+	const roleReason = h.status.at(-1)!;
+	expect(overlay.describe(fallback)).toMatchObject({ k: "card", p: { role: "omp.overlay.advisor-activation-set" } });
+	expect(overlay.describe(fallback).c).toContainEqual(
+		expect.objectContaining({ k: "text", p: expect.objectContaining({ spans: [{ t: roleReason, s: "warning" }] }) }),
+	);
+	expect(overlay.describe(native).c).toContainEqual(
+		expect.objectContaining({ k: "picker", p: expect.objectContaining({ subtitle: roleReason }) }),
+	);
 });
 
 it("Ctrl-O/Ctrl-I revisit a saved preset's name field without applying presets", () => {
@@ -451,6 +641,57 @@ describe("controller menu timeline", () => {
 		expect(h.overlayStack).toHaveLength(2);
 		expect(h.status).toEqual(["Close this view first (Esc)"]);
 	});
+
+	it.each([
+		["model", "personality", "/personality"],
+		["providers", "live.persona", "/live configure"],
+	])(
+		"keeps %s persona editor under the Settings history owner, while %s can open standalone",
+		async (tab, row, command) => {
+			const h = harness({ getAvailableThinkingLevels: () => [], getAvailableModels: () => [] });
+			h.ctx.showPersonalityManager = () => h.controller.showPersonalityManager();
+			h.ctx.showPersonaConfigure = variant => h.controller.showPersonaConfigure(variant);
+			const settingsMount = h.nextMount();
+			h.controller.showSettingsSelector("project");
+			const settings = await settingsMount;
+			if (!(settings instanceof SettingsSelectorComponent)) throw new Error("Settings did not mount");
+			const action = (act: string, value: string) =>
+				settings.handleNativeEvent({ type: "action", key: "", act, value, mods: [] });
+			action("page", tab);
+			const ready = Promise.withResolvers<void>();
+			const cx = { cols: 110, dark: true, reduceMotion: true, supports: () => true, feature: () => false };
+			h.ctx.ui.requestRender = () => {
+				if (settings.describe(cx).c?.some(child => child instanceof PersonaConfigOverlayComponent)) ready.resolve();
+			};
+			action("edit", row);
+			await ready.promise;
+			expect(h.controller.navigateMenuHistory(-1)).toBe(true);
+			expect(h.status).toEqual(["Finish or cancel the prompt first"]);
+			expect(h.focused()).toBe(settings);
+			expect(h.overlayStack.map(entry => entry.component)).toEqual([settings]);
+			settings.handleInput("\x1b");
+			expect(h.focused()).toBe(settings);
+			expect(h.controller.navigateMenuHistory(-1)).toBe(true);
+			expect(h.overlayStack).toHaveLength(0);
+			expect(h.focused()).toBe(h.ctx.editor);
+			const restore = h.nextMount();
+			expect(h.controller.navigateMenuHistory(1)).toBe(true);
+			const restored = await restore;
+			if (!(restored instanceof SettingsSelectorComponent)) throw new Error("History did not restore Settings");
+			const prefs = restored.describe(cx);
+			expect(prefs.k === "prefs" && prefs.p?.page).toBe(tab);
+			restored.handleInput("\x1b");
+			expect(h.overlayStack).toHaveLength(0);
+
+			const standalone = h.nextMount();
+			await executeBuiltinSlashCommand(command, { ctx: h.ctx });
+			const editor = await standalone;
+			expect(editor).toBeInstanceOf(PersonaConfigOverlayComponent);
+			editor.handleInput?.("\x1b");
+			expect(h.overlayStack).toHaveLength(0);
+			expect(h.focused()).toBe(h.ctx.editor);
+		},
+	);
 
 	it("keeps an unregistered blocking overlay mounted without changing history", () => {
 		const h = harness();

@@ -2,15 +2,18 @@ import { beforeAll, describe, expect, it } from "bun:test";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { bindEffects } from "@oh-my-pi/pi-coding-agent/config/registry";
 import { cfgLanguage } from "@oh-my-pi/pi-coding-agent/modes/settings";
+import { findUnknownSlashCommand } from "@oh-my-pi/pi-coding-agent/modes/utils/unknown-slash-command";
 import {
-	BUILTIN_SLASH_COMMANDS,
+	buildTuiBuiltinSlashCommands,
 	executeBuiltinSlashCommand,
+	getTuiBuiltinReservedNames,
+	lookupBuiltinSlashCommand,
 	type TuiSlashCommandRuntime,
 } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
 import { CombinedAutocompleteProvider } from "@oh-my-pi/pi-tui/autocomplete";
 import { ensureTheme } from "@oh-my-pi/pi-tui/theme";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { getLocale, setLocale, t } from "@oh-my-pi/pi-utils/i18n";
+import { getLocale, setLocale } from "@oh-my-pi/pi-utils/i18n";
 
 beforeAll(ensureTheme);
 
@@ -27,13 +30,13 @@ function setup(settings: Settings) {
 			showError: (message: string) => errors.push(message),
 		},
 	} as unknown as TuiSlashCommandRuntime;
-	const provider = new CombinedAutocompleteProvider([...BUILTIN_SLASH_COMMANDS], process.cwd());
+	const provider = () => new CombinedAutocompleteProvider([...buildTuiBuiltinSlashCommands()], process.cwd());
 	return {
 		statuses,
 		errors,
 		provider,
 		run: (text: string) => executeBuiltinSlashCommand(text, runtime),
-		suggest: (text: string) => provider.getSuggestions([text], 0, text.length),
+		suggest: (text: string) => provider().getSuggestions([text], 0, text.length),
 		dispose() {
 			release();
 			setLocale(previousLocale);
@@ -42,43 +45,46 @@ function setup(settings: Settings) {
 }
 
 describe("/language and /idioma", () => {
-	it("executes either spelling in either language and changes the UI and picker immediately", async () => {
+	it("lists only the current spelling and executes the selected completion", async () => {
 		const harness = setup(Settings.isolated());
 		try {
-			for (const [visible, hidden, change, changeBack] of [
-				["idioma", "language", "/language eSPaNoL", "/idioma INGLÉS"],
-				["idioma", "language", "/idioma SpAnIsH", "/language en"],
-			]) {
-				expect((await harness.suggest("/"))?.items.map(item => item.value)).toContain(visible);
-				expect((await harness.suggest("/"))?.items.map(item => item.value)).not.toContain(hidden);
-				expect(
-					harness.provider
-						.trySyncSlashCompletion(`/${hidden}`)
-						?.items.every(item => item.value !== hidden && item.preserveInputOnSubmit) ?? true,
-				).toBe(true);
-				expect(await harness.run(change)).toBe(true);
-				expect(t("composer.placeholder")).toBe("Escribe un mensaje…");
-				expect((await harness.suggest("/"))?.items.map(item => item.value)).toContain(hidden);
-				expect((await harness.suggest("/"))?.items.map(item => item.value)).not.toContain(visible);
-				expect(
-					harness.provider
-						.trySyncSlashCompletion(`/${visible}`)
-						?.items.every(item => item.value !== visible && item.preserveInputOnSubmit) ?? true,
-				).toBe(true);
-				expect(await harness.run(changeBack)).toBe(true);
-				expect(t("composer.placeholder")).toBe("Write a message…");
+			for (const [locale, visible, search] of [
+				["en", "language", ["idioma", "sprache"]],
+				["es", "idioma", ["language", "SprACHe"]],
+			] as const) {
+				setLocale(locale);
+				const provider = harness.provider();
+				const names = (await provider.getSuggestions(["/"], 0, 1))?.items.map(item => item.value);
+				expect(names?.filter(name => ["language", "idioma", "sprache"].includes(name))).toEqual([visible]);
+				for (const tag of search) {
+					const input = `/${tag}`;
+					const result = await provider.getSuggestions([input], 0, input.length);
+					expect(provider.trySyncSlashCompletion(input)?.items.map(item => item.value)).toEqual(
+						result?.items.map(item => item.value),
+					);
+					const item = result?.items[0];
+					expect(item?.value).toBe(visible);
+					expect(Bun.stripANSI(item?.label ?? "").split(" ")[0]).toBe(visible);
+					expect(item?.descriptionMatch).toBeUndefined();
+					const completion = provider.applyCompletion([input], 0, input.length, item!, result!.prefix);
+					expect(completion.lines).toEqual([`/${visible} `]);
+					expect(await harness.run(completion.lines[0]!)).toBe(true);
+					expect(harness.statuses.at(-1)).toStartWith(
+						locale === "en" ? "Current language: English" : "Idioma actual: Español",
+					);
+				}
 			}
 		} finally {
 			harness.dispose();
 		}
 	});
 
-	it("completes language arguments for visible and hidden spellings in both modes", async () => {
+	it("completes arguments for the canonical ID and the currently invocable local spelling", async () => {
 		const harness = setup(Settings.isolated());
 		try {
 			for (const locale of ["en", "es"] as const) {
 				setLocale(locale);
-				for (const alias of ["language", "idioma"]) {
+				for (const alias of locale === "en" ? ["language"] : ["language", "idioma"]) {
 					const available = await harness.suggest(`/${alias} `);
 					expect(available?.items.map(item => [item.value, item.label])).toEqual([
 						["en", "English"],
@@ -93,12 +99,35 @@ describe("/language and /idioma", () => {
 		}
 	});
 
+	it("keeps tags out of dispatch, reserved names and headless lookup", async () => {
+		const harness = setup(Settings.isolated());
+		try {
+			expect(await harness.run("/idioma es")).toBe(false);
+			expect(await harness.run("/Sprache es")).toBe(false);
+			expect(await harness.suggest("/idioma esp")).toBeNull();
+			expect(getTuiBuiltinReservedNames().has("idioma")).toBe(false);
+			expect(findUnknownSlashCommand("/idioma", getTuiBuiltinReservedNames())?.name).toBe("idioma");
+			expect(await harness.run("/language eSPaNoL")).toBe(true);
+			expect(getLocale()).toBe("es");
+			expect(getTuiBuiltinReservedNames().has("idioma")).toBe(true);
+			expect(getTuiBuiltinReservedNames().has("IDIOMA")).toBe(false);
+			expect(await harness.run("/IDIOMA INGLÉS")).toBe(false);
+			expect(lookupBuiltinSlashCommand("idioma")).toBeUndefined();
+			expect(lookupBuiltinSlashCommand("language")?.name).toBe("language");
+			expect(findUnknownSlashCommand("/languag", getTuiBuiltinReservedNames())?.suggestion).toBe("idioma");
+			expect(await harness.run("/idioma INGLÉS")).toBe(true);
+			expect(getLocale()).toBe("en");
+		} finally {
+			harness.dispose();
+		}
+	});
+
 	it("uses the same persisted language setting as Settings", async () => {
 		using temp = TempDir.createSync("@npi-language-");
 		const options = { cwd: temp.path(), agentDir: temp.join("agent") };
 		const harness = setup(await Settings.loadIsolated(options));
 		try {
-			await harness.run("/idioma es");
+			await harness.run("/language es");
 			expect(getLocale()).toBe("es");
 			expect(cfgLanguage.get(await Settings.loadReadOnly(options))).toBe("es");
 			await harness.run("/language English");
@@ -138,7 +167,7 @@ describe("/language and /idioma", () => {
 			expect(harness.statuses).toEqual([
 				"Current language: English. Choices: English / Inglés (en), Español / Spanish (es).",
 			]);
-			expect(await harness.run("/idioma Klingon")).toBe(true);
+			expect(await harness.run("/language Klingon")).toBe(true);
 			expect(harness.errors).toEqual([
 				"Unknown language: Klingon. Choose from: English / Inglés (en), Español / Spanish (es).",
 			]);
