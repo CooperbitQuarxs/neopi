@@ -10,15 +10,18 @@
  * {@link PersonaConfigDoc}; disk and session effects flow only through the host
  * `save` callback.
  *
- * Two variants share the overlay: `persona` (session system-prompt personas
- * with a mode, inline or file source, and literal) and `live` (instruction
- * sets for the live voice model, including an immutable built-in default).
+ * Three variants share the overlay: `persona` (session system-prompt personas
+ * with a mode, inline or file source, and literal), `live` (instruction sets
+ * for the live voice model, including an immutable built-in default) and
+ * `personality` (scoped style injections).
  */
 import { t } from "@oh-my-pi/pi-utils/i18n";
-import type { Model } from "@oh-my-pi/pi-ai";
-import { buildBrowserItems, ModelBrowser, type ModelBrowserSource } from "./model-browser";
-import { interruptKey } from "../chrome/keybinding-hints";
-import { matchesAppInterrupt } from "../keybinding-matchers";
+import {
+	AuthorGeneration,
+	type AuthorGenerationDeps,
+	type AuthorGenerationRequest,
+	type AuthorReference,
+} from "./author-generation";
 import {
 	type Component,
 	extractPrintableText,
@@ -42,6 +45,7 @@ import { Stack } from "../components/layout/stack";
 import { MenuKeyReader, isMenuHistoryParticipant, type MenuNavAction } from "../components/menu-navigation";
 import { MenuHelp, menuHintLines } from "../components/menu-hints";
 import type { SelectListNavigationState } from "../components/select-list";
+import type { DescribeContext, NativeNode, NativeUiEvent } from "../native/node";
 
 export type PersonaConfigVariant = "persona" | "live" | "personality";
 export type PersonaConfigMode = "replace" | "prepend" | "append" | "literal-substitute";
@@ -136,23 +140,15 @@ export interface PersonaConfigCallbacks {
 	requestRender: () => void;
 }
 
-export interface PersonaGenerationReference {
-	id: string;
-	label: string;
-}
-
-export interface PersonaGenerationRequest {
-	model: Model;
-	references: string[];
-	description: string;
+export interface PersonaGenerationRequest extends AuthorGenerationRequest {
+	/** Snapshot of the unsaved draft, so references can include entries not yet on disk. */
 	doc: PersonaConfigDoc;
-	signal: AbortSignal;
 }
 
+/** Live and personality generation adapt selected references; ordinary personas may start from a brief alone. */
 export interface PersonaGenerationDeps {
-	getAvailableModels: () => Model[];
-	browserSource: ModelBrowserSource;
-	references: (doc: PersonaConfigDoc) => Promise<PersonaGenerationReference[]>;
+	author: AuthorGenerationDeps;
+	references: (doc: PersonaConfigDoc) => Promise<readonly AuthorReference[]>;
 	generate: (request: PersonaGenerationRequest) => Promise<string>;
 }
 
@@ -166,7 +162,7 @@ export interface PersonaConfigDeps {
 	protocolMarker?: string;
 	/** `live` variant only: defaults for a newly created entry. */
 	newEntrySources?: () => { fields: PersonaSourceField[]; raw: unknown };
-	/** Optional live-persona generation; no generation runs until explicitly submitted. */
+	/** Optional authoring; no generation runs until explicitly submitted. */
 	generation?: PersonaGenerationDeps;
 }
 
@@ -194,10 +190,7 @@ type Screen =
 	| "literal"
 	| "liveModel"
 	| "liveVoice"
-	| "mode"
-	| "generator"
-	| "references"
-	| "description";
+	| "mode";
 
 interface PersonaNavigationContext {
 	screen: Screen;
@@ -219,7 +212,6 @@ interface PersonaNavigationSnapshot {
 	previewFocused: boolean;
 	lists: [string, PersonaListState][];
 	content: unknown;
-	generation?: { model?: Model; references: PersonaGenerationReference[]; selected: string[]; description: string };
 }
 
 export class PersonaConfigOverlayComponent implements Component {
@@ -254,18 +246,16 @@ export class PersonaConfigOverlayComponent implements Component {
 	#creation: PersonaNavigationContext["creation"];
 	#restoringNavigation = false;
 	#yankedPersonality?: PersonaConfigEntry;
-	#generationModel: Model | undefined;
-	#generationReferences: PersonaGenerationReference[] = [];
-	#generationSelected = new Set<string>();
-	#generationDescription = "";
-	#generationAbort: AbortController | undefined;
+	/** Mounted over the current page; never a history page, so open and cancel record no visit. */
+	#author: AuthorGeneration<string> | undefined;
 	onNavigationVisit?: (page: string, previousSnapshot: unknown) => void;
 
 	#bodyRowsLast = 3;
 	#renderActivePane = (width: number, height: number | undefined): readonly string[] => {
 		const rows = Math.max(0, Math.floor(height ?? this.#bodyRowsLast));
-		if (this.#active instanceof SelectList) this.#active.setMaxVisible(Math.max(1, rows - 1));
-		const lines = [...this.#active.render(width)];
+		if (this.#author) this.#author.setHeight(rows);
+		else if (this.#active instanceof SelectList) this.#active.setMaxVisible(Math.max(1, rows - 1));
+		const lines = [...(this.#author ?? this.#active).render(width)];
 		while (lines.length < rows) lines.push("");
 		return lines.slice(0, rows);
 	};
@@ -332,11 +322,14 @@ export class PersonaConfigOverlayComponent implements Component {
 			this.#cb.cycleScope && this.#screen === "list" && !textFocused && !this.#dirty && this.#pendingDelete === null
 				? t("overlaysModel.personaConfig.scopeHint")
 				: "";
+		// The mounted author panel carries its own key hints; the list's hints would advertise blocked keys.
 		const footerLines = menuHintLines(
 			this.#footerNote?.text ??
-				`${this.#footerHint}${scopeHint}${textFocused ? "" : t("overlaysModel.personaConfig.helpSuffix")}`,
+				(this.#author
+					? ""
+					: `${this.#footerHint}${scopeHint}${textFocused ? "" : t("overlaysModel.personaConfig.helpSuffix")}`),
 			Math.max(1, width - 4),
-			textFocused ? "" : undefined,
+			textFocused || this.#author ? "" : undefined,
 		);
 		const bodyRows = Math.max(3, height - 3 - footerLines.length);
 		this.#bodyRowsLast = bodyRows;
@@ -358,8 +351,9 @@ export class PersonaConfigOverlayComponent implements Component {
 				preview:
 					this.#screen === "list" && this.#previewFocused ? t("overlaysModel.personaConfig.previewSuffix") : "",
 			}) + (this.#deps.variant === "personality" ? uiProvenanceSuffix("features", "personality-editor", true) : "");
-		this.#split.setNarrowPane(this.#screen === "list" ? undefined : "left");
-		this.#split.setSplitAt(this.#screen === "list" ? 0 : Number.MAX_SAFE_INTEGER);
+		const split = this.#screen === "list" && !this.#author;
+		this.#split.setNarrowPane(split ? undefined : "left");
+		this.#split.setSplitAt(split ? 0 : Number.MAX_SAFE_INTEGER);
 		this.#split.setHeight(bodyRows);
 		const geometry = this.#split.measure(width);
 		const isSplit = geometry.mode === "split";
@@ -386,13 +380,10 @@ export class PersonaConfigOverlayComponent implements Component {
 	// ───────────────────────────── input ─────────────────────────────
 
 	handleInput(data: string): void {
-		if (this.#generationAbort) {
-			if (matchesAppInterrupt(data)) {
-				this.#generationAbort.abort();
-				this.#generationAbort = undefined;
-				if (this.#screen === "generator") this.#showGenerator();
-				else this.#showDescription();
-			}
+		if (this.#author) {
+			// Frame-relative pointer routing; everything else, including scope and history keys, belongs to the panel.
+			if (data.startsWith("\x1b[<")) routeSgrMouseInput(data, event => this.#routeMouseEvent(event));
+			else this.#author.handleInput(data);
 			return;
 		}
 		if (this.#saving) return;
@@ -587,15 +578,6 @@ export class PersonaConfigOverlayComponent implements Component {
 		}
 		if (action?.kind === "toggle" && active instanceof SelectList) {
 			const item = active.getSelectedItem();
-			if (this.#screen === "references") {
-				if (item?.value.startsWith("reference:")) {
-					const id = item.value.slice("reference:".length);
-					if (this.#generationSelected.has(id)) this.#generationSelected.delete(id);
-					else this.#generationSelected.add(id);
-					this.#showReferences(item.value);
-				}
-				return;
-			}
 			if (item?.value === "delete") return;
 			if (this.#screen === "list") {
 				const match = /^entry:(\d+)$/.exec(item?.value ?? "");
@@ -650,6 +632,7 @@ export class PersonaConfigOverlayComponent implements Component {
 	}
 
 	pasteText(text: string): void {
+		if (this.#author) return this.#author.pasteText(text);
 		if (this.#saving) return;
 		if (this.#active instanceof HookEditorComponent) this.#active.pasteText(text);
 	}
@@ -658,6 +641,10 @@ export class PersonaConfigOverlayComponent implements Component {
 		const hit = this.#frame.locate(event.row, event.col);
 		if (hit && hit.index === 1) {
 			const pane = this.#split.locate(hit.line, hit.col);
+			if (this.#author) {
+				if (pane?.pane === "left") this.#author.routeMouse(event, pane.line, pane.col);
+				return true;
+			}
 			if (pane?.pane === "right") {
 				if (event.leftClick || event.wheel !== null) this.#previewFocused = true;
 				if (event.wheel !== null) this.#applyPreviewMotion({ kind: "scroll", delta: event.wheel });
@@ -1073,9 +1060,7 @@ export class PersonaConfigOverlayComponent implements Component {
 
 	#onListSelect(value: string): void {
 		if (value === "generate") {
-			this.#generationSelected.clear();
-			this.#generationDescription = "";
-			this.#showGenerator();
+			this.#openAuthor();
 			return;
 		}
 		if (value === "add") {
@@ -1181,115 +1166,59 @@ export class PersonaConfigOverlayComponent implements Component {
 		this.#setScreen("name", input, t("overlaysModel.personaConfig.newEntryHint", { noun: this.#getNoun() }));
 	}
 
-	#showGenerator(): void {
+	/** Where Save will write the generated draft; the destination is fixed while the panel is mounted. */
+	#destination(): string {
+		if (this.#deps.variant === "persona") return t("overlaysModel.personaConfig.destinationPersona");
+		if (this.#deps.variant === "live") return t("overlaysModel.personaConfig.destinationLive");
+		const scope = this.#cb.editingScope?.() ?? "project";
+		return t("overlaysModel.personaConfig.destinationPersonality", {
+			scope: t(`overlaysModel.controller.scope.${scope === "global" ? "user" : scope}`),
+		});
+	}
+
+	#openAuthor(): void {
 		const deps = this.#deps.generation;
-		if (!deps) return this.#showList();
-		const picker = new ModelBrowser(deps.browserSource, {});
-		picker.setItems(buildBrowserItems(deps.getAvailableModels()));
-		picker.onActivate = item => {
-			this.#generationModel = item.model;
-			const controller = new AbortController();
-			this.#generationAbort = controller;
-			this.#flash(t("overlaysModel.personaConfig.loadingReferences", { key: interruptKey() }), "success");
-			void deps
-				.references(this.#doc)
-				.then(references => {
-					if (controller.signal.aborted) return;
-					this.#generationAbort = undefined;
-					this.#generationReferences = references;
-					this.#showReferences();
-				})
-				.catch(error => {
-					if (controller.signal.aborted) return;
-					this.#generationAbort = undefined;
-					this.#flash(error instanceof Error ? error.message : String(error));
+		if (!deps || this.#author) return;
+		this.#keys.reset();
+		this.#footerNote = undefined;
+		this.#author = new AuthorGeneration<string>(this.#tui, {
+			kind: this.#deps.variant,
+			deps: deps.author,
+			destination: this.#destination(),
+			references: () => deps.references(structuredClone(this.#doc)),
+			// Live and personality adapt selected examples; an ordinary persona may start from a brief alone.
+			requirement: this.#deps.variant === "persona" ? "brief-or-reference" : "references",
+			externalEditor: this.#deps.externalEditor,
+			run: async request => {
+				const content = await deps.generate({ ...request, doc: structuredClone(this.#doc) });
+				if (!content.trim()) throw new Error(t("overlaysModel.personaConfig.emptyGenerator"));
+				return content;
+			},
+			onResult: content => {
+				this.#author = undefined;
+				const fresh = this.#deps.newEntrySources?.();
+				this.#doc.entries.push({
+					name: this.#uniqueName("generated-persona"),
+					mode: "replace",
+					sourceKind: "inline",
+					content,
+					path: "",
+					literal: "",
+					inheritToTasks: false,
+					sources: fresh?.fields,
+					sourcesRaw: fresh?.raw,
 				});
-		};
-		picker.onCancel = () => this.#showList("generate");
-		this.#setScreen("generator", picker, t("overlaysModel.personaConfig.generatorModelHint"));
-	}
-
-	#showReferences(selectedValue?: string): void {
-		const items: SelectItem[] = this.#generationReferences.map(reference => ({
-			value: `reference:${reference.id}`,
-			label: `${this.#generationSelected.has(reference.id) ? "☑" : "☐"} ${reference.label}`,
-		}));
-		items.push({ value: "continue", label: t("overlaysModel.personaConfig.describePersonaNext") });
-		const list = new SelectList(items, Math.max(1, items.length), getSelectListTheme(), { search: "always" });
-		if (selectedValue)
-			list.setSelectedIndex(
-				Math.max(
-					0,
-					items.findIndex(item => item.value === selectedValue),
-				),
-			);
-		list.onSelect = item => {
-			if (item.value !== "continue") {
-				const id = item.value.slice("reference:".length);
-				if (this.#generationSelected.has(id)) this.#generationSelected.delete(id);
-				else this.#generationSelected.add(id);
-				this.#showReferences(item.value);
-			} else if (this.#generationSelected.size === 0) {
-				this.#flash(t("overlaysModel.personaConfig.selectReference"));
-			} else this.#showDescription();
-		};
-		list.onCancel = () => this.#showGenerator();
-		this.#setScreen("references", list, t("overlaysModel.personaConfig.referenceHint"));
-	}
-
-	#showDescription(): void {
-		const input = new Input();
-		input.setValue(this.#generationDescription);
-		input.onEscape = () => {
-			this.#generationDescription = input.getValue();
-			this.#showReferences("continue");
-		};
-		input.onSubmit = description => {
-			this.#generationDescription = description;
-			const deps = this.#deps.generation;
-			const model = this.#generationModel;
-			if (!description.trim()) return this.#flash(t("overlaysModel.personaConfig.describePersona"));
-			if (!deps || !model) return this.#showGenerator();
-			const controller = new AbortController();
-			this.#generationAbort = controller;
-			this.#flash(t("overlaysModel.personaConfig.generating", { key: interruptKey() }), "success");
-			void deps
-				.generate({
-					model,
-					references: [...this.#generationSelected],
-					description,
-					doc: structuredClone(this.#doc),
-					signal: controller.signal,
-				})
-				.then(content => {
-					if (controller.signal.aborted) return;
-					this.#generationAbort = undefined;
-					if (!content.trim()) {
-						this.#flash(t("overlaysModel.personaConfig.emptyGenerator"));
-						return;
-					}
-					const fresh = this.#deps.newEntrySources?.();
-					this.#doc.entries.push({
-						name: this.#uniqueName("generated-persona"),
-						mode: "replace",
-						sourceKind: "inline",
-						content,
-						path: "",
-						literal: "",
-						inheritToTasks: false,
-						sources: fresh?.fields,
-						sourcesRaw: fresh?.raw,
-					});
-					this.#dirty = true;
-					this.#showDetail(this.#doc.entries.length - 1, "name");
-				})
-				.catch(error => {
-					if (controller.signal.aborted) return;
-					this.#generationAbort = undefined;
-					this.#flash(error instanceof Error ? error.message : String(error));
-				});
-		};
-		this.#setScreen("description", input, t("overlaysModel.personaConfig.generatorDescriptionHint"));
+				this.#dirty = true;
+				this.#showDetail(this.#doc.entries.length - 1, "name");
+			},
+			onCancel: () => {
+				this.#author = undefined;
+				this.#keys.reset();
+				this.#cb.requestRender();
+			},
+			requestRender: () => this.#cb.requestRender(),
+		});
+		this.#cb.requestRender();
 	}
 
 	// ───────────────────────────── detail ────────────────────────────
@@ -1704,7 +1633,7 @@ export class PersonaConfigOverlayComponent implements Component {
 	get blocksMenuHistory(): boolean {
 		return (
 			this.#saving ||
-			this.#generationAbort !== undefined ||
+			this.#author !== undefined ||
 			(isMenuHistoryParticipant(this.#active) && this.#active.blocksMenuHistory === true)
 		);
 	}
@@ -1717,12 +1646,6 @@ export class PersonaConfigOverlayComponent implements Component {
 			previewScroll: this.#previewScroll,
 			previewFocused: this.#previewFocused,
 			lists: structuredClone([...this.#listStates]),
-			generation: {
-				model: this.#generationModel,
-				references: structuredClone(this.#generationReferences),
-				selected: [...this.#generationSelected],
-				description: this.#generationDescription,
-			},
 			content:
 				this.#active instanceof Input
 					? { value: this.#active.getValue(), cursor: this.#active.getCursor() }
@@ -1733,7 +1656,7 @@ export class PersonaConfigOverlayComponent implements Component {
 	}
 
 	restoreNavigation(snapshot: unknown): void {
-		if (this.#generationAbort) return;
+		if (this.#author) return;
 		if (typeof snapshot !== "object" || snapshot === null) return;
 		const state = snapshot as PersonaNavigationSnapshot;
 		if (!state.context || !state.doc || !Array.isArray(state.doc.entries)) return;
@@ -1748,21 +1671,8 @@ export class PersonaConfigOverlayComponent implements Component {
 			this.#closeArmed = false;
 			this.#entryIndex = state.context.entryIndex;
 			this.#creation = state.context.creation;
-			this.#generationModel = state.generation?.model;
-			this.#generationReferences = structuredClone(state.generation?.references ?? []);
-			this.#generationSelected = new Set(state.generation?.selected);
-			this.#generationDescription = state.generation?.description ?? "";
 			const index = state.context.entryIndex;
 			switch (state.context.screen) {
-				case "generator":
-					this.#showGenerator();
-					break;
-				case "references":
-					this.#showReferences();
-					break;
-				case "description":
-					this.#showDescription();
-					break;
 				case "detail":
 					if (index !== undefined) this.#showDetail(index);
 					else this.#showList();
@@ -1823,9 +1733,29 @@ export class PersonaConfigOverlayComponent implements Component {
 		}
 	}
 
+	/** Native terminals see the mounted author panel; otherwise the editor keeps its row rendering. */
+	describe(_cx: DescribeContext): NativeNode | null {
+		return this.#author?.describe() ?? null;
+	}
+
+	handleNativeEvent(event: NativeUiEvent): void {
+		this.#author?.handleNativeEvent(event);
+	}
+
+	/** Teardown never fires panel callbacks: an aborted run cannot land a late draft. */
+	#disposeAuthor(): void {
+		this.#author?.dispose();
+		this.#author = undefined;
+	}
+
 	leaveMenu(): void {
+		this.#disposeAuthor();
 		this.#keys.reset();
 		this.#pendingDelete = null;
 		this.#closeArmed = false;
+	}
+
+	dispose(): void {
+		this.#disposeAuthor();
 	}
 }

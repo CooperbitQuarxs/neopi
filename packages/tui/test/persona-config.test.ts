@@ -1,6 +1,8 @@
 import { getMenuSearchVimMode, setMenuSearchVimMode } from "@oh-my-pi/pi-tui/components/menu-navigation";
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from "bun:test";
-import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
+import { t } from "@oh-my-pi/pi-utils/i18n";
+import { AuthorOverrideMemory, type AuthorGenerationDeps } from "../src/overlays/author-generation";
 import type { PersonaGenerationDeps, PersonaGenerationRequest } from "../src/overlays/persona-config";
 import type { TUI } from "../src/index";
 import {
@@ -52,6 +54,7 @@ function makeOverlay(
 			stop() {
 				lifecycle.stops++;
 			},
+			terminal: { rows: 40, columns: 100 },
 		} as unknown as TUI,
 		{ variant, ...deps },
 		doc,
@@ -589,34 +592,27 @@ describe("PersonaConfigOverlayComponent", () => {
 	}
 });
 
-describe("live persona generation", () => {
-	const model = buildModel({
-		id: "generator",
-		name: "Generator",
-		provider: "test",
-		api: "ollama-chat",
-		baseUrl: "https://example.test",
-		reasoning: false,
-		input: ["text"],
-		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-		contextWindow: 128000,
-		maxTokens: 8192,
-	});
+describe("persona generation through the author panel", () => {
+	const author: AuthorGenerationDeps = {
+		browserSource: {
+			revision: 0,
+			defaultThinkingLevel: "high",
+			modelProviderOrder: [],
+			knownRoleIds: [],
+			mruOrder: [],
+			modelPerf: new Map(),
+			getModelRole: () => undefined,
+			getRoleInfo: role => ({ name: role, section: "chat", accepts: () => true }),
+			defaultRoleChain: () => [],
+			resolveRoleValue: () => ({ model: undefined, explicitThinkingLevel: false }),
+		},
+		models: () => [],
+		preview: () => ({ selector: "test/author", effort: ThinkingLevel.High }),
+		memory: new AuthorOverrideMemory(),
+	};
 	function generator(generate: PersonaGenerationDeps["generate"]): PersonaGenerationDeps {
 		return {
-			getAvailableModels: () => [model],
-			browserSource: {
-				revision: 0,
-				defaultThinkingLevel: "high",
-				modelProviderOrder: [],
-				knownRoleIds: [],
-				mruOrder: [],
-				modelPerf: new Map(),
-				getModelRole: () => undefined,
-				getRoleInfo: role => ({ name: role, section: "chat", accepts: () => true }),
-				defaultRoleChain: () => [],
-				resolveRoleValue: () => ({ model: undefined, explicitThinkingLevel: false }),
-			},
+			author,
 			references: async () => [
 				{ id: "default", label: "Default live template" },
 				{ id: "custom", label: "A creative existing prompt" },
@@ -624,77 +620,160 @@ describe("live persona generation", () => {
 			generate,
 		};
 	}
+	type Press = (...keys: string[]) => void;
+	/** Brief row → multiline editor → Ctrl+Q keeps the brief and highlights Generate. */
+	function writeBrief(press: Press, brief: string) {
+		press("\x1b[H", ENTER, brief, "\x11");
+	}
+	/** References row → load → mark rows (Done is the top row) → back home. */
+	async function markReferences(press: Press, rows: readonly number[]) {
+		press("\x1b[H", DOWN, ENTER);
+		await Bun.sleep(0);
+		for (const row of rows) {
+			press("\x1b[H");
+			for (let i = 0; i <= row; i++) press(DOWN);
+			press(SPACE);
+		}
+		press(ESC);
+	}
 
 	it.each([
 		["template only", [0], ["default"]],
 		["existing only", [1], ["custom"]],
 		["combined", [0, 1], ["default", "custom"]],
-	] as const)("generates from %s in generator → references → description order", async (_label, chosen, expected) => {
+	] as const)(
+		"generates a live persona from %s with the author role and no model picker",
+		async (_label, rows, expected) => {
+			const requests: PersonaGenerationRequest[] = [];
+			const doc = { entries: [entry("default", { builtin: true })] };
+			const h = makeOverlay(doc, "live", {
+				generation: generator(async request => {
+					requests.push(request);
+					return "New spoken instructions.";
+				}),
+				newEntrySources: () => ({
+					fields: [{ key: "irc", label: "IRC", kind: "boolean", value: true }],
+					raw: { irc: true },
+				}),
+			});
+			h.press(DOWN, DOWN, ENTER);
+			expect(h.frame()).toContain(t("overlaysModel.personaConfig.destinationLive"));
+			expect(h.frame()).toContain("test/author");
+			await markReferences(h.press, rows);
+			writeBrief(h.press, "A witty navigator");
+			expect(requests).toHaveLength(0);
+			h.press(ENTER);
+			await Bun.sleep(0);
+			expect(requests).toHaveLength(1);
+			expect(requests[0]?.target).toEqual({ kind: "role" });
+			expect(requests[0]?.references).toEqual([...expected]);
+			expect(requests[0]?.description).toBe("A witty navigator");
+			expect(doc.entries).toHaveLength(2);
+			expect(h.saved).toHaveLength(0);
+			expect(h.overlay.navigationSnapshot().context.screen).toBe("detail");
+			// Enter immediately edits Name; only an explicit Save writes the draft, and it is never activated.
+			h.press(ENTER, "\x15", "navigator", ENTER, DOWN, DOWN, ENTER);
+			h.press(" Revised.", "\x11", "s");
+			await Bun.sleep(0);
+			expect(h.saved[0]?.entries[1]?.name).toBe("navigator");
+			expect(h.saved[0]?.entries[1]?.content).toContain("Revised.");
+			expect(h.saved[0]?.entries[1]?.sourcesRaw).toEqual({ irc: true });
+			expect(h.saved[0]?.active).toBeUndefined();
+		},
+	);
+
+	it("keeps references required for live generation", async () => {
 		const requests: PersonaGenerationRequest[] = [];
-		const doc = { entries: [entry("default", { builtin: true })] };
-		const h = makeOverlay(doc, "live", {
+		const h = makeOverlay({ entries: [] }, "live", {
 			generation: generator(async request => {
 				requests.push(request);
-				return "New spoken instructions.";
+				return "unused";
 			}),
-			newEntrySources: () => ({
-				fields: [{ key: "irc", label: "IRC", kind: "boolean", value: true }],
-				raw: { irc: true },
+		});
+		h.press(DOWN, ENTER);
+		writeBrief(h.press, "Brief only");
+		h.press(ENTER);
+		await Bun.sleep(0);
+		expect(requests).toHaveLength(0);
+		expect(h.frame()).toContain(t("overlaysModel.author.referenceRequired"));
+	});
+
+	it("adds ordinary persona generation that starts from a brief alone", async () => {
+		const requests: PersonaGenerationRequest[] = [];
+		const doc = { entries: [entry("reviewer")], active: "reviewer" };
+		const h = makeOverlay(doc, "persona", {
+			generation: generator(async request => {
+				requests.push(request);
+				return "Review with care.";
 			}),
 		});
 		h.press(DOWN, DOWN, ENTER);
-		expect(h.frame()).toContain("Select Generator Model");
-		expect(h.frame()).not.toContain("Describe Persona");
+		expect(h.frame()).toContain(t("overlaysModel.personaConfig.destinationPersona"));
+		writeBrief(h.press, "A terse reviewer");
 		h.press(ENTER);
 		await Bun.sleep(0);
-		expect(h.frame()).toContain("Select Reference Models");
-		expect(requests).toHaveLength(0);
-		for (const index of chosen) {
-			h.press("\x1b[H");
-			for (let i = 0; i < index; i++) h.press(DOWN);
-			h.press(SPACE);
-		}
-		h.press("G", ENTER);
-		expect(h.frame()).toContain("Describe Persona");
-		h.press("A witty navigator", ENTER);
-		await Bun.sleep(0);
-		expect(requests).toHaveLength(1);
-		expect(requests[0]?.model.id).toBe("generator");
-		expect(requests[0]?.references).toEqual([...expected]);
-		expect(requests[0]?.description).toBe("A witty navigator");
-		expect(doc.entries).toHaveLength(2);
+		expect(requests[0]?.references).toEqual([]);
+		expect(requests[0]?.description).toBe("A terse reviewer");
+		expect(doc.entries[1]?.content).toBe("Review with care.");
+		expect(doc.active).toBe("reviewer");
 		expect(h.saved).toHaveLength(0);
-		expect(h.overlay.navigationSnapshot().context.screen).toBe("detail");
-		// Enter immediately edits Name, not Instructions or the active selection.
-		h.press(ENTER, "\x15", "navigator", ENTER, DOWN, DOWN, ENTER);
-		h.press(" Revised.", "\x11", "s");
-		await Bun.sleep(0);
-		expect(h.saved[0]?.entries[1]?.name).toBe("navigator");
-		expect(h.saved[0]?.entries[1]?.content).toContain("Revised.");
-		expect(h.saved[0]?.entries[1]?.sourcesRaw).toEqual({ irc: true });
-		expect(h.saved[0]?.active).toBeUndefined();
 	});
 
-	it("requires a reference and preserves description and choices on back/history", async () => {
-		const h = makeOverlay({ entries: [] }, "live", { generation: generator(async () => "unused") });
-		h.press(DOWN, ENTER, ENTER);
+	it("names the personality editing scope as the destination", () => {
+		const h = makeOverlay(
+			{ entries: [entry("work")], active: "work" },
+			"personality",
+			{ generation: generator(async () => "unused") },
+			{ editingScope: () => "session" },
+		);
+		h.press(DOWN, DOWN, ENTER);
+		expect(h.frame()).toContain(
+			t("overlaysModel.personaConfig.destinationPersonality", {
+				scope: t("overlaysModel.controller.scope.session"),
+			}),
+		);
+	});
+
+	it("blocks scope cycling and history while mounted, and opening or cancelling records no visit", async () => {
+		let cycles = 0;
+		const doc = { entries: [entry("default", { builtin: true })] };
+		const h = makeOverlay(
+			doc,
+			"live",
+			{ generation: generator(async () => "unused") },
+			{
+				cycleScope: async () => {
+					cycles++;
+					return structuredClone(doc);
+				},
+			},
+		);
+		const visits: string[] = [];
+		h.overlay.onNavigationVisit = page => visits.push(page);
+		const list = h.overlay.navigationSnapshot();
+		h.press(DOWN, DOWN, ENTER);
+		expect(visits).toEqual([]);
+		expect(h.overlay.blocksMenuHistory).toBe(true);
+		h.press("\x13");
 		await Bun.sleep(0);
-		h.press("G", ENTER);
-		expect(h.frame()).toContain("Select at least one reference");
-		h.press("\x1b[H", SPACE, "G", ENTER, "Keep my words");
-		const snapshot = h.overlay.navigationSnapshot();
+		expect(cycles).toBe(0);
+		h.overlay.restoreNavigation(list);
+		expect(h.frame()).toContain(t("overlaysModel.personaConfig.destinationLive"));
 		h.press(ESC);
-		expect(h.frame()).toContain("☑");
-		h.overlay.restoreNavigation(snapshot);
-		expect(h.frame()).toContain("Keep my words");
+		expect(visits).toEqual([]);
+		expect(h.overlay.blocksMenuHistory).toBe(false);
+		expect(h.frame()).not.toContain(t("overlaysModel.personaConfig.destinationLive"));
+		h.press("\x13");
+		await Bun.sleep(0);
+		expect(cycles).toBe(1);
 	});
 
-	it("cancels in-flight generation without late entries and allows retry after errors", async () => {
+	it("cancels in-flight generation without a late entry and retries after errors", async () => {
 		const pending = Promise.withResolvers<string>();
 		let request: PersonaGenerationRequest | undefined;
 		let attempts = 0;
 		const doc = { entries: [] };
-		const h = makeOverlay(doc, "live", {
+		const h = makeOverlay(doc, "persona", {
 			generation: generator(async value => {
 				request = value;
 				attempts++;
@@ -702,15 +781,14 @@ describe("live persona generation", () => {
 				throw new Error("Provider unavailable");
 			}),
 		});
-		h.press(DOWN, ENTER, ENTER);
-		await Bun.sleep(0);
-		h.press(SPACE, "G", ENTER, "Try this", ENTER);
-		expect(h.overlay.blocksMenuHistory).toBe(true);
-		h.press(ESC);
+		h.press(DOWN, ENTER);
+		writeBrief(h.press, "Try this");
+		h.press(ENTER);
 		expect(request?.signal.aborted).toBe(false);
-		h.press("\x03");
+		h.press(ESC);
 		expect(request?.signal.aborted).toBe(true);
-		expect(h.overlay.blocksMenuHistory).toBe(false);
+		// Back in the panel with the brief intact, still locked.
+		expect(h.overlay.blocksMenuHistory).toBe(true);
 		pending.resolve("late response");
 		await Bun.sleep(0);
 		expect(doc.entries).toHaveLength(0);
@@ -719,6 +797,28 @@ describe("live persona generation", () => {
 		await Bun.sleep(0);
 		expect(h.frame()).toContain("Provider unavailable");
 		expect(doc.entries).toHaveLength(0);
+	});
+
+	it("aborts a pending run on teardown without callbacks or a late draft", async () => {
+		const pending = Promise.withResolvers<string>();
+		let request: PersonaGenerationRequest | undefined;
+		const doc = { entries: [] };
+		const h = makeOverlay(doc, "persona", {
+			generation: generator(async value => {
+				request = value;
+				return pending.promise;
+			}),
+		});
+		h.press(DOWN, ENTER);
+		writeBrief(h.press, "Teardown");
+		h.press(ENTER);
+		h.overlay.leaveMenu();
+		expect(request?.signal.aborted).toBe(true);
+		expect(h.overlay.blocksMenuHistory).toBe(false);
+		pending.resolve("late response");
+		await Bun.sleep(0);
+		expect(doc.entries).toHaveLength(0);
+		expect(h.isClosed()).toBe(false);
 	});
 });
 

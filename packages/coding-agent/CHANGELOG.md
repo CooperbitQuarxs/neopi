@@ -18,6 +18,7 @@
 ### Added
 
 - New portable installs boot the entire system into RAM, load optional tools on demand, and save whole-system snapshots to encrypted storage only on request ([#49](https://github.com/PsychedelicShayna/neopi/issues/49)).
+- Draft personas, live personas, personalities, agents, and advisors with the model and effort saved for Agent author, or choose a one-run override. Review the draft before saving.
 - Manage per-person gateway keys with `npi auth-gateway key create|list|set|revoke`: model grants, combined or separate input/output dollar caps (`--cap-usd`, `--input-cap-usd`, `--output-cap-usd`, `--period`), token shown once; `auth-gateway serve` loads them from the default clients file, keeps spend across restarts, serves the owner `/admin` page, and measures per-key account drain without enforcing it ([#735](https://github.com/PsychedelicShayna/neopi/issues/735)).
 - `npi proxy` and `/proxy` start and stop the profile's broker-backed loopback proxy, report live listener and broker status, and manage scoped keys without tying the service to a terminal session ([#735](https://github.com/PsychedelicShayna/neopi/issues/735)).
 - Connect to the NeoPi gateway with `npi login proxy --url <url>` and select granted `proxy/<provider>/<model>` entries with the gateway's own capabilities, limits, and prices, alongside an existing NeoProxy connection ([#735](https://github.com/PsychedelicShayna/neopi/issues/735)).

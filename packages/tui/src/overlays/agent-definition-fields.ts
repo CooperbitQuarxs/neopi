@@ -2,6 +2,7 @@ import { t } from "@oh-my-pi/pi-utils/i18n";
 import type { Model } from "@oh-my-pi/pi-ai";
 import type { ConfiguredThinkingLevel } from "../thinking";
 import type { AdvisorConfig, AdvisorConfigScope } from "./advisor-config";
+import type { AuthorGenerationDeps, AuthorTarget } from "./author-generation";
 import type { ModelBrowserSource } from "./model-browser";
 
 export interface InlineAgentAdvisor extends AdvisorConfig {
@@ -336,6 +337,11 @@ export interface AgentGenerationSource {
 	content: string;
 }
 
+/** Fields an author run proposes for the draft, plus the conversation to continue. */
+export interface AgentGenerationResult {
+	fields: Partial<AgentDefinitionDraft>;
+	conversationId?: string;
+}
 export interface AgentEditorDeps {
 	tools: readonly { name: string; description?: string }[];
 	/** Built-in tools the harness classifies as read-only; drives the Read-only preset. */
@@ -344,6 +350,8 @@ export interface AgentEditorDeps {
 	skills?: readonly { name: string; description?: string }[];
 	browserSource?: ModelBrowserSource;
 	getAvailableModels?: () => Model[];
+	/** Shared author panel inputs; absent hosts keep the direct generation flows. */
+	author?: AuthorGenerationDeps;
 	listAdvisors: () => Promise<readonly NamedAgentAdvisor[]>;
 	listGenerationSources?: () => Promise<readonly AgentGenerationSource[]>;
 	parse: (raw: string) => AgentDefinitionDraft;
@@ -355,8 +363,10 @@ export interface AgentEditorDeps {
 		baseDefinitions?: readonly AgentDefinitionDraft[];
 		sources?: readonly AgentGenerationSource[];
 		conversationId?: string;
+		/** Route chosen in the author panel; absent on hosts without `author`. */
+		authorTarget?: AuthorTarget;
 		signal: AbortSignal;
-	}) => Promise<{ fields: Partial<AgentDefinitionDraft>; conversationId?: string }>;
+	}) => Promise<AgentGenerationResult>;
 	existing: readonly AgentDefinitionDraft[];
 	/** `asCopy` writes a new file from this draft instead of overwriting the definition being edited. */
 	save: (definition: AgentDefinitionDraft, scope: "project" | "user", options?: { asCopy?: boolean }) => Promise<void>;
@@ -371,4 +381,6 @@ export interface AgentEditorDeps {
 	openDefinitionFile?: () => Promise<void>;
 	outputSchemaDialect?: (schema: unknown) => "json-schema" | "jtd";
 	saveScopeEditable?: boolean;
+	/** File Save overwrites in place; absent for new drafts and bundled definitions saved as copies. */
+	definitionPath?: string;
 }

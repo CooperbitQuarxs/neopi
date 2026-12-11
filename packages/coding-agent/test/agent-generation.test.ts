@@ -83,8 +83,9 @@ describe("agent field generation harness context", () => {
 			modelRegistry: {
 				refresh: async () => {},
 				getAvailable: () => [model],
+				hasConcreteAuth: () => true,
 				resolver: () => async () => "test-key",
-			},
+			} as unknown as ModelRegistry,
 			tools: () => [...registry.values()].map(tool => ({ name: tool.name, description: toolSummary(tool) })),
 			advisors: async () => [{ name: "velvet", scope: "project-omp" }],
 			readOnlyTools: READ_ONLY_TOOL_NAMES,

@@ -35,8 +35,8 @@ import { getSelectListTheme, theme } from "../theme";
 import { sanitizeDisplayWarnings, shortenPath } from "../render/render-utils";
 import { sanitizeDisplayLine } from "./extensions/display-text";
 import { formatKeyHint } from "../app-keybindings";
-import { editorKey, editorKeys, interruptKey } from "../chrome/keybinding-hints";
-import { matchesAppInterrupt } from "../keybinding-matchers";
+import { editorKey, editorKeys } from "../chrome/keybinding-hints";
+import { AuthorGeneration, type AuthorGenerationDeps, type AuthorTarget } from "./author-generation";
 import { HookEditorComponent } from "./hook-editor";
 import {
 	buildBrowserItems,
@@ -172,7 +172,13 @@ export interface AdvisorConfigCallbacks {
 	copyAdvisor?: (advisor: AdvisorConfig, targetPath: string) => Promise<void>;
 	/** Sources available to copy and generation pickers, including absent scope files. */
 	getSources?: () => Promise<readonly { path: string; scope: AdvisorConfigScope; doc: WatchdogConfigDoc }[]>;
-	generateAdvisor?: (bases: readonly AdvisorConfig[], comment: string, signal: AbortSignal) => Promise<AdvisorConfig>;
+	/** `authorTarget` is the route the author panel chose; the host resolves it to a model. */
+	generateAdvisor?: (
+		bases: readonly AdvisorConfig[],
+		comment: string,
+		signal: AbortSignal,
+		authorTarget: AuthorTarget,
+	) => Promise<AdvisorConfig>;
 	/** Open the active role's activation set without discarding this file's draft. */
 	editActivationSet?: () => Promise<void>;
 }
@@ -194,6 +200,8 @@ export interface AdvisorConfigDeps {
 	/** Resolved files edited by each scope, including WATCHDOG.yaml when present. */
 	configFiles?: Partial<Record<AdvisorConfigScope, string>>;
 	getActivationNote?: (advisor: AdvisorConfig) => string | undefined;
+	/** Shared author panel inputs; absent hosts hide advisor generation. */
+	author?: AuthorGenerationDeps;
 }
 
 /**
@@ -378,9 +386,7 @@ type Screen =
 	| "instructions"
 	| "systemPrompt"
 	| "copy-target"
-	| "generate-bases"
-	| "generate-comment"
-	| "generating";
+	| "author";
 
 interface AdvisorNavigationContext {
 	screen: Screen;
@@ -429,13 +435,10 @@ function screenHints(screen: Screen): (NativeHint | undefined)[] {
 			];
 		case "delete-confirm":
 		case "copy-target":
-		case "generate-bases":
 			return [
 				actionHint("tui.select.confirm", t("overlaysModel.advisorConfig.chooseHint")),
 				actionHint("tui.select.cancel", t("overlaysModel.advisorConfig.cancelHint")),
 			];
-		case "generating":
-			return [actionHint("app.interrupt", t("overlaysModel.advisorConfig.cancelGenerationHint"))];
 		case "name":
 			return [
 				actionHint("tui.input.submit", t("overlaysModel.advisorConfig.saveHint")),
@@ -466,7 +469,7 @@ function screenHints(screen: Screen): (NativeHint | undefined)[] {
 				actionHint("tui.select.cancel", t("overlaysModel.advisorConfig.applyHint")),
 			];
 		case "instructions":
-		case "generate-comment":
+		case "author":
 		case "systemPrompt":
 			return [];
 	}
@@ -519,7 +522,6 @@ export class AdvisorConfigOverlayComponent implements Component {
 	#pendingOperations = 0;
 	#scopeLoadRevision = 0;
 	#previewFocused = false;
-	#generationAbort: AbortController | undefined;
 	#viewRevision = 0;
 	#previewRowsLast = 1;
 	#previewWidthLast = 1;
@@ -551,6 +553,7 @@ export class AdvisorConfigOverlayComponent implements Component {
 		const rows = Math.max(0, Math.floor(height ?? this.#bodyRowsLast));
 		if (this.#active instanceof SelectList) this.#active.setMaxVisible(Math.max(1, rows - 1));
 		else if (this.#active instanceof ModelBrowser) this.#active.setMaxVisible(Math.max(1, rows - 5));
+		else if (this.#active instanceof AuthorGeneration) this.#active.setHeight(Math.max(1, rows));
 		const lines = [...this.#active.render(width)];
 		while (lines.length < rows) lines.push("");
 		return lines.slice(0, rows);
@@ -858,7 +861,7 @@ export class AdvisorConfigOverlayComponent implements Component {
 				},
 			],
 		});
-		if (this.#cb.generateAdvisor && this.#cb.getSources)
+		if (this.#deps.author && this.#cb.generateAdvisor && this.#cb.getSources)
 			sections.push({
 				id: "generation",
 				title: t("overlaysModel.advisorConfig.authoring"),
@@ -890,9 +893,7 @@ export class AdvisorConfigOverlayComponent implements Component {
 			this.#screen === "instructions" ||
 			this.#screen === "systemPrompt" ||
 			this.#screen === "copy-target" ||
-			this.#screen === "generate-bases" ||
-			this.#screen === "generate-comment" ||
-			this.#screen === "generating";
+			this.#screen === "author";
 		const editor = overlay ? this.#prefsEditor() : undefined;
 		const focus =
 			this.#screen === "detail" && this.#active instanceof SelectList
@@ -1127,7 +1128,8 @@ export class AdvisorConfigOverlayComponent implements Component {
 	 * or the page cancels like Esc.
 	 */
 	handleNativeEvent(event: NativeUiEvent): void {
-		if (this.#pendingOperations > 0) return;
+		// Root page controls (Save, Add, page switch) stay inert behind the author panel; its own events reach it directly.
+		if (this.#pendingOperations > 0 || this.#active instanceof AuthorGeneration) return;
 		this.#keys.reset();
 		// The review-interval card's buttons, on its Enter and Esc paths.
 		if (event.type === "action" && (event.act === "field-save" || event.act === "field-cancel")) {
@@ -1425,9 +1427,10 @@ export class AdvisorConfigOverlayComponent implements Component {
 			return;
 		}
 		const active = this.#active;
-		if (this.#screen === "generating" && active instanceof SelectList) {
-			if (matchesAppInterrupt(data)) active.onCancel?.();
-			else if (matchesKey(data, "enter")) active.handleInput(data);
+		// The author panel owns every key while mounted, including its brief editor and Esc.
+		if (active instanceof AuthorGeneration) {
+			this.#keys.reset();
+			active.handleInput(data);
 			return;
 		}
 		const textFocused =
@@ -1558,7 +1561,8 @@ export class AdvisorConfigOverlayComponent implements Component {
 
 	/** Forward enhanced-paste transports into a multiline instructions editor. */
 	pasteText(text: string): void {
-		if (this.#active instanceof HookEditorComponent) this.#active.pasteText(text);
+		if (this.#active instanceof HookEditorComponent || this.#active instanceof AuthorGeneration)
+			this.#active.pasteText(text);
 	}
 
 	#routeMouseEvent(event: SgrMouseEvent): boolean {
@@ -1722,7 +1726,7 @@ export class AdvisorConfigOverlayComponent implements Component {
 	/** `sheet`: how a list screen describes as a picker over the prefs page. */
 	#setScreen(screen: Screen, active: Component, footerHint: string, sheet?: SelectPickerOptions): void {
 		this.#viewRevision++;
-		if (this.#screen === "generating" && screen !== "generating") this.#generationAbort?.abort();
+		if (this.#active instanceof AuthorGeneration && this.#active !== active) this.#active.dispose();
 		const context: AdvisorNavigationContext = {
 			screen,
 			index: this.#detailIndex,
@@ -1847,7 +1851,7 @@ export class AdvisorConfigOverlayComponent implements Component {
 			});
 		}
 		items.push({ value: "add", label: t("overlaysModel.advisorConfig.addAdvisorPlus") });
-		if (this.#cb.generateAdvisor && this.#cb.getSources)
+		if (this.#deps.author && this.#cb.generateAdvisor && this.#cb.getSources)
 			items.push({ value: "generate", label: t("overlaysModel.advisorConfig.generateExisting") });
 		items.push({
 			value: "shared",
@@ -1926,7 +1930,7 @@ export class AdvisorConfigOverlayComponent implements Component {
 			return;
 		}
 		if (value === "generate") {
-			await this.#showGenerationBases();
+			this.#openAuthor();
 			return;
 		}
 		if (value === "shared") {
@@ -2297,94 +2301,71 @@ export class AdvisorConfigOverlayComponent implements Component {
 		this.#setScreen("copy-target", list, t("overlaysModel.advisorConfig.copyHint"));
 	}
 
-	async #showGenerationBases(): Promise<void> {
-		const revision = this.#viewRevision;
-		const sources = await this.#cb.getSources?.();
-		if (!sources || revision !== this.#viewRevision) return;
-		const bases = sources.flatMap(source =>
-			(source.path === this.#deps.filePath ? this.#doc : source.doc).advisors.map(config => ({
-				path: source.path,
-				config,
-			})),
-		);
-		const selected = new Set<number>();
-		const show = (cursor = 0): void => {
-			const items: SelectItem[] = bases.map((base, index) => ({
-				value: String(index),
-				label: `${selected.has(index) ? "[x]" : "[ ]"} ${base.config.name}`,
-				description: shortenPath(base.path),
-			}));
-			items.push({ value: "generate", label: t("overlaysModel.advisorConfig.generateSelected") });
-			const list = new SelectList(items, Math.max(1, items.length), getSelectListTheme(), { search: "always" });
-			list.setSelectedIndex(cursor);
-			list.onSelect = item => {
-				if (item.value === "generate") {
-					if (!selected.size) {
-						this.#cb.notify(t("overlaysModel.advisorConfig.chooseAtLeastOne"));
-						return;
-					}
-					this.#showGenerationComment([...selected].map(index => bases[index].config));
-					return;
-				}
-				const index = Number(item.value);
-				if (selected.has(index)) selected.delete(index);
-				else selected.add(index);
-				show(index);
-			};
-			list.onCancel = () => this.#showList("generate");
-			this.#setScreen("generate-bases", list, t("overlaysModel.advisorConfig.generateBasesHint"));
-		};
-		show();
+	/** Mounts the shared author panel; references are this file's draft plus every other source's advisors. */
+	#openAuthor(): void {
+		const author = this.#deps.author;
+		const generate = this.#cb.generateAdvisor;
+		const getSources = this.#cb.getSources;
+		if (!author || !generate || !getSources) return;
+		// One catalogue per panel: reference ids are indexes, so a reopened loader must not reorder them.
+		let catalogue: Promise<readonly { path: string; config: AdvisorConfig }[]> | undefined;
+		const load = () =>
+			(catalogue ??= getSources().then(
+				sources =>
+					sources.flatMap(source =>
+						(source.path === this.#deps.filePath ? this.#doc : source.doc).advisors.map(config => ({
+							path: source.path,
+							config,
+						})),
+					),
+				error => {
+					catalogue = undefined;
+					throw error;
+				},
+			));
+		const panel = new AuthorGeneration<AdvisorConfig>(this.#tui, {
+			kind: "advisor",
+			deps: author,
+			destination: sanitizeDisplayLine(shortenPath(this.#deps.filePath ?? this.#scope)),
+			references: async () =>
+				(await load()).map((base, index) => ({
+					id: String(index),
+					label: sanitizeDisplayLine(base.config.name),
+					description: sanitizeDisplayLine(shortenPath(base.path)),
+				})),
+			requirement: "references",
+			externalEditor: this.#deps.externalEditor,
+			run: async request => {
+				const bases = await load();
+				const picked = new Set(request.references);
+				return generate(
+					bases.filter((_, index) => picked.has(String(index))).map(base => base.config),
+					request.description,
+					request.signal,
+					request.target,
+				);
+			},
+			onResult: advisor => this.#acceptGenerated(advisor),
+			onCancel: () => this.#showList("generate"),
+			requestRender: () => this.#cb.requestRender(),
+		});
+		this.#setScreen("author", panel, "");
 	}
 
-	#showGenerationComment(bases: readonly AdvisorConfig[]): void {
-		const editor = new HookEditorComponent(
-			this.#tui,
-			t("overlaysModel.advisorConfig.describeNewAdvisor"),
-			"",
-			comment => this.#generateAdvisor(bases, comment),
-			() => this.#showList("generate"),
-			{ externalEditor: this.#deps.externalEditor, menuHistory: true },
-		);
-		this.#setScreen("generate-comment", editor, "");
+	#acceptGenerated(advisor: AdvisorConfig): void {
+		advisor.id = crypto.randomUUID();
+		const baseName = advisor.name;
+		for (
+			let suffix = 2;
+			this.#doc.advisors.some(entry => slugifyAdvisorName(entry.name) === slugifyAdvisorName(advisor.name));
+			suffix++
+		)
+			advisor.name = `${baseName} ${suffix}`;
+		this.#doc.advisors.push(advisor);
+		this.#dirty = true;
+		this.#showDetail(this.#doc.advisors.length - 1);
 	}
 
-	#generateAdvisor(bases: readonly AdvisorConfig[], comment: string): void {
-		this.#generationAbort?.abort();
-		const abort = new AbortController();
-		this.#generationAbort = abort;
-		const cancel = new SelectList(
-			[{ value: "cancel", label: t("overlaysModel.advisorConfig.generating") }],
-			1,
-			getSelectListTheme(),
-		);
-		cancel.onCancel = cancel.onSelect = () => {
-			abort.abort();
-			this.#showList("generate");
-		};
-		this.#setScreen("generating", cancel, `${interruptKey()} cancel`);
-		void this.#cb.generateAdvisor?.(bases, comment, abort.signal).then(
-			advisor => {
-				if (abort.signal.aborted) return;
-				advisor.id = crypto.randomUUID();
-				const baseName = advisor.name;
-				for (
-					let suffix = 2;
-					this.#doc.advisors.some(entry => slugifyAdvisorName(entry.name) === slugifyAdvisorName(advisor.name));
-					suffix++
-				)
-					advisor.name = `${baseName} ${suffix}`;
-				this.#doc.advisors.push(advisor);
-				this.#dirty = true;
-				this.#showDetail(this.#doc.advisors.length - 1);
-			},
-			error => {
-				if (abort.signal.aborted) return;
-				this.#cb.notify(t("overlaysModel.advisorConfig.generateError", { error: String(error) }));
-				this.#showList("generate");
-			},
-		);
-	}
 	#showNameEditor(index: number): void {
 		this.#detailIndex = index;
 		const input = new Input();
@@ -2737,13 +2718,12 @@ export class AdvisorConfigOverlayComponent implements Component {
 
 	dispose(): void {
 		this.#viewRevision++;
-		this.#generationAbort?.abort();
 		this.#scopeLoadRevision++;
 		this.#active.dispose?.();
 	}
 	leaveMenu(): void {
 		this.#viewRevision++;
-		this.#generationAbort?.abort();
+		if (this.#active instanceof AuthorGeneration) this.#active.dispose();
 		this.#keys.reset();
 	}
 
@@ -2759,6 +2739,7 @@ export class AdvisorConfigOverlayComponent implements Component {
 	get blocksMenuHistory(): boolean {
 		return (
 			this.#pendingOperations > 0 ||
+			this.#active instanceof AuthorGeneration ||
 			(isMenuHistoryParticipant(this.#active) && this.#active.blocksMenuHistory === true)
 		);
 	}
@@ -2883,9 +2864,7 @@ export class AdvisorConfigOverlayComponent implements Component {
 				case "copy-target":
 					this.#showDetail(state.context.index);
 					break;
-				case "generate-bases":
-				case "generate-comment":
-				case "generating":
+				case "author":
 					this.#showList("generate");
 					break;
 			}
