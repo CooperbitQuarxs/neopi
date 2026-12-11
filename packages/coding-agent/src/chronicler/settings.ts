@@ -99,7 +99,7 @@ export const cfgChroniclerIndexHopTokens = numberSetting(
 	"chronicler.index.hopTokens",
 	1000,
 	"Traversal hop tokens",
-	"Estimated token budget for routing text and each ranking batch. Reindex to change it for recall. It does not cap full-record verification.",
+	"Estimated token budget for routing text and the query and candidates in each ranking batch. Reindex to change recall’s budget. It does not cap the provider request or full-record verification.",
 	200,
 );
 export const cfgChroniclerIndexTerminalAtoms = numberSetting(
@@ -183,7 +183,7 @@ export const cfgChroniclerRecallBeam = numberSetting(
 	"chronicler.recall.beam",
 	2,
 	"Recall beam width",
-	"Maximum branches kept per step in judge mode. The model and lexical modes can keep extra branches with nearly tied scores.",
+	"Maximum children added per expansion in judge mode. Model and lexical modes can add near-ties, subject to the separate frontier limit.",
 );
 export const cfgChroniclerRecallResults = numberSetting(
 	"chronicler.recall.results",
@@ -232,9 +232,8 @@ export const cfgChroniclerRecallBranchFloor = register({
 		group: "Chronicler",
 		label: "Recall branch floors",
 		description:
-			'Only judge mode applies these floors, even on lexical fallback. Set scores from 0 to 1 by time level, e.g. {"day":0.3}. Omitted levels keep their defaults.',
-		warning:
-			"Higher floors can prune relevant branches before their atoms are checked. The defaults are uncalibrated.",
+			'Judge mode only, including lexical fallback. Enter scores from 0 to 1, e.g. {"day":0.3}. Omitted time levels keep their defaults.',
+		warning: "High floors can skip relevant records. Defaults are uncalibrated.",
 	},
 });
 export const cfgChroniclerRecallNeighborhoodMinutes = numberSetting(
@@ -326,7 +325,7 @@ export const cfgChroniclerRecallAdjacentShare = numberSetting(
 	"chronicler.recall.adjacentShare",
 	0.5,
 	"Recall adjacent result share",
-	"Share of slots initially reserved for records near a hint match, rounded up. Zero reserves none, but nearby records can still fill spare slots.",
+	"Share of slots initially reserved for nearby records. Zero reserves none but still ranks eligible records, which can fill spare slots.",
 	0,
 	1,
 );

@@ -4,14 +4,15 @@ import { combine, effect, register, type ScopeLike, type Setting, type SettingVa
 import { compileSelectorRegex, isRegexSelectorPattern } from "../config/selector-pattern";
 import { BUILTIN_PERSONALITIES, validatePersonalityDefinition } from "../neopi/personalities";
 import {
+	SERVICE_TIER_ADVISOR_OPTIONS,
 	SERVICE_TIER_ANTHROPIC_OPTIONS,
 	SERVICE_TIER_ANTHROPIC_VALUES,
 	SERVICE_TIER_GOOGLE_OPTIONS,
 	SERVICE_TIER_GOOGLE_VALUES,
-	SERVICE_TIER_INHERIT_OPTIONS,
 	SERVICE_TIER_INHERIT_SETTING_VALUES,
 	SERVICE_TIER_OPENAI_OPTIONS,
 	SERVICE_TIER_OPENAI_VALUES,
+	SERVICE_TIER_SUBAGENT_OPTIONS,
 } from "../config/service-tier";
 import {
 	TINY_MODEL_DEVICE_DEFAULT,
@@ -343,8 +344,7 @@ export const cfgExternalThinking = register({
 		tab: "model",
 		group: "Thinking",
 		label: "External Thinking",
-		description:
-			"Risk of provider account enforcement. Use think instead of built-in reasoning on supported models. Thoughts can appear in chat and be stored in the session.",
+		description: "`think` replaces reasoning. Its notes can appear in chat and be saved.",
 		warning: "At your own risk: providers have flagged this request shape as abuse, up to account-level enforcement",
 	},
 });
@@ -832,7 +832,7 @@ export const cfgTierSubagent = register({
 		label: "Service Tier — Subagent",
 		description:
 			"Choose the default tier for task and eval workers. Inherit copies the parent’s tiers at spawn. Named workers can override this.",
-		options: SERVICE_TIER_INHERIT_OPTIONS,
+		options: SERVICE_TIER_SUBAGENT_OPTIONS,
 	},
 });
 
@@ -848,7 +848,7 @@ export const cfgTierAdvisor = register({
 		label: "Service Tier — Advisor",
 		description:
 			"Choose the advisors’ tier. Inherit uses the main agent’s current tier for each request; None leaves the tier unset unless the model variant pins one.",
-		options: SERVICE_TIER_INHERIT_OPTIONS,
+		options: SERVICE_TIER_ADVISOR_OPTIONS,
 		condition: "advisorEnabled",
 	},
 });
@@ -1208,8 +1208,7 @@ export const cfgProvidersTinyModelDevice = register({
 		tab: "providers",
 		group: "Tiny Model",
 		label: "Tiny Model Device",
-		description:
-			"Choose the device for local tiny models and ONNX speech recognition. Default uses CPU. MLX downloads tiny weights for Apple silicon. `PI_TINY_DEVICE` overrides this.",
+		description: "Choose the device for local tiny models and Whisper recognition. Sherpa recognition stays on CPU.",
 		options: TINY_MODEL_DEVICE_SETTING_OPTIONS,
 	},
 });
@@ -1310,8 +1309,8 @@ export const cfgProvidersOpenaiWebsockets = register({
 			"Set the WebSocket preference for OpenAI Codex only. The model or session can block it, and `PI_CODEX_WEBSOCKET` can override this preference.",
 		options: [
 			{ value: "auto", label: "Auto", description: "Use Codex model defaults" },
-			{ value: "off", label: "Off", description: "Disable WebSockets for OpenAI Codex models" },
-			{ value: "on", label: "On", description: "Force websockets for OpenAI Codex models" },
+			{ value: "off", label: "Prefer HTTP", description: "Prefer HTTP." },
+			{ value: "on", label: "Prefer WebSockets", description: "Prefer WebSockets when allowed." },
 		],
 	},
 });
@@ -1463,7 +1462,7 @@ export const cfgProvidersCacheWarmingStrategy = register({
 			{
 				value: "compact",
 				label: "Compact",
-				description: "Compact at the first decision once the prompt reaches the bridge-compaction threshold",
+				description: "Compact at the first eligible decision.",
 			},
 		],
 	},

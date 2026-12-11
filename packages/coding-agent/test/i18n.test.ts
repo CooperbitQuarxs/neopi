@@ -3,6 +3,7 @@ import * as i18n from "@oh-my-pi/pi-utils/i18n";
 import { getCatalog, getLocale, setLocale, t } from "@oh-my-pi/pi-utils/i18n";
 import { sanitizeErrorLine } from "@oh-my-pi/pi-tui/chrome/error-block";
 import { getAllSettingDefs, getSettingDef, type SettingsDisplayEntry } from "@oh-my-pi/pi-tui/overlays/settings-defs";
+import { getSettingsListTheme } from "@oh-my-pi/pi-tui/theme";
 import { wrapTextWithAnsi } from "@oh-my-pi/pi-tui/utils";
 import { createSettingsHost } from "../src/config/settings-ui";
 import { cfgLanguage } from "../src/modes/settings";
@@ -114,7 +115,7 @@ describe("localization catalogs", () => {
 		).toContain("Los proveedores aún pueden usar caché automáticamente");
 	});
 
-	test("fits Settings descriptions in three lines at 80 columns in both locales", () => {
+	test("fits Settings help and warnings in three lines at 80 columns in both locales", () => {
 		// Existing Spanish help outside the copy pass; the Settings layout work will give it room.
 		const inheritedSpanishOverflow: Record<string, true> = {
 			"disassembler.idleCloseSec": true,
@@ -131,6 +132,8 @@ describe("localization catalogs", () => {
 		const overflow: string[] = [];
 		// Settings uses four columns for the frame and four for the help inset.
 		const helpWidth = 80 - 4 - 4;
+		const { warningMark } = getSettingsListTheme();
+		const warningPrefix = warningMark ? `${warningMark} ` : "";
 		for (const locale of i18n.LOCALES) {
 			setLocale(locale);
 			const entries = createSettingsHost().entries.map(entry => ({ ...entry, descriptionSuffix: undefined }));
@@ -140,10 +143,14 @@ describe("localization catalogs", () => {
 				if (!entry.ui || (locale === "es" && Object.hasOwn(inheritedSpanishOverflow, entry.path))) continue;
 				// Hidden controls also carry help; the panel cannot project them into definitions yet.
 				const key = `settings.setting.${entry.path}.description`;
+				const def = defs.get(entry.path);
+				const warning = def?.warning ?? entry.ui.warning;
 				const description =
-					defs.get(entry.path)?.description ??
+					def?.description ??
 					(locale !== "en" && overrides[key] ? t(key, entry.descriptionValues) : entry.ui.description);
-				const rows = wrapTextWithAnsi(description, helpWidth).length;
+				const rows =
+					wrapTextWithAnsi(description, helpWidth).length +
+					(warning ? wrapTextWithAnsi(`${warningPrefix}${warning}`, helpWidth).length : 0);
 				if (rows > 3) overflow.push(`${locale}: ${entry.path} (${rows} rows)`);
 			}
 		}

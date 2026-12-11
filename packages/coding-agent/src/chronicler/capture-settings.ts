@@ -262,7 +262,7 @@ export const cfgChroniclerCaptureCarryChars = register({
 	validate: integer(0),
 	ui: numberUi(
 		"Capture carry characters",
-		"Maximum characters of pending context saved in a capture checkpoint, separate from Chronicle records. Zero rejects new carry without deleting old checkpoints.",
+		"Limit new pending context saved in capture checkpoints. Zero rejects new carry but does not delete old checkpoints or stop eligible carry from being reused.",
 		8_000,
 	),
 });
@@ -316,7 +316,7 @@ export const cfgChroniclerCaptureLeaseRetries = register({
 	default: 1,
 	validate: integer(0),
 	ui: numberUi(
-		"Capture lease acquisition retries",
+		"Capture lease acquisition attempts",
 		"Total attempts to acquire the session’s capture lease, including the first try. Use at least 1: zero makes lock acquisition fail.",
 		1,
 	),

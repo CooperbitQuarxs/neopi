@@ -205,8 +205,7 @@ export const cfgAdvisorReviewMode = register({
 		tab: "model",
 		group: "Advisor",
 		label: "Advisor Review Mode",
-		description:
-			"For the default advisor, Every turn reviews each eligible update; Agent end reviews when the agent is about to yield. Configured advisors have their own cadence.",
+		description: "Choose the default review cadence; an advisor’s own mode can override it.",
 		options: [
 			{ value: "turn", label: "Every turn", description: "Review every primary update (tool-call round)." },
 			{ value: "agent-end", label: "Agent end", description: "Review only at final yields (once per run)." },
@@ -225,7 +224,7 @@ export const cfgAdvisorReviewInterval = register({
 		group: "Advisor",
 		label: "Advisor Review Interval",
 		description:
-			"Review every Nth eligible update for the default advisor. Skipped updates are batched for a later review. Configured advisors have their own interval.",
+			"Review every Nth eligible update unless the advisor specifies its own interval. Skipped updates are batched.",
 		options: [
 			{ value: "1", label: "Every eligible update", description: "Default." },
 			{ value: "2", label: "Every 2nd" },

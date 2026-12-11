@@ -107,7 +107,8 @@ export const cfgBrowserWebKit = register({
 		tab: "tools",
 		group: "Grep & Browser",
 		label: "WebKit Browser",
-		description: `Prefer ${PRODUCT_NAME}’s WebKit for managed tabs. It may download or update on open. Automatic opens can use Chromium if WebKit can’t host the tab.`,
+		description:
+			"Prefer WebKit for managed opens. NeoPi can install or update its managed engine. Automatic opens can fall back to Chromium if WebKit cannot host the tab.",
 	},
 });
 

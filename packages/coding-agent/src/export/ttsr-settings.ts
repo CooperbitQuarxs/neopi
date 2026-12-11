@@ -33,7 +33,7 @@ export const cfgTtsrJudge = register({
 			{
 				value: "auto",
 				label: "Auto",
-				description: "Judge only when the judge role resolves to a native TypeSafe jev model",
+				description: "Enable only when the judge role first resolves to a usable native backend.",
 			},
 			{ value: "on", label: "On", description: "Always judge, whichever model the judge role resolves to" },
 			{ value: "off", label: "Off", description: "Never judge; question rules stay inactive" },
@@ -99,11 +99,11 @@ export const cfgTtsrRepeatGap = register({
 		description:
 			"For rules that repeat after a gap, count this many model turns after the warning lands before the same rule can fire again.",
 		options: [
-			{ value: "5", label: "5 messages" },
-			{ value: "10", label: "10 messages" },
-			{ value: "15", label: "15 messages" },
-			{ value: "20", label: "20 messages" },
-			{ value: "30", label: "30 messages" },
+			{ value: "5", label: "5 turns" },
+			{ value: "10", label: "10 turns" },
+			{ value: "15", label: "15 turns" },
+			{ value: "20", label: "20 turns" },
+			{ value: "30", label: "30 turns" },
 		],
 	},
 });

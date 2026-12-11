@@ -20,7 +20,7 @@ export const cfgToolsArtifactSpillThreshold = register({
 		group: "Output Limits",
 		label: "Artifact Spill Threshold (KB)",
 		description:
-			"Above this size in KB, shorten eligible text results to an excerpt and save the output when possible. File reads can return another page instead.",
+			"Set the threshold for eligible text-result excerpts and file-read paging. Streaming shell and eval output use a separate spill threshold.",
 		options: [
 			{ value: "1", label: "1 KB", description: "~250 tokens" },
 			{ value: "2.5", label: "2.5 KB", description: "~625 tokens" },
@@ -72,7 +72,7 @@ export const cfgToolsArtifactHeadBytes = register({
 		description:
 			"Keep up to this many KB from the start of an output excerpt. Zero keeps only the tail. Streaming excerpts may keep less; this does not cap the saved file.",
 		options: [
-			{ value: "0", label: "0 KB", description: "Disabled; tail-only truncation" },
+			{ value: "0", label: "0 KB", description: "Keep only the tail." },
 			{ value: "1", label: "1 KB", description: "~250 tokens" },
 			{ value: "2.5", label: "2.5 KB", description: "~625 tokens" },
 			{ value: "5", label: "5 KB", description: "~1.25K tokens" },
@@ -593,7 +593,7 @@ export const cfgFindVerifyModel = register({
 		group: "Find",
 		label: "Find Verification Model",
 		description:
-			"Choose the first model to receive file excerpts for verification. The judge chain can take over if needed. This does not change file ranking.",
+			"Try this model first for passage verification. The judge chain can take over. This leaves initial ranking unchanged but can change the final hits and their order.",
 	},
 });
 
@@ -612,7 +612,7 @@ export const cfgFindEnabled = register({
 			{
 				value: "auto",
 				label: "Auto",
-				description: "Enable when the judge role resolves to a native TypeSafe jev model",
+				description: "Enable only when the judge role first resolves to a usable native backend.",
 			},
 			{ value: "on", label: "On", description: "Always enable, whichever model the judge role resolves to" },
 			{ value: "off", label: "Off", description: "Disable the find tool" },
@@ -804,7 +804,7 @@ export const cfgComputerBackgroundFallback = register({
 				value: "takeover",
 				label: "Takeover",
 				description:
-					"Briefly bring the target forward for that one call, then return focus to your app (on macOS even if you kept typing)",
+					"Retry eligible input in the foreground, then attempt to restore focus; keyboard focus may not return.",
 			},
 			{
 				value: "refuse",
@@ -1102,7 +1102,7 @@ export const cfgAsyncWidgets = register({
 		group: "Execution",
 		label: "Live Job Widgets",
 		description:
-			"Job output samples or command text can go to a helper model for progress widgets and captions. Turn this off to avoid those extra calls; jobs still run.",
+			"Send redacted job details and output samples to a helper model for progress widgets and captions. These requests may be billed. Off stops new requests, not jobs.",
 	},
 });
 
@@ -1178,7 +1178,7 @@ export const cfgDevAutoqa = register({
 		group: "Developer",
 		label: "Auto QA",
 		description:
-			"Use xd://report_issue to save and send tool reports after consent. The first TUI report asks permission; PI_AUTO_QA_PUSH can bypass consent.",
+			"While consent is unset, the TUI asks before saving reports locally or sending them to the collector. When Auto QA is enabled, PI_AUTO_QA_PUSH can bypass those consent checks.",
 	},
 });
 

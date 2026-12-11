@@ -168,7 +168,7 @@ export const cfgLiveBlockDelegateKeyword = register({
 		group: "Services",
 		label: "Live Block-Delegate Keyword",
 		description:
-			"Keep finalized speech or live composer submissions containing this phrase out of handoffs to the main agent. Leave blank to disable it. Changes apply when you restart live voice.",
+			"Keep matching finalized speech out of automatic live handoffs. This does not redact the live transcript or block direct sends to the main agent. Restart live voice to change it.",
 	},
 });
 
@@ -199,7 +199,7 @@ export const cfgLiveSubmitSilenceMs = register({
 		description:
 			"Milliseconds of silence before a trailing submit or force-delegate phrase runs. Speech must be final, and the quiet floor still applies if it is longer.",
 		options: [
-			{ value: "0", label: "Immediately" },
+			{ value: "0", label: "No extra delay" },
 			{ value: "500", label: "500 ms" },
 			{ value: "1000", label: "1000 ms" },
 			{ value: "2000", label: "2000 ms (default)" },

@@ -501,7 +501,7 @@ export const cfgTuiResizeScrollback = register({
 		group: "Display",
 		label: "Resize Scrollback",
 		description:
-			"When chat width changes, append the rewrapped transcript, erase all terminal scrollback and rebuild the transcript, or preserve old history.",
+			"Append adds rewrapped transcript lines. Preserve keeps old scrollback. Rebuild clears all scrollback and replays the transcript, even after some height-only shrinks.",
 		options: [
 			{
 				value: "append",
@@ -569,7 +569,8 @@ export const cfgTuiTextSizing = register({
 		tab: "appearance",
 		group: "Display",
 		label: "Large Headings (Kitty)",
-		description: "On Kitty, show top-level Markdown headings at double size. Other terminals are unchanged.",
+		description:
+			"On Kitty, double the size of top-level Markdown headings when they fit and have no extension links.",
 	},
 });
 
@@ -1573,7 +1574,7 @@ export const cfgPasteLargeMenuThreshold = register({
 		group: "Input",
 		label: "Large Paste Menu",
 		description:
-			"At this many lines, offer a wrapped attachment, local file or inline paste. Zero skips the menu and keeps automatic attachment staging.",
+			"For a paste over 10 lines or 1,000 characters, offer paste options once it reaches this many lines. Zero skips the menu, not attachment staging for large pastes.",
 		options: [
 			{ value: "0", label: "Off" },
 			{ value: "100", label: "100 lines" },

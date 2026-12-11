@@ -168,7 +168,7 @@ export const cfgWakePlaybackTailMs = register({
 		group: "Speech",
 		label: "Wake playback echo tail",
 		description:
-			"Ignore wake audio for this many milliseconds (0–3000) after event sounds or assistant speech when speech suppression is on.",
+			"Ignore wake audio for this many milliseconds after event sounds. Also applies after assistant speech when speech suppression is on.",
 		options: [
 			{ value: "150", label: "150 ms" },
 			{ value: "300", label: "300 ms" },

@@ -16,7 +16,7 @@ export const cfgDisassembler = register({
 			{
 				value: "auto",
 				label: "Auto",
-				description: "IDA Pro when an install with idalib is found, otherwise Ghidra",
+				description: "IDA with idalib if available, otherwise Ghidra on supported hosts, or metadata only.",
 			},
 			{
 				value: "ghidra",
@@ -34,7 +34,7 @@ export const cfgDisassembler = register({
 	},
 });
 
-/** Maximum disassembler hosts per project; another open evicts the least recently used idle host. */
+/** Target across the shared daemon; a new open can evict the least recently used idle, unretained host. */
 export const cfgDisasmMaxOpen = register({
 	id: "disassembler.maxOpen",
 	type: "number",
@@ -44,7 +44,7 @@ export const cfgDisasmMaxOpen = register({
 		group: "Disassembler",
 		label: "Max Open Databases",
 		description:
-			"Target for open analysis databases per project. Opening another can close the least recently used idle database. Databases in use stay open even above the target.",
+			"Target across IDA and Ghidra in the shared daemon. Opening another database can evict the least recently used idle, unretained database. Busy or retained databases can exceed the target.",
 		options: [
 			{ value: "2", label: "2" },
 			{ value: "4", label: "4" },
