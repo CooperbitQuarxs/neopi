@@ -24,6 +24,8 @@ Before binding a single printable key on a menu surface, check the table: a surf
 
 Settings' Personality and Live Persona rows are links, not value editors. Following a link makes Settings modal immediately, including while the editor loads. The editor pins its settings target, and **Inherit** clears only that layer's selection. Its field and discard guards run before Esc returns to Settings. The original search keeps its matches and selection when the linked value changes, but rebuilds its matches if the scope changes or a result is no longer visible. Only the slash-command entry points own independent menu-history visits.
 
+Settings shows the write scope in a separate strip under the title; its root search doesn't lock the scope. The values band shows the three file layers and the effective source for the hovered row (ANSI) or the selected row. Hover only previews; Enter, Space and Backspace act on keyboard selection. F2 opens the full, scrollable help and values when the frame is too small. Tern's native list and Preferences don't send setting-row hover events, so both native views follow selection. The Preferences adapter uses Tern's existing section slot and tabs.
+
 ## Editable configuration scopes
 
 Use `ScopeSection` for menus that edit **User → Project → Session** configuration (`SettingsFileScope` IDs: `global`, `project`, `session`). Give it its own row under the title and above the body, separated by a rule. Show the active scope even on narrow layouts. Keep keyboard shortcuts in the footer, never in the title. Read-only filters and temporary destinations are not configuration scopes.

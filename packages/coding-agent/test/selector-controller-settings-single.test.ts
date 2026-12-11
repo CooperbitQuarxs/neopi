@@ -652,7 +652,7 @@ describe("single-instance menus", () => {
 		expect(load).toHaveBeenCalledWith("live", expect.any(String), { settings: isolated, scope: "project" });
 		press(component, "\x13");
 		pending.reject(new Error("unreadable persona store"));
-		expect(await waitForFrame("Could not open persona editor")).toContain("[PROJECT]");
+		expect(await waitForFrame("Could not open persona editor")).toContain("[ Project ]");
 		expect(component.navigationSnapshot()).toEqual(parent);
 		expect(overlayStack).toHaveLength(1);
 		expect(ui.getFocused()).toBe(component);
@@ -700,7 +700,7 @@ describe("single-instance menus", () => {
 				expect(await Bun.file(restoredSidecar).text()).toBe(original);
 				expect(settings.readScopeValue(cfgLivePersona, "session")).toBeUndefined();
 				press(component, ESC, ESC);
-				expect(frame()).toContain("Settings ·");
+				expect(frame()).toContain("[ Session ]");
 				press(component, ESC);
 			} finally {
 				releaseRead.resolve();
@@ -861,7 +861,7 @@ describe("single-instance menus", () => {
 		expect(frame()).toContain("Codex Auto-Redeem Saved Resets (5h)");
 
 		press(component, "\x13");
-		expect(frame()).toContain("[PROJECT]");
+		expect(frame()).toContain("[ Project ]");
 		expect(frame()).not.toContain("Codex Auto-Redeem Saved Resets (5h)");
 		expect(frame()).toContain("Live Persona");
 		change(cfgCodexResetsAutoRedeem5h.id, "yes");

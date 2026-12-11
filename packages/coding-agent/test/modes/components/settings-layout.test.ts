@@ -10,6 +10,8 @@ import { initTheme, setTheme } from "@oh-my-pi/pi-tui/theme";
 import { plainText } from "@oh-my-pi/pi-tui/native/spans";
 import { cfgRetryUsageAwareFallback } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { cfgAdvisorEnabled } from "@oh-my-pi/pi-coding-agent/advisor/settings";
+import { getLocale, setLocale } from "@oh-my-pi/pi-utils/i18n";
+import { wrapTextWithAnsi } from "@oh-my-pi/pi-tui";
 
 beforeAll(async () => {
 	await initTheme();
@@ -130,6 +132,44 @@ describe("settings layout", () => {
 		const nextRendered = selector.render(80).join("\n");
 		expect(nextRendered).toContain("Claude Code");
 		expect(nextRendered).toContain("Preview:");
+	});
+
+	it.each(["en", "es"] as const)("shows the longest current %s setting descriptions at 80 columns", locale => {
+		const previous = getLocale();
+		const host = createSettingsHost(Settings.isolated(), "global");
+		try {
+			setLocale(locale);
+			const longest = SETTING_TABS.flatMap(tab => getSettingsForTab(host.entries, tab))
+				.filter(def => def.condition?.() !== false)
+				.map(def => ({ def, help: wrapTextWithAnsi(def.description, 72) }))
+				.sort((a, b) => b.help.length - a.help.length)
+				.slice(0, 3);
+			expect(longest[0]!.help.length).toBeGreaterThan(3);
+			const selector = new SettingsSelectorComponent(
+				{
+					settings: host,
+					plugins: createPluginSettingsHost(process.cwd()),
+					availableThinkingLevels: [],
+					thinkingLevel: undefined,
+					availableThemes: ["dark", "light"],
+					providers: [],
+				},
+				{ onChange: () => {}, onCancel: () => {} },
+			);
+			try {
+				for (const { def, help } of longest) {
+					selector.handleNativeEvent({ type: "action", key: "", act: "page", value: def.tab, mods: [] });
+					selector.handleNativeEvent({ type: "select", key: "", item: def.path });
+					const lines = selector.render(80).map(plainText);
+					expect(lines[0]).not.toContain("Ctrl+");
+					for (const line of help) expect(lines.some(rendered => rendered.includes(line.trim()))).toBe(true);
+				}
+			} finally {
+				selector.dispose();
+			}
+		} finally {
+			setLocale(previous);
+		}
 	});
 
 	it.each(["/<live>|<voice>", "re:<live>|<voice>"])(

@@ -23,6 +23,8 @@ import { visibleWidth } from "../src/utils";
 const ENTER = "\n";
 const DOWN = "\x1b[B";
 const BACKSPACE = "\x7f";
+const NEXT_SCOPE = "\x13";
+const PREVIOUS_SCOPE = "\x1b[115;6u";
 
 let previousVimMode: boolean;
 beforeEach(() => {
@@ -263,7 +265,7 @@ const RISKY = "display.risky";
 function scopedSettings(
 	global: Record<string, unknown>,
 	project: Record<string, unknown>,
-	scope: SettingsFileScope = "project",
+	initialScope: SettingsFileScope = "project",
 ) {
 	const entries = [...ENTRIES, LIMITS, BRANCH_FLOOR];
 	const layers: Record<SettingsFileScope, Map<string, unknown>> = {
@@ -271,8 +273,8 @@ function scopedSettings(
 		project: new Map(Object.entries(project)),
 		session: new Map(),
 	};
-	const own = layers[scope];
-	const resolve = (path: string): SettingsResolution => {
+	let scope = initialScope;
+	const resolve = (path: string, through = scope): SettingsResolution => {
 		const entry = entries.find(entry => entry.path === path);
 		let value = entry?.defaultValue;
 		let source: SettingsFileScope | undefined;
@@ -283,7 +285,7 @@ function scopedSettings(
 				value = entry?.type === "record" ? Object.assign({}, value, stored) : stored;
 				source = layer;
 			}
-			if (layer === scope) break;
+			if (layer === through) break;
 		}
 		return { value, source };
 	};
@@ -292,11 +294,30 @@ function scopedSettings(
 	let reload: (() => void) | undefined;
 	const settings: SettingsHost = {
 		entries,
-		scope,
+		get scope() {
+			return scope;
+		},
+		selectScope: next => {
+			scope = next;
+		},
+		details: path => {
+			const effective = resolve(path, "session");
+			const detail = (value: unknown) => ({ value: JSON.stringify(value) ?? "inherit" });
+			return {
+				global: detail(layers.global.get(path)),
+				project: detail(layers.project.get(path)),
+				session: detail(layers.session.get(path)),
+				effective: detail(effective.value),
+				winner: effective.source ?? "default",
+				shadowed:
+					effective.source !== undefined &&
+					SETTINGS_FILE_SCOPES.indexOf(effective.source) > SETTINGS_FILE_SCOPES.indexOf(scope),
+			};
+		},
 		get: path => resolve(path).value,
 		resolve,
 		// Like the real host (readScopeValue uses ??): a key stored as null reads as undefined.
-		own: path => own.get(path) ?? undefined,
+		own: path => layers[scope].get(path) ?? undefined,
 		onReload: listener => {
 			reload = listener;
 			return () => {
@@ -305,11 +326,11 @@ function scopedSettings(
 		},
 		set: (path, value) => {
 			writes.push([path, value]);
-			own.set(path, value);
+			layers[scope].set(path, value);
 		},
 		unset: path => {
 			unsets.push(path);
-			own.delete(path);
+			layers[scope].delete(path);
 		},
 		normalizeProviderLimits: providerLimits,
 		validateProviderLimits: providerLimits,
@@ -368,19 +389,122 @@ describe("settings as a native prefs page", () => {
 		});
 	}
 
-	it("unsets the hovered row, shows its inherited value, and does nothing when repeated", () => {
-		const { selector, unsets, changes } = scopedSettings({ [COLOR_BLIND]: true }, { [COLOR_BLIND]: false });
-		const lines = selector.render(160);
-		const line = lines.findIndex(line => line.includes("Color-blind mode")) + 1;
-		expect(line).toBeGreaterThan(0);
-		selector.handleInput(`\x1b[<35;55;${line}M`);
+	it("previews hover without selecting or changing the Backspace target", () => {
+		const { selector, unsets, changes } = scopedSettings(
+			{ [COLOR_BLIND]: true },
+			{ [COLOR_BLIND]: false, "theme.dark": "light" },
+		);
+		const render = () => selector.render(160).map(Bun.stripANSI);
+		const before = render();
+		const y = before.findIndex(line => line.includes("Color-blind mode")) + 1;
+		expect(y).toBeGreaterThan(0);
+		selector.handleInput(`\x1b[<35;55;${y}M`);
+		const preview = render();
+		expect(preview.find(line => line.includes("Global: true"))).toContain("Project: false");
+		expect(preview.join("\n")).toContain("Blue additions");
+		expect(prefs(selector).props.focus).toBe("theme.dark");
+		expect(changes).toEqual([]);
+		expect(unsets).toEqual([]);
 		selector.handleInput(BACKSPACE);
-		expect(unsets).toEqual([COLOR_BLIND]);
-		expect(changes).toEqual([[COLOR_BLIND, true]]);
-		expect(ansiRow(selector, "Color-blind mode")).toContain(`true ${theme.symbol("scope.global")}`);
-		selector.handleInput(BACKSPACE);
-		expect(unsets).toEqual([COLOR_BLIND]);
-		expect(changes).toEqual([[COLOR_BLIND, true]]);
+		expect(unsets).toEqual(["theme.dark"]);
+		expect(ansiRow(selector, "Color-blind mode")).toContain("false");
+		selector.handleInput(DOWN);
+		expect(render().find(line => line.includes("Global: true"))).toContain("Project: false");
+	});
+
+	it("cycles both ways without scope focus, including while typing a search", () => {
+		const { selector } = scopedSettings({}, {});
+		const plain = () => selector.render(80).map(Bun.stripANSI);
+		expect(plain()[0]).toMatch(/^╭─ Settings ─+╮$/);
+		expect(plain()[1]).toContain("[ Project ]");
+		for (const [key, scope] of [
+			[NEXT_SCOPE, "Session"],
+			[NEXT_SCOPE, "User"],
+			[PREVIOUS_SCOPE, "Session"],
+		]) {
+			selector.handleInput(key);
+			expect(plain()[1]).toContain(`[ ${scope} ]`);
+		}
+		selector.handleInput("/");
+		selector.handleInput("color");
+		selector.handleInput(NEXT_SCOPE);
+		expect(plain()[1]).toContain("[ User ]");
+		expect(prefs(selector).props).toMatchObject({ focus: COLOR_BLIND, query: "color", cursor: 5 });
+		const stroke = plain()[1]!.indexOf("Project") + 1;
+		selector.handleInput(`\x1b[<0;${stroke};2M`);
+		expect(plain()[1]).toContain("[ Project ]");
+	});
+
+	it("uses supported native slots and scope tabs in Preferences and cards, with keyboard inspection", () => {
+		const { selector } = scopedSettings({ [COLOR_BLIND]: true }, {});
+		const before = prefs(selector);
+		expect(before.props.title).toBe("Settings");
+		expect(before.props.lead).not.toContain("Ctrl+S");
+		expect(before.props.sections[0]).toMatchObject({ id: "settings-chrome", rows: [] });
+		expect(before.node.c?.[0]).toMatchObject({ p: { slot: "section:settings-chrome" } });
+		send(selector, { type: "select", key: "settings-chrome/scope/tabs", item: "session" });
+		selector.handleInput(DOWN);
+		const selected = prefs(selector);
+		expect(selected.props.focus).toBe(COLOR_BLIND);
+		expect(row(selected.props, COLOR_BLIND).hint).toBe("Blue additions");
+		expect(JSON.stringify(selected.node.c?.[0])).toContain(
+			"Global: true · Project: inherit · Session: inherit · Effective: true (global)",
+		);
+		const describeCard = () => selector.describe({ ...PREFS, supports: kind => kind !== "prefs" });
+		expect(describeCard()).toMatchObject({ k: "card", p: { head: "Settings" } });
+		expect(JSON.stringify(describeCard().c)).toContain("Effective: true (global)");
+		send(selector, { type: "select", key: "scope/tabs", item: "global" });
+		expect(selector.navigationSnapshot()).toMatchObject({ scope: "global" });
+	});
+
+	it("rejects keyboard, ANSI pointer, native scope and old history targets while an editor owns a draft", () => {
+		const { selector, project, global } = scopedSettings({ "shell.path": "global-path" }, { "shell.path": "ab" });
+		send(selector, { type: "action", key: "", act: "page", value: "shell", mods: [] });
+		selector.handleInput(PREVIOUS_SCOPE);
+		const oldScope = selector.navigationSnapshot();
+		selector.handleInput(NEXT_SCOPE);
+		send(selector, { type: "activate", key: "", item: "shell.path" });
+		selector.handleInput("-draft");
+		const strip = Bun.stripANSI(selector.render(80)[1]!);
+		const x = strip.indexOf("Session") + 1;
+		selector.handleInput(`\x1b[<0;${x};2M`);
+		selector.handleInput(NEXT_SCOPE);
+		selector.handleInput(PREVIOUS_SCOPE);
+		send(selector, { type: "select", key: "settings-chrome/scope/tabs", item: "session" });
+		send(selector, { type: "select", key: "scope/tabs", item: "global" });
+		expect(selector.menuHistoryBlockedReason(oldScope)).toBeTruthy();
+		selector.restoreNavigation(oldScope);
+		expect(prefs(selector).props.editing).toMatchObject({ row: "shell.path", draft: "ab-draft" });
+		expect(selector.navigationSnapshot()).toMatchObject({ scope: "project" });
+		selector.handleInput(ENTER);
+		expect(project.get("shell.path")).toBe("ab-draft");
+		expect(global.get("shell.path")).toBe("global-path");
+		selector.handleInput(NEXT_SCOPE);
+		expect(selector.navigationSnapshot()).toMatchObject({ scope: "session" });
+	});
+
+	it("keeps the end of a description reachable when it is taller than the whole terminal", () => {
+		const description = `${"Long explanatory text with several words. ".repeat(150)}The final sentence.`;
+		const { selector } = harness(
+			{},
+			{
+				entries: [
+					{
+						path: "example",
+						type: "boolean",
+						defaultValue: false,
+						ui: { tab: "appearance", label: "Example", description },
+					},
+				],
+			},
+		);
+		expect(selector.render(80).join("\n")).not.toContain("The final sentence.");
+		selector.handleInput("\x1bOQ"); // F2
+		expect(selector.render(80).join("\n")).toContain("Example");
+		selector.handleInput("\x1b[F"); // End
+		expect(selector.render(80).join("\n")).toContain("sentence.");
+		selector.handleInput("\x1b");
+		expect(Bun.stripANSI(selector.render(80)[0]!)).toContain("Settings");
 	});
 
 	it("lets search and text editors handle Backspace before unsetting a row", () => {

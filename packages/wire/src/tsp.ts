@@ -155,6 +155,8 @@ export type TspMenuEntry =
 /** Props every node accepts. */
 export interface TspCommonProps {
 	role?: string;
+	/** Placement when a node is a Preferences child: `section:<id>`, `editor`, or `search`. */
+	slot?: string;
 	key?: string;
 	tone?: TspTone;
 	hidden?: boolean;

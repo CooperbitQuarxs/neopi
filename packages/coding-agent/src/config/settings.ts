@@ -1597,6 +1597,13 @@ export class Settings {
 		);
 	}
 
+	#readRawScopeValue(setting: AnySetting, scope: SettingsScope): unknown {
+		const value = getByPath(this.#fileScopeLayer(scope), setting.segments);
+		return value === undefined && this.#parent
+			? this.#parent.#readRawScopeValue(setting, scope)
+			: structuredClone(value);
+	}
+
 	/** Raw value owned by this instance's runtime override layer. */
 	readRuntimeOverrideValue(setting: AnySetting): unknown {
 		return structuredClone(getByPath(this.#overrides, setting.segments));
@@ -1648,9 +1655,9 @@ export class Settings {
 		const winner = setting.provenance(this);
 		const rank = { global: 0, project: 1, overlay: 2, session: 3, role: 3, runtime: 4, env: 5, default: -1 };
 		return {
-			global: this.readScopeValue(setting, "global"),
-			project: this.readScopeValue(setting, "project"),
-			session: this.readScopeValue(setting, "session"),
+			global: this.#readRawScopeValue(setting, "global"),
+			project: this.#readRawScopeValue(setting, "project"),
+			session: this.#readRawScopeValue(setting, "session"),
 			effective: setting.get(this),
 			winner,
 			shadowed: rank[winner] > rank[scope],
