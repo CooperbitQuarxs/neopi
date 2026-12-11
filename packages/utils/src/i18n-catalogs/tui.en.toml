@@ -67,6 +67,7 @@
 "tui.picker.back_to_list" = "Back to list"
 "tui.picker.clear_search" = "Clear search"
 "tui.picker.confirm" = "Confirm"
+"tui.picker.keep_filter" = "Keep filter"
 "tui.ask.review" = "Review"
 "tui.ask.review_answers" = "Review answers"
 "tui.ask.recommended" = "Recommended"

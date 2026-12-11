@@ -71,6 +71,7 @@ import {
 	AgentDefinitionEditor,
 	type AgentDefinitionDraft,
 	type AgentDefinitionInspection,
+	type AgentDefinitionNavigationState,
 	type AgentEditorDeps,
 } from "./agent-definition-editor";
 
@@ -212,7 +213,7 @@ interface AgentsHubNavigationSnapshot {
 		browser: unknown;
 		parent: AgentStripNavigationState | null;
 	};
-	create?: { definition: AgentDefinitionDraft; original?: HubAgent };
+	create?: AgentDefinitionNavigationState & { original?: HubAgent };
 	definitionFocused?: boolean;
 }
 
@@ -425,20 +426,20 @@ export class AgentsHubComponent implements Component {
 	}
 
 	async #openConfigFile(agent = this.#selectedAgent()): Promise<void> {
+		if (this.#draftPinned) return;
 		if (agent?.source === "bundled") {
 			this.#notice = t("overlays.agents_hub.bundled_file_hint");
 			this.#requestRender();
 			return;
 		}
 		const open = this.#deps.openDefinitionFile;
-		if (!open || !this.#canOpenDefinitionFile(agent) || this.#pendingOperations || this.#definitionEditor?.dirty)
-			return;
+		if (!open || !this.#canOpenDefinitionFile(agent) || this.#pendingOperations) return;
 		const editor = this.#definitionEditor;
 		this.#pendingOperations++;
 		try {
 			await open(agent.filePath);
 			await this.#reload();
-			if (this.#definitionEditor === editor && this.#definitionEditor?.dirty !== true) this.#clearCreateFlow();
+			if (this.#definitionEditor === editor && !this.#draftPinned) this.#clearCreateFlow();
 		} catch (error) {
 			this.#notice = error instanceof Error ? error.message : String(error);
 		} finally {
@@ -837,10 +838,15 @@ export class AgentsHubComponent implements Component {
 		else if (!agent && this.#definitionEditor) this.#clearCreateFlow(false);
 	}
 
-	#beginCreateFlow(agent?: HubAgent, draft?: AgentDefinitionDraft, focus = true): void {
+	#beginCreateFlow(
+		agent?: HubAgent,
+		draft?: AgentDefinitionDraft,
+		focus = true,
+		navigation?: AgentDefinitionNavigationState,
+	): void {
 		const previous = !focus || this.#restoringNavigation ? undefined : this.navigationSnapshot();
 		if (focus) this.#focusDefinition(true);
-		if (agent && agent === this.#editingOriginal && draft === undefined && this.#definitionEditor) {
+		if (agent && agent === this.#editingOriginal && draft === undefined && !navigation && this.#definitionEditor) {
 			if (!this.#restoringNavigation && previous) this.onNavigationVisit?.("definition", previous);
 			return;
 		}
@@ -887,13 +893,8 @@ export class AgentsHubComponent implements Component {
 				this.#clearCreateFlow();
 				this.#requestRender();
 			},
-			agent
-				? agent.source === "user"
-					? "user"
-					: "project"
-				: this.#listScopeId === "source:user"
-					? "user"
-					: "project",
+			agent?.source === "user" ? "user" : "project",
+			navigation,
 		);
 		if (!this.#restoringNavigation && previous) this.onNavigationVisit?.("definition", previous);
 	}
@@ -2375,7 +2376,7 @@ export class AgentsHubComponent implements Component {
 				: undefined,
 			create:
 				(this.#definitionFocused || this.#draftPinned) && this.#definitionEditor
-					? { definition: this.#definitionEditor.definition, original: this.#editingOriginal }
+					? { ...this.#definitionEditor.navigationSnapshot(), original: this.#editingOriginal }
 					: undefined,
 			definitionFocused: this.#definitionFocused,
 		};
@@ -2411,7 +2412,19 @@ export class AgentsHubComponent implements Component {
 					this.#browser.restoreNavigation(state.assigning.browser);
 				}
 			} else if (state.create) {
-				this.#beginCreateFlow(state.create.original, state.create.definition, state.definitionFocused ?? true);
+				const original = state.create.original;
+				const current =
+					original &&
+					this.#allAgents.find(agent =>
+						original.filePath
+							? agent.filePath === original.filePath
+							: agent.source === original.source && agent.name === original.name,
+					);
+				if (current) {
+					const index = this.#rows.findIndex(rowDef => rowDef.kind === "agent" && rowDef.agent === current);
+					if (index >= 0) this.#rowIndex = index;
+				}
+				this.#beginCreateFlow(current ?? original, undefined, state.definitionFocused ?? true, state.create);
 			}
 		} finally {
 			this.#restoringNavigation = false;

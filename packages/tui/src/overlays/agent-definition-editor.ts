@@ -25,6 +25,7 @@ import {
 } from "../index";
 import { Checklist, type ChecklistOptions as ChecklistSelectionOptions } from "../components/checklist";
 import { MenuKeyReader } from "../components/menu-navigation";
+import type { SelectListNavigationState } from "../components/select-list";
 import { isLayoutMouseRoutable } from "../components/layout/geometry";
 import { SplitPane } from "../components/layout/split-pane";
 import { Stack } from "../components/layout/stack";
@@ -237,6 +238,14 @@ const FRAME_EDGE_LEFT = () => `${theme.fg("border", theme.boxRound.vertical)} `;
 const FRAME_SPLIT_DIVIDER = () => ` ${theme.fg("border", theme.boxRound.vertical)} `;
 const FRAME_EDGE_RIGHT = () => ` ${theme.fg("border", theme.boxRound.vertical)}`;
 
+/** State owned by a definition draft, separate from its backing agent. */
+export interface AgentDefinitionNavigationState {
+	definition: AgentDefinitionDraft;
+	saved: string;
+	scope: "project" | "user";
+	detail?: SelectListNavigationState;
+}
+
 export class AgentDefinitionEditor implements Component {
 	#draft: AgentDefinitionDraft;
 	#deps: AgentEditorDeps;
@@ -296,22 +305,34 @@ export class AgentDefinitionEditor implements Component {
 		definition: AgentDefinitionDraft,
 		close: () => void,
 		scope: "project" | "user" = "project",
+		navigation?: AgentDefinitionNavigationState,
 	) {
 		this.#tui = tui;
 		this.#deps = deps;
-		this.#draft = structuredClone(definition);
+		this.#draft = structuredClone(navigation?.definition ?? definition);
 		this.#close = close;
-		this.#scope = scope;
-		this.#saved = deps.serialize(this.#draft);
+		this.#scope = navigation?.scope ?? scope;
+		this.#saved = navigation?.saved ?? deps.serialize(this.#draft);
 		this.#title = definition.name
 			? t("overlays.agent_definition_editor.edit_title", { name: `${definition.name}` })
 			: t("overlays.agent_definition_editor.new_title");
 		this.#active = new SelectList([], 1, getSelectListTheme());
 		this.#showDetail();
+		if (navigation?.detail && this.#active instanceof SelectList) {
+			this.#active.restoreNavigationState(navigation.detail);
+		}
 	}
 
 	get definition(): AgentDefinitionDraft {
 		return structuredClone(this.#draft);
+	}
+	navigationSnapshot(): AgentDefinitionNavigationState {
+		return {
+			definition: this.definition,
+			saved: this.#saved,
+			scope: this.#scope,
+			detail: this.rosterVisible && this.#active instanceof SelectList ? this.#active.navigationState() : undefined,
+		};
 	}
 	get busy(): boolean {
 		return this.#busy;
@@ -2840,15 +2861,15 @@ export class AgentDefinitionEditor implements Component {
 			);
 		}
 		if (active instanceof SelectList) {
-			const props = selectListPicker(
-				active,
-				this.#sheet ?? {
+			const props = selectListPicker(active, {
+				...(this.#sheet ?? {
 					title: `${this.#title}${uiProvenanceSuffix("features", "agent-definition-editor")}${this.dirty ? t("overlays.agent_definition_editor.unsaved_suffix") : ""}`,
 					noun: "fields",
-				},
-			);
+				}),
+				...(active.filterFocused ? { confirm: t("tui.picker.keep_filter") } : {}),
+			});
 			const actions =
-				this.#screen === "detail"
+				this.#screen === "detail" && !active.filterFocused
 					? [
 							pickerAction("confirm", t("overlays.agent_definition_editor.edit_action"), "enter", {
 								primary: true,
@@ -2880,6 +2901,16 @@ export class AgentDefinitionEditor implements Component {
 		const picked = pickerEvent(event);
 		if (!picked) return;
 		if (this.#busy && this.#screen !== "generating" && !(picked.kind === "action" && picked.act === "close")) return;
+		if (active instanceof SelectList && active.filterFocused) {
+			if (picked.kind === "action" && picked.act === "confirm") active.handleInput("\r");
+			else if (
+				picked.kind === "select" ||
+				(picked.kind === "action" && (picked.act === "close" || picked.act === "cancel"))
+			)
+				routeSelectListPicker(active, event);
+			this.#render();
+			return;
+		}
 		if (picked.kind === "action" && picked.act === "open-file") {
 			void this.#openDefinitionFile();
 			return;
