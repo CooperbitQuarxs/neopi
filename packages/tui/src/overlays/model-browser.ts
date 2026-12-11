@@ -1042,6 +1042,8 @@ export const NEW_MODEL_PICKER_COLUMNS: readonly TspPickerColumn[] = [
 function pickerPrice(model: Model): string {
 	const declared = declaredPricingStatus(model);
 	if (declared !== undefined) return PRICING_STATUS_LABELS[declared].short;
+	const speech = formatSpeechCost(model);
+	if (speech !== undefined) return speech;
 	if (isFreeModel(model)) return t("overlaysModel.browser.price.free");
 	const cost = getEffectiveTokenCost(model.cost);
 	return withCreditBadge(model, `$${formatCostLeg(cost.input)}·${formatCostLeg(cost.output)}`);
@@ -2938,7 +2940,7 @@ export class ModelBrowser implements Component {
 			t("overlaysModel.browser.preview.price"),
 			isFreeModel(model)
 				? t("overlaysModel.browser.price.free")
-				: t("overlaysModel.browser.price.perMillion", { price: previewPrice(model) }),
+				: (formatSpeechCost(model) ?? t("overlaysModel.browser.price.perMillion", { price: previewPrice(model) })),
 		);
 		fact(t("overlaysModel.browser.preview.speed"), speed.length > 0 ? speed.join(" · ") : undefined);
 		fact(

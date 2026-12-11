@@ -8,7 +8,6 @@ import { SPEECH_FORMAT_MIME_TYPES, type SpeechOptions, type SpeechRequest, type 
 export const DEFAULT_ASSEMBLYAI_VOICE = "aai-kyla";
 
 const TTS_TIMEOUT_MS = 60_000;
-const MAX_TEXT_LENGTH = 5_000;
 const SAMPLE_RATES = [8_000, 16_000, 22_050, 24_000, 44_100, 48_000];
 const MP3_BIT_RATES = [32_000, 48_000, 64_000, 96_000, 128_000];
 
@@ -48,21 +47,13 @@ export async function synthesizeAssemblyAiSpeech(
 	options: SpeechOptions,
 ): Promise<SpeechResult> {
 	const { text, format, sampleRate, bitRate } = request;
-	if (text.length > MAX_TEXT_LENGTH) {
-		let codePoints = 0;
-		for (const _ of text) {
-			if (++codePoints > MAX_TEXT_LENGTH) {
-				throw new AIError.ValidationError(`assemblyai-tts input exceeds the ${MAX_TEXT_LENGTH}-character limit`);
-			}
-		}
-	}
+	// The 5,000-character limit is enforced upstream: its 400 becomes a SpeechApiError, so speech chains fall through.
 	if (!text.trim()) throw new AIError.ValidationError("assemblyai-tts requires non-blank text");
 	if (format !== "mp3" && format !== "wav" && format !== "pcm") {
 		throw new AIError.ValidationError(`assemblyai-tts does not support ${format} output; use mp3, wav, or pcm`);
 	}
-	if (request.speed !== undefined && request.speed !== 1) {
-		throw new AIError.ValidationError("assemblyai-tts does not support changing speed");
-	}
+	// AssemblyAI has no rate control. `speed` only arrives as the vocalizer's speech.speed preference,
+	// which must not silence voice replies, so it is ignored rather than rejected.
 	if (request.instructions !== undefined) {
 		throw new AIError.ValidationError("assemblyai-tts does not support instructions");
 	}

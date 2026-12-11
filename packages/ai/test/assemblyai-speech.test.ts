@@ -1,7 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import type { FetchImpl } from "@oh-my-pi/pi-catalog/types";
-import { ProviderResponseError, ValidationError } from "../src/error";
+import { ProviderResponseError } from "../src/error";
 import { DEFAULT_ASSEMBLYAI_VOICE, synthesizeAssemblyAiSpeech } from "../src/speech/assemblyai-tts";
 import { SpeechApiError } from "../src/speech/transport";
 import { encodePcm16Wav, wavDurationSeconds } from "../src/speech/wav";
@@ -231,22 +231,6 @@ describe("AssemblyAI speech synthesis", () => {
 		expect(result.mimeType).toBe("audio/mpeg");
 		expect(result.audio).toEqual(mp3);
 		expect(result.usage.speech).toEqual({ inputCharacters: 6 });
-	});
-
-	it("rejects unsupported speed and overlong text without sending a request", async () => {
-		const model = assemblyAiModel("assemblyai-tts");
-		const options = {
-			apiKey: key,
-			fetch: async () => {
-				throw new Error("unexpected request");
-			},
-		};
-		await expect(
-			synthesizeAssemblyAiSpeech(model, { text: "Hello.", format: "mp3", speed: 1.1 }, options),
-		).rejects.toBeInstanceOf(ValidationError);
-		await expect(
-			synthesizeAssemblyAiSpeech(model, { text: "a".repeat(5_001), format: "wav" }, options),
-		).rejects.toBeInstanceOf(ValidationError);
 	});
 
 	it("surfaces non-2xx responses as speech API errors", async () => {

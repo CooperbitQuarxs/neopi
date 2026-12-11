@@ -121,8 +121,11 @@ async function synthesizeCloud(
 			format: codec,
 			...(params.voice_id !== undefined ? { voice: params.voice_id } : {}),
 			...(params.language !== undefined ? { language: params.language } : {}),
-			...(model.api === "xai-tts" && params.sample_rate !== undefined ? { sampleRate: params.sample_rate } : {}),
-			...(model.api === "xai-tts" && params.bit_rate !== undefined ? { bitRate: params.bit_rate } : {}),
+			// OpenAI-compatible speech has no encoding controls; every other transport validates its own.
+			...(model.api !== "openai-speech" && params.sample_rate !== undefined
+				? { sampleRate: params.sample_rate }
+				: {}),
+			...(model.api !== "openai-speech" && params.bit_rate !== undefined ? { bitRate: params.bit_rate } : {}),
 		},
 		{
 			apiKey: ctx.modelRegistry.resolver(model, sessionId),

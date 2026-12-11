@@ -233,9 +233,15 @@ export function calculateUsageCost(cost: ModelCost, usage: Usage, timestamp?: nu
 	usage.cost.cacheRead =
 		(rates.cacheRead / 1000000) * (usage.cacheRead + (orchestration?.cacheRead ?? 0)) * multiplier;
 	usage.cost.cacheWrite = cacheWriteCost(rates, usage) * multiplier;
-	const speech = speechUnitCost(cost, usage);
-	usage.cost.input += speech.input;
-	usage.cost.output += speech.output;
+	const speechRates = cost.speech;
+	const speech = usage.speech;
+	if (speechRates && speech) {
+		// Input audio and characters bill as input, generated audio as output.
+		usage.cost.input +=
+			((speechRates.audioInputPerHour ?? 0) * (speech.audioInputSeconds ?? 0)) / 3600 +
+			((speechRates.inputCharactersPerMillion ?? 0) * (speech.inputCharacters ?? 0)) / 1_000_000;
+		usage.cost.output += ((speechRates.audioOutputPerHour ?? 0) * (speech.audioOutputSeconds ?? 0)) / 3600;
+	}
 	usage.cost.total = usage.cost.input + usage.cost.output + usage.cost.cacheRead + usage.cost.cacheWrite;
 	return usage.cost;
 }
@@ -249,19 +255,6 @@ export function hasSpeechUnitCost(cost: ModelCost | undefined): boolean {
 			(speech.audioOutputPerHour ?? 0) > 0 ||
 			(speech.inputCharactersPerMillion ?? 0) > 0)
 	);
-}
-
-/** USD for reported speech quantities: input audio and characters bill as input, generated audio as output. */
-function speechUnitCost(cost: ModelCost, usage: Usage): { input: number; output: number } {
-	const rates = cost.speech;
-	const billed = usage.speech;
-	if (!rates || !billed) return { input: 0, output: 0 };
-	return {
-		input:
-			((rates.audioInputPerHour ?? 0) * (billed.audioInputSeconds ?? 0)) / 3600 +
-			((rates.inputCharactersPerMillion ?? 0) * (billed.inputCharacters ?? 0)) / 1_000_000,
-		output: ((rates.audioOutputPerHour ?? 0) * (billed.audioOutputSeconds ?? 0)) / 3600,
-	};
 }
 
 /** Price usage at its request timestamp (Unix ms); preserve the resulting monetary amounts for display. */

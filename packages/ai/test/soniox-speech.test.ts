@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { ProviderResponseError, ValidationError } from "@oh-my-pi/pi-ai/error";
+import { ProviderResponseError } from "@oh-my-pi/pi-ai/error";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import type { FetchImpl } from "@oh-my-pi/pi-catalog/types";
 import { USER_AGENT } from "@oh-my-pi/pi-utils";
@@ -230,14 +230,11 @@ describe("Soniox text to speech", () => {
 		expect(result.usage.cost.total).toBeCloseTo(((2 * 576) / 24_000 / 3600) * 0.7, 12);
 	});
 
-	it("surfaces HTTP errors as SpeechApiError and rejects oversized input locally", async () => {
+	it("surfaces HTTP errors as SpeechApiError", async () => {
 		const fetch: FetchImpl = async () => new Response("rate limited", { status: 429 });
 		const options = { apiKey: key, fetch };
 		await expect(synthesizeSonioxSpeech(tts, { text: "Hello", format: "mp3" }, options)).rejects.toBeInstanceOf(
 			SpeechApiError,
 		);
-		await expect(
-			synthesizeSonioxSpeech(tts, { text: "x".repeat(5_001), format: "wav" }, options),
-		).rejects.toBeInstanceOf(ValidationError);
 	});
 });

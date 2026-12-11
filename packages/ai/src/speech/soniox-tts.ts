@@ -6,7 +6,6 @@ import { encodePcm16Wav } from "./wav";
 
 export const DEFAULT_SONIOX_VOICE = "Adrian";
 const DEFAULT_SAMPLE_RATE = 24_000;
-const MAX_TEXT_LENGTH = 5_000;
 const PCM_SAMPLE_RATES = [8_000, 16_000, 24_000, 44_100, 48_000];
 const MP3_SAMPLE_RATES = [16_000, 24_000, 32_000, 44_100, 48_000];
 const MP3_BIT_RATES = [32_000, 64_000, 96_000, 128_000, 192_000, 256_000, 320_000];
@@ -51,14 +50,7 @@ export async function synthesizeSonioxSpeech(
 	request: SpeechRequest,
 	options: SpeechOptions,
 ): Promise<SpeechResult> {
-	if (request.text.length > MAX_TEXT_LENGTH) {
-		let length = 0;
-		for (const _ of request.text) {
-			if (++length > MAX_TEXT_LENGTH) {
-				throw new AIError.ValidationError(`soniox-tts input exceeds the ${MAX_TEXT_LENGTH}-character limit`);
-			}
-		}
-	}
+	// The 5,000-character limit is enforced upstream: its 400 becomes a SpeechApiError, so speech chains fall through.
 	const { format, speed, bitRate } = request;
 	if (format !== "mp3" && format !== "wav" && format !== "pcm") {
 		throw new AIError.ValidationError(`soniox-tts does not support ${format} output; use mp3, wav or pcm`);

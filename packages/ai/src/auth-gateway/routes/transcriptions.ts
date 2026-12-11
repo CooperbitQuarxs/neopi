@@ -1,7 +1,7 @@
 import { logger } from "@oh-my-pi/pi-utils";
 import { classifyGatewayError } from "../../error/gateway";
 import * as transcriptions from "../../providers/transcriptions-server";
-import { transcribeAudio } from "../../transcription";
+import { transcribeAudio, type TranscriptionApi } from "../../transcription";
 import { deterministicUuid } from "../../utils/deterministic-id";
 import {
 	type AuthGatewayRouteOptions,
@@ -12,6 +12,14 @@ import {
 	resolveGatewayApiKey,
 } from "../dispatch";
 import { gatewayResponseHeaders, json, resolveClientIdentity, codedErrorResponse } from "../http";
+
+/** Transcription APIs this route serves; xAI STT stays unserved here, as before. */
+const GATEWAY_TRANSCRIPTION_APIS: Partial<Record<string, true>> = {
+	"openai-transcriptions": true,
+	"assemblyai-stt": true,
+	"elevenlabs-stt": true,
+	"soniox-stt": true,
+} satisfies Partial<Record<TranscriptionApi, true>>;
 
 /** OpenAI-compatible `POST /v1/audio/transcriptions` gateway handler. */
 export async function handleTranscriptions(
@@ -40,7 +48,7 @@ export async function handleTranscriptions(
 	if (!model) {
 		return codedErrorResponse(404, "invalid_request_error", `Unknown model: ${parsed.modelId}`);
 	}
-	if (model.api !== "openai-transcriptions") {
+	if (!GATEWAY_TRANSCRIPTION_APIS[model.api]) {
 		const detail =
 			model.api === "local-inference"
 				? `Model ${parsed.modelId} runs on-device only and cannot be served by the auth gateway`
