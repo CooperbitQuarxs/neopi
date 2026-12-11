@@ -27,7 +27,7 @@ export const cfgMoaHardMaxHops = register({
 		group: "Mixture of Agents",
 		label: "Mixture Hard Hop Cap",
 		description:
-			"Stop a mixture after this many total member steps, including across resumes. This lifetime cap overrides the normal limit action; a higher cap permits more calls.",
+			"Cap total member steps across resumes. Once reached, no further member step can start, even for the limit action. The current step’s routing decision can still run.",
 	},
 });
 
@@ -40,7 +40,7 @@ export const cfgMoaShowTraceCards = register({
 		group: "Mixture of Agents",
 		label: "Show Mixture Trace Cards",
 		description:
-			"Show expandable cards for mixture steps above the answer. Turn off for a quieter transcript; the mixture still runs the same way.",
+			"Show expandable trace cards above the mixture answer. Off hides the cards; it does not change the run or stop saving its trace.",
 	},
 });
 
@@ -66,7 +66,7 @@ export const cfgMoaConversationBudgetTokens = register({
 		group: "Mixture of Agents",
 		label: "Mixture Conversation Budget",
 		description:
-			"Cap earlier conversation for mixture handoffs. Templates decide whether to include it. Lower values save prompt space but give members less context.",
+			"Cap earlier conversation available to mixture prompts, including the first step. Templates decide whether to include it. Lower values leave members less context.",
 	},
 });
 
@@ -119,7 +119,7 @@ export const cfgMoaOnLimit = register({
 		group: "Mixture of Agents",
 		label: "Mixture Limit Action",
 		description:
-			"At a normal limit, stop, pause, or judge using a configured final model. If that model ran last, stop instead. Hard caps always stop the run.",
+			"Default action at a normal limit; mixtures can override it. Judge calls a configured final member unless absent or last to run. Hard caps stop.",
 	},
 });
 
@@ -158,7 +158,7 @@ export const cfgMoaTranscriptBudgetTokens = register({
 		group: "Mixture of Agents",
 		label: "Mixture Transcript Budget",
 		description:
-			"Set the default budget for folding prior mixture output. The newest two steps stay verbatim even over budget, but the separate part limit can still trim them.",
+			"Default budget for prior mixture output. A handoff can override it. Older steps may be dropped or summarized; the two newest remain until separate prompt limits apply.",
 	},
 });
 
@@ -171,6 +171,6 @@ export const cfgMoaSummaryModel = register({
 		group: "Mixture of Agents",
 		label: "Mixture Summary Model",
 		description:
-			"Choose the model or role that summarizes earlier mixture steps when the handoff asks for a summary. It must resolve to an allowed model that is not a mixture.",
+			"Choose a permitted non-mixture model or role for text summaries in compact handoffs or when snapcompact needs text. It receives earlier step output and may add cost.",
 	},
 });

@@ -13,7 +13,7 @@ export const cfgSharpshooterModel = register({
 		group: "Sharpshooter",
 		label: "Sharpshooter Model",
 		description:
-			"Use this model to extract and consolidate project decisions. Consolidation can send project docs to it; a blank or unknown model falls back to smol.",
+			"Choose a model for project decisions. Extraction sends prompt context; consolidation can send project docs. An unset or unknown model falls back to smol if available.",
 	},
 });
 

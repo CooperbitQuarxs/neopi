@@ -83,7 +83,7 @@ export const cfgAutoResume = register({
 		group: "Startup & Updates",
 		label: "Auto Resume",
 		description:
-			"Resume the latest session in this folder. If its model cannot be restored, interactive startup warns and starts fresh. Protocol hosts do not use this setting.",
+			"Resume the last local session unless you choose one explicitly, use --new-session, set a startup goal, or use a protocol mode. On model restore failure, the TUI warns and starts fresh.",
 	},
 });
 
@@ -165,7 +165,7 @@ export const cfgSymbolBrandGlyph = register({
 		tab: "appearance",
 		group: "Theme",
 		label: "Brand Glyph",
-		description: "Override the brand symbol in the status line. Choose Theme to use the theme and symbol preset.",
+		description: "Change the idle brand glyph in the ANSI status line. Theme uses the theme and symbol preset.",
 		options: [
 			{ value: "theme", label: "Theme", description: "Use the theme and symbol preset (default)" },
 			{ value: "pi", label: "π", description: "Plain Unicode pi" },
@@ -203,7 +203,8 @@ export const cfgSymbolEffortGlyphs = register({
 		tab: "appearance",
 		group: "Theme",
 		label: "Effort Glyphs",
-		description: "Override the symbols for reasoning levels. Choose Theme to use the theme and symbol preset.",
+		description:
+			"Change the theme’s reasoning-level glyphs in ANSI views. Theme uses the theme and symbol preset. Tern draws its native effort icons separately.",
 		options: [
 			{ value: "theme", label: "Theme", description: "Use the theme and symbol preset (default)" },
 			{ value: "poimandres", label: "Poimandres", description: "∘ ◌ ◍ ◎ ◉ ●" },
@@ -250,7 +251,7 @@ export const cfgComposerTokenRate = register({
 		group: "Composer",
 		label: "Generation Rate",
 		description:
-			"Show how fast the model is writing, in tokens per second. The live estimate is corrected when the provider reports final usage.",
+			"Show estimated output tokens per second, including reasoning and tool-call arguments. A positive final count from the provider corrects the estimate.",
 	},
 });
 
@@ -364,7 +365,7 @@ export const cfgStatusLineCompactThinkingLevel = register({
 		group: "Status Line",
 		label: "Compact Thinking Level",
 		description:
-			"Show reasoning as an icon on the model name instead of a separate label. In Tern, click the icon to cycle the reasoning level.",
+			"Replace the reasoning-level label with an icon beside the model name when supported. In Tern, click that icon to cycle levels.",
 	},
 });
 
@@ -501,17 +502,17 @@ export const cfgTuiResizeScrollback = register({
 		group: "Display",
 		label: "Resize Scrollback",
 		description:
-			"Append adds rewrapped transcript lines. Preserve keeps old scrollback. Rebuild clears all scrollback and replays the transcript, even after some height-only shrinks.",
+			"Append adds rewrapped history; Preserve keeps it. Rebuild can erase all terminal scrollback, even on some height-only shrinks. Some resizes only repaint the viewport.",
 		options: [
 			{
 				value: "append",
 				label: "Append",
-				description: "Replay the transcript at the new width below retained history",
+				description: "When replay runs, add the rewrapped transcript below the retained history.",
 			},
 			{
 				value: "rebuild",
 				label: "Rebuild",
-				description: "Erase all terminal scrollback, then replay one current-width transcript",
+				description: "When replay runs, erase all terminal scrollback and redraw the transcript.",
 			},
 			{
 				value: "preserve",
@@ -531,7 +532,7 @@ export const cfgTuiCompleteScrollback = register({
 		group: "Display",
 		label: "Complete Scrollback",
 		description:
-			"Keep transcript lines in terminal scrollback when a panel grows over them. When the panel shrinks, gaps may remain until new output arrives.",
+			"Send transcript lines to terminal scrollback when a growing prompt, dialog, or activity row pushes them off screen. Shrinking can leave gaps until new output arrives.",
 	},
 });
 
@@ -911,7 +912,7 @@ export const cfgSidebarView = register({
 		options: [
 			{ value: "todo", label: "Todo", description: "The todo list" },
 			{ value: "agents", label: "Agents", description: "This session's subagents and advisors" },
-			{ value: "irc", label: "IRC", description: "Agent-to-agent messages" },
+			{ value: "irc", label: "IRC", description: "This session’s IRC traffic, including operator messages" },
 		],
 	},
 });
@@ -1228,7 +1229,7 @@ export const cfgTuiImeSafeCursor = register({
 		group: "Display",
 		label: "IME-Safe Prompt Layout",
 		description:
-			"Give the prompt border its own line so composing text with an input method on macOS does not move the border.",
+			"At the end of a bordered prompt, leave room after the terminal cursor for input methods such as macOS IME. The boxed style can move its bottom border to a new line.",
 	},
 });
 
@@ -1259,7 +1260,8 @@ export const cfgFollowUpMode = register({
 		tab: "interaction",
 		group: "Input",
 		label: "Follow-Up Mode",
-		description: "After the agent finishes its turn, deliver queued follow-ups one at a time or all together.",
+		description:
+			"Deliver queued follow-ups one at a time or all together once the agent is ready to stop or is already idle.",
 	},
 });
 
@@ -1272,7 +1274,8 @@ export const cfgInterruptMode = register({
 		tab: "interaction",
 		group: "Input",
 		label: "Interrupt Mode",
-		description: "When a steering message arrives, let the current tools finish or cancel what can be interrupted.",
+		description:
+			"Wait lets tools finish after a steer. Immediate cuts short interruptible waits and lets other tools detach if they support it; it does not force them to stop.",
 	},
 });
 
@@ -1285,7 +1288,7 @@ export const cfgBtwInject = register({
 		group: "Input",
 		label: "/btw Steering Inject",
 		description:
-			"Ask /btw to draft a steering message for the main agent. Review the highlighted draft before sending it with the configured /btw inject shortcut.",
+			"Let /btw draft a highlighted message while viewing the main agent (not as a guest). The shortcut sends it as a steer during a run or starts a turn when idle.",
 	},
 });
 
@@ -1650,7 +1653,7 @@ export const cfgUpdateAuto = register({
 		group: "Startup & Updates",
 		label: "NeoPi Auto-Update",
 		description:
-			"At interactive startup, skip update checks, only notify, or install a verified release for the next launch. The updater reads your saved Global settings.",
+			"At interactive startup, skip checks, notify, or install verified updates for the next launch. Uses saved Global settings; compiled builds only, subject to rollback holds and cooldown.",
 		options: [
 			{ value: "off", label: "Off", description: "Don't check for NeoPi updates" },
 			{ value: "notify", label: "Notify", description: "Notify when a NeoPi update is available" },
@@ -1672,7 +1675,11 @@ export const cfgMarketplaceAutoUpdate = register({
 			"At startup, skip plugin checks, check without installing, or install available updates. Notify currently reports updates only in debug logs.",
 		options: [
 			{ value: "off", label: "Off", description: "Don't check for plugin updates" },
-			{ value: "notify", label: "Notify", description: "Check on startup and notify when updates are available" },
+			{
+				value: "notify",
+				label: "Notify",
+				description: "Check at startup and log available updates at debug level. Do not install them.",
+			},
 			{ value: "auto", label: "Auto", description: "Check on startup and auto-install updates" },
 		],
 	},
@@ -1773,7 +1780,7 @@ export const cfgAskTimeout = register({
 		group: "Notifications",
 		label: "Ask Timeout",
 		description:
-			"Outside Plan Mode, submit the current ask answers after this many seconds. Unanswered cfg:// writes are denied instead. Zero disables the timer.",
+			"Seconds before ask submits current answers (not in Plan Mode). If a cfg:// approval expires, deny the write; typing resets its timer. Zero disables both timers.",
 		options: [
 			{ value: "0", label: "Disabled" },
 			{ value: "15", label: "15 seconds" },

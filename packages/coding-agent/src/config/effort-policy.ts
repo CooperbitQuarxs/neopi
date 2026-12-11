@@ -88,7 +88,7 @@ export const cfgEffortPolicyMode = register({
 			{
 				value: "legacy",
 				label: "Legacy Hints",
-				description: "Use coarse lo/med/hi subagent hints and the old effort ceiling",
+				description: "Use lo/med/hi for subagents. The legacy ceiling also applies to per-call models.",
 			},
 		],
 	},

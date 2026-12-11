@@ -77,10 +77,10 @@ export const cfgLiveDelegationDelivery = register({
 		group: "Services",
 		label: "Live Handoff Delivery",
 		description:
-			"Choose how the next live handoff reaches the main agent: steer without cancelling, queue until it yields, or interrupt and restart.",
+			"While the main agent works, steer without cancelling, wait for it to yield, or interrupt and restart. If it’s idle, the handoff can start a new turn.",
 		options: [
 			{ value: "steer", label: "Steer without cancelling (default)" },
-			{ value: "followUp", label: "Queue for next yield" },
+			{ value: "followUp", label: "Queue as follow-up" },
 			{ value: "interrupt", label: "Interrupt and restart" },
 		],
 	},
@@ -95,7 +95,7 @@ export const cfgLiveSuppressDelegateKeyword = register({
 		group: "Services",
 		label: "Live Direct-Address Keyword",
 		description:
-			"Say this at the start to address only the voice agent. The main agent may still get the transcript. Matching ignores case and punctuation. Leave blank to disable it.",
+			"Begin with this phrase to skip automatic handoff. The main agent can still get transcript text or a direct send. Case and punctuation do not matter; blank disables.",
 	},
 });
 
@@ -121,7 +121,7 @@ export const cfgLiveHoldMode = register({
 		group: "Services",
 		label: "Live Hold Mode",
 		description:
-			"Pause new voice replies and handoffs until you submit or force a handoff. This does not mute your microphone or interrupt a reply already playing.",
+			"Hold automatic replies and handoffs until submission. This does not mute the mic, block direct sends to the main agent, or cut off a reply already authorized.",
 	},
 });
 
@@ -137,7 +137,7 @@ export const cfgLiveQuietFloorMs = register({
 		group: "Services",
 		label: "Live Quiet Floor (ms)",
 		description:
-			"Delay new voice replies and handoff delivery by this many milliseconds after speech or edits. A manual Interrupt and restart handoff can cancel work sooner. 0 disables the wait.",
+			"Wait this many ms after speech or edits before automatic replies or handoff delivery. Authorized replies can play, and Interrupt and restart may abort sooner. 0 removes this delay.",
 		options: [
 			{ value: "0", label: "Disabled (default)" },
 			{ value: "2000", label: "2000 ms" },
@@ -181,7 +181,7 @@ export const cfgLiveSubmitKeyword = register({
 		group: "Services",
 		label: "Live Submit Keyword",
 		description:
-			"Setting a phrase holds new voice input until submission, even with Hold Mode off. End a request with it to submit after the required silence, without forcing a handoff.",
+			"End a request with this phrase to release replies and handoffs after silence, even with Hold Mode off. The mic stays live; the voice agent may answer or delegate.",
 	},
 });
 

@@ -125,11 +125,16 @@ export const SERVICE_TIER_OPENAI_OPTIONS: ReadonlyArray<SubmenuOption<ServiceTie
 ];
 
 export const SERVICE_TIER_ANTHROPIC_OPTIONS: ReadonlyArray<SubmenuOption<ServiceTierAnthropicSettingValue>> = [
-	{ value: "none", label: "None", description: "Standard processing" },
+	{
+		value: "none",
+		label: "None",
+		description: "No ambient tier request; model variants can still request fast mode.",
+	},
 	{
 		value: "priority",
 		label: "Priority",
-		description: 'Fast mode (`speed: "fast"`) on supported direct Claude models; ignored on Bedrock/Vertex',
+		description:
+			"Request paid fast mode on supported direct Claude models; does not apply on Bedrock, Vertex or OpenRouter.",
 	},
 ];
 

@@ -70,7 +70,7 @@ export const cfgIrcOperatorNotifyDefault = register({
 		group: "Messaging",
 		label: "Default IRC Room Notifications",
 		description:
-			"Choose which room messages notify you: every message, mentions only, or never. Override this for a room in the IRC client. Opening IRC can jump to the newest notification.",
+			"Choose Every message, Mentions only, or Never for room alerts. Override per room in IRC. Opening IRC can take you to the room with the latest pending alert.",
 		options: [
 			{ value: "all", label: "Every message" },
 			{ value: "mentions", label: "Mentions only" },
@@ -88,7 +88,7 @@ export const cfgIrcRelayToMainTranscript = register({
 		group: "Messaging",
 		label: "Announce Agent-to-Agent IRC",
 		description:
-			"Relay IRC to live voice, sounds and connected clients when the main agent isn’t a participant. Off leaves delivery, incoming operator DMs and Traffic unchanged.",
+			"Relay messages between other agents to live voice, event sounds and connected clients, not the main transcript. Off does not affect delivery, your DMs or Traffic.",
 	},
 });
 effect(cfgIrcRelayToMainTranscript, setIrcRelayToMainTranscript);

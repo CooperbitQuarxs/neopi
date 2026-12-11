@@ -40,7 +40,7 @@ export const cfgLspShared = register({
 		group: "LSP",
 		label: "Shared Language Servers",
 		description:
-			"Reuse matching idle servers in the same project via NeoPi’s broker. Active connections get separate servers; if the broker is unavailable, launch normally.",
+			"At client startup, reuse an idle matching server for the project, one client per server. Skip the broker with lspmux; broker failures use normal startup.",
 	},
 });
 

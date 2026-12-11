@@ -42,7 +42,7 @@ export const cfgMnemopiScoping = register({
 		group: "Mnemopi",
 		label: "Mnemopi Scoping",
 		description:
-			"Global uses a shared bank. Per project uses a bank for the working folder. Per project (tagged) saves there but also searches the shared bank.",
+			"Global uses one shared bank. Per project uses a bank keyed by the full working path. Per project + shared also searches the shared bank.",
 		options: [
 			{
 				value: "global",
@@ -52,12 +52,12 @@ export const cfgMnemopiScoping = register({
 			{
 				value: "per-project",
 				label: "Per project",
-				description: "Project-local Mnemopi bank per cwd basename",
+				description: "Use a project bank keyed by the full working path.",
 			},
 			{
 				value: "per-project-tagged",
-				label: "Per project (tagged)",
-				description: "Write to a project-local bank but merge project + shared recall results",
+				label: "Per project + shared",
+				description: "Save to the project bank by default and search both the project and shared banks.",
 			},
 		],
 		condition: "mnemopiActive",
@@ -242,7 +242,7 @@ export const cfgMnemopiEmbeddingApiKey = register({
 		group: "Mnemopi",
 		label: "Mnemopi Embedding API Key",
 		description:
-			"Remote embeddings send a Bearer key to the endpoint. If unset, Mnemopi can use a stored OpenRouter credential or a key from your environment instead.",
+			"Optional Bearer key. If unset, custom URLs can receive environment keys. A URL set only in the environment can also receive a saved OpenRouter key.",
 		condition: "mnemopiActive",
 	},
 });
@@ -287,16 +287,20 @@ export const cfgMnemopiLlmMode = register({
 		group: "Mnemopi",
 		label: "Mnemopi LLM Mode",
 		description:
-			"None skips LLM extraction. Online (tiny) uses the memory role, with tiny or smol as fallbacks. Remote sends memory text to the configured endpoint.",
+			"None skips LLM extraction and summaries. Memory role uses memory, usually with tiny or smol as fallbacks. Remote can send memory text to the configured endpoint.",
 		condition: "mnemopiActive",
 		options: [
-			{ value: "none", label: "None", description: "Disable Mnemopi LLM-backed extraction" },
+			{
+				value: "none",
+				label: "None",
+				description: "Skip LLM extraction and summarization, not storage or embeddings.",
+			},
 			{
 				value: "smol",
-				label: "Online (tiny)",
-				description: "Use the online tiny model (the TINY role from /roles, else @smol)",
+				label: "Memory role",
+				description: "Use the memory role. It can select a local or hosted model.",
 			},
-			{ value: "remote", label: "Remote", description: "Use the Mnemopi remote LLM settings below" },
+			{ value: "remote", label: "Remote", description: "Use the configured LLM endpoint or MNEMOPI_LLM_BASE_URL." },
 		],
 	},
 });

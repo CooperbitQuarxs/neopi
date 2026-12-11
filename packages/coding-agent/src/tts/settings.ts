@@ -100,7 +100,7 @@ export const cfgSpeechEnhanced = register({
 		group: "Services",
 		label: "Enhanced Speech Rewriting",
 		description:
-			"Send assistant text to `@tiny` for rewriting before speech. A remote helper may receive and bill for the text even with local synthesis. If rewriting fails, use basic cleanup.",
+			"Have @tiny rewrite automatic speech. A remote helper may receive text and charge even with local synthesis. Failed rewrites use basic cleanup. Explicit replies are unchanged.",
 	},
 });
 
@@ -174,7 +174,7 @@ export const cfgTtsSegmentMin = register({
 	ui: {
 		tab: "providers",
 		group: "Services",
-		label: "Paced Kokoro: minimum segment",
+		label: "Speech segment minimum characters",
 		description:
 			"Set the minimum characters for preferred breaks in local TTS files and explicit spoken replies. The first and final segments can be shorter.",
 	},
@@ -186,7 +186,7 @@ export const cfgTtsSegmentMax = register({
 	ui: {
 		tab: "providers",
 		group: "Services",
-		label: "Paced Kokoro: maximum segment",
+		label: "Speech segment target maximum characters",
 		description:
 			"Set the target maximum (40–280 characters) for local TTS files and explicit spoken replies. A quoted phrase, bracketed phrase or long word can exceed it.",
 	},
@@ -198,7 +198,7 @@ export const cfgTtsSegmentFirst = register({
 	ui: {
 		tab: "providers",
 		group: "Services",
-		label: "Paced Kokoro: first segment",
+		label: "First speech segment target characters",
 		description:
 			"Set the character target for the first segment of local TTS files and explicit spoken replies. The target cannot exceed the regular maximum.",
 	},
@@ -210,9 +210,9 @@ export const cfgTtsSegmentWords = register({
 	ui: {
 		tab: "providers",
 		group: "Services",
-		label: "Paced Kokoro: hard word target",
+		label: "Speech segment target words",
 		description:
-			"Set a word-count target for splits in local TTS files and explicit spoken replies. It can be exceeded to keep a quote or bracketed phrase together.",
+			"Cap how many words to scan for preferred breaks in local TTS files and explicit replies. A segment may go past that target to keep a quoted or bracketed phrase intact.",
 	},
 });
 export const cfgTtsSegmentSentences = register({

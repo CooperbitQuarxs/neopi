@@ -101,6 +101,6 @@ export const cfgMcpNotificationDebounceMs = register({
 		group: "Discovery & MCP",
 		label: "MCP Notification Debounce",
 		description:
-			"With MCP update notices on, wait this many ms after the last change to a resource before queuing a notice for the agent.",
+			"With MCP notices on, wait this many ms after the last update notification for a subscribed resource before queuing a notice. Each server and resource pair has its own timer.",
 	},
 });

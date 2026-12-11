@@ -16,7 +16,7 @@ export const cfgControlEnabled = register({
 		group: "Control",
 		label: "Control socket",
 		description:
-			"Allow another local NeoPi client to control this session. NeoPi reads this when it starts; --no-control-socket can override it.",
+			"Open a local control socket at startup on supported hosts. Only clients under your OS user can connect. --no-control-socket overrides this setting.",
 	},
 });
 
@@ -29,7 +29,7 @@ export const cfgControlApprovals = register({
 		group: "Control",
 		label: "Control approvals",
 		description:
-			"Let a connected control client answer tool approval prompts or change protected approval settings. Turning this off does not change automatic tool approval rules.",
+			"Let control clients answer tool approvals, register an approval handler, or edit protected settings, including control.secretInput. Does not change auto-approval rules.",
 	},
 });
 
@@ -42,7 +42,7 @@ export const cfgControlSecretInput = register({
 		group: "Control",
 		label: "Control secret input",
 		description:
-			"Let a connected control client read credential settings and answer login prompts that ask for secrets. Leave off to deny those actions to control clients.",
+			"Off blocks credential reads and secret login answers, not credential writes. A client with control.approvals can turn this setting on.",
 	},
 });
 

@@ -22,7 +22,11 @@ export const cfgChatMode = register({
 			{ value: "off", label: "Off", description: "Ordinary coding-agent session" },
 			{ value: "chat", label: "Chat", description: "Conversation-first system prompt" },
 			{ value: "erp", label: "ERP", description: "Explicit erotic roleplay system prompt" },
-			{ value: "raw", label: "Raw", description: "Empty system prompt; only the conversation" },
+			{
+				value: "raw",
+				label: "Raw",
+				description: "No built-in system prompt; explicitly included context, prompts and tools still apply.",
+			},
 		],
 	},
 });
@@ -35,6 +39,6 @@ export const cfgChatInclude = register({
 		tab: "model",
 		group: "Prompt",
 		label: "Chat Mode Includes",
-		description: `Add chat context: ${CHAT_INCLUDES.join(", ")}. Chat and ERP keep project instructions even without this setting. --chat-include or saved includes can take precedence.`,
+		description: `Add chat context: ${CHAT_INCLUDES.join(", ")}. Chat and ERP keep project context files by default. --chat-include or saved includes can override this list.`,
 	},
 });

@@ -81,13 +81,16 @@ describe("localization catalogs", () => {
 		const path = "tools.speculativeExecution.enabled";
 		const { entries } = createSettingsHost();
 		const english = getSettingDef(entries, path);
-		expect(english?.description).toContain("local text-file reads early");
-		expect(english?.description).toContain("No early writes, network requests or subagent launches");
+		expect(english?.description).toContain(
+			"An auto-approved read of a local text file like notes.txt can start while the call streams",
+		);
+		expect(english?.description).toContain("Code outlines may download grammars");
 
 		setLocale("es");
 		const spanish = getSettingDef(entries, path);
-		expect(spanish?.description).toContain("lecturas de archivos de texto locales");
-		expect(spanish?.description).toContain("No adelanta escrituras, solicitudes de red ni subagentes");
+		expect(spanish?.description).toContain("Leer un texto local (p. ej. notes.txt) con aprobación automática");
+		expect(spanish?.description).toContain("Cancelar puede desperdiciar trabajo");
+		expect(spanish?.description).toContain("Un esquema puede descargar una gramática");
 		expect(spanish).toMatchObject({ path, type: "boolean", defaultValue: false });
 	});
 
@@ -155,6 +158,37 @@ describe("localization catalogs", () => {
 			}
 		}
 		expect(overflow).toEqual([]);
+	});
+
+	test("fits fuzzy edit help with active override notes at 80 columns in both locales", () => {
+		const overrides = {
+			PI_EDIT_FUZZY: "true",
+			PI_EDIT_FUZZY_THRESHOLD: "0.9",
+		};
+		const saved = Object.entries(overrides).map(([key, value]) => {
+			const original = process.env[key];
+			process.env[key] = value;
+			return { key, original };
+		});
+		try {
+			for (const locale of i18n.LOCALES) {
+				setLocale(locale);
+				const { entries } = createSettingsHost();
+				for (const [path, variable] of [
+					["edit.fuzzyMatch", "PI_EDIT_FUZZY"],
+					["edit.fuzzyThreshold", "PI_EDIT_FUZZY_THRESHOLD"],
+				]) {
+					const description = getSettingDef(entries, path)?.description ?? "";
+					expect(description).toContain(variable);
+					expect(wrapTextWithAnsi(description, 80 - 4 - 4).length).toBeLessThanOrEqual(3);
+				}
+			}
+		} finally {
+			for (const { key, original } of saved) {
+				if (original === undefined) delete process.env[key];
+				else process.env[key] = original;
+			}
+		}
 	});
 
 	test("localizes the empty error fallback without translating provider error text", () => {

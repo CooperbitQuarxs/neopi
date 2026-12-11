@@ -143,7 +143,7 @@ export const cfgHindsightAutoRetain = register({
 		group: "Hindsight",
 		label: "Hindsight Auto Retain",
 		description:
-			"Send user and assistant text to the Hindsight server every configured number of user turns. Turning this off does not block manual saves or delete saved data.",
+			"When a run ends or yields, send user and assistant text to Hindsight if enough text user turns have accrued. Off does not block manual saves or delete data.",
 		condition: "hindsightActive",
 	},
 });
@@ -159,14 +159,14 @@ export const cfgHindsightRetainMode = register({
 		group: "Hindsight",
 		label: "Hindsight Retain Mode",
 		description:
-			"Update one document for the entire session, or save recent turns in batches that can overlap. Last turn can include several turns, not just one message.",
+			"Full session updates one document with the session’s user and assistant text. Recent turns sends a new document per batch, with optional overlap.",
 		options: [
 			{
 				value: "full-session",
 				label: "Full session",
-				description: "Upsert one document per session (recommended)",
+				description: "Update one document with user and assistant text from the session.",
 			},
-			{ value: "last-turn", label: "Last turn", description: "Chunked retention sliced by turn boundaries" },
+			{ value: "last-turn", label: "Recent turns", description: "Send recent turns in batches that may overlap." },
 		],
 		condition: "hindsightActive",
 	},
@@ -266,7 +266,7 @@ export const cfgHindsightMentalModelsEnabled = register({
 		group: "Hindsight",
 		label: "Hindsight Mental Models",
 		description:
-			"Fetch Hindsight summaries for the starting instructions. Startup can create the bank and, with auto-seeding on by default, missing built-in models.",
+			"Fetch Hindsight summaries for starting instructions. Startup can create the bank or set its missions. Auto-seeding is on by default and can create missing built-in models.",
 		condition: "hindsightActive",
 	},
 });

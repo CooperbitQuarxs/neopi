@@ -14,7 +14,7 @@ export const cfgChainingAuto = register({
 		group: "Chaining",
 		label: "Chain Every Prompt",
 		description:
-			"Run submitted plain prompts through the active prompt chain. Configure a chain first: without one, the prompt stays unsent. Leave off to run the chain only on request.",
+			"Run plain prompts through chain models, which can see chat excerpts and add cost. No chains: keep the draft. None active: choose a chain or send unchanged.",
 	},
 });
 

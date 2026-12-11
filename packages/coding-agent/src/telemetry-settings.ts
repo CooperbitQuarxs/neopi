@@ -14,7 +14,7 @@ export const cfgTelemetryOtlpExportEnabled = register({
 		group: "Privacy",
 		label: "OTLP Telemetry Export",
 		description:
-			"Allow traces, logs and metrics to be exported to destinations configured through `OTEL_*` endpoints. Changes take effect the next time NeoPi starts.",
+			"Export traces, logs and metrics to configured OTLP endpoints. If GenAI content capture is enabled, this can include messages. Restart NeoPi to apply changes.",
 	},
 });
 
@@ -29,7 +29,7 @@ export const cfgTelemetryAgentContext = register({
 		group: "Privacy",
 		label: "Agent Context Telemetry",
 		description:
-			"Send context telemetry to the model without saving it in the transcript. “minimal” includes usage and headroom; “full” adds costs and agent details. Default: “off”.",
+			"Send model telemetry without saving it in the transcript. “minimal” includes context and last-request cost; “full” adds totals and per-agent details. Default: “off”.",
 	},
 });
 
@@ -44,7 +44,7 @@ export const cfgTelemetryToolResults = register({
 		group: "Privacy",
 		label: "Tool Result Telemetry",
 		description:
-			"Send tool name, error status and duration with new results. “full” sends runtime context even if agent context telemetry is off. “off” does not hide tool output.",
+			"Add tool name, error status and timing (if known) to new results sent to the model. “full” also sends context, costs and agent details. “off” leaves results visible.",
 	},
 });
 
@@ -70,7 +70,7 @@ export const cfgUsageNoticesEnabled = register({
 		group: "Privacy",
 		label: "Usage and Context Notices",
 		description:
-			"Notify when quota use or conversation context crosses a threshold. Uses cached usage when fresh; missing or stale data can trigger a provider request.",
+			"Warn about quota, context, or missing usage data. Stale data may trigger a provider check. With threshold telemetry on, notices also go to the model.",
 	},
 });
 

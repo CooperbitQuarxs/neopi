@@ -78,7 +78,7 @@ export const cfgEditFuzzyMatch = register({
 		group: "Editing",
 		label: "Fuzzy Match",
 		description:
-			"Allow replace and patch edits to match similar text when no exact match exists, even if more than whitespace differs. Turning this off still allows some normalization in patch.",
+			"Allow fuzzy matches in replace and patch when exact matching fails. Patch still normalizes some text with this off.",
 	},
 });
 
@@ -166,7 +166,7 @@ export const cfgEditBlackboxEnabled = register({
 		group: "Editing",
 		label: "Record Parse Regressions",
 		description:
-			"If an edit breaks syntax, log full before-and-after source and edit details to edit-blackbox.jsonl in your agent folder. Large files are skipped; turning it off keeps old logs.",
+			"When an existing file stops parsing after an edit, save full before/after source and edit details to edit-blackbox.jsonl in the agent folder. Skip large files; Off keeps logs.",
 	},
 });
 
@@ -179,6 +179,6 @@ export const cfgEditAutoRepairEnabled = register({
 		group: "Editing",
 		label: "Auto-Repair Parse Regressions",
 		description:
-			"Send code around a syntax break to smol in potentially billable requests. Skip large files; apply only repairs that parse and don’t just undo the edit.",
+			"Send before/after snippets of a detected parse break to smol. Calls may cost money; prompts and replies may be saved. Skip large files; apply only non-reverts that parse.",
 	},
 });

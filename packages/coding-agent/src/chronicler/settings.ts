@@ -37,7 +37,7 @@ export const cfgChroniclerEnabled = register({
 		group: "Chronicler",
 		label: "Chronicler capture",
 		description:
-			"Save attributed records from session text using @chronicler. Ask prompts in TUI only. Headless needs On (or --force for backfill). Separate from Memory Backend.",
+			"Send excerpts to @chronicler and save records. Requests may cost. Ask prompts per TUI session. Headless needs On; --force enables backfill.",
 	},
 });
 export const cfgChroniclerNotices = register({
@@ -49,7 +49,7 @@ export const cfgChroniclerNotices = register({
 		group: "Chronicler",
 		label: "Tell the primary agent",
 		description:
-			"Tell the main agent on its next turn when you enable, disable, pause, resume, or use /chron blind or unblind. Off does not change capture.",
+			"Tell the main agent on its next turn when a session starts with capture enabled or /chron changes its state. Off does not change capture.",
 	},
 });
 export const cfgChroniclerRecallEnabled = register({
@@ -61,7 +61,7 @@ export const cfgChroniclerRecallEnabled = register({
 		group: "Chronicler",
 		label: "Chronicler recall tool",
 		description:
-			"Grant chronicle_recall for on-demand index searches; subagents also need an explicit grant. Model ranking can send the query and index data to a model.",
+			"Search an existing index with chronicle_recall. Subagents need an explicit grant. model can send queries and excerpts; judge can send full records.",
 	},
 });
 export const cfgChroniclerIndexDir = register({
@@ -73,7 +73,7 @@ export const cfgChroniclerIndexDir = register({
 		group: "Chronicler",
 		label: "Index directory",
 		description:
-			"Use a dedicated folder: indexing can delete files inside it. Recall reads the same index. Leave empty to use chronicle under the agent directory.",
+			"Indexing can delete extra files in its folder. Use an empty folder or an existing Chronicle index. Blank uses chronicle under the agent directory.",
 	},
 });
 export const cfgChroniclerIndexTimezone = register({
@@ -112,7 +112,7 @@ export const cfgChroniclerIndexLeadTokens = numberSetting(
 	"chronicler.index.leadTokens",
 	120,
 	"Atom lead tokens",
-	"Token budget for each record’s leading description in terminal time periods.",
+	"Estimated token budget for a record’s opening body excerpt. The header and traversal budget can shorten it.",
 	20,
 );
 export const cfgChroniclerIndexShortNames = register({
@@ -201,7 +201,7 @@ export const cfgChroniclerRecallRanker = register({
 		group: "Chronicler",
 		label: "Recall ranker",
 		description:
-			"lexical ranks locally. model sends the query and index excerpts; judge can send full records. Both fall back to lexical if ranking fails.",
+			"lexical ranks locally. model can send queries and excerpts; judge can send full records. Failed ranking checks use local word matching.",
 	},
 });
 export const cfgChroniclerRecallBranchFloor = register({
@@ -232,8 +232,8 @@ export const cfgChroniclerRecallBranchFloor = register({
 		group: "Chronicler",
 		label: "Recall branch floors",
 		description:
-			'Judge mode only, including lexical fallback. Enter scores from 0 to 1, e.g. {"day":0.3}. Omitted time levels keep their defaults.',
-		warning: "High floors can skip relevant records. Defaults are uncalibrated.",
+			'judge only, even on fallback. Set floors from 0 to 1, e.g. {"day":0.3}. Omitted levels keep defaults.',
+		warning: "High floors can hide relevant branches. Defaults are uncalibrated.",
 	},
 });
 export const cfgChroniclerRecallNeighborhoodMinutes = numberSetting(
@@ -270,7 +270,7 @@ export const cfgChroniclerRecallTieMargin = numberSetting(
 	"chronicler.recall.tieMargin",
 	0.1,
 	"Recall tie margin",
-	"Score margin for keeping near-tied branches in model or lexical mode, and for flagging near-tied results across time periods in any mode.",
+	"Set the near-tie margin for early stopping and ambiguity across periods. In model and lexical modes it can also keep extra branches.",
 	0,
 	1,
 );
@@ -317,7 +317,7 @@ export const cfgChroniclerRecallLabelShare = numberSetting(
 	"chronicler.recall.labelShare",
 	0.5,
 	"Recall candidate label share",
-	"Largest share of each candidate’s text budget to spend on its label rather than its contents.",
+	"Clip each candidate’s label using this share of the batch space left after the query. Its heading counts toward that share.",
 	0.01,
 	0.9,
 );
@@ -359,7 +359,7 @@ export const cfgChroniclerIndexDiagnosticLimit = numberSetting(
 	"chronicler.index.diagnosticLimit",
 	50,
 	"Index diagnostic display limit",
-	"Limit pending periods and canonical-record diagnostics shown in the text index report. Derived-view diagnostics and JSON output remain complete.",
+	"Cap the text report’s entries separately for nodes not regenerated and canonical record issues. Derived-view issues and JSON are not cut.",
 );
 export const cfgChroniclerIndexSummaryResponseMinTokens = numberSetting(
 	"chronicler.index.summaryResponseMinTokens",

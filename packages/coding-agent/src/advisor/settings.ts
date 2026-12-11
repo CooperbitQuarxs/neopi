@@ -146,7 +146,7 @@ export const cfgAdvisorSyncBacklog = register({
 		group: "Advisor",
 		label: "Advisor Sync Backlog",
 		description:
-			"Wait only for advisors scheduled at this boundary. Numeric modes wait up to 30 seconds for backlog to drop below the threshold; strict has no timeout.",
+			"For advisors scheduled now, wait for backlog to fall below the chosen number (up to 30 seconds). Strict waits for an empty backlog with no timeout. Advisors can override this default.",
 		condition: "advisorEnabled",
 	},
 });
@@ -163,12 +163,12 @@ export const cfgAdvisorImmuneTurns = register({
 		description:
 			"After advice redirects the main agent, keep non-blocking notes as asides for this many turns, or save them if the agent is idle. 0 disables the cooldown.",
 		options: [
-			{ value: "0", label: "0 steps", description: "No cooldown." },
-			{ value: "1", label: "1 step" },
-			{ value: "2", label: "2 steps" },
-			{ value: "3", label: "3 steps", description: "Default." },
-			{ value: "4", label: "4 steps" },
-			{ value: "5", label: "5 steps" },
+			{ value: "0", label: "0 turns", description: "No cooldown." },
+			{ value: "1", label: "1 turn" },
+			{ value: "2", label: "2 turns" },
+			{ value: "3", label: "3 turns", description: "Default." },
+			{ value: "4", label: "4 turns" },
+			{ value: "5", label: "5 turns" },
 		],
 		condition: "advisorEnabled",
 	},
@@ -185,11 +185,11 @@ export const cfgAdvisorContinueSeverity = register({
 		group: "Advisor",
 		label: "Advisor Continue Severity",
 		description:
-			"Lowest note severity allowed to wake an agent that has finished its answer. Lower-severity notes remain as transcript cards and reach the agent with your next message.",
+			"Minimum severity for advice to wake a finished agent if wake is allowed. Lower-severity notes stay in the transcript and reach the agent with your next message.",
 		options: [
-			{ value: "nit", label: "Nit", description: "Every note continues the run." },
-			{ value: "concern", label: "Concern", description: "Concerns and blockers continue the run. Default." },
-			{ value: "blocker", label: "Blocker", description: "Only blockers continue the run." },
+			{ value: "nit", label: "Nit", description: "Any severity can wake the agent." },
+			{ value: "concern", label: "Concern", description: "Concerns and blockers can wake the agent. Default." },
+			{ value: "blocker", label: "Blocker", description: "Only blockers can wake the agent." },
 		],
 		condition: "advisorEnabled",
 	},

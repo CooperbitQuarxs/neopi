@@ -33,7 +33,7 @@ export const cfgBrowserCdpUrl = register({
 		group: "Grep & Browser",
 		label: "Browser CDP URL",
 		description:
-			"Use an existing browser’s HTTP CDP endpoint by default, including for subagents. An explicit browser choice or an active relay takes precedence.",
+			'Default HTTP CDP endpoint, including for subagents. An explicit browser wins. The relay can override this on the main session’s default open; app: "auto" skips the relay.',
 	},
 });
 
@@ -45,7 +45,7 @@ export const cfgBrowserRelay = register({
 		tab: "tools",
 		group: "Grep & Browser",
 		label: "Browser Relay",
-		description: `Use your Chrome profile, including signed-in tabs. Install with ${APP_NAME} browser-relay install. PI_BROWSER_RELAY overrides this. Relay beats CDP; subagents must opt in.`,
+		description: `Drive Chrome tabs, even signed-in ones. Run ${APP_NAME} browser-relay install, then load the extension in Chrome. PI_BROWSER_RELAY overrides this. Subagents need app: "relay".`,
 	},
 });
 

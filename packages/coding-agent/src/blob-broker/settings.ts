@@ -43,7 +43,8 @@ export const cfgImagesUrlsBackends = register({
 		tab: "model",
 		group: "Vision",
 		label: "Image URL Backends",
-		description: "Choose which services may receive outgoing images, and the order to try them.",
+		description:
+			"Set the order for serving images, uploading them to the model provider, or using other destinations. NeoPi uses the first route that can handle each image.",
 		options: BLOB_BACKEND_CHOICES,
 		ordered: true,
 	},
@@ -71,7 +72,7 @@ export const cfgImagesUrlsCommand = register({
 		group: "Vision",
 		label: "Image Upload Command",
 		description:
-			"Run this command to upload images, without a shell. Include {file} for the path; {mime} and {ext} are optional. NeoPi uses the last URL on stdout.",
+			"Default for Uploader command, run without a shell. Use {file} for the path; {mime} and {ext} are optional. NeoPi uses the last URL on stdout.",
 	},
 });
 
@@ -84,7 +85,7 @@ export const cfgImagesUrlsPublicBaseUrl = register({
 		group: "Vision",
 		label: "Image URL Public Base",
 		description:
-			"Enter an address the provider can reach. SSH and named-cloudflared require it. Direct serving can infer a local URL, which may not be reachable externally.",
+			"Default URL the provider can reach. SSH reverse tunnel and Named Cloudflare Tunnel require a URL. Direct public URL can infer a local address. Destinations can override it.",
 	},
 });
 
@@ -110,7 +111,7 @@ export const cfgImagesUrlsBindHost = register({
 		group: "Vision",
 		label: "Image URL Bind Host",
 		description:
-			"Network address to listen on for image downloads. Use loopback for a tunnel; 0.0.0.0 listens on all interfaces and can expose the service to other machines.",
+			"Default listen address for hosted images. Use loopback with a tunnel. 0.0.0.0 listens on all IPv4 interfaces and may expose images to other machines.",
 	},
 });
 
@@ -135,7 +136,7 @@ export const cfgImagesUrlsSshRemotePort = register({
 		group: "Vision",
 		label: "Image URL SSH Remote Port",
 		description:
-			"Choose the remote listen port for forwarding NeoPi-hosted images through SSH. It must match the port your web server proxies to. This is only used for SSH forwarding.",
+			"Default listen port on the SSH host for SSH reverse tunnel. A destination can override it. If you use a reverse proxy, point it at that port.",
 	},
 });
 

@@ -135,7 +135,7 @@ export const cfgBashAllowCompoundCommands = register({
 		group: "Bash",
 		label: "Allow Compound Commands",
 		description:
-			"Apply allow rules per command in literal POSIX && chains. The chain needs an allow match for every command; deny, prompt and normal safety rules still apply.",
+			"For literal POSIX && chains, matching allow rules on every command can auto-approve the chain. Otherwise normal approval applies. Deny, prompt and safety checks still apply.",
 	},
 });
 
@@ -161,7 +161,7 @@ export const cfgBashGitGuard = register({
 		group: "Bash",
 		label: "Git Guard",
 		description:
-			"Git builtin only: blocks switches and destructive operations in shared checkouts, except targeted conflict restores. Private worktrees/ovnfs save edits before discard or refuse.",
+			"Git builtin only. Guard switch, checkout, restore, reset and stash in shared copies, except targeted conflict restores. Private copies save edits before guarded discards or refuse.",
 	},
 });
 

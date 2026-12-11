@@ -10,7 +10,7 @@ export const cfgGhidraInstallDir = register({
 		group: "Ghidra",
 		label: "Ghidra Install Dir",
 		description:
-			"Choose an existing Ghidra 12+ install with PyGhidra. An invalid path fails. Leave blank to check $GHIDRA_INSTALL_DIR, find an install, or download one.",
+			"Use Ghidra 12+ with bundled PyGhidra. An invalid path fails. Blank checks GHIDRA_INSTALL_DIR and local installs, then can download Ghidra. Java may be downloaded separately.",
 	},
 });
 

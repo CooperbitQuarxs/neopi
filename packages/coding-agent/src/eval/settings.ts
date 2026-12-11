@@ -28,7 +28,7 @@ export const cfgEvalJs = register({
 		group: "Eval & Runtimes",
 		label: "JavaScript Eval Backend",
 		description:
-			"Let the agent run JavaScript with Bun through eval. Turn it off if the agent should not use this runtime.",
+			"Enable the built-in JavaScript backend for eval. It runs on Bun. Other tools can still run JavaScript.",
 	},
 });
 

@@ -19,7 +19,7 @@ export const cfgWorkspaceAdditionalDirectories = register({
 		group: "General",
 		label: "Additional Workspace Dirs",
 		description:
-			"Add workspace folders whose instructions can enter the prompt. Relative paths start in the working folder. /add-dir adds a folder for this session.",
+			"Add workspace roots; their instructions can enter the prompt. Resolve relative paths from the working folder. /add-dir adds a root to the session, not this setting.",
 	},
 });
 
@@ -56,7 +56,7 @@ export const cfgContextFilesExtra = register({
 		label: "Extra Context Files",
 		editor: "json",
 		description:
-			"Add instructions to the prompt using JSON filenames, not paths or built-in names. User settings can also load files from your NeoPi user directory.",
+			"Add instruction files to the prompt. Use a JSON list of filenames, not paths or built-in names. A list set by the project cannot load from your NeoPi user directory.",
 	},
 	validate: raw => {
 		if (raw === undefined) return;
@@ -82,7 +82,7 @@ export const cfgContextPromotionEnabled = register({
 		group: "General",
 		label: "Auto-Promote Context",
 		description:
-			"Try the configured larger-context model at the compaction threshold or on overflow. This can switch providers; if promotion fails, compaction can still run.",
+			"At the threshold or on overflow, try the configured larger-context model. Its provider can receive the conversation. If promotion fails, compaction may run instead.",
 	},
 });
 
@@ -112,7 +112,7 @@ export const cfgCompactionEnabled = register({
 		group: "Compaction",
 		label: "Auto-Compact",
 		description:
-			"Compact active context at its threshold or on overflow. Older details may leave the prompt; turning this off still allows manual compaction.",
+			"Try auto-compaction above the threshold or on overflow. Older details may leave the prompt. Off still allows manual compaction and explicit experimental rollovers.",
 	},
 });
 
@@ -137,7 +137,7 @@ export const cfgCompactionMidTurnEnabled = register({
 		group: "Compaction",
 		label: "Mid-Turn Compaction",
 		description:
-			"Check for auto-compaction at safe points before the next model request. Task subagents default to checking even if you turn this off for the parent.",
+			"Check for auto-compaction between steps of an ongoing run, only if Auto-Compact is on. Task subagents default to this check even if the parent turns it off.",
 	},
 });
 
@@ -150,7 +150,7 @@ export const cfgCompactionMethodOrder = register({
 		group: "Compaction",
 		label: "Compaction Method Order",
 		description:
-			"Try compaction methods in order, skipping unavailable or failed ones. An empty list leaves regular auto-compaction and plain /compact without a method.",
+			"Try compaction methods in order, skipping unavailable or failed ones. An empty list leaves ordinary compaction without a method; experimental rollover is separate.",
 		options: COMPACTION_METHOD_CHOICES,
 		ordered: true,
 	},
@@ -165,7 +165,7 @@ export const cfgCompactionThresholdPercent = register({
 		group: "Compaction",
 		label: "Compaction Threshold",
 		description:
-			"Set the trigger as a share of the context window. A fixed token limit takes priority; model policies can override this. Default uses reserved space if no fixed limit applies.",
+			"Set a share of the window; model rules can override it. A fixed token limit wins. Default, or a fixed limit at or beyond the window, uses the window minus its reserve.",
 		options: [
 			{ value: "default", label: "Default", description: "Legacy reserve-based threshold" },
 			{ value: "10", label: "10%", description: "Extremely early maintenance" },
@@ -273,7 +273,7 @@ export const cfgCompactionAsyncEnabled = register({
 		group: "Compaction",
 		label: "Async Compaction",
 		description:
-			"Eligible methods can start compaction in the background near its threshold. A model request may cost money even if NeoPi never uses the result.",
+			"Allow background compaction near the threshold or during certain long tool waits. A model request can cost money even if its result is never used.",
 	},
 });
 
@@ -443,18 +443,18 @@ export const cfgSnapcompactSystemPrompt = register({
 		group: "Experimental",
 		label: "Snapcompact System Prompt",
 		description:
-			"Experimental: convert selected system prompt text to images on eligible vision requests when it saves tokens. Converted sections no longer use text prompt caching.",
+			"On eligible requests, image selected system prompt text in the first user message if estimated to save tokens. Converted text no longer uses text caching.",
 		options: [
 			{ value: "none", label: "None", description: "Keep the system prompt as text." },
 			{
 				value: "agents-md",
 				label: "AGENTS.md",
-				description: "Only move loaded context-file instructions to images, when that saves tokens.",
+				description: "Convert marked context sections on eligible requests if the estimate shows a saving.",
 			},
 			{
 				value: "all",
 				label: "All",
-				description: "Move the full system prompt to images, when that saves tokens.",
+				description: "Apply the same check to the full system prompt.",
 			},
 		],
 	},
@@ -469,7 +469,7 @@ export const cfgSnapcompactToolResults = register({
 		group: "Experimental",
 		label: "Snapcompact Tool Results",
 		description:
-			"Experimental: send eligible large tool results as images to vision models when this saves tokens. Read results stay as text unless the model is opted in.",
+			"Experimental: send eligible large tool results as images if estimated to save tokens. Errors stay text. So does read unless the model opts in.",
 	},
 });
 
@@ -497,14 +497,14 @@ export const cfgToolsFormat = register({
 		group: "Experimental",
 		label: "Tool Calling Mode",
 		description:
-			"Auto uses native calls unless the model is marked as not supporting them. Then it uses its model family’s text format, or GLM if none is known.",
+			"Auto picks native calls or, if unsupported, the model’s text format or GLM. PI_DIALECT can replace native calls. Mixtures ignore this setting.",
 		options: [
 			{
 				value: "auto",
 				label: "Auto",
-				description: "Use native tool calls unless the model is known not to support them.",
+				description: "Prefer native calls when supported; PI_DIALECT can replace them.",
 			},
-			{ value: "native", label: "Native", description: "Use provider-native tool calls." },
+			{ value: "native", label: "Native", description: "Prefer native calls, unless PI_DIALECT supplies a format." },
 			{ value: "glm", label: "GLM", description: "Use GLM-style in-band tool calls." },
 			{ value: "hermes", label: "Hermes", description: "Use Hermes-style in-band tool calls." },
 			{ value: "kimi", label: "Kimi", description: "Use Kimi-style in-band tool calls." },

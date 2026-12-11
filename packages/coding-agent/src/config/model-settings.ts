@@ -177,7 +177,7 @@ export const cfgSessionModelPicker = register({
 		group: "Prompt",
 		label: "Session model picker",
 		description:
-			"Choose the picker for /model and Alt+P in the main session. A focused agent always opens Small picker.",
+			"Choose the main session’s picker when opening /model without arguments. When another agent is focused, opening the model picker uses Small picker.",
 		options: [
 			{ value: "big", label: "Big Pickle", description: "Fullscreen provider-sidebar model browser" },
 			{ value: "small", label: "Small picker", description: "Compact picker over the transcript" },

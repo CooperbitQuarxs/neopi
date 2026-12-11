@@ -89,7 +89,7 @@ export const cfgWorktreeClone = register({
 		group: "Isolation",
 		label: "Clone Checkout into Worktrees",
 		description:
-			"Clone Git worktrees when possible, keeping reusable build files but not untracked .env files. If cloning fails, use a regular checkout.",
+			"Clone NeoPi’s Git worktrees to reuse build files. Clones skip untracked dotenv files; if cloning fails, a regular checkout may copy them when keeping local changes.",
 	},
 });
 
@@ -239,7 +239,7 @@ export const cfgWorktreeBase = register({
 		group: "Isolation",
 		label: "Worktree Base Directory",
 		description:
-			"Base directory for Git worktrees and isolation records, not ovnfs mounts. Use an absolute or ~/ path, or leave blank for the default. A valid OMP_WORKTREE_DIR wins.",
+			"Base for Git worktrees, native task copies and ovnfs records, not ovnfs mounts. Use an absolute or ~/ path; leave blank for the default. A valid OMP_WORKTREE_DIR wins.",
 	},
 });
 effect(cfgWorktreeBase, value => {
@@ -270,7 +270,11 @@ export const cfgTaskEager = register({
 				description: "Uses the selected model's policy; some models require an explicit delegation request",
 			},
 			{ value: "preferred", label: "Preferred", description: "Adds delegation guidance to the system prompt" },
-			{ value: "always", label: "Always", description: "Prompt guidance plus a first-turn delegation reminder" },
+			{
+				value: "always",
+				label: "Always",
+				description: "Adds prompt guidance and reminders on eligible first turns and after compaction.",
+			},
 		],
 	},
 });
@@ -286,13 +290,13 @@ export const cfgTaskAutoParallel = register({
 		group: "Subagents",
 		label: "Auto Parallel",
 		description:
-			"Send parts of eligible prompts to the native judge. Requires task outside Plan Mode. Suggest shows the split; On advises the main agent without launching workers.",
+			"Send excerpts from eligible prompts to the native judge (may cost extra). Requires task outside Plan Mode. Suggest reports the split; On urges the main agent to delegate.",
 		options: [
 			{ value: "off", label: "Off", description: "Never split prompts" },
 			{
 				value: "suggest",
 				label: "Suggest",
-				description: "Judge each prompt and report the split without acting on it",
+				description: "Ask the native judge to split eligible prompts and report its result without acting on it.",
 			},
 			{
 				value: "on",
@@ -354,7 +358,7 @@ export const cfgTaskSpeculativeLaunch = register({
 		group: "Subagents",
 		label: "Speculative Task Launch",
 		description:
-			"Start eligible batch workers during streaming with automatic task approval and no tool lifecycle hooks. Cancel launches if rejected or their assignments change.",
+			"Start batch workers during streaming if task auto-allows and no lifecycle hooks are active. Rejected or changed calls stop them, but requests may already have been billed.",
 	},
 });
 
@@ -486,10 +490,10 @@ export const cfgTaskWorkerThreads = register({
 			"Cap helper threads, not subagents. Zero disables offloading. The CLI can place new runs on helper threads starting at nine concurrent runs.",
 		options: [
 			{ value: "0", label: "Main thread only" },
-			{ value: "1", label: "Up to 1 worker" },
-			{ value: "2", label: "Up to 2 workers" },
-			{ value: "4", label: "Up to 4 workers", description: "Default" },
-			{ value: "8", label: "Up to 8 workers" },
+			{ value: "1", label: "Up to 1 helper thread" },
+			{ value: "2", label: "Up to 2 helper threads" },
+			{ value: "4", label: "Up to 4 helper threads", description: "Default" },
+			{ value: "8", label: "Up to 8 helper threads" },
 		],
 	},
 });
@@ -569,7 +573,7 @@ export const cfgTaskCompletionProbe = register({
 		group: "Subagents",
 		label: "Subagent Completion Probe",
 		description:
-			"Occasionally ask active first-level workers how far they have got, and show their estimate. Costs an extra side request per check; interactive sessions only.",
+			"In the TUI, ask active first-level NeoPi workers for progress. Each check sends worker context in an extra model request. External harnesses are excluded.",
 	},
 });
 
@@ -607,7 +611,7 @@ export const cfgTaskAgentIdleTtlMs = register({
 		group: "Subagents",
 		label: "Agent Idle TTL",
 		description:
-			"Release an idle worker’s live session after this many milliseconds. It can reopen from its transcript. Zero disables automatic idle parking.",
+			"Park keep-alive workers after this many idle milliseconds. They can reopen from a saved transcript. Zero disables automatic parking.",
 	},
 });
 
@@ -620,9 +624,9 @@ export const cfgTaskSoftRequestBudget = register({
 		group: "Subagents",
 		label: "Soft Subagent Request Budget",
 		description:
-			"Can warn at the request budget. At 1.5×, stop work and ask for a final report; abort after 5 more requests if needed. Zero disables the general limit, not agent overrides.",
+			"For NeoPi workers: may warn at the request limit, ask for a final report at 1.5×, and abort after 5 more requests. 0 disables the general limit, not agent overrides.",
 		options: [
-			{ value: "0", label: "Disabled" },
+			{ value: "0", label: "No general budget" },
 			{ value: "90", label: "90 requests" },
 			{ value: "150", label: "150 requests" },
 			{ value: "200", label: "200 requests", description: "Default" },
@@ -683,7 +687,10 @@ export const cfgTaskMaxEffort = register({
 		description:
 			"In Legacy Hints, cap effort for per-call models and explicit lo/med/hi hints. A call can be rejected if the model has no allowed effort level.",
 		condition: "legacyEffortPolicy",
-		options: THINKING_EFFORTS.map(getThinkingLevelMetadata),
+		options: THINKING_EFFORTS.map(level => {
+			const { value, label } = getThinkingLevelMetadata(level);
+			return { value, label, description: level === "max" ? "Allow any supported effort" : `Cap at ${label}` };
+		}),
 	},
 });
 
@@ -755,7 +762,7 @@ export const cfgTaskPrewalk = register({
 		group: "Subagents",
 		label: "Generic Task Prewalk",
 		description:
-			"Let the bundled task worker switch from planning to the configured execution model after a qualifying edit or write. Agent overrides win; per-call models skip prewalk.",
+			"Switch the bundled task agent’s model on a qualifying edit or write after it uses todo, if available. Agent overrides win; per-call models skip prewalk.",
 	},
 });
 

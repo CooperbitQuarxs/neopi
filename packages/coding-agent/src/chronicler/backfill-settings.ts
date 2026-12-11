@@ -68,9 +68,9 @@ export const cfgChroniclerBackfillDrainMs = register({
 	ui: {
 		tab: "chronicler",
 		group: "Chronicler",
-		label: "Backfill final drain (ms)",
+		label: "Backfill final wait (ms)",
 		description:
-			"Milliseconds to allow a stored session’s final capture before aborting it. --drain overrides this setting.",
+			"Milliseconds to let model work finish after backfill stops. Disk writes can finish after this limit. --drain overrides it.",
 		options: [{ value: "600000", label: "10 minutes" }],
 		customInput: true,
 	},
