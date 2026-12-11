@@ -12,6 +12,7 @@ import { initTheme } from "@oh-my-pi/pi-tui/theme";
 import { isQueuedMessageList, splitQueuedMessages } from "@oh-my-pi/pi-tui/prompt/queue-input";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import type { ChainLock } from "@oh-my-pi/pi-tui/prompt/custom-editor";
+import { getLocale, setLocale } from "@oh-my-pi/pi-utils/i18n";
 import * as chainConfig from "../src/chains/config";
 import { cfgChainingActive } from "../src/chains/settings";
 import { ChainProgressHud } from "../src/modes/progress-hud";
@@ -40,6 +41,7 @@ function makeCtx(isStreaming = false, messages: AgentMessage[] = []) {
 		setCollapsedText: (t: string) => {
 			text = t;
 		},
+		getExpandedText: () => text,
 		restoreSubmittedDraft: () => false,
 		clearSubmittedDraft: vi.fn(),
 		composerChips: () => [],
@@ -58,7 +60,11 @@ function makeCtx(isStreaming = false, messages: AgentMessage[] = []) {
 	// Mirrors the real contract: a pending submission is recorded as a local
 	// submission until its canonical user `message_start` lands.
 	const locallySubmittedUserSignatures = new Set<string>();
-	const sessionManager = { sessionId: "session-a", getSessionId: () => sessionManager.sessionId };
+	const sessionManager = {
+		sessionId: "session-a",
+		getSessionId: () => sessionManager.sessionId,
+		getLeafId: () => null,
+	};
 	const ctx = {
 		editor,
 		slashCommandNames: new Set(["rename", "hotkeys", "mcp", "queue", "exit", "quit", "q"]),
@@ -313,6 +319,30 @@ describe("input controller — slash command history (#3148)", () => {
 			images: undefined,
 		});
 	});
+	it.each(["enter", "follow-up"] as const)(
+		"suggests the active spelling with arguments on %s while streaming",
+		async key => {
+			const previous = getLocale();
+			setLocale("en");
+			try {
+				const { ctx, editor, prompt } = makeCtx(true);
+				const controller = controllerFor(ctx);
+				if (key === "enter") {
+					await editor.onSubmit?.("/idioma es");
+				} else {
+					editor.setText("/idioma es");
+					await controller.handleFollowUp();
+				}
+				expect(ctx.showWarning).toHaveBeenCalledWith(
+					"Unknown command /idioma. Did you mean /language es? Press Enter again to send it as a message.",
+				);
+				expect(editor.getText()).toBe("/idioma es");
+				expect(prompt).not.toHaveBeenCalled();
+			} finally {
+				setLocale(previous);
+			}
+		},
+	);
 	it("expires unknown-command confirmation after a handled built-in", async () => {
 		const { ctx, editor, prompt } = makeCtx(true);
 		controllerFor(ctx);

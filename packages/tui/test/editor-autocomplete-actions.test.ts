@@ -1126,6 +1126,41 @@ describe("Editor Enter handler sync slash completion", () => {
 		}
 	});
 
+	it("submits the localized spelling for the exact canonical ID ahead of a longer command", async () => {
+		for (const popupResolved of [false, true]) {
+			const editor = new Editor(defaultEditorTheme);
+			editor.setAutocompleteProvider(
+				new CombinedAutocompleteProvider([
+					{ name: "language-review" },
+					{ name: "language", displayName: "idioma", tags: ["language"] },
+					{ name: "skill:language" },
+				]),
+			);
+			const submissions: string[] = [];
+			editor.onSubmit = value => {
+				submissions.push(value);
+			};
+			editor.handleInput("/language");
+			if (popupResolved) await untilAutocompleteShown(editor);
+			editor.handleInput("\r");
+			expect(submissions).toEqual(["/idioma"]);
+		}
+	});
+
+	it("still completes an ordinary slash prefix on Enter after Esc", async () => {
+		const editor = new Editor(defaultEditorTheme);
+		editor.setAutocompleteProvider(new CombinedAutocompleteProvider([{ name: "settings" }]));
+		let submitted: string | undefined;
+		editor.onSubmit = value => {
+			submitted = value;
+		};
+		editor.handleInput("/sett");
+		await untilAutocompleteShown(editor);
+		editor.handleInput("\x1b");
+		editor.handleInput("\r");
+		expect(submitted).toBe("/settings");
+	});
+
 	it("does not accept a dismissed tag, including when the raw submission is restored for confirmation", async () => {
 		const editor = new Editor(defaultEditorTheme);
 		editor.setAutocompleteProvider(new CombinedAutocompleteProvider([{ name: "language", tags: ["idioma"] }]));

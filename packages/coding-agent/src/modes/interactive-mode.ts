@@ -105,7 +105,7 @@ import {
 import { isSettingsInitialized, Settings, settings, type SettingsScope } from "../config/settings";
 import { entryProvenance } from "../config/entry-provenance";
 import { SESSION_SETTINGS_QUIT_CHOICES, settleSessionSettingsOnQuit } from "../config/session-settings-quit";
-import { foldCommandToken, t, t as translate } from "@oh-my-pi/pi-utils/i18n";
+import { t, t as translate } from "@oh-my-pi/pi-utils/i18n";
 import type {
 	AssistantTextRenderer,
 	AutocompleteProviderFactory,
@@ -4015,7 +4015,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		const localizedNames = new Set<string>();
 		for (const command of this.#pendingSlashCommands) {
 			reservedNames.add(command.name);
-			if (command.displayName) localizedNames.add(foldCommandToken(command.displayName));
+			if (command.displayName) localizedNames.add(command.displayName);
 			for (const alias of command.aliases ?? []) reservedNames.add(alias);
 			for (const alias of command.hiddenAliases ?? []) reservedNames.add(alias);
 		}
@@ -4037,7 +4037,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			}));
 		const inlinePromptCommands: SlashCommand[] = this.session.promptTemplates.map(template => ({
 			name: `prompts:${template.name}`,
-			tags: template.tags,
+			tags: reservedNames.has(template.name) ? template.tags : undefined,
 			description: template.description,
 			icon: promptIcon,
 			iconName: "prompt",
@@ -4047,10 +4047,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			...fileSlashCommands,
 			...promptTemplateCommands,
 			...inlinePromptCommands,
-		].filter(
-			command =>
-				localizedNames.size === 0 || command.displayName || !localizedNames.has(foldCommandToken(command.name)),
-		);
+		].filter(command => !localizedNames.has(command.name) || command.displayName);
 		for (const command of allCommands) reservedNames.add(command.name);
 		this.slashCommandNames = reservedNames;
 		this.#baseAutocompleteProvider = this.#inputController.createAutocompleteProvider(allCommands, basePath);

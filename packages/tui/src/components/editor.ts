@@ -2312,6 +2312,7 @@ export class Editor implements Component, Focusable {
 				const visible = this.isShowingAutocomplete();
 				if (
 					visible &&
+					(this.#autocompleteList.items[0] as AutocompleteItem | undefined)?.tagMatch &&
 					findLeadingSlashCommandStart(this.#autocompletePrefix) !== null &&
 					this.#isInSubmittedSlashCommandContext()
 				) {

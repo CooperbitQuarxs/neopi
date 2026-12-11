@@ -192,11 +192,13 @@ For a builtin verb, declare `subcommands[].arguments` in usage order: use `argum
 
 The slash menu shows `/language` in English and `/idioma` in Spanish. Type another spelling, such as `/idioma` in English or `/Sprache` in either locale, and accept the suggestion to insert the current spelling. `/language` remains runnable in every locale; other spellings are only runnable in their own locale.
 
+Submit a search-only spelling without accepting a suggestion, and NeoPi suggests the active spelling without running it. The warning keeps any arguments in the proposed command, including on Ctrl+Enter follow-ups.
+
 To switch without restarting, follow the localized command with a code (`en`, `es`) or a name (`English`, `Inglés`, `Spanish`, `Español`). Tab completes these arguments; case and accents do not matter. Run the command without an argument to see the current language and available choices.
 
 The command writes the same `language` setting as **Settings → Interaction → Language**. It saves to the global profile unless a project, config-file overlay, or session supplies the active value; in that case it saves a session override instead of editing the project or overlay.
 
-Builtin names and search tags are keyed by canonical ID in `packages/utils/src/i18n-catalogs/command-tokens.*.toml`. A search tag matches a nonempty prefix but is never shown or dispatched as an alias. Exact command names and aliases take precedence over tags. Extension and TypeScript custom commands can declare `tags`; Markdown commands, prompt templates, and skills can use a `command-tags` frontmatter list. Tools can declare `slashCommandTags` for their `/tool:` row.
+Builtin names and search tags are keyed by locale and canonical ID in `packages/utils/src/i18n-catalogs/command-tokens.toml`. Authored names feed autocomplete even when their UI locale is not yet selectable. A search tag matches a nonempty prefix but is never shown or dispatched as an alias. Exact command names and aliases take precedence. Extension and TypeScript custom commands can declare `tags`; Markdown commands, prompt templates, and skills can use a `command-tags` frontmatter list. Tools can declare `slashCommandTags` for their `/tool:` row.
 
 ### Refresh lifecycle
 

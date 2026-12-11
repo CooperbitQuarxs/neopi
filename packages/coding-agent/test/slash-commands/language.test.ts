@@ -84,7 +84,7 @@ describe("/language and /idioma", () => {
 		try {
 			for (const locale of ["en", "es"] as const) {
 				setLocale(locale);
-				for (const alias of locale === "en" ? ["language"] : ["language", "idioma", "IDIOMA"]) {
+				for (const alias of locale === "en" ? ["language"] : ["language", "idioma"]) {
 					const available = await harness.suggest(`/${alias} `);
 					expect(available?.items.map(item => [item.value, item.label])).toEqual([
 						["en", "English"],
@@ -110,10 +110,12 @@ describe("/language and /idioma", () => {
 			expect(await harness.run("/language eSPaNoL")).toBe(true);
 			expect(getLocale()).toBe("es");
 			expect(getTuiBuiltinReservedNames().has("idioma")).toBe(true);
+			expect(getTuiBuiltinReservedNames().has("IDIOMA")).toBe(false);
+			expect(await harness.run("/IDIOMA INGLÉS")).toBe(false);
 			expect(lookupBuiltinSlashCommand("idioma")).toBeUndefined();
 			expect(lookupBuiltinSlashCommand("language")?.name).toBe("language");
 			expect(findUnknownSlashCommand("/languag", getTuiBuiltinReservedNames())?.suggestion).toBe("idioma");
-			expect(await harness.run("/IDIOMA INGLÉS")).toBe(true);
+			expect(await harness.run("/idioma INGLÉS")).toBe(true);
 			expect(getLocale()).toBe("en");
 		} finally {
 			harness.dispose();

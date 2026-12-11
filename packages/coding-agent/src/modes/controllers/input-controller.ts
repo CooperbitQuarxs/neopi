@@ -106,7 +106,7 @@ import { blobExtensionForImageMimeType } from "@oh-my-pi/pi-tui/prompt/image-for
 import { VideoError, buildVideoContactSheetPng, probeVideo } from "../../utils/video";
 import { isVideoPath } from "@oh-my-pi/pi-tui/prompt/video";
 import { resizeImage } from "../../utils/image-resize";
-import { findUnknownSlashCommand } from "../utils/unknown-slash-command";
+import { findUnknownSlashCommand, type UnknownSlashCommand } from "../utils/unknown-slash-command";
 import { isReplBypass } from "../../neopi/repl";
 import { parseReplEvalInput } from "./repl-input";
 
@@ -1585,25 +1585,12 @@ export class InputController {
 					: undefined;
 			if (unknownSlash) {
 				this.#unknownSlashWarned = text;
-				const hint = unknownSlash.suggestion
-					? translate("overlays.input_controller.command_suggestion", { suggestion: `${unknownSlash.suggestion}` })
-					: "";
-				if (this.ctx.editor.getText()) {
+				const newerDraft = Boolean(this.ctx.editor.getText());
+				this.#showUnknownSlashWarning(unknownSlash, newerDraft);
+				if (newerDraft) {
 					// An input hook may have awaited while the operator started a new draft.
 					this.ctx.editor.addToHistory(text);
-					this.ctx.showWarning(
-						translate("overlays.input_controller.unknown_command_draft", {
-							name: `${unknownSlash.name}`,
-							hint: `${hint}`,
-						}),
-					);
 				} else {
-					this.ctx.showWarning(
-						translate("overlays.input_controller.unknown_command_confirm", {
-							name: `${unknownSlash.name}`,
-							hint: `${hint}`,
-						}),
-					);
 					if (!this.ctx.editor.restoreSubmittedDraft()) this.ctx.editor.setCollapsedText(text);
 				}
 				if (forceChain) this.#chainNextSubmit = true;
@@ -2251,6 +2238,20 @@ export class InputController {
 		const picked = chains.find(chain => `chain:${chain.name}` === choice);
 		if (picked) cfgChainingActive.set(settings, picked.name);
 		return picked;
+	}
+
+	#showUnknownSlashWarning(command: UnknownSlashCommand, newerDraft = false): void {
+		const hint = command.suggestion
+			? translate("overlays.input_controller.command_suggestion", { suggestion: command.suggestion })
+			: "";
+		this.ctx.showWarning(
+			translate(
+				newerDraft
+					? "overlays.input_controller.unknown_command_draft"
+					: "overlays.input_controller.unknown_command_confirm",
+				{ name: command.name, hint },
+			),
+		);
 	}
 
 	/**
@@ -3231,6 +3232,19 @@ export class InputController {
 		if (this.ctx.focusedAgentId && !this.ctx.approvalOwnsComposer) {
 			await this.#submitToFocusedSession(text, "followUp");
 			return;
+		}
+
+		// A former command spelling must not silently become a queued prompt.
+		// Leave the draft (and its images) in place until the operator confirms.
+		const warnedSlashText = this.#unknownSlashWarned;
+		this.#unknownSlashWarned = undefined;
+		if (!this.ctx.collabGuest && text !== warnedSlashText) {
+			const unknown = findUnknownSlashCommand(text, this.ctx.slashCommandNames, { tagsOnly: true });
+			if (unknown && !this.ctx.isKnownSlashCommand(text) && !isKnownSkillCommand(this.ctx, text)) {
+				this.#unknownSlashWarned = text;
+				this.#showUnknownSlashWarning(unknown);
+				return;
+			}
 		}
 
 		// Detach before the first await: another Ctrl+Enter cannot submit the

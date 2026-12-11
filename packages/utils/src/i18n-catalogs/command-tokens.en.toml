@@ -1,6 +1,0 @@
-[commandNames]
-language = "language"
-
-[commandTags]
-# Until German ships, its spelling is discoverable without being invocable.
-language = ["Sprache"]

@@ -241,6 +241,8 @@ export interface AutocompleteItem {
 	 * user moved the selection onto it.
 	 */
 	descriptionMatch?: boolean;
+	/** A search tag, rather than an invocable spelling, drove this suggestion. */
+	tagMatch?: boolean;
 	/** Enter submits typed input until the user navigates the popup; Tab can still accept this item. */
 	preserveInputOnSubmit?: boolean;
 	/** An `@` agent row: kept while the editor narrows file rows, and replaced from the frozen capture instead. */
@@ -416,8 +418,7 @@ function nativeCommandText(
 function commandMatchesNameOrAlias(cmd: CommandEntry, commandName: string): boolean {
 	const name = getCommandName(cmd);
 	if (name === commandName) return true;
-	if ("displayName" in cmd && cmd.displayName && foldCommandToken(cmd.displayName) === foldCommandToken(commandName))
-		return true;
+	if ("displayName" in cmd && cmd.displayName === commandName) return true;
 	return (
 		getCommandAliases(cmd).includes(commandName) ||
 		("hiddenAliases" in cmd && cmd.hiddenAliases?.includes(commandName) === true)
@@ -482,10 +483,11 @@ function scoreTagMatch(prefix: string, tags?: readonly string[]): number {
 
 function buildSlashCommandCompletions(
 	commands: CommandEntry[],
-	lowerPrefix: string,
+	prefix: string,
 	commandUsage?: (name: string) => number,
 	tags?: CommandTagIndex,
 ): AutocompleteItem[] {
+	const lowerPrefix = prefix.toLowerCase();
 	const tagPrefix = getTagPrefix(tags, lowerPrefix);
 	let exactOwner: CommandEntry | null | undefined;
 	const matches = commands.flatMap(cmd => {
@@ -493,13 +495,6 @@ function buildSlashCommandCompletions(
 		if (!name) return [];
 		const usage = commandUsage?.(getCommandName(cmd) ?? name) ?? 0;
 		const hint = "argumentHint" in cmd && cmd.argumentHint ? cmd.argumentHint : undefined;
-		if (
-			name.startsWith(PROMPT_NAMESPACE) &&
-			!lowerPrefix.startsWith(PROMPT_NAMESPACE) &&
-			!(lowerPrefix.length > 0 && PROMPT_NAMESPACE.startsWith(lowerPrefix))
-		) {
-			return [];
-		}
 		const staticDesc = getStaticCommandDescription(cmd);
 		let fullDescMemo: string | undefined;
 		let nativeTextMemo: Pick<AutocompleteItem, "nativeDetail" | "state"> = {};
@@ -524,17 +519,19 @@ function buildSlashCommandCompletions(
 		// prefix strength (`/batch` → `skill:batch`) instead of a weak
 		// full-name fuzzy hit.
 		const nameScore =
-			lowerPrefix.length === 0 && isSkillCommand
-				? 950
-				: isSkillCommand
-					? Math.max(
-							scoreCommandTextMatch(lowerPrefix, name.toLowerCase()),
-							skillBareNameBreakoutTier(lowerPrefix, name.slice(SKILL_NAMESPACE.length).toLowerCase()),
-						)
-					: scoreCommandTextMatch(
-							"displayName" in cmd && cmd.displayName ? foldCommandToken(lowerPrefix) : lowerPrefix,
-							"displayName" in cmd && cmd.displayName ? foldCommandToken(name) : name.toLowerCase(),
-						);
+			prefix === name || prefix === getCommandName(cmd)
+				? 1100
+				: lowerPrefix.length === 0 && isSkillCommand
+					? 950
+					: isSkillCommand
+						? Math.max(
+								scoreCommandTextMatch(lowerPrefix, name.toLowerCase()),
+								skillBareNameBreakoutTier(lowerPrefix, name.slice(SKILL_NAMESPACE.length).toLowerCase()),
+							)
+						: scoreCommandTextMatch(
+								"displayName" in cmd && cmd.displayName ? foldCommandToken(lowerPrefix) : lowerPrefix,
+								"displayName" in cmd && cmd.displayName ? foldCommandToken(name) : name.toLowerCase(),
+							);
 		const lowerDesc = staticDesc.toLowerCase();
 		const descScore =
 			lowerDesc && subsequenceMatch(lowerPrefix, lowerDesc) ? subsequenceScore(lowerPrefix, lowerDesc) * 0.5 : 0;
@@ -555,6 +552,13 @@ function buildSlashCommandCompletions(
 			}
 			if (exactOwner && exactOwner !== cmd) tagScore = 0;
 		}
+		if (
+			tagScore === 0 &&
+			name.startsWith(PROMPT_NAMESPACE) &&
+			!lowerPrefix.startsWith(PROMPT_NAMESPACE) &&
+			!(lowerPrefix.length > 0 && PROMPT_NAMESPACE.startsWith(lowerPrefix))
+		)
+			return [];
 		const primaryScore = Math.max(nameScore, tagScore, descScore);
 		if (primaryScore > 0) {
 			const fullDesc = resolveFullDesc();
@@ -568,13 +572,14 @@ function buildSlashCommandCompletions(
 				...(fullDesc && { description: fullDesc }),
 				...nativeTextMemo,
 				...(nameScore === 0 && tagScore === 0 && { descriptionMatch: true }),
+				...(tagScore > nameScore && { tagMatch: true }),
 			};
 		}
 
 		if (lowerPrefix.length > 0) {
 			for (const alias of getCommandAliases(cmd)) {
 				if (alias === name) continue;
-				const aliasScore = scoreCommandTextMatch(lowerPrefix, alias.toLowerCase());
+				const aliasScore = alias === prefix ? 1100 : scoreCommandTextMatch(lowerPrefix, alias.toLowerCase());
 				if (aliasScore === 0) continue;
 				// An alias can match even when the description outranks it; Enter
 				// must still accept the command rather than submit the raw query.
@@ -708,7 +713,8 @@ function skillBareNameBreakoutTier(lowerPrefix: string, lowerBareName: string): 
  * inserts `/skill:` without a trailing space so the reopened popup expands to
  * the individual skills.
  */
-function collapseSkillNamespace(commands: CommandEntry[], lowerPrefix: string, tags?: CommandTagIndex): CommandEntry[] {
+function collapseSkillNamespace(commands: CommandEntry[], prefix: string, tags?: CommandTagIndex): CommandEntry[] {
+	const lowerPrefix = prefix.toLowerCase();
 	if (lowerPrefix.startsWith(SKILL_NAMESPACE)) return commands;
 	const approachesNamespace = SKILL_NAMESPACE.startsWith(lowerPrefix);
 	const tagPrefix = approachesNamespace ? "" : getTagPrefix(tags, lowerPrefix);
@@ -717,6 +723,10 @@ function collapseSkillNamespace(commands: CommandEntry[], lowerPrefix: string, t
 		for (const cmd of commands) {
 			const name = getAutocompleteCommandName(cmd);
 			if (!name || name.startsWith(SKILL_NAMESPACE)) continue;
+			if (getCommandName(cmd) === prefix) {
+				commandTier = 1000;
+				break;
+			}
 			commandTier = Math.max(commandTier, commandBreakoutTier(lowerPrefix, name.toLowerCase()));
 			for (const alias of getCommandAliases(cmd)) {
 				commandTier = Math.max(commandTier, commandBreakoutTier(lowerPrefix, alias.toLowerCase()));
@@ -786,7 +796,8 @@ export function midPromptInlineTokenMatches(lowerToken: string, name: string, de
 	);
 }
 
-function buildMidPromptInlineCompletions(commands: CommandEntry[], lowerPrefix: string): AutocompleteItem[] {
+function buildMidPromptInlineCompletions(commands: CommandEntry[], prefix: string): AutocompleteItem[] {
+	const lowerPrefix = prefix.toLowerCase();
 	return buildSlashCommandCompletions(
 		commands.filter(cmd => {
 			const name = getCommandName(cmd);
@@ -795,7 +806,7 @@ function buildMidPromptInlineCompletions(commands: CommandEntry[], lowerPrefix: 
 				midPromptInlineTokenMatches(lowerPrefix, name, getStaticCommandDescription(cmd))
 			);
 		}),
-		lowerPrefix,
+		prefix,
 	);
 }
 
@@ -880,13 +891,12 @@ export class CombinedAutocompleteProvider implements AutocompleteProvider {
 			if (spaceIndex === -1 && !args) {
 				// The command name is still being typed.
 				const prefix = commandText.slice(1); // Remove the "/"
-				const lowerPrefix = prefix.toLowerCase();
 
 				const matches = isMidPromptSkillLookup
-					? buildMidPromptInlineCompletions(this.#commands, lowerPrefix)
+					? buildMidPromptInlineCompletions(this.#commands, prefix)
 					: buildSlashCommandCompletions(
-							collapseSkillNamespace(this.#commands, lowerPrefix, this.#commandTags),
-							lowerPrefix,
+							collapseSkillNamespace(this.#commands, prefix, this.#commandTags),
+							prefix,
 							this.#commandUsage,
 							this.#commandTags,
 						);
@@ -1518,10 +1528,10 @@ export class CombinedAutocompleteProvider implements AutocompleteProvider {
 		const commandText = textBeforeCursor.slice(slashStart);
 		if (commandText.includes(" ") || findSlashArguments(this.#commands, commandText)) return null;
 
-		const lowerPrefix = commandText.slice(1).toLowerCase();
+		const prefix = commandText.slice(1);
 		const matches = buildSlashCommandCompletions(
-			collapseSkillNamespace(this.#commands, lowerPrefix, this.#commandTags),
-			lowerPrefix,
+			collapseSkillNamespace(this.#commands, prefix, this.#commandTags),
+			prefix,
 			this.#commandUsage,
 			this.#commandTags,
 		);

@@ -1,5 +1,5 @@
 import type { SlashCommand } from "@oh-my-pi/pi-tui";
-import { foldCommandToken, getCommandTokenCatalog, getLocale, LOCALES, t } from "@oh-my-pi/pi-utils/i18n";
+import { COMMAND_TOKEN_CATALOGS, foldCommandToken, getLocale, LOCALES, t } from "@oh-my-pi/pi-utils/i18n";
 import { entryProvenance } from "../config/entry-provenance";
 import type { Settings } from "../config/settings";
 import { type ControlActor, runAsControlCommand } from "../control/actor";
@@ -81,8 +81,8 @@ for (const command of BUILTIN_SLASH_COMMAND_REGISTRY) {
 export const BUILTIN_SLASH_COMMAND_RESERVED_NAMES: ReadonlySet<string> = new Set(BUILTIN_SLASH_COMMAND_LOOKUP.keys());
 
 const commandNamesById = new Map<string, Set<string>>();
-for (const locale of LOCALES) {
-	for (const [id, name] of Object.entries(getCommandTokenCatalog(locale).commandNames ?? {})) {
+for (const catalog of Object.values(COMMAND_TOKEN_CATALOGS)) {
+	for (const [id, name] of Object.entries(catalog?.commandNames ?? {})) {
 		const names = commandNamesById.get(id) ?? new Set();
 		names.add(name);
 		commandNamesById.set(id, names);
@@ -91,41 +91,41 @@ for (const locale of LOCALES) {
 
 const BUILTIN_TUI_TOKENS = new Map(
 	LOCALES.map(locale => {
-		const catalog = getCommandTokenCatalog(locale);
+		const catalog = COMMAND_TOKEN_CATALOGS[locale];
 		const presentations = new Map<string, Pick<SlashCommand, "displayName" | "tags">>();
 		const localized = new Map<string, SlashCommandSpec>();
 		const reserved = new Set(BUILTIN_SLASH_COMMAND_RESERVED_NAMES);
-		const reservedOwners = new Map(
-			Array.from(BUILTIN_SLASH_COMMAND_LOOKUP, ([name, command]) => [foldCommandToken(name), command] as const),
-		);
+		const catalogTags = new Map<string, string>();
 		for (const command of BUILTIN_SLASH_COMMAND_REGISTRY) {
-			const name = catalog.commandNames?.[command.name] ?? command.name;
-			const authoredTags = catalog.commandTags?.[command.name];
+			const name = catalog?.commandNames?.[command.name] ?? command.name;
+			const authoredTags = catalog?.commandTags?.[command.name];
 			const otherNames = commandNamesById.get(command.name);
 			if (!authoredTags && !otherNames) continue;
 			let displayName: string | undefined;
 			if (name !== command.name) {
-				const folded = foldCommandToken(name);
-				const owner = reservedOwners.get(folded);
+				const owner = BUILTIN_SLASH_COMMAND_LOOKUP.get(name) ?? localized.get(name);
 				if (owner && owner !== command) {
 					throw new Error(`Slash command ${command.name} has a conflicting name in ${locale}: ${name}`);
 				}
 				displayName = name;
-				localized.set(folded, command);
-				reservedOwners.set(folded, command);
+				localized.set(name, command);
 				reserved.add(name);
 			}
-			const tags = new Set(command.tags);
-			for (const tag of authoredTags ?? []) tags.add(tag);
+			const searchNames = new Set(authoredTags);
 			for (const otherName of otherNames ?? []) {
-				if (otherName !== name) tags.add(otherName);
+				if (otherName !== name) searchNames.add(otherName);
 			}
-			if (displayName) tags.add(command.name);
+			for (const tag of searchNames) {
+				const folded = foldCommandToken(tag);
+				if (folded && !catalogTags.has(folded)) catalogTags.set(folded, name);
+			}
+			const tags = new Set(command.tags);
+			for (const tag of searchNames) tags.add(tag);
 			if (tags.size > 0 || displayName) {
 				presentations.set(command.name, { displayName, tags: [...tags] });
 			}
 		}
-		return [locale, { presentations, localized, reserved }] as const;
+		return [locale, { presentations, localized, reserved, catalogTags }] as const;
 	}),
 );
 
@@ -141,7 +141,12 @@ export function getTuiBuiltinDisplayName(id: string): string {
 
 /** Resolve an invocable TUI token, without admitting search tags into dispatch. */
 export function resolveTuiBuiltinName(name: string): SlashCommandSpec | undefined {
-	return lookupBuiltinSlashCommand(name) ?? BUILTIN_TUI_TOKENS.get(getLocale())!.localized.get(foldCommandToken(name));
+	return lookupBuiltinSlashCommand(name) ?? BUILTIN_TUI_TOKENS.get(getLocale())!.localized.get(name);
+}
+
+/** Exact, case-folded catalog tag lookup for diagnostics only. */
+export function getTuiBuiltinTagSuggestion(tag: string): string | undefined {
+	return BUILTIN_TUI_TOKENS.get(getLocale())!.catalogTags.get(foldCommandToken(tag));
 }
 
 function lookupBuiltinAliasProvenance(alias: string) {
