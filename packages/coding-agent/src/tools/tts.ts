@@ -5,7 +5,13 @@ import { type } from "@oh-my-pi/omptype";
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { MissingApiKeyError, ProviderHttpError } from "@oh-my-pi/pi-ai/error";
-import { DEFAULT_XAI_VOICE_ID, synthesizeSpeech, XAI_MAX_TEXT_LENGTH } from "@oh-my-pi/pi-ai/speech";
+import {
+	DEFAULT_XAI_VOICE_ID,
+	isSpeechApi,
+	type SpeechApi,
+	synthesizeSpeech,
+	XAI_MAX_TEXT_LENGTH,
+} from "@oh-my-pi/pi-ai/speech";
 import { assertNotHeldOpen } from "@oh-my-pi/pi-utils/held-file";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { ModelRegistry } from "../config/model-registry";
@@ -32,7 +38,7 @@ const formatVoiceList = (): string =>
 	XAI_BUILTIN_VOICES.map(v => (v === DEFAULT_XAI_VOICE_ID ? `${v} (default)` : v)).join(", ");
 
 type TtsCodec = "mp3" | "wav";
-type TtsBackend = "local-inference" | "xai-tts" | "openai-speech";
+type TtsBackend = "local-inference" | SpeechApi;
 
 const ttsSchema = type({
 	text: "1 <= string <= 15000",
@@ -99,6 +105,7 @@ function readLocalVoice(settingsInstance: Settings): string {
 
 async function synthesizeCloud(
 	model: Model,
+	backend: SpeechApi,
 	params: TtsSchemaType,
 	ctx: CustomToolContext,
 	outputPath: string,
@@ -127,12 +134,13 @@ async function synthesizeCloud(
 	assertNotHeldOpen(outputPath);
 	await Bun.write(outputPath, result.audio);
 	const voiceId = params.voice_id ?? (model.api === "xai-tts" ? DEFAULT_XAI_VOICE_ID : "default");
-	const backend: Exclude<TtsBackend, "local-inference"> = model.api === "xai-tts" ? "xai-tts" : "openai-speech";
+	const cost = result.usage.cost.total;
+	const costNote = cost > 0 ? `, cost=$${cost.toFixed(6).replace(/\.?0+$/, "")}` : "";
 	return {
 		content: [
 			{
 				type: "text",
-				text: `Saved ${result.audio.length} bytes to ${displayPath} (model=${model.provider}/${model.id}, voice=${voiceId}, codec=${codec}).`,
+				text: `Saved ${result.audio.length} bytes to ${displayPath} (model=${model.provider}/${model.id}, voice=${voiceId}, codec=${codec}${costNote}).`,
 			},
 		],
 		details: { bytes: result.audio.length, voiceId, codec, backend },
@@ -236,8 +244,8 @@ export const ttsTool: CustomTool<typeof ttsSchema, TtsToolDetails> = {
 				if (model.api === "local-inference") {
 					return await synthesizeLocal(model, params, settingsInstance, cwd, outputPath, signal);
 				}
-				if (model.api === "xai-tts" || model.api === "openai-speech") {
-					return await synthesizeCloud(model, params, ctx, outputPath, displayPath, codec, signal);
+				if (isSpeechApi(model.api)) {
+					return await synthesizeCloud(model, model.api, params, ctx, outputPath, displayPath, codec, signal);
 				}
 				throw new Error(`Unsupported speech model API: ${model.api}`);
 			} catch (error) {

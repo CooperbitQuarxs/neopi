@@ -95,6 +95,7 @@ export function getBundledModels(provider: GeneratedProvider): Model<Api>[] {
 export function getModelPricingStatus(model: Pick<Model<Api>, "cost" | "pricingStatus">): ModelPricingStatus {
 	const cost = getEffectiveTokenCost(model.cost);
 	if (cost.input !== 0 || cost.output !== 0 || cost.cacheRead !== 0 || cost.cacheWrite !== 0) return "fixed";
+	if (hasSpeechUnitCost(model.cost)) return "fixed";
 	return model.pricingStatus ?? "unknown";
 }
 
@@ -232,8 +233,35 @@ export function calculateUsageCost(cost: ModelCost, usage: Usage, timestamp?: nu
 	usage.cost.cacheRead =
 		(rates.cacheRead / 1000000) * (usage.cacheRead + (orchestration?.cacheRead ?? 0)) * multiplier;
 	usage.cost.cacheWrite = cacheWriteCost(rates, usage) * multiplier;
+	const speech = speechUnitCost(cost, usage);
+	usage.cost.input += speech.input;
+	usage.cost.output += speech.output;
 	usage.cost.total = usage.cost.input + usage.cost.output + usage.cost.cacheRead + usage.cost.cacheWrite;
 	return usage.cost;
+}
+
+/** Whether a rate card prices speech by audio duration or characters. */
+export function hasSpeechUnitCost(cost: ModelCost | undefined): boolean {
+	const speech = cost?.speech;
+	return (
+		!!speech &&
+		((speech.audioInputPerHour ?? 0) > 0 ||
+			(speech.audioOutputPerHour ?? 0) > 0 ||
+			(speech.inputCharactersPerMillion ?? 0) > 0)
+	);
+}
+
+/** USD for reported speech quantities: input audio and characters bill as input, generated audio as output. */
+function speechUnitCost(cost: ModelCost, usage: Usage): { input: number; output: number } {
+	const rates = cost.speech;
+	const billed = usage.speech;
+	if (!rates || !billed) return { input: 0, output: 0 };
+	return {
+		input:
+			((rates.audioInputPerHour ?? 0) * (billed.audioInputSeconds ?? 0)) / 3600 +
+			((rates.inputCharactersPerMillion ?? 0) * (billed.inputCharacters ?? 0)) / 1_000_000,
+		output: ((rates.audioOutputPerHour ?? 0) * (billed.audioOutputSeconds ?? 0)) / 3600,
+	};
 }
 
 /** Price usage at its request timestamp (Unix ms); preserve the resulting monetary amounts for display. */
