@@ -60,7 +60,7 @@ export const TAB_LEADS: Record<SettingTab, string> = {
 	chronicler: "Capture session history, build the Chronicle index, and recall past events.",
 	files: "How files are read, summarized and edited, and the language servers.",
 	shell: "The bash tool and the eval runtimes.",
-	tools: "Which tools the model has, their limits and the external integrations.",
+	tools: t("en", "settings.tab.tools.lead"),
 	tasks: "Modes, subagents, isolation and custom commands.",
 	providers: "Services, provider protocols, timeouts and privacy.",
 };
@@ -175,6 +175,15 @@ export interface SettingsDisplayEntry {
 	enumValues?: readonly string[];
 	credential?: boolean;
 	condition?: () => boolean;
+}
+
+/** Read-only session facts; `setting` points to the sole editable owner. */
+export interface SettingsToolEntry {
+	name: string;
+	available: boolean;
+	status: string;
+	description: string;
+	setting: string;
 }
 
 /** Settings file layers the panel can edit, broadest first. A future scope is inserted here. */

@@ -25,6 +25,7 @@ import { cfgCodexResetsAutoRedeem5h, cfgPersonality } from "@oh-my-pi/pi-coding-
 import * as activityClient from "@oh-my-pi/pi-coding-agent/stats/activity-client";
 import * as settingsReload from "@oh-my-pi/pi-coding-agent/control/settings-reload";
 import { SessionEnvironment } from "@oh-my-pi/pi-coding-agent/session/environment";
+import type { ToolCatalogEntry } from "@oh-my-pi/pi-coding-agent/tools/tool-catalog";
 import * as externalEditor from "@oh-my-pi/pi-coding-agent/utils/external-editor";
 import * as settingsSelector from "@oh-my-pi/pi-tui/overlays/settings-selector";
 import * as themeModule from "@oh-my-pi/pi-tui/theme";
@@ -77,12 +78,20 @@ function stubLivePersonaStore(personas: LivePersonaState["personas"] = {}, after
 	return { peek, savedPersonas: () => saved.personas };
 }
 
-async function openSettingsChildFixture(settings = Settings.isolated(), scope: SettingsScope = "project") {
+async function openSettingsChildFixture(
+	settings = Settings.isolated(),
+	scope: SettingsScope = "project",
+	inventory: ToolCatalogEntry[] = [],
+) {
 	const overlays = overlayUi();
 	let onRender: (() => void) | undefined;
 	const ctx = createInteractiveModeContext({
 		settings,
-		session: { getAvailableThinkingLevels: () => [], getAvailableModels: () => [] },
+		session: {
+			getAvailableThinkingLevels: () => [],
+			getAvailableModels: () => [],
+			getToolInventory: () => inventory,
+		},
 		statusLine: { updateSettings: () => {} },
 		refreshSlashCommandState: async () => {},
 		ui: { ...overlays.ui, requestRender: () => onRender?.() },
@@ -827,22 +836,27 @@ describe("single-instance menus", () => {
 		press(component, ESC, ESC);
 	});
 
-	it("keeps a Settings search result found by the previous Live Persona value until the query changes", async () => {
+	it("preserves a held Live Persona search result alongside a matching tool until the query changes", async () => {
 		const name = "xyzzyjqa";
 		stubLivePersonaStore({ [name]: { instructions: "Test instructions." } });
 		const settings = Settings.isolated();
 		settings.writeScopeValue(cfgLivePersona, name, "project");
-		const { component, frame, waitForFrame } = await openSettingsChildFixture(settings);
+		const tool = `${name}_tool`;
+		const { component, action, frame, waitForFrame } = await openSettingsChildFixture(settings, "project", [
+			{ name: tool, origin: "extension", route: "direct", registered: true },
+		]);
 		press(component, "/", ...name, "\r");
 		expect(frame()).toContain(`${name} (project) →`);
+		expect(frame()).toContain(tool);
 		const parent = component.navigationSnapshot();
-		press(component, "\r");
+		action("edit", "live.persona");
 		await waitForFrame("Save & apply");
 		press(component, DOWN, " ", "s");
 		await waitForFrame("Codex' selected in project scope");
 		press(component, ESC);
 		expect(component.navigationSnapshot()).toEqual(parent);
 		expect(frame()).toContain("Codex (project) →");
+		expect(frame()).toContain(tool);
 		press(component, "/", "z", "\r");
 		expect(frame()).not.toContain("Codex (project) →");
 		press(component, ESC, ESC);

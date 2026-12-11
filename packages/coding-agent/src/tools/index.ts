@@ -85,7 +85,7 @@ import { GithubTool } from "./gh";
 import { GlobTool } from "./glob";
 import { GrepTool } from "./grep";
 import { isIrcEnabled } from "../irc/messaging";
-import { FindTool, isFindEnabled } from "./jfind";
+import { findUnavailableReason, FindTool } from "./jfind";
 import { LearnTool } from "./learn";
 import { ManageSkillTool } from "./manage-skill";
 import { MemoryEditTool } from "./memory-edit";
@@ -100,6 +100,7 @@ import { SecurityScanTool } from "./security-scan";
 import { supportsExternalThinking, ThinkTool } from "./think";
 import { type TodoPhase } from "@oh-my-pi/pi-tui/tools/todo";
 import { TodoTool } from "./todo";
+import type { ToolUnavailableReason } from "./tool-availability";
 import { WriteTool } from "./write";
 import { WaitTool } from "./wait";
 import { IrcTool } from "./irc";
@@ -270,6 +271,8 @@ export interface ToolSession {
 	canPromptUser?: boolean;
 	/** Keep `ask` in a headless fork's roster; execution still requires UI. */
 	advertiseHeadlessAsk?: boolean;
+	/** Gate and factory decisions for built-ins, owned by the SDK session when supplied. */
+	readonly toolUnavailableReasons?: Map<string, ToolUnavailableReason>;
 	/** The user approves `cfg://` writes for this session (top-level TUI session only). */
 	settingsApproval?: boolean;
 	/**
@@ -762,7 +765,13 @@ export interface BuiltinToolPlan {
  * settings. Shared by {@link createTools} and the live settings reconcile so both
  * honor explicit lists, `restrictToolNames`, and task depth identically.
  */
-export async function resolveBuiltinToolPlan(session: ToolSession, toolNames?: string[]): Promise<BuiltinToolPlan> {
+export async function resolveBuiltinToolPlan(
+	session: ToolSession,
+	toolNames?: string[],
+	// Only construction and live reconcile publish reasons. The launcher also
+	// previews this plan over a hypothetical child without changing its parent.
+	reasons?: Map<string, ToolUnavailableReason>,
+): Promise<BuiltinToolPlan> {
 	const restrictToolNames = session.restrictToolNames === true;
 	const includeYield = session.requireYieldTool === true;
 	const enableLsp = session.enableLsp ?? true;
@@ -876,7 +885,8 @@ export async function resolveBuiltinToolPlan(session: ToolSession, toolNames?: s
 		}
 	}
 	const editDisabled = cfgEditMode.get(session.settings) === "none";
-	const isToolAllowed = (name: string) => {
+	const switchGate = (enabled: boolean): true | ToolUnavailableReason => (enabled ? true : "switch-off");
+	const gateTool = (name: string): boolean | ToolUnavailableReason => {
 		// Never in the default set. Explicitly activatable while goal.enabled and
 		// no goal record exists yet — /guided-goal enables it so the agent can
 		// finish the interview with `goal create`, which turns goal mode on. Once
@@ -887,36 +897,39 @@ export async function resolveBuiltinToolPlan(session: ToolSession, toolNames?: s
 			const goalState = session.getGoalModeState?.();
 			return goalState === undefined || goalState.enabled === true || goalState.goal.status === "dropped";
 		}
-		if (name === "lsp") return enableLsp && cfgLspEnabled.get(session.settings);
+		if (name === "lsp") {
+			return enableLsp ? switchGate(cfgLspEnabled.get(session.settings)) : "session-restriction";
+		}
 		// Without an edit tool, bash is the remaining way to modify existing files.
-		if (name === "edit") return !editDisabled;
-		if (name === "bash") return editDisabled || cfgBashEnabled.get(session.settings);
-		if (name === "eval") return allowEval;
-		if (name === "debug") return cfgDebugEnabled.get(session.settings);
-		if (name === "todo")
-			return (!includeYield || session.prewalkArmed === true) && cfgTodoEnabled.get(session.settings);
-		if (name === "glob") return cfgGlobEnabled.get(session.settings);
-		if (name === "grep") return cfgGrepEnabled.get(session.settings);
-		if (name === "find") return isFindEnabled(session);
-		if (name === "github") return cfgGithubEnabled.get(session.settings);
-		if (name === "ast_grep") return cfgAstGrepEnabled.get(session.settings);
-		if (name === "ast_edit") return cfgAstEditEnabled.get(session.settings);
-		if (name === "web_search") return cfgWebSearchEnabled.get(session.settings);
-		if (name === "security_scan") return cfgSecurityEnabled.get(session.settings);
+		if (name === "edit") return switchGate(!editDisabled);
+		if (name === "bash") return switchGate(editDisabled || cfgBashEnabled.get(session.settings));
+		if (name === "eval") return allowEval || "no-eval-backend";
+		if (name === "debug") return switchGate(cfgDebugEnabled.get(session.settings));
+		if (name === "todo") {
+			if (includeYield && session.prewalkArmed !== true) return "session-restriction";
+			return switchGate(cfgTodoEnabled.get(session.settings));
+		}
+		if (name === "glob") return switchGate(cfgGlobEnabled.get(session.settings));
+		if (name === "grep") return switchGate(cfgGrepEnabled.get(session.settings));
+		if (name === "find") return findUnavailableReason(session) ?? true;
+		if (name === "github") return switchGate(cfgGithubEnabled.get(session.settings));
+		if (name === "ast_grep") return switchGate(cfgAstGrepEnabled.get(session.settings));
+		if (name === "ast_edit") return switchGate(cfgAstEditEnabled.get(session.settings));
+		if (name === "web_search") return switchGate(cfgWebSearchEnabled.get(session.settings));
+		if (name === "security_scan") return switchGate(cfgSecurityEnabled.get(session.settings));
 		if (name === "think") return externalThinkingActive;
-		if (name === "ask") return cfgAskEnabled.get(session.settings);
+		if (name === "ask") return switchGate(cfgAskEnabled.get(session.settings));
 		if (name === "context_notes" || name === "new_context")
-			return cfgCompactionExperimentalContextManagement.get(session.settings);
-		if (name === "checkpoint" || name === "rewind")
-			return (
-				cfgCheckpointEnabled.get(session.settings) &&
-				((session.taskDepth ?? 0) === 0 || requestedTools !== undefined)
-			);
+			return switchGate(cfgCompactionExperimentalContextManagement.get(session.settings));
+		const taskDepth = session.taskDepth ?? 0;
+		const allowNested = taskDepth === 0 || requestedTools !== undefined;
+		if (name === "checkpoint" || name === "rewind") {
+			if (!cfgCheckpointEnabled.get(session.settings)) return "switch-off";
+			return allowNested || "task-depth";
+		}
 		if (name === "irc") {
-			return (
-				(session.enableIrcTool ?? session.enableIrc) !== false &&
-				(requestedTools?.includes("irc") || isIrcEnabled(session.settings, session.taskDepth ?? 0))
-			);
+			if ((session.enableIrcTool ?? session.enableIrc) === false) return "session-restriction";
+			return requestedTools?.includes("irc") || isIrcEnabled(session.settings, taskDepth);
 		}
 		if (name === "wait") {
 			return (
@@ -931,27 +944,28 @@ export async function resolveBuiltinToolPlan(session: ToolSession, toolNames?: s
 		if (name === "memory_edit") return cfgMemoryBackend.get(session.settings) === "mnemopi";
 		// Chronicler recall is a capability grant, independent of memory.backend:
 		// top-level sessions only, unless a subagent's explicit list names it.
-		if (name === "chronicle_recall")
+		if (name === "chronicle_recall") {
+			if (!cfgChroniclerRecallEnabled.get(session.settings)) return "switch-off";
+			return allowNested || "task-depth";
+		}
+		if (name === "manage_skill" || name === "learn") {
+			if (!cfgAutolearnEnabled.get(session.settings)) return "switch-off";
+			if (!allowNested) return "task-depth";
 			return (
-				cfgChroniclerRecallEnabled.get(session.settings) &&
-				((session.taskDepth ?? 0) === 0 || requestedTools !== undefined)
-			);
-		if (name === "manage_skill")
-			return (
-				cfgAutolearnEnabled.get(session.settings) &&
-				((session.taskDepth ?? 0) === 0 || requestedTools !== undefined)
-			);
-		if (name === "learn") {
-			return (
-				cfgAutolearnEnabled.get(session.settings) &&
-				((session.taskDepth ?? 0) === 0 || requestedTools !== undefined) &&
+				name === "manage_skill" ||
 				["hindsight", "mnemopi", "local"].includes(cfgMemoryBackend.get(session.settings))
 			);
 		}
 		if (name === "task") {
-			return canSpawnAtDepth(cfgTaskMaxRecursionDepth.get(session.settings), session.taskDepth ?? 0);
+			return canSpawnAtDepth(cfgTaskMaxRecursionDepth.get(session.settings), taskDepth) || "task-depth";
 		}
 		return true;
+	};
+	const isToolAllowed = (name: string): boolean => {
+		const result = gateTool(name);
+		if (typeof result === "string") reasons?.set(name, result);
+		else reasons?.delete(name);
+		return result === true;
 	};
 	if (includeYield && requestedTools && !requestedTools.includes("yield")) {
 		requestedTools.push("yield");
@@ -992,7 +1006,9 @@ export function createXdevState(
  */
 export async function createTools(session: ToolSession, toolNames?: string[]): Promise<Tool[]> {
 	const restrictToolNames = session.restrictToolNames === true;
-	const { requestedTools, names } = await resolveBuiltinToolPlan(session, toolNames);
+	const reasons = session.toolUnavailableReasons;
+	reasons?.clear();
+	const { requestedTools, names } = await resolveBuiltinToolPlan(session, toolNames, reasons);
 	// createTools may be called more than once for the same ToolSession. A later
 	// explicit (or full-set) write request is a real grant and must upgrade any
 	// device-only transport left by an earlier read-only call.

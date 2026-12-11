@@ -75,6 +75,7 @@ import { ModelFactEditorComponent } from "../components/model-fact-editor";
 import { type AnySetting, lookup } from "../../config/registry";
 import type { StatusLineSettings } from "@oh-my-pi/pi-tui/status-line/types";
 import { createSettingsHost } from "../../config/settings-ui";
+import { settingsToolEntries } from "../../config/tool-settings";
 import { cfgSettingsDefaultScope } from "../settings";
 import { broadcastSettingsReload } from "../../control/settings-reload";
 import { createPluginSettingsHost } from "../../extensibility/plugins/settings-host";
@@ -764,6 +765,7 @@ export class SelectorController {
 							(a, b) => a.localeCompare(b),
 						),
 						settings: settingsHost,
+						tools: () => settingsToolEntries(this.ctx.session.getToolInventory()),
 						plugins: createPluginSettingsHost(getProjectDir()),
 						model: this.ctx.session.model,
 						imageBudget: this.ctx.ui.imageBudget,

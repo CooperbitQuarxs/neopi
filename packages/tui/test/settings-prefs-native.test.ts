@@ -433,6 +433,8 @@ describe("settings as a native prefs page", () => {
 		const stroke = plain()[1]!.indexOf("Project") + 1;
 		selector.handleInput(`\x1b[<0;${stroke};2M`);
 		expect(plain()[1]).toContain("[ Project ]");
+		selector.handleInput(ENTER);
+		expect(plain().find(line => line.includes("Search: color"))).not.toContain("/ search");
 	});
 
 	it("uses supported native slots and scope tabs in Preferences and cards, with keyboard inspection", () => {
