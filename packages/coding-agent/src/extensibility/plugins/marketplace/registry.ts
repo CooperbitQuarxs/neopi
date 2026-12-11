@@ -28,7 +28,7 @@ import type {
 	MarketplaceRegistryEntry,
 	MarketplacesRegistry,
 } from "./types";
-import { nameSegmentCollisionKey } from "./types";
+import { nameSegmentCollisionKey, parsePluginId } from "./types";
 
 export function getInstalledPluginsRegistryPath(): string {
 	return path.join(getPluginsDir(), "installed_plugins.json");
@@ -159,8 +159,12 @@ export async function readInstalledPluginsRegistry(
 			typeof data.plugins !== "object" ||
 			Array.isArray(data.plugins) ||
 			(options?.strict &&
-				!Object.values(data.plugins).every(
-					entries => Array.isArray(entries) && entries.length > 0 && entries.every(isInstalledEntry),
+				!Object.entries(data.plugins).every(
+					([id, entries]) =>
+						parsePluginId(id) !== null &&
+						Array.isArray(entries) &&
+						entries.length > 0 &&
+						entries.every(isInstalledEntry),
 				))
 		) {
 			if (options?.strict) {

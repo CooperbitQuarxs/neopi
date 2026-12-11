@@ -86,6 +86,7 @@ import {
 	getMarketplacesRegistryPath,
 	getPluginsCacheDir,
 	MarketplaceManager,
+	parsePluginId,
 } from "../../extensibility/plugins/marketplace";
 import { getAvailableThemes, getSymbolTheme, previewTheme, theme } from "@oh-my-pi/pi-tui/theme";
 import type { AgentHubOpenOptions, InteractiveModeContext, ResumeSessionOptions } from "../../modes/types";
@@ -2757,10 +2758,11 @@ export class SelectorController {
 
 		try {
 			const projectRegistryPath = (await resolveActiveProjectRegistryPath(getProjectDir())) ?? undefined;
+			const installedRegistryPath = getInstalledPluginsRegistryPath();
 			const readOptions = { strict: true };
 			manager = new MarketplaceManager({
 				marketplacesRegistryPath: getMarketplacesRegistryPath(),
-				installedRegistryPath: getInstalledPluginsRegistryPath(),
+				installedRegistryPath,
 				projectInstalledRegistryPath: projectRegistryPath,
 				marketplacesCacheDir: getMarketplacesCacheDir(),
 				pluginsCacheDir: getPluginsCacheDir(),
@@ -2770,13 +2772,20 @@ export class SelectorController {
 			if (this.#openMenus.get(menu.kind) !== menu) return;
 			if (mode === "uninstall") {
 				const items: PluginItem[] = installed.map(plugin => {
-					const atIdx = plugin.id.lastIndexOf("@");
+					const identity = parsePluginId(plugin.id);
+					if (!identity) {
+						const path =
+							plugin.scope === "project"
+								? (projectRegistryPath ?? installedRegistryPath)
+								: installedRegistryPath;
+						throw new Error(t("overlaysModel.controller.plugin.invalid_installed_registry", { path }));
+					}
 					return {
 						plugin: {
-							name: atIdx > 0 ? plugin.id.slice(0, atIdx) : plugin.id,
+							name: identity.name,
 							version: plugin.entries[0]?.version,
 						},
-						marketplace: atIdx > 0 ? plugin.id.slice(atIdx + 1) : "unknown",
+						marketplace: identity.marketplace,
 						scope: plugin.scope,
 					};
 				});

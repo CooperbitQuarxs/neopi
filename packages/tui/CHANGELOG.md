@@ -14,7 +14,7 @@
 
 - Model, account, session, and plugin pickers distinguish empty lists from filtered results, loading, errors, and unavailable sources. Uninstall requires a new selection after moving to another project.
 - Spawn, Advisor, and Setup explain invalid model searches; Setup and Recent report catalog failures when no models are usable. Model Hub keeps the full recovery hint visible on narrow terminals.
-- Plugin pickers explain malformed registry files, and Resume keeps readable sessions visible when other transcripts cannot be read.
+- Plugin pickers report malformed registries and block uninstall if an invalid plugin ID could be mistaken for a real install. Resume keeps readable sessions visible when other transcripts cannot be read.
 - In `/agents`, use Tab or Shift+Tab to switch between the roster and definition without losing your draft, and `n` to start a new agent. The editor has more room and shares one shortcut footer with the roster.
 - Cycle User, Project, and Session in `/advisor configure` with Ctrl+S and Ctrl+Shift+S. Project shows both root and `.omp` advisor files without moving them.
 - Retry the last failed turn with Ctrl+Alt+R instead of F5 or Alt+R.

@@ -906,6 +906,40 @@ describe("plugin picker controller", () => {
 		expect(native?.c?.[0]).toMatchObject({ p: { state: "error", message: expect.stringContaining(reason) } });
 	});
 
+	it.each(["user", "project"] as const)(
+		"blocks uninstall when a malformed %s plugin ID could alias a real install",
+		async scope => {
+			const registry = scope === "user" ? getInstalledPluginsRegistryPath() : projectRegistry(projectA);
+			const entry = {
+				scope,
+				installedAt: "2026-01-01T00:00:00Z",
+				lastUpdated: "2026-01-01T00:00:00Z",
+			};
+			await writeInstalledPluginsRegistry(registry, {
+				version: 2,
+				plugins: {
+					shared: [{ ...entry, version: "1.0.0", installPath: temp.join("malformed") }],
+					"shared@unknown": [{ ...entry, version: "2.0.0", installPath: temp.join("real") }],
+				},
+			});
+			const before = await Bun.file(registry).text();
+			const uninstall = vi.spyOn(MarketplaceManager.prototype, "uninstallPlugin").mockResolvedValue(undefined);
+			const h = harness();
+			await h.controller.showPluginSelector("uninstall");
+			const picker = pluginPicker(h.ctx);
+			const screen = Bun.stripANSI(picker.render(200).join("\n"));
+			expect(screen).toContain(`Error: Invalid installed plugins registry: ${registry}`);
+			const list = picker.getSelectList();
+			expect(list.items).toHaveLength(0);
+			list.handleInput("\r");
+			expect(uninstall).not.toHaveBeenCalled();
+			expect(await Bun.file(registry).text()).toBe(before);
+			await expect(readInstalledPluginsRegistry(registry, { strict: true })).rejects.toThrow(
+				"Invalid installed plugins registry",
+			);
+		},
+	);
+
 	it.each([
 		["uninstall", "No plugins installed yet"],
 		["install", "Add a marketplace first"],
