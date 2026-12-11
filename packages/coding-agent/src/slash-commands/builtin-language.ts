@@ -20,8 +20,6 @@ const choices = languages.map(language => language.description).join(", ");
 
 export const LANGUAGE_SLASH_COMMAND: SlashCommandSpec = {
 	name: "language",
-	hiddenAliases: ["idioma"],
-	getAutocompleteName: () => (getLocale() === "en" ? "idioma" : "language"),
 	get description() {
 		return t("commands.language.description");
 	},
@@ -31,7 +29,12 @@ export const LANGUAGE_SLASH_COMMAND: SlashCommandSpec = {
 		const query = normalizeLanguageName(prefix.trim());
 		return languages
 			.filter(language => language.spellings.some(spelling => spelling.startsWith(query)))
-			.map(({ code, name, description }) => ({ value: code, label: name, description }));
+			.map(({ code, name, description }) => ({
+				value: code,
+				label: name,
+				description,
+				preserveInputOnSubmit: query.length === 0,
+			}));
 	},
 	async handleTui({ args }, runtime) {
 		clearSubmittedText(runtime);
