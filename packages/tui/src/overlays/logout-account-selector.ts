@@ -21,6 +21,7 @@ import type { TspPickerItem } from "@oh-my-pi/pi-wire";
 import { actionHint, hintsRow, overlayCard } from "../native/overlay";
 
 const LOGOUT_SELECTOR_MAX_VISIBLE = 10;
+const SIGN_OUT_ACTION_PREFIX = "sign-out:";
 
 export interface LogoutAccount {
 	credentialId: number;
@@ -39,7 +40,7 @@ export class LogoutAccountSelectorComponent extends OverlayPanel {
 	readonly #viewport = new MenuViewport();
 	readonly #search = new MenuSearchField();
 	readonly #help = new MenuHelp("jk gg/G C-u d e y");
-	#onSelectCallback: (account: LogoutAccount) => void;
+	#onSelectCallback: ((account: LogoutAccount) => void) | undefined;
 	#onCancelCallback: () => void;
 	#nativeItems: readonly NativeNode[] | undefined;
 	#nativeRoot: NativeNode | undefined;
@@ -205,8 +206,10 @@ export class LogoutAccountSelectorComponent extends OverlayPanel {
 
 	#confirmSelection(): void {
 		const account = this.#menu.selectedItem;
-		if (!account) return;
-		this.#onSelectCallback(account);
+		const confirm = this.#onSelectCallback;
+		if (!account || !confirm) return;
+		this.#onSelectCallback = undefined;
+		confirm(account);
 	}
 
 	override describe(cx: DescribeContext): NativeNode {
@@ -237,10 +240,12 @@ export class LogoutAccountSelectorComponent extends OverlayPanel {
 					...(selected === undefined
 						? []
 						: [
-								pickerAction("confirm", t("overlaysModel.logoutAccount.action.signOut"), "enter", {
-									primary: true,
-									danger: true,
-								}),
+								pickerAction(
+									`${SIGN_OUT_ACTION_PREFIX}${selected}`,
+									t("overlaysModel.logoutAccount.action.signOut"),
+									"enter",
+									{ primary: true, danger: true },
+								),
 							]),
 					{
 						...CLOSE_ACTION,
@@ -295,7 +300,8 @@ export class LogoutAccountSelectorComponent extends OverlayPanel {
 		}
 		const ev = pickerEvent(event, PICKER_KEY);
 		if (ev?.kind === "action") {
-			if (ev.act === "confirm") this.#confirmSelection();
+			const selected = this.#menu.selectedKey;
+			if (selected !== undefined && ev.act === `${SIGN_OUT_ACTION_PREFIX}${selected}`) this.#confirmSelection();
 			else if (ev.act === "close" || ev.act === "cancel") this.handleInput(this.#search.focused ? "\x03" : "\x1b");
 			return;
 		}

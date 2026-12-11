@@ -50,6 +50,12 @@ function selector(picked: LogoutAccount[], accounts = ACCOUNTS): LogoutAccountSe
 	);
 }
 
+function pickerProps(component: LogoutAccountSelectorComponent) {
+	const sheet = component.describe(pickerCx).c?.[0];
+	if (!sheet || !isNode(sheet) || sheet.k !== "picker") throw new Error("no picker described");
+	return sheet.p;
+}
+
 describe("selector overlay driven natively", () => {
 	beforeAll(async () => {
 		const dark = await getThemeByName("dark");
@@ -85,42 +91,57 @@ describe("selector overlay driven natively", () => {
 	it("as a picker, a row click moves the selection and a second click signs that account out", () => {
 		const picked: LogoutAccount[] = [];
 		const component = selector(picked);
-		const sheet = component.describe(pickerCx).c?.[0] as NativeNode;
-		expect(sheet.k).toBe("picker");
-		expect(sheet.p).toMatchObject({ selected: "1", current: ["1"], size: "md" });
+		expect(pickerProps(component)).toMatchObject({ selected: "1", current: ["1"], size: "md" });
 		component.handleNativeEvent({ type: "select", key: "^picker", item: "3" });
 		expect(picked).toEqual([]);
-		expect(component.describe(pickerCx).c?.[0]).toMatchObject({ p: { selected: "3" } });
+		expect(pickerProps(component)?.selected).toBe("3");
 		component.handleNativeEvent({ type: "activate", key: "^picker", item: "3" });
 		expect(picked.map(account => account.credentialId)).toEqual([3]);
+	});
+
+	it("only the Sign Out button for the current credential can confirm, once", () => {
+		const picked: LogoutAccount[] = [];
+		const component = selector(picked);
+		const button = () => {
+			const act = pickerProps(component)?.actions?.find(action => action.danger)?.id;
+			if (!act) throw new Error("no Sign Out button described");
+			return { type: "action", key: "^picker", act, mods: [] } as const;
+		};
+
+		const work = button();
+		component.handleInput(DOWN); // Work → Personal
+		component.handleNativeEvent(work);
+		expect(picked).toEqual([]);
+
+		const personal = button();
+		component.handleNativeEvent(personal);
+		component.handleNativeEvent(personal);
+		expect(picked.map(account => account.label)).toEqual(["personal"]);
 	});
 
 	it("distinguishes no matches from no accounts and only offers Sign Out with a target", () => {
 		const picked: LogoutAccount[] = [];
 		const empty = selector([], []);
 		const component = selector(picked);
-		const picker = (current: LogoutAccountSelectorComponent) => {
-			const sheet = current.describe(pickerCx).c?.[0];
-			if (!sheet || !isNode(sheet) || sheet.k !== "picker") throw new Error("no picker described");
-			return sheet.p;
-		};
+		const signOut = pickerProps(component)?.actions?.find(action => action.danger);
+		expect(signOut).toBeDefined();
 		const noAccounts = "No stored accounts to log out";
 		const noMatches = "No accounts match your search";
 		expect(stripVTControlCharacters(empty.render(100).join("\n"))).toContain(noAccounts);
 		expect(findList(empty.describe(genericCx)).p).toMatchObject({ empty: noAccounts });
-		expect(picker(empty)).toMatchObject({ empty: noAccounts, selected: null, actions: [{ id: "close" }] });
+		expect(pickerProps(empty)).toMatchObject({ empty: noAccounts, selected: null, actions: [{ id: "close" }] });
 
 		component.handleInput("/");
 		component.handleInput("zzzz");
 		expect(stripVTControlCharacters(component.render(100).join("\n"))).toContain(noMatches);
 		expect(findList(component.describe(genericCx)).p).toMatchObject({ empty: noMatches, selected: null });
-		expect(picker(component)).toMatchObject({ empty: noMatches, selected: null, actions: [{ id: "close" }] });
-		component.handleNativeEvent({ type: "action", key: "^picker", act: "confirm", mods: [] });
+		expect(pickerProps(component)).toMatchObject({ empty: noMatches, selected: null, actions: [{ id: "close" }] });
+		component.handleNativeEvent({ type: "action", key: "^picker", act: signOut!.id, mods: [] });
 		component.handleNativeEvent({ type: "activate", key: "list", item: "1" });
 		expect(picked).toEqual([]);
 
 		component.handleInput("\x1b");
 		expect(stripVTControlCharacters(component.render(100).join("\n"))).toContain("work");
-		expect(picker(component)?.actions).toContainEqual(expect.objectContaining({ id: "confirm", danger: true }));
+		expect(pickerProps(component)?.actions).toContainEqual(expect.objectContaining({ danger: true }));
 	});
 });

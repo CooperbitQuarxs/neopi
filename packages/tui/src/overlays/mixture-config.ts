@@ -52,7 +52,7 @@ export interface MixtureConfigCallbacks {
 	save: (scope: MixtureConfigScope, doc: MixturesConfigDoc) => Promise<void>;
 	/** Install the saved, discovered roster in this workspace. */
 	apply: () => Promise<void>;
-	activate: (name: string) => Promise<void>;
+	activate: (scope: MixtureConfigScope, name: string) => Promise<void>;
 	close: () => void;
 	requestRender: () => void;
 	notify: (message: string) => void;
@@ -689,7 +689,7 @@ export class MixtureConfigOverlayComponent implements Component {
 		}
 		this.#pendingOperations++;
 		try {
-			await this.#cb.activate(mixture.name);
+			await this.#cb.activate(this.#scope, mixture.name);
 			if (this.#screen === "list") this.#showList();
 		} finally {
 			this.#pendingOperations--;

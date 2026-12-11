@@ -964,7 +964,7 @@ export class PlanReviewOverlay implements Component {
 	 * feedback). False when nothing was committed.
 	 */
 	selectOption(id: string): boolean {
-		if (this.#committed) return false;
+		if (!this.#canDecide) return false;
 		if (this.#refine?.id === id) {
 			this.#commit(id, this.#refine.label);
 			return true;
@@ -984,6 +984,11 @@ export class PlanReviewOverlay implements Component {
 	/** The parent review can act only while neither annotation child owns input. */
 	get #canDecide(): boolean {
 		return !this.#committed && !this.#annotating && !this.#annotationChooser;
+	}
+
+	/** Whether a caller can act on the review without interrupting an annotation. */
+	get canDecide(): boolean {
+		return this.#canDecide;
 	}
 
 	/** Run the option at `index`: Save keeps the review open, the others commit. */

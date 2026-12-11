@@ -2,12 +2,14 @@ import { getMenuSearchVimMode, setMenuSearchVimMode } from "@oh-my-pi/pi-tui/com
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { stripVTControlCharacters } from "node:util";
 import { Agent, AgentBusyError, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, Usage } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { KeybindingsManager } from "@oh-my-pi/pi-tui/app-keybindings";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { DialogRegistry, dialogRegistry, setDialogRegistry } from "@oh-my-pi/pi-coding-agent/control/dialogs";
 import { ExtensionRuntime } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import { resolveLocalUrlToPath } from "@oh-my-pi/pi-coding-agent/internal-urls";
@@ -145,6 +147,27 @@ function planReviewRecorder(
 		}
 	});
 	return { extension, events, resolved: resolved.promise };
+}
+
+const ANNOTATION_PLAN = "# Plan\n\nIntro\n\n## Rollout\n\nSteps\n\n## Verify\n\nChecks\n";
+
+function openPlanAnnotationChild(mode: InteractiveMode, child: "draft" | "chooser"): PlanReviewOverlay {
+	const overlay = mode.ui.getFocused() as PlanReviewOverlay;
+	overlay.render(80);
+	overlay.handleInput("\t"); // Actions -> Rollout in the table of contents.
+	overlay.handleInput("a");
+	overlay.handleInput("first note");
+	if (child === "chooser") {
+		overlay.handleInput("\r");
+		overlay.handleInput("a");
+		overlay.handleInput("second note");
+		overlay.handleInput("\r");
+		overlay.handleInput("e");
+	}
+	expect(stripVTControlCharacters(overlay.render(80).join("\n"))).toContain(
+		child === "chooser" ? "Edit annotation" : "first note",
+	);
+	return overlay;
 }
 
 describe("InteractiveMode plan review rendering", () => {
@@ -451,6 +474,74 @@ describe("InteractiveMode plan review rendering", () => {
 		expect(lateCtx.getPendingPlanReview()).toBeUndefined();
 		expect(resolved).toMatchObject({ reviewId: requested.reviewId, choice: "execute", by: "extension" });
 		expect(prompt.mock.calls.find(isPlanApprovedCall)).toBeDefined();
+	});
+
+	it.each(["draft", "chooser"] as const)("refuses delayed extension answers during an annotation %s", async child => {
+		const planFilePath = "local://PLAN.md";
+		const title = "Review annotation guard";
+		await Bun.write(
+			resolveLocalUrlToPath(planFilePath, {
+				getArtifactsDir: () => session.sessionManager.getArtifactsDir(),
+				getSessionId: () => session.sessionManager.getSessionId(),
+			}),
+			ANNOTATION_PLAN,
+		);
+		session.settings.setModelRole("default", "anthropic/claude-sonnet-4-5");
+		session.settings.setModelRole("slow", "anthropic/claude-opus-4-5");
+		session.settings.setModelRole("plan", "anthropic/claude-sonnet-4-5");
+		await mode.handlePlanModeCommand();
+		vi.spyOn(session, "getContextUsage").mockReturnValue(undefined);
+		const prompt = vi.spyOn(session, "prompt").mockResolvedValue(undefined as never);
+		const opened = Promise.withResolvers<{ event: PlanReviewRequestedEvent; ctx: ExtensionContext }>();
+		const recorder = planReviewRecorder("remote", (event, ctx) => opened.resolve({ event, ctx }));
+		await loadExtensions(recorder.extension);
+
+		const approval = mode.handlePlanApproval({ planFilePath, planExists: true, title });
+		const { event, ctx } = await opened.promise;
+		expect(event.tiers?.map(tier => tier.role)).toContain("slow");
+		const overlay = openPlanAnnotationChild(mode, child);
+		// Opening a review that is already mounted is still successful; it must not replace the child.
+		expect(await ctx.openPlanReview()).toBe(true);
+		expect(mode.ui.getFocused()).toBe(overlay);
+		expect({
+			save: ctx.resolvePlanReview(event.reviewId, "save"),
+			approve: ctx.resolvePlanReview(event.reviewId, "keep", { role: "slow" }),
+			refine: ctx.resolvePlanReview(event.reviewId, "refine", { feedback: "replace the draft" }),
+		}).toEqual({ save: false, approve: false, refine: false });
+		expect(overlay.selectOption("execute")).toBe(false);
+		expect(ctx.getPendingPlanReview()?.reviewId).toBe(event.reviewId);
+
+		overlay.handleInput(child === "draft" ? "\r" : "\x1b");
+		expect(ctx.resolvePlanReview(event.reviewId, "keep")).toBe(true);
+		await approval;
+		expect(await recorder.resolved).toMatchObject({ reviewId: event.reviewId, choice: "keep", by: "extension" });
+		expect(prompt.mock.calls.find(isPlanApprovedCall)).toBeDefined();
+		expect(session.model?.id).toBe("claude-sonnet-4-5");
+		expect(await Bun.file(path.join(tempDir.path(), planSaveFileName(title))).exists()).toBe(false);
+	});
+
+	it.each(["draft", "chooser"] as const)("refuses a tracked dialog answer during an annotation %s", async child => {
+		const previous = dialogRegistry();
+		const registry = new DialogRegistry();
+		setDialogRegistry(registry);
+		try {
+			const choice = mode.showPlanReview(ANNOTATION_PLAN, "Review plan", [
+				{ id: "execute", label: "Approve and execute" },
+			]);
+			const dialog = registry.list().find(item => item.family === "plan_review");
+			expect(dialog).toBeDefined();
+			const overlay = openPlanAnnotationChild(mode, child);
+			expect(registry.answer(dialog!.dialogId, "execute")).toEqual({
+				settled: false,
+				error: "dialog rejected that answer",
+			});
+
+			overlay.handleInput("\x1b");
+			expect(registry.answer(dialog!.dialogId, "execute")).toEqual({ settled: true });
+			expect(await choice).toBe("execute");
+		} finally {
+			setDialogRegistry(previous);
+		}
 	});
 
 	it("executes a remote approval on the extension's selected tier and reports the tiers", async () => {

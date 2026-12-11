@@ -7359,7 +7359,9 @@ export class InteractiveMode implements InteractiveModeContext {
 			title,
 			schema: { options: options.map(option => option.id) },
 			answer: value => {
-				if (typeof value !== "string" || !options.some(option => option.id === value)) return false;
+				if (!overlay.canDecide || typeof value !== "string" || !options.some(option => option.id === value)) {
+					return false;
+				}
 				finish(value);
 				this.#hidePlanReview();
 				return true;
@@ -7401,7 +7403,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	 * Refine feedback is sent verbatim; it only has to be non-blank. `input.role` moves an
 	 * approval's execution-tier selection before the pick; it is refused when it names no tier
 	 * or accompanies a non-approval choice. `save` writes the plan to its default file name and
-	 * leaves the review open, still answerable.
+	 * leaves the review open. An open annotation editor or chooser blocks these answers.
 	 */
 	resolvePlanReview(
 		reviewId: string,
@@ -7410,7 +7412,9 @@ export class InteractiveMode implements InteractiveModeContext {
 	): boolean {
 		const pending = this.#pendingPlanReview;
 		const pick = this.#planReviewPick;
-		if (!pending || pending.request.reviewId !== reviewId || !pick) return false;
+		if (!pending || pending.request.reviewId !== reviewId || !pick || !this.#planReviewOverlay?.canDecide) {
+			return false;
+		}
 		const option = pending.request.options.find(item => item.id === choice);
 		if (!option || option.disabled) return false;
 		const feedback = input?.feedback;
@@ -8705,7 +8709,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		return opened.promise;
 	}
 
-	/** A plan review is open and can still take a remote answer. */
+	/** A pending plan review is mounted, even while an annotation child owns input. */
 	#hasAnswerablePlanReview(): boolean {
 		return this.#pendingPlanReview !== undefined && this.#planReviewPick !== undefined;
 	}

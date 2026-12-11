@@ -1557,9 +1557,22 @@ export class SelectorController {
 						);
 						this.ctx.ui.requestRender();
 					},
-					activate: async selectedName => {
-						if (!this.ctx.session.getRegisteredMixture(selectedName))
+					activate: async (scope, selectedName) => {
+						const registered = this.ctx.session.getRegisteredMixture(selectedName);
+						if (!registered)
 							throw new Error(t("overlaysModel.controller.mixture.not_registered", { name: selectedName }));
+						const requestedPath = path.resolve(mixturesConfigFilePath(scope, dirs));
+						if (registered.sourcePath !== requestedPath) {
+							throw new Error(
+								t("overlaysModel.controller.mixture.source_mismatch", {
+									name: sanitizeDisplaySingleLine(selectedName),
+									registered: registered.sourcePath
+										? sanitizeDisplaySingleLine(shortenPath(registered.sourcePath))
+										: t("overlaysModel.controller.mixture.unknown_source"),
+									requested: sanitizeDisplaySingleLine(shortenPath(requestedPath)),
+								}),
+							);
+						}
 						const model = registration.registry.find("mixture", selectedName);
 						if (!model)
 							throw new Error(t("overlaysModel.controller.mixture.unavailable", { name: selectedName }));

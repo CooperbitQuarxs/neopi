@@ -62,8 +62,8 @@ function makeOverlay(
 		apply: async () => {
 			actions.push("apply");
 		},
-		activate: async name => {
-			actions.push(`activate:${name}`);
+		activate: async (scope, name) => {
+			actions.push(`activate:${scope}:${name}`);
 		},
 		close: () => {
 			actions.push("close");
@@ -131,7 +131,7 @@ describe("MixtureConfigOverlayComponent", () => {
 		expect(h.actions).toEqual(["save", "apply"]);
 		h.press(" ");
 		await Bun.sleep(0);
-		expect(h.actions).toEqual(["save", "apply", "activate:draft-then-edit"]);
+		expect(h.actions).toEqual(["save", "apply", "activate:project:draft-then-edit"]);
 		expect(h.notices).toEqual([]);
 	});
 
@@ -141,17 +141,22 @@ describe("MixtureConfigOverlayComponent", () => {
 		const h = makeOverlay(doc);
 		h.press(DOWN, ENTER, HOME, DOWN, ENTER); // Other mixture's description.
 		await h.pressAndSettle("Keep this draft", ENTER, ESC, HOME, " ");
-		expect(h.actions).toEqual(["activate:draft-then-edit"]);
+		expect(h.actions).toEqual(["activate:project:draft-then-edit"]);
 		expect(h.notices).toEqual([]);
 
 		await h.pressAndSettle("s");
-		expect(h.actions).toEqual(["activate:draft-then-edit", "save"]);
+		expect(h.actions).toEqual(["activate:project:draft-then-edit", "save"]);
 		expect(h.saved[0]?.mixtures[1]?.description).toBe("Keep this draft");
 
 		await h.pressAndSettle(" ");
-		expect(h.actions).toEqual(["activate:draft-then-edit", "save", "activate:draft-then-edit"]);
+		expect(h.actions).toEqual(["activate:project:draft-then-edit", "save", "activate:project:draft-then-edit"]);
 		await h.pressAndSettle("a");
-		expect(h.actions).toEqual(["activate:draft-then-edit", "save", "activate:draft-then-edit", "apply"]);
+		expect(h.actions).toEqual([
+			"activate:project:draft-then-edit",
+			"save",
+			"activate:project:draft-then-edit",
+			"apply",
+		]);
 	});
 
 	it("does not activate a new draft with a registered name even after restoring menu history", async () => {
