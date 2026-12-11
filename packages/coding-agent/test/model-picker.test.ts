@@ -319,7 +319,7 @@ describe("ModelPicker", () => {
 		for (const ch of query) picker.handleInput(ch);
 		const rendered = normalize(picker.render(220));
 		expect(rendered).toMatch(/invalid.*(?:regex|pattern)|(?:regex|pattern).*error/i);
-		expect(rendered).toContain("test/live"); // an invalid draft retains the last valid preview
+		expect(rendered).not.toContain("test/live");
 		picker.handleInput("\n");
 		picker.handleInput("\n");
 		expect(onPick).not.toHaveBeenCalled();

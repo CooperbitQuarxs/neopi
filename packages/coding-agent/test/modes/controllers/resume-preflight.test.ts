@@ -197,7 +197,7 @@ describe("SelectorController.handleResumeSession preflight flush", () => {
 		const listed = [session];
 		vi.spyOn(SessionManager, "listForPicker").mockResolvedValue({
 			sessions: listed,
-			complete: Promise.resolve(listed),
+			complete: Promise.resolve({ sessions: listed }),
 		});
 		const OriginalSelector = SessionSelector.SessionSelectorComponent;
 		const selectionPromises: Promise<void>[] = [];
@@ -255,7 +255,7 @@ describe("SelectorController.handleResumeSession preflight flush", () => {
 		const listed = [session];
 		vi.spyOn(SessionManager, "listForPicker").mockResolvedValue({
 			sessions: listed,
-			complete: Promise.resolve(listed),
+			complete: Promise.resolve({ sessions: listed }),
 		});
 		const OriginalSelector = SessionSelector.SessionSelectorComponent;
 		let selectionPromise: Promise<void> | undefined;

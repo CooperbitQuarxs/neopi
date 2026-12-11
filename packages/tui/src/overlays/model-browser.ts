@@ -22,8 +22,9 @@ import type { Component } from "../tui";
 import { FuzzyCorpus, FuzzyQuery, FuzzyText, fuzzyRank } from "../fuzzy";
 import { compileMenuRegex } from "../menu-search";
 import { ScrollView } from "../components/scroll-view";
+import { type ListSourceState, type ListState, pickerListState, resolveListState } from "../components/list-state";
 import type { SgrMouseEvent } from "../mouse";
-import { replaceTabs, truncateToWidth, visibleWidth } from "../utils";
+import { replaceTabs, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "../utils";
 import { formatNumber, sanitizeText } from "@oh-my-pi/pi-utils";
 import {
 	AUTO_THINKING,
@@ -467,6 +468,8 @@ export interface SessionModelScope {
 	roles: RoleAssignments;
 	mruOrder: ReadonlyArray<string>;
 	error: string | undefined;
+	/** Whether the registry knows of chat models, even when none are selectable. */
+	hasChatCatalog: boolean;
 }
 
 /** Catalog inputs a {@link SessionModelScope} is derived from. */
@@ -509,7 +512,14 @@ function readSessionModelScopeInputs(
 		roleModels = [];
 	}
 	const models = roleModels.filter(model => modelKind(model) === "chat");
-	return { models, allModels: registry.getAll("all"), roleModels, error };
+	let allModels: ReadonlyArray<Model>;
+	try {
+		allModels = registry.getAll("all");
+	} catch (cause) {
+		error ??= cause instanceof Error ? cause.message : String(cause);
+		allModels = roleModels;
+	}
+	return { models, allModels, roleModels, error };
 }
 
 function scopeFromInputs(settings: ModelBrowserSource, inputs: SessionModelScopeInputs): SessionModelScope {
@@ -517,7 +527,13 @@ function scopeFromInputs(settings: ModelBrowserSource, inputs: SessionModelScope
 	const mruOrder = settings.mruOrder;
 	const items = buildBrowserItems(inputs.models);
 	sortModelItems(items, { roles, mruOrder });
-	return { items, roles, mruOrder, error: inputs.error };
+	return {
+		items,
+		roles,
+		mruOrder,
+		error: inputs.error,
+		hasChatCatalog: items.length > 0 || inputs.allModels.some(model => modelKind(model) === "chat"),
+	};
 }
 
 /** Build the session picker's current scope without creating an interactive browser. */
@@ -1138,7 +1154,7 @@ export interface ModelPickerCatalogue {
 	readonly itemsDel?: readonly string[];
 }
 
-/** The search, fact-column and row props every model `picker` sheet sends ({@link ModelBrowser.pickerRows}). */
+/** Search, status, fact-column and row props for a model `picker` sheet ({@link ModelBrowser.pickerRows}). */
 export type ModelPickerRows = Pick<
 	TspPickerProps,
 	| "query"
@@ -1152,6 +1168,9 @@ export type ModelPickerRows = Pick<
 	| "selected"
 	| "current"
 	| "total"
+	| "state"
+	| "message"
+	| "empty"
 >;
 
 /** How {@link ModelBrowser.pickerOrder} heads its rows. */
@@ -1170,8 +1189,10 @@ export interface ModelBrowserOptions {
 	currentContextTokens?: number;
 	/** When true, over-context rows render grayed; picking one compacts first (session-switch mode). */
 	markOverContext?: boolean;
-	/** Host-provided empty-state text (e.g. provider discovery status). */
+	/** Host copy for a genuinely empty scope, never for filtered-out models. */
 	emptyText?: () => string | undefined;
+	listSource?: () => ListSourceState | undefined;
+	noMatchesText?: () => string | undefined;
 }
 
 export interface ModelBrowserNavigation {
@@ -1187,6 +1208,7 @@ export interface ModelBrowserNavigation {
 const LIST_ROW_START = 2;
 /** Rendered rows after the list window: blank + two detail rows. */
 const DETAIL_ROWS = 3;
+const NO_MODEL_ROWS: readonly ModelBrowserItem[] = [];
 /** Row width from which the measured-perf column appears (TPS only). */
 const PERF_TPS_MIN_WIDTH = 76;
 /** Row width from which the perf column also includes TTFT. */
@@ -1237,7 +1259,7 @@ export class ModelBrowser implements Component {
 		this.#availability = snapshot;
 		this.#availabilityReasons = new WeakMap();
 		this.#bumpPickerEpoch();
-		const key = this.getSelected()?.selector;
+		const key = this.#menu.selectedItem?.selector;
 		this.#menu.setItems(this.#insertSeparator(this.#baseItems), key);
 	}
 
@@ -1281,6 +1303,10 @@ export class ModelBrowser implements Component {
 	#currentContextTokens: number;
 	#markOverContext: boolean;
 	#emptyText?: () => string | undefined;
+	#listSource?: () => ListSourceState | undefined;
+	#noMatchesText?: () => string | undefined;
+	#filterValue = "";
+	#filterError: string | undefined;
 	/** Keep role-like virtual rows in their host-defined order during search. */
 	#preserveQueryOrder = false;
 	/** First visible list row; panned by the wheel, snapped to the selection on keyboard navigation. */
@@ -1300,7 +1326,7 @@ export class ModelBrowser implements Component {
 	#nativeSearch: NativeNode | undefined;
 	#nativeList: { items: readonly ModelBrowserItem[]; epoch: number; children: NativeChild[] } | undefined;
 	#nativeListNode:
-		| { children: NativeChild[]; selected: string | null; filter: string; empty: string; node: NativeNode }
+		| { children: NativeChild[]; selected: string | null; filter: string; stateKey: string; node: NativeNode }
 		| undefined;
 	#nativeDetail:
 		| { item: ModelBrowserItem | undefined; epoch: number; roles: RoleAssignments; node: NativeNode }
@@ -1360,6 +1386,8 @@ export class ModelBrowser implements Component {
 		this.#currentContextTokens = Number.isFinite(tokens) && tokens > 0 ? Math.floor(tokens) : 0;
 		this.#markOverContext = options.markOverContext ?? false;
 		this.#emptyText = options.emptyText;
+		this.#listSource = options.listSource;
+		this.#noMatchesText = options.noMatchesText;
 		this.#syncAffinity();
 	}
 
@@ -1374,7 +1402,7 @@ export class ModelBrowser implements Component {
 		this.#syncAvailability();
 		this.#baseItems = items;
 		for (const item of items) this.#noteCreditChange(item.model);
-		const selectedKey = this.getSelected()?.selector;
+		const selectedKey = this.#menu.selectedItem?.selector;
 		this.#menu.setItems(this.#insertSeparator(items), selectedKey);
 		this.onSelectionChange?.(this.getSelected());
 		if (selectedKey) {
@@ -1494,7 +1522,7 @@ export class ModelBrowser implements Component {
 			value: this.value,
 			cursor: this.cursor,
 			filterFocused: this.#search.focused,
-			selected: this.getSelected()?.selector,
+			selected: this.#menu.selectedItem?.selector,
 			top: this.#viewport.top ? { ...this.#viewport.top } : undefined,
 		};
 	}
@@ -1519,7 +1547,41 @@ export class ModelBrowser implements Component {
 	}
 
 	getSelected(): ModelBrowserItem | undefined {
-		return this.#menu.selectedItem;
+		return this.#searchError() ? undefined : this.#menu.selectedItem;
+	}
+
+	#searchError(): string | undefined {
+		const value = this.value;
+		if (value !== this.#filterValue) {
+			this.#filterValue = value;
+			this.#filterError = compileMenuRegex(value)?.error;
+		}
+		return this.#filterError;
+	}
+
+	/** One status for the browser's ANSI, native list, and picker presentations. */
+	get listState(): ListState | undefined {
+		const sourceCount = this.#baseItems.length;
+		const filterError = this.#searchError();
+		const visibleCount = this.#menu.visibleItems.length;
+		if (visibleCount > 0 && !filterError) return undefined;
+		const filtered = !!this.query.trim();
+		const source = sourceCount === 0 && !filterError ? this.#listSource?.() : undefined;
+		return resolveListState({
+			sourceCount,
+			visibleCount,
+			filtered,
+			filterError,
+			source,
+			empty:
+				sourceCount === 0 && !source && !filterError
+					? plainText(this.#emptyText?.() ?? "").trim() || t("overlaysModel.browser.empty.noModels")
+					: undefined,
+			noMatches:
+				sourceCount > 0 && filtered
+					? (this.#noMatchesText?.() ?? t("overlaysModel.browser.empty.noMatch"))
+					: undefined,
+		});
 	}
 
 	get visibleCount(): number {
@@ -1754,6 +1816,7 @@ export class ModelBrowser implements Component {
 				break;
 			case "confirm":
 			case "toggle": {
+				if (this.#searchError()) return;
 				this.focusFilter(false);
 				const selected = this.getSelected();
 				if (selected && !this.#isDisabled(selected)) this.onActivate?.(selected);
@@ -1775,6 +1838,7 @@ export class ModelBrowser implements Component {
 	 * row (the search row).
 	 */
 	routeMouse(event: SgrMouseEvent, line: number): void {
+		if (this.#searchError()) return;
 		if (event.wheel !== null) {
 			// Wheel pans the window; it never moves the selection and never wraps.
 			this.#layoutWindow();
@@ -2000,22 +2064,26 @@ export class ModelBrowser implements Component {
 		this.#syncCreditClock();
 		const lines: string[] = [];
 
-		lines.push(this.#search.render(width, { muted: value => theme.fg("muted", value) }));
+		lines.push(this.#search.render(width, { muted: value => theme.fg("muted", value), showRegexError: false }));
+		const state = this.listState;
 		const window = this.#layoutWindow();
-		const first = this.#menu.visibleItems[window.startIndex];
+		const first = state ? undefined : this.#menu.visibleItems[window.startIndex];
 		const firstSection = first?.provider ? this.#availabilitySectionLabel(first) : undefined;
 		lines.push(firstSection ? truncateToWidth(theme.fg("muted", `  ${firstSection}`), width) : "");
 
-		const total = this.#menu.visibleItems.length;
 		const startIndex = this.#windowStart;
 		const endIndex = startIndex + this.#windowCount;
 
-		if (total === 0) {
-			const message =
-				this.#emptyText?.() ??
-				`  ${this.query.trim() ? t("overlaysModel.browser.empty.noMatch") : t("overlaysModel.browser.empty.noModels")}`;
-			lines.push(truncateToWidth(theme.fg("muted", message), width));
-			for (let i = 1; i < this.#maxVisible; i++) lines.push("");
+		if (state) {
+			const indent = width > 2 ? "  " : "";
+			const rows = width > 0 ? wrapTextWithAnsi(state.text, width - indent.length) : [];
+			const count = Math.min(rows.length, this.#maxVisible);
+			const color = state.kind === "error" ? "error" : "muted";
+			for (let i = 0; i < count; i++) {
+				const suffix = i === count - 1 && count < rows.length ? "…" : "";
+				lines.push(theme.fg(color, truncateToWidth(`${indent}${rows[i]}${suffix}`, width)));
+			}
+			for (let i = count; i < this.#maxVisible; i++) lines.push("");
 		} else {
 			// Per-window column widths keep the metadata block aligned without
 			// scanning the entire catalog on every render.
@@ -2181,6 +2249,7 @@ export class ModelBrowser implements Component {
 	/** List `select`/`activate` on a model = highlight it, then Enter. */
 	handleNativeEvent(event: NativeUiEvent): void {
 		if ((event.type !== "select" && event.type !== "activate") || event.key !== "list") return;
+		if (this.#searchError()) return;
 		const index = this.#menu.visibleItems.findIndex(item => item.selector === event.item);
 		const item = this.#menu.visibleItems[index];
 		if (!item || this.#isDisabled(item)) return;
@@ -2192,7 +2261,7 @@ export class ModelBrowser implements Component {
 	}
 
 	#describeList(): NativeNode {
-		const items = this.#menu.visibleItems;
+		const items = this.#searchError() ? NO_MODEL_ROWS : this.#menu.visibleItems;
 		let cached = this.#nativeList;
 		if (cached?.items !== items || cached.epoch !== this.#nativeEpoch) {
 			const children = items.map(item => this.#describeItem(item));
@@ -2203,19 +2272,14 @@ export class ModelBrowser implements Component {
 		}
 		const selected = this.getSelected()?.selector ?? null;
 		const filter = this.query.trim();
-		const error = compileMenuRegex(this.query)?.error;
-		const empty = error
-			? t("overlaysModel.browser.error.regex", { error })
-			: items.length > 0
-				? ""
-				: plainText(this.#emptyText?.() ?? "").trim() ||
-					(filter ? t("overlaysModel.browser.empty.noMatch") : t("overlaysModel.browser.empty.noModels"));
+		const state = this.listState;
+		const stateKey = state ? `${state.kind}\0${state.text}` : "";
 		const prev = this.#nativeListNode;
 		if (
 			prev?.children === cached.children &&
 			prev.selected === selected &&
 			prev.filter === filter &&
-			prev.empty === empty
+			prev.stateKey === stateKey
 		) {
 			return prev.node;
 		}
@@ -2225,14 +2289,14 @@ export class ModelBrowser implements Component {
 				role: "omp.model-browser.list",
 				selected,
 				filter: filter || undefined,
-				empty: empty ? [span(empty, "muted")] : undefined,
+				empty: state ? [span(state.text, state.kind === "error" ? "error" : "muted")] : undefined,
 				virtual: true,
 				grow: 1,
 			},
 			cached.children,
 			"list",
 		);
-		this.#nativeListNode = { children: cached.children, selected, filter, empty, node: listNode };
+		this.#nativeListNode = { children: cached.children, selected, filter, stateKey, node: listNode };
 		return listNode;
 	}
 
@@ -2399,8 +2463,8 @@ export class ModelBrowser implements Component {
 	/**
 	 * A model picker's search field, fact columns and rows: `catalogue` (from
 	 * {@link pickerItems}) in `view` order (from {@link pickerOrder}), the
-	 * selection, and `current` checked. Memoize hosts on its inputs plus
-	 * {@link value}, {@link cursor} and {@link pickerSelected}.
+	 * selection, list state, and `current` checked. Memoize hosts on its inputs
+	 * plus {@link value}, {@link cursor}, {@link pickerSelected} and the list state's text.
 	 */
 	pickerRows(catalogue: ModelPickerCatalogue, view: ModelPickerOrder, current: string | undefined): ModelPickerRows {
 		return {
@@ -2413,6 +2477,7 @@ export class ModelBrowser implements Component {
 			selected: this.pickerSelected,
 			...(current ? { current: [current] } : {}),
 			total: this.baseCount,
+			...pickerListState(this.listState),
 		};
 	}
 
@@ -2587,7 +2652,7 @@ export class ModelBrowser implements Component {
 	pickerOrder(grouping: ModelPickerGrouping): ModelPickerOrder {
 		this.#syncAvailability();
 		this.#syncLabelsLocale();
-		const visible = this.#menu.visibleItems;
+		const visible = this.#searchError() ? NO_MODEL_ROWS : this.#menu.visibleItems;
 		const query = this.query.trim();
 		const key = `${grouping.providers}\0${grouping.rest}\0${query}`;
 		const memo = this.#pickerOrder;
@@ -2906,6 +2971,7 @@ export class ModelBrowser implements Component {
 
 	/** A picker row click: `select` highlights it, `activate` also runs Enter's path. False when not a visible row. */
 	routePickerItem(selector: string, activate: boolean): boolean {
+		if (this.#searchError()) return false;
 		const index = this.#menu.visibleItems.findIndex(item => item.selector === selector);
 		const item = this.#menu.visibleItems[index];
 		if (!item || this.#isDisabled(item)) return false;
