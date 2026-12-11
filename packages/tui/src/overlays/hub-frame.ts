@@ -1,4 +1,4 @@
-import { bottomBorder, dividerSplit, PanelRows, row, topBorderSplit } from "../chrome/overlay-box";
+import { bottomBorder, divider, dividerSplit, PanelRows, row, topBorder, topBorderSplit } from "../chrome/overlay-box";
 import { SplitPane } from "../components/layout/split-pane";
 import { Stack } from "../components/layout/stack";
 import { matchesKey } from "../keys";
@@ -383,9 +383,17 @@ export class HubFrame {
 		height: number,
 		entries: readonly SidebarEntry<string>[],
 		footer: string | readonly string[],
-		chrome?: { title?: string; borderColor?: "error"; sidebarFit?: number },
+		chrome?: {
+			title?: string;
+			borderColor?: "error";
+			sidebarFit?: number;
+			narrow?: "left" | "right";
+			splitAt?: number;
+		},
 	): readonly string[] {
 		this.#borderColor = chrome?.borderColor;
+		this.#split.setNarrowPane(chrome?.narrow);
+		this.#split.setSplitAt(chrome?.splitAt ?? 0);
 		const footerLines = typeof footer === "string" ? [footer] : footer;
 		const contentRows = Math.max(1, height - 3 - footerLines.length);
 		const sidebarWidth = Math.max(
@@ -402,9 +410,17 @@ export class HubFrame {
 			const rightMinWidth = Math.max(0, Math.min(this.#bodyMinWidth, splitWidth - this.#sidebarBounds.min));
 			this.#split.setRightMinWidth(rightMinWidth);
 		}
-		const leftWidth = this.#split.measure(width).left?.width ?? 0;
-		this.#top.setLines([topBorderSplit(width, chrome?.title ?? this.#title, leftWidth, this.#borderColor)]);
-		this.#divider.setLines([dividerSplit(width, leftWidth, this.#borderColor)]);
+		const geometry = this.#split.measure(width);
+		const leftWidth = geometry.left?.width ?? 0;
+		const title = chrome?.title ?? this.#title;
+		this.#top.setLines([
+			geometry.mode === "split"
+				? topBorderSplit(width, title, leftWidth, this.#borderColor)
+				: topBorder(width, title, this.#borderColor),
+		]);
+		this.#divider.setLines([
+			geometry.mode === "split" ? dividerSplit(width, leftWidth, this.#borderColor) : divider(width),
+		]);
 		this.#footer.setLines(footerLines.map(line => row(line, width, this.#borderColor)));
 		this.#bottom.setLines([bottomBorder(width, this.#borderColor)]);
 		this.#stack.setHeight(contentRows + 3 + footerLines.length);

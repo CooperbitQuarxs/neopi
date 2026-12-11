@@ -233,6 +233,10 @@ function splitList(value: string): string[] | undefined {
 	return items.length ? items : undefined;
 }
 
+const FRAME_EDGE_LEFT = () => `${theme.fg("border", theme.boxRound.vertical)} `;
+const FRAME_SPLIT_DIVIDER = () => ` ${theme.fg("border", theme.boxRound.vertical)} `;
+const FRAME_EDGE_RIGHT = () => ` ${theme.fg("border", theme.boxRound.vertical)}`;
+
 export class AgentDefinitionEditor implements Component {
 	#draft: AgentDefinitionDraft;
 	#deps: AgentEditorDeps;
@@ -262,13 +266,15 @@ export class AgentDefinitionEditor implements Component {
 	#inspection: { key: string; value: AgentDefinitionInspection | undefined } | undefined;
 	#previewScroll = 0;
 	#bodyRows = 3;
+	#embeddedHeaderRows: number | undefined;
+	#showSelection = true;
 	readonly #split = new SplitPane({
 		left: (width, height) => this.#renderActive(width, height),
 		right: (width, height) => this.#renderPreview(width, height),
 		leftSize: { ratio: 0.46, min: 34, max: 72 },
-		prefix: () => `${theme.fg("border", theme.boxRound.vertical)} `,
-		divider: () => ` ${theme.fg("border", theme.boxRound.vertical)} `,
-		suffix: () => ` ${theme.fg("border", theme.boxRound.vertical)}`,
+		prefix: FRAME_EDGE_LEFT,
+		divider: FRAME_SPLIT_DIVIDER,
+		suffix: FRAME_EDGE_RIGHT,
 	});
 	readonly #frameTop = new PanelRows();
 	readonly #frameDivider = new PanelRows();
@@ -297,7 +303,6 @@ export class AgentDefinitionEditor implements Component {
 		this.#close = close;
 		this.#scope = scope;
 		this.#saved = deps.serialize(this.#draft);
-		if (deps.embedded) this.#split.setLeftSize({ ratio: 0.46, min: 22, max: 72 });
 		this.#title = definition.name
 			? t("overlays.agent_definition_editor.edit_title", { name: `${definition.name}` })
 			: t("overlays.agent_definition_editor.new_title");
@@ -316,6 +321,16 @@ export class AgentDefinitionEditor implements Component {
 	}
 	get rosterVisible(): boolean {
 		return !this.#closed && this.#screen === "detail";
+	}
+	/** The hub can switch panes only while the definition list owns navigation. */
+	get atNavigationRoot(): boolean {
+		return this.rosterVisible && !this.#busy && !this.#textFocused();
+	}
+	get title(): string {
+		return this.#frameTitle();
+	}
+	resetNavigationKeys(): void {
+		this.#keys.reset();
 	}
 	get selectedDetailItem(): string | undefined {
 		return this.rosterVisible && this.#active instanceof SelectList
@@ -2559,7 +2574,10 @@ export class AgentDefinitionEditor implements Component {
 		const rows = Math.max(0, Math.floor(height ?? this.#bodyRows));
 		if (this.#active instanceof SelectList) this.#active.setMaxVisible(Math.max(1, rows - 1));
 		else if (this.#active instanceof ModelBrowser) this.#active.setMaxVisible(Math.max(1, rows - 5));
-		const lines = [...this.#active.render(width)];
+		const lines =
+			this.#active instanceof SelectList
+				? [...this.#active.render(width, this.#showSelection)]
+				: [...this.#active.render(width)];
 		while (lines.length < rows) lines.push("");
 		return lines.slice(0, rows);
 	}
@@ -2593,17 +2611,36 @@ export class AgentDefinitionEditor implements Component {
 		return `${sanitizeDisplaySingleLine(this.#title)}${uiProvenanceSuffix("features", "agent-definition-editor", true)}${state}`;
 	}
 
-	render(width: number, availableHeight?: number): readonly string[] {
-		const height =
-			this.#deps.embedded && availableHeight !== undefined
-				? Math.max(0, Math.floor(availableHeight))
-				: Math.max(14, this.#tui.terminal?.rows ?? process.stdout.rows ?? 40);
-		const bodyRows = Math.max(0, height - 4);
+	#layoutSplit(bodyRows: number, embedded: boolean): void {
 		this.#bodyRows = bodyRows;
-		const title = this.#frameTitle();
-		this.#split.setNarrowPane(!this.#preview || this.#deps.embedded ? "left" : undefined);
-		this.#split.setSplitAt(this.#preview ? (this.#deps.embedded ? 54 : 0) : Number.MAX_SAFE_INTEGER);
+		this.#split.setDecorations(
+			embedded ? undefined : FRAME_EDGE_LEFT,
+			FRAME_SPLIT_DIVIDER,
+			embedded ? undefined : FRAME_EDGE_RIGHT,
+		);
+		this.#split.setLeftSize({ ratio: 0.46, min: embedded ? 22 : 34, max: 72 });
+		this.#split.setNarrowPane("left");
+		this.#split.setSplitAt(this.#preview ? (embedded ? 54 : 0) : Number.MAX_SAFE_INTEGER);
 		this.#split.setHeight(bodyRows);
+	}
+
+	/** Paint a hub pane, leaving its enclosing frame and action footer to the hub. */
+	renderEmbedded(width: number, height: number, focused: boolean): readonly string[] {
+		this.#showSelection = focused;
+		const lines = [truncateToWidth(theme.fg(focused ? "accent" : "muted", this.#frameTitle()), width)];
+		if (this.#notice)
+			lines.push(truncateToWidth(theme.fg("warning", sanitizeDisplaySingleLine(this.#notice)), width));
+		this.#embeddedHeaderRows = lines.length;
+		this.#layoutSplit(Math.max(0, height - lines.length), true);
+		return [...lines, ...this.#split.render(width)];
+	}
+
+	render(width: number): readonly string[] {
+		this.#embeddedHeaderRows = undefined;
+		this.#showSelection = true;
+		const height = Math.max(14, this.#tui.terminal?.rows ?? process.stdout.rows ?? 40);
+		this.#layoutSplit(height - 4, false);
+		const title = this.#frameTitle();
 		const geometry = this.#split.measure(width);
 		const isSplit = geometry.mode === "split";
 		const leftWidth = geometry.left?.width ?? 0;
@@ -2633,11 +2670,6 @@ export class AgentDefinitionEditor implements Component {
 	}
 
 	handleInput(data: string): void {
-		if (this.rosterVisible && this.#deps.openDefinitionFile && matchesKey(data, "ctrl+g")) {
-			this.#keys.reset();
-			void this.#openDefinitionFile();
-			return;
-		}
 		if (data.startsWith("\x1b[<")) {
 			this.#keys.reset();
 			routeSgrMouseInput(data, event => this.routeMouse(event));
@@ -2650,6 +2682,11 @@ export class AgentDefinitionEditor implements Component {
 			if (printable !== undefined && active instanceof Input) active.insertText(printable);
 			else active.handleInput?.(data);
 			this.#render();
+			return;
+		}
+		if (this.rosterVisible && this.#deps.openDefinitionFile && matchesKey(data, "ctrl+g")) {
+			this.#keys.reset();
+			void this.#openDefinitionFile();
 			return;
 		}
 		if (this.#screen === "generating" && active instanceof SelectList) {
@@ -2737,10 +2774,15 @@ export class AgentDefinitionEditor implements Component {
 	}
 
 	routeMouse(event: SgrMouseEvent): boolean {
-		const hit = this.#frame.locate(event.row, event.col);
-		if (!hit || hit.index !== 1) return false;
+		let pane;
+		if (this.#embeddedHeaderRows !== undefined) {
+			pane = this.#split.locate(event.row - this.#embeddedHeaderRows, event.col);
+		} else {
+			const hit = this.#frame.locate(event.row, event.col);
+			if (!hit || hit.index !== 1) return false;
+			pane = this.#split.locate(hit.line, hit.col);
+		}
 		if (this.#busy && this.#screen !== "generating") return true;
-		const pane = this.#split.locate(hit.line, hit.col);
 		if (pane?.pane === "right") {
 			if (event.wheel !== null) {
 				this.#previewScroll = Math.max(0, this.#previewScroll + event.wheel);

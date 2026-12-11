@@ -165,10 +165,10 @@ describe("agent definition editor", () => {
 	});
 
 	test("embedded detail exposes live field sections and respects the parent height", () => {
-		const ui = setup(undefined, { embedded: true });
+		const ui = setup();
 		expect(ui.editor.rosterVisible).toBe(true);
-		expect(ui.editor.render(70, 9)).toHaveLength(9);
-		expect(ui.editor.render(70, 2)).toHaveLength(2);
+		expect(ui.editor.renderEmbedded(70, 9, true)).toHaveLength(9);
+		expect(ui.editor.renderEmbedded(70, 2, true)).toHaveLength(2);
 		const identity = ui.editor.detailSections().find(section => section.id === "identity");
 		expect(identity?.rows.find(row => row.id === "inherit")).toMatchObject({
 			label: "Inherits",
