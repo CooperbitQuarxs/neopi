@@ -1,4 +1,5 @@
 import { beforeAll, describe, expect, it } from "bun:test";
+import { stripVTControlCharacters } from "node:util";
 import type { DescribeContext, NativeChild, NativeNode } from "@oh-my-pi/pi-tui/native/node";
 import { type LogoutAccount, LogoutAccountSelectorComponent } from "@oh-my-pi/pi-tui/overlays/logout-account-selector";
 import { getThemeByName, setThemeInstance } from "@oh-my-pi/pi-tui/theme";
@@ -40,10 +41,10 @@ function findList(root: NativeNode): NativeNode {
 	throw new Error("no list node described");
 }
 
-function selector(picked: LogoutAccount[]): LogoutAccountSelectorComponent {
+function selector(picked: LogoutAccount[], accounts = ACCOUNTS): LogoutAccountSelectorComponent {
 	return new LogoutAccountSelectorComponent(
 		"Anthropic",
-		ACCOUNTS,
+		accounts,
 		account => picked.push(account),
 		() => {},
 	);
@@ -56,22 +57,17 @@ describe("selector overlay driven natively", () => {
 		setThemeInstance(dark);
 	});
 
-	it("a select event on an item picks the same account as arrowing to it and pressing Enter", () => {
-		const viaKeys: LogoutAccount[] = [];
-		const keyed = selector(viaKeys);
-		keyed.handleInput(DOWN);
-		keyed.handleInput(DOWN);
-		keyed.handleInput(ENTER);
+	it.each(["activate", "Enter"] as const)("list selection only highlights until %s", confirmation => {
+		const picked: LogoutAccount[] = [];
+		const component = selector(picked);
+		const list = findList(component.describe(genericCx));
+		component.handleNativeEvent({ type: "select", key: list.key!, item: "3" });
 
-		const viaPointer: LogoutAccount[] = [];
-		const native = selector(viaPointer);
-		const list = findList(native.describe(genericCx));
-		const target = list.c?.[2];
-		expect(target !== undefined && isNode(target) ? target.key : undefined).toBe("3");
-		native.handleNativeEvent({ type: "select", key: list.key ?? "", item: "3" });
-
-		expect(viaKeys.map(account => account.credentialId)).toEqual([3]);
-		expect(viaPointer).toEqual(viaKeys);
+		expect(picked).toEqual([]);
+		expect(findList(component.describe(genericCx)).p).toMatchObject({ selected: "3" });
+		if (confirmation === "activate") component.handleNativeEvent({ type: "activate", key: list.key!, item: "3" });
+		else component.handleInput(ENTER);
+		expect(picked.map(account => account.credentialId)).toEqual([3]);
 	});
 
 	it("keeps its description while nothing changes and moves the selection with the arrow keys", () => {
@@ -97,5 +93,34 @@ describe("selector overlay driven natively", () => {
 		expect(component.describe(pickerCx).c?.[0]).toMatchObject({ p: { selected: "3" } });
 		component.handleNativeEvent({ type: "activate", key: "^picker", item: "3" });
 		expect(picked.map(account => account.credentialId)).toEqual([3]);
+	});
+
+	it("distinguishes no matches from no accounts and only offers Sign Out with a target", () => {
+		const picked: LogoutAccount[] = [];
+		const empty = selector([], []);
+		const component = selector(picked);
+		const picker = (current: LogoutAccountSelectorComponent) => {
+			const sheet = current.describe(pickerCx).c?.[0];
+			if (!sheet || !isNode(sheet) || sheet.k !== "picker") throw new Error("no picker described");
+			return sheet.p;
+		};
+		const noAccounts = "No stored accounts to log out";
+		const noMatches = "No accounts match your search";
+		expect(stripVTControlCharacters(empty.render(100).join("\n"))).toContain(noAccounts);
+		expect(findList(empty.describe(genericCx)).p).toMatchObject({ empty: noAccounts });
+		expect(picker(empty)).toMatchObject({ empty: noAccounts, selected: null, actions: [{ id: "close" }] });
+
+		component.handleInput("/");
+		component.handleInput("zzzz");
+		expect(stripVTControlCharacters(component.render(100).join("\n"))).toContain(noMatches);
+		expect(findList(component.describe(genericCx)).p).toMatchObject({ empty: noMatches, selected: null });
+		expect(picker(component)).toMatchObject({ empty: noMatches, selected: null, actions: [{ id: "close" }] });
+		component.handleNativeEvent({ type: "action", key: "^picker", act: "confirm", mods: [] });
+		component.handleNativeEvent({ type: "activate", key: "list", item: "1" });
+		expect(picked).toEqual([]);
+
+		component.handleInput("\x1b");
+		expect(stripVTControlCharacters(component.render(100).join("\n"))).toContain("work");
+		expect(picker(component)?.actions).toContainEqual(expect.objectContaining({ id: "confirm", danger: true }));
 	});
 });

@@ -42,7 +42,6 @@ export class LogoutAccountSelectorComponent extends OverlayPanel {
 	#onSelectCallback: (account: LogoutAccount) => void;
 	#onCancelCallback: () => void;
 	#nativeItems: readonly NativeNode[] | undefined;
-	#nativeHints: NativeNode | undefined;
 	#nativeRoot: NativeNode | undefined;
 	#pickerRoot: NativeNode | undefined;
 	#pickerItems: readonly TspPickerItem[] | undefined;
@@ -82,9 +81,14 @@ export class LogoutAccountSelectorComponent extends OverlayPanel {
 		this.#locale = locale;
 		this.title = t("overlaysModel.logoutAccount.title.terminal", { provider: this.#providerName });
 		this.#nativeItems = undefined;
-		this.#nativeHints = undefined;
 		this.#pickerItems = undefined;
 		this.#updateList();
+	}
+
+	#emptyMessage(): string {
+		return t(
+			this.#accounts.length === 0 ? "overlaysModel.logoutAccount.empty" : "overlaysModel.logoutAccount.noMatches",
+		);
 	}
 
 	#updateList(): void {
@@ -126,9 +130,7 @@ export class LogoutAccountSelectorComponent extends OverlayPanel {
 		}
 
 		if (total === 0) {
-			this.#listContainer.addChild(
-				new TruncatedText(theme.fg("muted", t("overlaysModel.logoutAccount.empty")), 0, 0),
-			);
+			this.#listContainer.addChild(new TruncatedText(theme.fg("muted", this.#emptyMessage()), 0, 0));
 		}
 		if (this.#search.focused || this.#menu.query) {
 			this.#listContainer.addChild(
@@ -138,12 +140,16 @@ export class LogoutAccountSelectorComponent extends OverlayPanel {
 
 		this.#listContainer.addChild(
 			new MenuHints(
-				() =>
-					t("overlaysModel.logoutAccount.footer", {
-						select: editorKeys("tui.select.up", "tui.select.down"),
-						enter: formatKeyHint("enter"),
-						cancel: editorKey("tui.select.cancel"),
-					}),
+				() => {
+					const cancel = editorKey("tui.select.cancel");
+					return this.#menu.selectedItem
+						? t("overlaysModel.logoutAccount.footer", {
+								select: editorKeys("tui.select.up", "tui.select.down"),
+								enter: formatKeyHint("enter"),
+								cancel,
+							})
+						: t("overlaysModel.logoutAccount.footerNoTarget", { cancel });
+				},
 				text => theme.fg("muted", text),
 				"jk gg/G C-u d e y",
 			),
@@ -206,6 +212,7 @@ export class LogoutAccountSelectorComponent extends OverlayPanel {
 	override describe(cx: DescribeContext): NativeNode {
 		this.#syncLocale();
 		if (this.#help.open) return this.#help.describe();
+		const selected = this.#menu.selectedKey;
 		if (cx.supports("picker")) {
 			this.#pickerRoot ??= dockedPicker({
 				title: t("overlaysModel.logoutAccount.title.picker", { provider: this.#providerName }),
@@ -224,13 +231,17 @@ export class LogoutAccountSelectorComponent extends OverlayPanel {
 					badges: [{ text: t(`overlaysModel.logoutAccount.badge.${account.type}`) }],
 				}))),
 				current: this.#accounts.filter(account => account.active).map(account => String(account.credentialId)),
-				selected: this.#menu.selectedKey ?? null,
-				empty: t("overlaysModel.logoutAccount.empty"),
+				selected: selected ?? null,
+				empty: this.#emptyMessage(),
 				actions: [
-					pickerAction("confirm", t("overlaysModel.logoutAccount.action.signOut"), "enter", {
-						primary: true,
-						danger: true,
-					}),
+					...(selected === undefined
+						? []
+						: [
+								pickerAction("confirm", t("overlaysModel.logoutAccount.action.signOut"), "enter", {
+									primary: true,
+									danger: true,
+								}),
+							]),
 					{
 						...CLOSE_ACTION,
 						label: t(`overlaysModel.logoutAccount.action.${this.#search.focused ? "back" : "close"}`),
@@ -256,23 +267,27 @@ export class LogoutAccountSelectorComponent extends OverlayPanel {
 			node(
 				"list",
 				{
-					selected: this.#menu.selectedKey ?? null,
-					empty: compileMenuRegex(this.#search.value)?.error ?? t("overlaysModel.logoutAccount.empty"),
+					selected: selected ?? null,
+					empty: compileMenuRegex(this.#search.value)?.error ?? this.#emptyMessage(),
 					max: { lines: LOGOUT_SELECTOR_MAX_VISIBLE },
 				},
 				this.#nativeItems,
 				"list",
 			),
-			(this.#nativeHints ??= hintsRow([
-				actionHint(["tui.select.up", "tui.select.down"], t("overlaysModel.logoutAccount.hint.select")),
-				{ keys: ["enter"], label: t("overlaysModel.logoutAccount.hint.signOut") },
+			hintsRow([
+				selected === undefined
+					? undefined
+					: actionHint(["tui.select.up", "tui.select.down"], t("overlaysModel.logoutAccount.hint.select")),
+				selected === undefined
+					? undefined
+					: { keys: ["enter"], label: t("overlaysModel.logoutAccount.hint.signOut") },
 				actionHint("tui.select.cancel", t("overlaysModel.logoutAccount.hint.cancel")),
-			])),
+			]),
 		]);
 		return this.#nativeRoot;
 	}
 
-	/** A click (or double-click) on an account highlights it and logs it out, like Enter. */
+	/** Selecting an account highlights it; only activation or confirmation signs it out. */
 	handleNativeEvent(event: NativeUiEvent): void {
 		if (this.#help.open) {
 			if (event.type === "action") this.#help.handleInput("\x1b");
@@ -284,18 +299,12 @@ export class LogoutAccountSelectorComponent extends OverlayPanel {
 			else if (ev.act === "close" || ev.act === "cancel") this.handleInput(this.#search.focused ? "\x03" : "\x1b");
 			return;
 		}
-		if (ev?.kind === "select") {
-			this.#menu.setSelectedKey(ev.item);
-			this.#viewport.reveal();
-			this.#updateList();
-			return;
-		}
-		if ((event.type !== "select" && event.type !== "activate") || (event.key !== "list" && ev?.kind !== "activate"))
-			return;
+		if (event.type !== "select" && event.type !== "activate") return;
+		if (event.key !== "list" && !ev) return;
 		this.#menu.setSelectedKey(event.item);
-		this.#viewport.reveal();
 		if (this.#menu.selectedKey !== event.item) return;
+		this.#viewport.reveal();
 		this.#updateList();
-		this.#confirmSelection();
+		if (event.type === "activate") this.#confirmSelection();
 	}
 }

@@ -230,6 +230,7 @@
 - Eval `completion()` accepts `provider/model[:effort]` and `@role[:effort]` selectors in addition to the `smol`, `default` and `slow` tiers; bad selectors fail before any request ([#230](https://github.com/PsychedelicShayna/neopi/issues/230)).
 ### Fixed
 
+- Pressing `/` in Model Facts no longer activates the highlighted row or saves settings.
 - Projects can no longer authorize automatic spending of saved Codex or Claude resets. Set consent in user settings or answer the spend prompt.
 - Only user settings can authorize the proxy to redeem saved Codex reset credits; overlays, projects, and session overrides cannot opt in ([#735](https://github.com/PsychedelicShayna/neopi/issues/735)).
 - In Tern, long IRC conversation names are shortened and unread counts stay in the sidebar instead of spilling into the message pane.
