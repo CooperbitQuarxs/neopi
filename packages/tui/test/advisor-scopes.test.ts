@@ -66,6 +66,7 @@ function fixture(
 		withoutSession?: boolean;
 		activationSets?: AdvisorActivationSetSource;
 		beforeLoad?: () => Promise<void>;
+		beforeSave?: () => Promise<void>;
 	} = {},
 ) {
 	const files: AdvisorConfigFile[] = [
@@ -94,6 +95,7 @@ function fixture(
 			return structuredClone(disk.get(path)!);
 		},
 		saveFile: async (path, doc) => {
+			await options.beforeSave?.();
 			disk.set(path, structuredClone(doc));
 			writes.push(path);
 		},
@@ -281,6 +283,50 @@ describe("advisor file scopes", () => {
 		f.overlay.handleInput(NEXT_SCOPE);
 		expect(pickerProps(f.overlay.describe(cx)).tab).toBe("project");
 	});
+
+	it.each(["save", "copy"] as const)(
+		"keeps scope locked when Escape or native Close interrupts a pending %s",
+		async operation => {
+			const gate = Promise.withResolvers<void>();
+			const started = Promise.withResolvers<void>();
+			const f = fixture(undefined, undefined, {
+				beforeSave: () => {
+					started.resolve();
+					return gate.promise;
+				},
+			});
+			const { overlay } = f;
+			overlay.handleInput("\r");
+			await settle();
+			if (operation === "save") {
+				overlay.handleInput(" ");
+				overlay.handleInput("s");
+			} else {
+				overlay.handleNativeEvent({ type: "action", key: "", act: "edit", value: "copy", mods: [] });
+				await settle();
+				overlay.handleInput("\r");
+			}
+			await started.promise;
+			try {
+				overlay.handleInput("\x1b");
+				f.action("close");
+				overlay.handleInput(NEXT_SCOPE);
+				f.nativeScope("session");
+				expect(strip(overlay)).not.toContain("Scope:");
+				expect(f.writes).toEqual([]);
+				expect(f.closes()).toBe(0);
+			} finally {
+				gate.resolve();
+			}
+			await settle();
+			expect(f.writes).toEqual([f.files[operation === "save" ? 0 : 1]!.path]);
+			if (operation === "copy") overlay.handleInput("\x1b");
+			overlay.handleInput("\x1b");
+			expect(pickerProps(overlay.describe(cx)).tab).toBe("global");
+			overlay.handleInput(NEXT_SCOPE);
+			expect(pickerProps(overlay.describe(cx)).tab).toBe("project");
+		},
+	);
 
 	it("pins Project role sets to .omp and retains volatile Session role settings", async () => {
 		const loads: AdvisorActivationSetScope[] = [];

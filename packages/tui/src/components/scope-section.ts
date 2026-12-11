@@ -122,12 +122,13 @@ export class ScopeSection {
 		if (hit) this.view.requestScope(this.#strip.chips[hit.index]!.action);
 	}
 
-	handleNativeEvent(event: NativeUiEvent): boolean {
+	/** Pass the picker's local key when it is hosted below the overlay root. */
+	handleNativeEvent(event: NativeUiEvent, pickerKey = ""): boolean {
 		if (event.type === "select" && event.key === `${SCOPE_KEY}/tabs`) {
 			this.#requestById(event.item);
 			return true;
 		}
-		const intent = pickerEvent(event);
+		const intent = pickerEvent(event, pickerKey);
 		if (intent?.kind !== "action") return false;
 		if (intent.act === NEXT_ACTION) this.view.cycleScope(1);
 		else if (intent.act === PREVIOUS_ACTION) this.view.cycleScope(-1);

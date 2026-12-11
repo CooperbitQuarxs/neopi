@@ -1069,6 +1069,7 @@ export class AdvisorConfigOverlayComponent implements Component {
 
 	/** A pointer event on the editor's picker sheet, on the path of the key it stands for. */
 	#routeEditorPicker(event: NativeUiEvent): void {
+		if (this.#pendingOperations > 0) return;
 		this.#keys.reset();
 		const picked = pickerEvent(event);
 		if (!picked) return;
@@ -1094,6 +1095,7 @@ export class AdvisorConfigOverlayComponent implements Component {
 	 * or the page cancels like Esc.
 	 */
 	handleNativeEvent(event: NativeUiEvent): void {
+		if (this.#pendingOperations > 0) return;
 		this.#keys.reset();
 		// The review-interval card's buttons, on its Enter and Esc paths.
 		if (event.type === "action" && (event.act === "field-save" || event.act === "field-cancel")) {
@@ -1371,6 +1373,7 @@ export class AdvisorConfigOverlayComponent implements Component {
 	// ───────────────────────────── input ─────────────────────────────
 
 	handleInput(data: string): void {
+		if (this.#pendingOperations > 0) return;
 		if (data.startsWith("\x1b[<")) {
 			this.#keys.reset();
 			routeSgrMouseInput(data, event => this.#routeMouseEvent(event));
@@ -2221,18 +2224,29 @@ export class AdvisorConfigOverlayComponent implements Component {
 			}));
 		const list = new SelectList(items, Math.max(1, items.length), getSelectListTheme(), { search: "always" });
 		list.onSelect = item => {
+			const copy = this.#cb.copyAdvisor;
+			if (!copy || this.#pendingOperations > 0) return;
 			const copyRevision = this.#viewRevision;
 			const advisor = this.#doc.advisors[index];
-			void this.#cb.copyAdvisor?.(advisor, item.value).then(
-				() => {
-					this.#pendingApply = true;
-					this.#cb.notify(
-						t("overlaysModel.advisorConfig.copiedAdvisor", { name: advisor.name, file: shortenPath(item.value) }),
-					);
-					if (copyRevision === this.#viewRevision) this.#showDetail(index);
-				},
-				error => this.#cb.notify(t("overlaysModel.advisorConfig.copyAdvisorError", { error: String(error) })),
-			);
+			this.#pendingOperations++;
+			void copy(advisor, item.value)
+				.then(
+					() => {
+						this.#pendingApply = true;
+						this.#cb.notify(
+							t("overlaysModel.advisorConfig.copiedAdvisor", {
+								name: advisor.name,
+								file: shortenPath(item.value),
+							}),
+						);
+						if (copyRevision === this.#viewRevision) this.#showDetail(index);
+					},
+					error => this.#cb.notify(t("overlaysModel.advisorConfig.copyAdvisorError", { error: String(error) })),
+				)
+				.finally(() => {
+					this.#pendingOperations--;
+					this.#cb.requestRender();
+				});
 		};
 		list.onCancel = () => this.#showDetail(index);
 		this.#setScreen("copy-target", list, t("overlaysModel.advisorConfig.copyHint"));
@@ -2704,6 +2718,28 @@ export class AdvisorConfigOverlayComponent implements Component {
 		);
 	}
 
+	/** Only a clean file roster can leave the file; same-file history must not rewind the live draft. */
+	menuHistoryBlockedReason(snapshot: unknown): string | undefined {
+		if (this.blocksMenuHistory) return t("overlaysModel.advisorScopes.scopeBusy");
+		const state =
+			typeof snapshot === "object" && snapshot !== null ? (snapshot as AdvisorNavigationSnapshot) : undefined;
+		const sameDraft =
+			state !== undefined &&
+			state.docOwner === this.#doc &&
+			state.scope === this.#scope &&
+			state.dirty === this.#dirty &&
+			state.pendingApply === this.#pendingApply &&
+			Bun.deepEquals(state.doc, this.#doc);
+		if (this.#dirty && !sameDraft) return t("overlaysModel.advisorScopes.historyDirty");
+		if (
+			(this.#screen !== "list" && (this.#screen !== "detail" || !state)) ||
+			(this.#active instanceof SelectList && this.#active.filterFocused)
+		)
+			return t("overlaysModel.advisorScopes.historyFinishEditor");
+		if (state && !sameDraft) return t("overlaysModel.advisorScopes.historyOlderDraft");
+		return undefined;
+	}
+
 	navigationSnapshot(): AdvisorNavigationSnapshot {
 		return {
 			context: {
@@ -2743,11 +2779,13 @@ export class AdvisorConfigOverlayComponent implements Component {
 		try {
 			this.#scope = state.scope;
 			this.#navigationScope = state.scope;
-			const draft = structuredClone(state.doc);
-			this.#doc = state.docOwner;
-			for (const key of Object.keys(this.#doc))
-				if (!Object.hasOwn(draft, key)) Reflect.deleteProperty(this.#doc, key);
-			Object.assign(this.#doc, draft);
+			if (state.docOwner !== this.#doc || !Bun.deepEquals(state.doc, this.#doc)) {
+				const draft = structuredClone(state.doc);
+				this.#doc = state.docOwner;
+				for (const key of Object.keys(this.#doc))
+					if (!Object.hasOwn(draft, key)) Reflect.deleteProperty(this.#doc, key);
+				Object.assign(this.#doc, draft);
+			}
 			this.#dirty = state.dirty;
 			this.#pendingApply = state.pendingApply;
 			this.#detailIndex = state.context.index;

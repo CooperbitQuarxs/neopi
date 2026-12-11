@@ -108,6 +108,7 @@ export class AdvisorScopeOverlayComponent implements Component, ScopeView {
 	#activationLoad = 0;
 	#busy = false;
 	#pendingApply = false;
+	#historyNotice: string | undefined;
 	#rows = 30;
 	onNavigationVisit?: (page: string, previousSnapshot: unknown) => void;
 	readonly #split = new SplitPane({
@@ -499,11 +500,19 @@ export class AdvisorScopeOverlayComponent implements Component, ScopeView {
 	}
 
 	render(width: number): readonly string[] {
-		if (this.#activationEditor) return this.#activationEditor.render(width);
-		if (this.#editor) return this.#editor.render(width);
+		const child = this.#activationEditor ?? this.#editor;
+		if (child) {
+			const lines = child.render(width);
+			if (!this.#historyNotice) return lines;
+			// Both child frames end in footer then border. Replace the footer
+			// without moving hit targets or covering the draft.
+			const shown = lines.slice();
+			shown[shown.length - 2] = row(theme.fg("warning", this.#historyNotice), width);
+			return shown;
+		}
 		const hints = menuHintLines(
 			t("overlaysModel.advisorScopes.terminalHint", {
-				scope: this.lockReason ?? t("overlaysModel.advisorScopes.scopeShortcuts"),
+				scope: this.#historyNotice ?? this.lockReason ?? t("overlaysModel.advisorScopes.scopeShortcuts"),
 				editFile: this.#cb.openFile ? t("overlaysModel.advisorScopes.editFileSuffix") : "",
 			}),
 			Math.max(1, width - 4),
@@ -541,7 +550,7 @@ export class AdvisorScopeOverlayComponent implements Component, ScopeView {
 				{
 					...selectListPicker(this.#list, { title: this.#title(), searchable: true }),
 					...this.#scopeSection.pickerTabs(),
-					subtitle: this.lockReason,
+					subtitle: this.#historyNotice ?? this.lockReason,
 					preview: "side",
 					actions: [
 						pickerAction("confirm", t("overlaysModel.advisorScopes.edit"), "enter", { primary: true }),
@@ -565,6 +574,7 @@ export class AdvisorScopeOverlayComponent implements Component, ScopeView {
 	}
 
 	handleInput(data: string): void {
+		if (this.#historyNotice && !data.startsWith("\x1b[<")) this.onMenuHistoryBlocked(undefined);
 		if (this.#activationEditor) {
 			this.#activationEditor.handleInput(data);
 			return;
@@ -687,6 +697,7 @@ export class AdvisorScopeOverlayComponent implements Component, ScopeView {
 	}
 
 	handleNativeEvent(event: NativeUiEvent): void {
+		this.onMenuHistoryBlocked(undefined);
 		if (this.#scopeSection.handleNativeEvent(event)) return;
 		if (this.#activationEditor) {
 			this.#activationEditor.handleNativeEvent(event);
@@ -709,12 +720,37 @@ export class AdvisorScopeOverlayComponent implements Component, ScopeView {
 		this.#cb.requestRender();
 	}
 
+	menuHistoryBlockedReason(snapshot: unknown): string | undefined {
+		if (!this.isLocked) return undefined;
+		if (this.#busy) return this.lockReason;
+		if (this.#activationEditor) return t("overlaysModel.advisorScopes.historyFinishEditor");
+		if (!this.#editor) return this.lockReason;
+		const state =
+			typeof snapshot === "object" && snapshot !== null && "list" in snapshot
+				? (snapshot as ScopeNavigationSnapshot)
+				: undefined;
+		const sameFile = state?.editor === this.#editor && !state.activationEditor;
+		const reason = this.#editor.menuHistoryBlockedReason(sameFile ? state.content : undefined);
+		if (reason) return reason;
+		if (state?.scope !== this.#scope) return t("overlaysModel.advisorScopes.historyScope");
+		if (!sameFile && (state.editor || state.activationEditor))
+			return t("overlaysModel.advisorScopes.historyFinishEditor");
+		return undefined;
+	}
+
+	onMenuHistoryBlocked(reason: string | undefined): void {
+		if (this.#historyNotice === reason) return;
+		this.#historyNotice = reason;
+		this.#cb.requestRender();
+	}
+
 	get blocksMenuHistory(): boolean {
 		return (
 			this.#busy || this.#activationEditor?.blocksMenuHistory === true || this.#editor?.blocksMenuHistory === true
 		);
 	}
 	leaveMenu(): void {
+		this.#historyNotice = undefined;
 		this.#keys.reset();
 		this.#activationLoad++;
 		this.#editor?.leaveMenu();
@@ -736,6 +772,7 @@ export class AdvisorScopeOverlayComponent implements Component, ScopeView {
 	}
 	restoreNavigation(snapshot: unknown): void {
 		if (!snapshot || typeof snapshot !== "object" || !("list" in snapshot)) return;
+		this.#historyNotice = undefined;
 		const state = snapshot as ScopeNavigationSnapshot;
 		this.#scope = state.scope;
 		this.#scopeFocused = state.scopeFocused;
