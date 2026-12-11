@@ -103,17 +103,21 @@ describe("createAgentSession MCP deferral (B1)", () => {
 		}
 	});
 
-	it("attributes an overriding extension to its own provenance, not the built-in switch", async () => {
+	it.each([
+		{ name: "grep", sdk: false, origin: "Extension" },
+		{ name: "grep", sdk: true, origin: "SDK tool" },
+		{ name: "mcp__fixture_override", sdk: true, origin: "SDK tool" },
+	])("attributes the winning $name implementation to $origin", async ({ name, sdk, origin }) => {
 		const { session } = await createAgentSession({
 			...baseOptions(),
 			hasUI: false,
 			enableMCP: false,
-			toolNames: ["read", "grep"],
+			toolNames: ["read", name],
 			extensions: [
 				pi =>
 					pi.registerTool({
-						name: "grep",
-						label: "Extension grep",
+						name,
+						label: "Extension tool",
 						description: "Echo in the extension",
 						parameters: type({}),
 						async execute() {
@@ -121,11 +125,24 @@ describe("createAgentSession MCP deferral (B1)", () => {
 						},
 					}),
 			],
+			customTools: sdk
+				? [
+						{
+							name,
+							label: "SDK tool",
+							description: "Echo in the SDK tool",
+							parameters: type({}),
+							async execute() {
+								return { content: [{ type: "text", text: "sdk" }] };
+							},
+						} satisfies CustomTool,
+					]
+				: undefined,
 		});
 		try {
-			expect(session.getToolByName("grep")?.label).toBe("Extension grep");
-			expect(settingsToolEntries(session.getToolInventory()).find(tool => tool.name === "grep")).toMatchObject({
-				description: "Extension",
+			expect(session.getToolByName(name)?.label).toBe(sdk ? "SDK tool" : "Extension tool");
+			expect(settingsToolEntries(session.getToolInventory()).find(tool => tool.name === name)).toMatchObject({
+				description: origin,
 				setting: "tools.xdev",
 			});
 		} finally {

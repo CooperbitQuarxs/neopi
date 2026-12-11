@@ -118,14 +118,15 @@ export function prefsSectionId(title: string): string {
 export function settingPrefsRow(item: SettingItem, control: TspPrefsControl): TspPrefsRow | undefined {
 	if (item.heading) return undefined;
 	const symbol = item.valueSymbol ? activeThemeSymbol(item.valueSymbol) : "";
+	const description = item.description && plainLine(item.description);
+	const status = item.muted && t("settings.tools.unavailable_hint", { reason: item.currentValue });
 	const row: TspPrefsRow = {
 		id: item.id,
 		label: plainLine(symbol ? `${item.label} ${symbol}` : item.label),
-		hint: item.description ? plainLine(item.description) : undefined,
+		hint: status && description ? `${status} · ${description}` : status || description || undefined,
 		warning: item.warning ? plainLine(item.warning) : undefined,
 		changed: item.changed === true ? true : undefined,
 		defaultLabel: item.changed && item.defaultLabel ? plainLine(item.defaultLabel) : undefined,
-		muted: item.muted === true ? true : undefined,
 		control,
 	};
 	return row;

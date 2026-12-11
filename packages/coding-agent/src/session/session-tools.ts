@@ -16,7 +16,7 @@ import { CustomToolAdapter } from "../extensibility/custom-tools/wrapper";
 import type { ExtensionRunner, SourceInfo, ToolInfo } from "../extensibility/extensions";
 import { type EvalPreludeDefinition, evalPreludeSummary } from "../eval/preludes";
 import { isEvalBridgeToolCallable } from "../eval/tool-bridge-policy";
-import { ExtensionToolWrapper } from "../extensibility/extensions/wrapper";
+import { ExtensionToolWrapper, registeredToolOrigin } from "../extensibility/extensions/wrapper";
 import {
 	getActiveSkills,
 	type LoadSkillsResult,
@@ -1063,20 +1063,17 @@ export class SessionTools {
 	}
 
 	#snapshotInventoryRegistrations(pendingNames?: ReadonlySet<string>): void {
-		const extensionRunner = this.#host.extensionRunner();
 		for (const [name, tool] of this.#toolRegistry) {
 			const previous = this.#inventoryRegistrations.get(tool);
 			const settingsManaged = this.#settingsManagedTools?.get(name) === tool;
 			const builtin = this.#builtInToolNames.has(name);
-			const origin = builtin
-				? "builtin"
-				: this.#mcpManagerToolNames.has(name) || this.#extensionMcpTools.has(name)
-					? "mcp"
-					: settingsManaged || this.#rpcHostToolNames.has(name)
-						? "sdk"
-						: extensionRunner?.getRegisteredTool(name)
-							? "extension"
-							: "registered";
+			const adopted = !builtin ? registeredToolOrigin(tool) : undefined;
+			let origin: ToolInventoryRegistration["origin"];
+			if (builtin) origin = "builtin";
+			else if (this.#mcpManagerToolNames.has(name)) origin = "mcp";
+			else if (adopted === "sdk" || settingsManaged || this.#rpcHostToolNames.has(name)) origin = "sdk";
+			else if (this.#extensionMcpTools.has(name)) origin = "mcp";
+			else origin = adopted ?? "registered";
 			// Only the known built-in alias is safe metadata. Never read registered descriptions,
 			// labels, schemas, source paths, or arbitrary wire names for the Settings UI.
 			const wireName =

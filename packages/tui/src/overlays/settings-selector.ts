@@ -1248,7 +1248,11 @@ export class SettingsSelectorComponent implements Component {
 				},
 				item =>
 					item.id.startsWith(TOOL_ROW_PREFIX)
-						? { k: "action", label: item.currentValue, act: "tool-settings" }
+						? {
+								k: "action",
+								label: item.muted ? t("settings.tools.open_settings") : item.currentValue,
+								act: "tool-settings",
+							}
 						: this.#prefsControl(item.id, item.currentValue),
 			);
 			const at = list.prefsFocus();
