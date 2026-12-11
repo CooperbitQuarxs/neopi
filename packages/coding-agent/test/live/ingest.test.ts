@@ -93,7 +93,7 @@ function harness(
 	const sessionListeners = new Set<(event: any) => void>();
 	const haiku = getBundledModel("anthropic", "claude-haiku-4-5")!;
 	const classifierSettings =
-		classifierRuntime?.settings ?? Settings.isolated({ modelRoles: { classifier: "anthropic/claude-haiku-4-5" } });
+		classifierRuntime?.settings ?? Settings.isolated({ modelRoles: { judge: "anthropic/claude-haiku-4-5" } });
 	const models = classifierRuntime?.models ?? [haiku];
 	const session = {
 		subscribe: (fn: (event: any) => void) => {
@@ -485,8 +485,8 @@ describe("live ingest", () => {
 			const luna = getBundledModel("openai-codex", "gpt-6-luna")!;
 			const haiku = getBundledModel("anthropic", "claude-haiku-4-5")!;
 			const settings = Settings.isolated({
-				modelRoles: { classifier: "openai-codex/gpt-6-luna:medium" },
-				"retry.fallbackChains": { classifier: ["anthropic/claude-haiku-4-5"] },
+				modelRoles: { judge: "openai-codex/gpt-6-luna:medium" },
+				"retry.fallbackChains": { judge: ["anthropic/claude-haiku-4-5"] },
 			});
 			const attempted: string[] = [];
 			const io = { stat: async () => ({ mtimeMs: 1, size: 5 }), readFile: async () => catalog() };
@@ -545,8 +545,8 @@ describe("live ingest", () => {
 	test("retains the primary failure in the warning after every classifier candidate fails", async () => {
 		const haiku = getBundledModel("anthropic", "claude-haiku-4-5")!;
 		const settings = Settings.isolated({
-			modelRoles: { classifier: "anthropic/claude-haiku-4-5" },
-			"retry.fallbackChains": { classifier: [] },
+			modelRoles: { judge: "anthropic/claude-haiku-4-5" },
+			"retry.fallbackChains": { judge: [] },
 		});
 		const h = harness(
 			{ classifierQuietMs: 0 },
@@ -578,8 +578,8 @@ describe("live ingest", () => {
 	test("retries three times per classifier model and authorizes on the fallback", async () => {
 		const sonnet = getBundledModel("anthropic", "claude-sonnet-4-5")!;
 		const settings = Settings.isolated({
-			modelRoles: { classifier: "anthropic/claude-haiku-4-5" },
-			"retry.fallbackChains": { classifier: ["anthropic/claude-sonnet-4-5"] },
+			modelRoles: { judge: "anthropic/claude-haiku-4-5" },
+			"retry.fallbackChains": { judge: ["anthropic/claude-sonnet-4-5"] },
 		});
 		const attempted: string[] = [];
 		const io = { stat: async () => ({ mtimeMs: 1, size: 5 }), readFile: async () => catalog() };

@@ -3,6 +3,7 @@ import { Database } from "bun:sqlite";
 import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
 import * as path from "node:path";
+import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import { Effort } from "@oh-my-pi/pi-ai";
 import { clearCustomApis } from "@oh-my-pi/pi-ai/api-registry";
 import { createMockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
@@ -20,6 +21,9 @@ import { editVariantForModel } from "@oh-my-pi/pi-coding-agent/utils/edit-mode";
 import { roleDefaultModels } from "@oh-my-pi/pi-catalog/compat/behavior";
 import { getBundledModels } from "@oh-my-pi/pi-catalog/models";
 import { resolveRoleChain } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
+import { getKnownRoleIds } from "@oh-my-pi/pi-coding-agent/config/model-roles";
+import { cfgCycleOrder, cfgModelTags } from "@oh-my-pi/pi-coding-agent/config/model-settings";
+import { cfgFallbackEffortSelections } from "@oh-my-pi/pi-coding-agent/config/effort-policy";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import { createSubagentSettings } from "@oh-my-pi/pi-coding-agent/task/executor";
 import { getAgentDbPath, getProjectAgentDir, logger, TempDir } from "@oh-my-pi/pi-utils";
@@ -2717,6 +2721,64 @@ describe("Settings", () => {
 			expect(cfgTtsLocalVoice.get(settings)).toBe("edwin");
 			expect(cfgSpeechVoice.get(settings)).toBe("harper");
 			expect(settings.getModelRole("speech")).toBe("local/phonon-31m");
+		});
+
+		it("migrates saved Classifier assignments, effort, and fallbacks without resurrecting a custom role", async () => {
+			const fixed = { mode: "fixed", level: ThinkingLevel.High } as const;
+			const fallback = "anthropic/claude-haiku-4-5";
+			await writeSettings({
+				modelRoles: {
+					classifier: "anthropic/claude-sonnet-4-5",
+					effort: "openai-codex/gpt-6-sol",
+					custom: "@classifier:high",
+				},
+				roleEffortSelections: { classifier: fixed },
+				"retry.fallbackChains": { classifier: [fallback], custom: ["pi/classifier:low"] },
+				retry: {
+					fallbackEffortSelections: { classifier: { [fallback]: fixed }, custom: { "pi/classifier:low": fixed } },
+				},
+				modelTags: { classifier: { name: "Live judgment", description: "Ranks live work" } },
+				cycleOrder: ["default", "classifier"],
+			});
+
+			const settings = await Settings.init({ cwd: projectDir, agentDir });
+			expect(settings.getModelRoles()).toMatchObject({
+				judge: "anthropic/claude-sonnet-4-5",
+				effort: "openai-codex/gpt-6-sol",
+				custom: "@judge:high",
+			});
+			expect(settings.getRoleEffortSelection("judge")).toEqual(fixed);
+			expect(cfgRetryFallbackChains.get(settings)).toEqual({ judge: [fallback], custom: ["pi/judge:low"] });
+			expect(cfgFallbackEffortSelections.get(settings)).toEqual({
+				judge: { [fallback]: fixed },
+				custom: { "pi/judge:low": fixed },
+			});
+			expect(cfgModelTags.get(settings)).toEqual({
+				judge: { name: "Live judgment", description: "Ranks live work" },
+			});
+			expect(cfgCycleOrder.get(settings)).toEqual(["default", "judge"]);
+			expect(getKnownRoleIds(settings)).not.toContain("classifier");
+
+			cfgSetupVersion.set(settings, 42);
+			await settings.flush();
+			expect((await readSettings()).modelRoles).toEqual(settings.getModelRoles());
+		});
+
+		it("keeps explicit Judge assignments and empty fallback lists in TOML", async () => {
+			const config = path.join(agentDir, "settings.toml");
+			await Bun.write(
+				config,
+				'[modelRoles]\nclassifier = "anthropic/claude-haiku-4-5"\njudge = "typesafe/jev-latest"\n[retry.fallbackChains]\nclassifier = ["anthropic/claude-haiku-4-5"]\njudge = []\n',
+			);
+			const settings = await Settings.init({ cwd: projectDir, agentDir });
+			expect(settings.getModelRoles()).toEqual({ judge: "typesafe/jev-latest" });
+			expect(cfgRetryFallbackChains.get(settings)).toEqual({ judge: [] });
+			cfgSetupVersion.set(settings, 42);
+			await settings.flush();
+			expect(Bun.TOML.parse(await Bun.file(config).text())).toMatchObject({
+				modelRoles: { judge: "typesafe/jev-latest" },
+				retry: { fallbackChains: { judge: [] } },
+			});
 		});
 
 		it("does not clobber an explicit mnemopi block when the legacy mnemosyne block is also present", async () => {

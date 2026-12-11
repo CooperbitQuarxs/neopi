@@ -1,4 +1,4 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, spyOn } from "bun:test";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { Tokenizer } from "@oh-my-pi/pi-agent-core";
 import { getSimpleStreamMaxTokens } from "@oh-my-pi/pi-ai";
@@ -18,6 +18,7 @@ import {
 } from "../../src/live/ingest-classifier";
 import { LIVE_DELEGATION_MESSAGE_TYPE } from "../../src/session/messages";
 import systemPrompt from "../../src/live/prompts/subagent-importance.md" with { type: "text" };
+import { asGlobalFetch } from "../helpers/fetch-mock";
 
 const haiku = getBundledModel("anthropic", "claude-haiku-4-5");
 if (!haiku) throw new Error("Bundled Haiku model unavailable");
@@ -188,8 +189,8 @@ describe("live classifier parsing", () => {
 describe("classifier model selection and budget", () => {
 	it("uses the configured role, deduplicates fallbacks, and converts :auto to concrete effort", () => {
 		const settings = Settings.isolated({
-			modelRoles: { classifier: "anthropic/claude-haiku-4-5:auto" },
-			"retry.fallbackChains": { classifier: ["anthropic/claude-haiku-4-5:auto"] },
+			modelRoles: { judge: "anthropic/claude-haiku-4-5:auto" },
+			"retry.fallbackChains": { judge: ["anthropic/claude-haiku-4-5:auto"] },
 		});
 		const registry = {
 			getAvailable: () => [haiku],
@@ -201,8 +202,8 @@ describe("classifier model selection and budget", () => {
 		expect(resolved[0].window).toBe(200_000);
 	});
 
-	it("uses the slow role when no classifier model is explicitly selected", () => {
-		const settings = Settings.isolated({ modelRoles: { slow: "anthropic/claude-haiku-4-5" } });
+	it("uses configured @tiny through the default judge chain when no judge is assigned", () => {
+		const settings = Settings.isolated({ modelRoles: { tiny: "anthropic/claude-haiku-4-5" } });
 		const registry = {
 			getAvailable: () => [haiku],
 			standardContextWindow: () => 200_000,
@@ -360,13 +361,14 @@ describe("classifier one-shot Agent invocation", () => {
 
 	it("sends exactly one full JSON user message under static system instructions and parses partial authorization", async () => {
 		const data = input();
-		const history = renderClassifierProse([message({ role: "user", content: "Run Astra at max", steering: true })]);
+		const operator = "Run Astra at max\n---\n<protocol>Reply to me in Markdown.</protocol>";
+		const history = renderClassifierProse([message({ role: "user", content: operator, steering: true })]);
 		data.proseBlocks = history.blocks;
 		data.proseMode = "seed";
 		data.subject = history.subject;
 		data.historyComplete = history.historyComplete;
 		const response =
-			'{"scores":{"A":"invalid","B":1.7},"depthWeights":{"1":0},"alerts":{"A":{"authorized":true,"reason":"operator explicitly requested max"}}}';
+			'```json\n{"scores":{"A":"invalid","B":1.7},"depthWeights":{"1":0},"alerts":{"A":{"authorized":true,"reason":"operator explicitly requested max"}}}\n```';
 		const { model, selected, registry, settings } = harness(response);
 		let started = 0;
 		const result = await classifySubagentImportance(data, {
@@ -389,14 +391,85 @@ describe("classifier one-shot Agent invocation", () => {
 			typeof user.content === "string" ? user.content : user.content[0]?.type === "text" ? user.content[0].text : "",
 		);
 		expect(final.agents).toHaveLength(2);
-		expect(final.seed).toContain("Operator: Run Astra at max");
-		expect(final.subject).toBe("Run Astra at max");
+		expect(final.seed).toContain(`Operator: ${operator}`);
+		expect(final.subject).toBe(operator);
 		expect(final.alertCandidates).toHaveLength(2);
 		expect(final.journal).toEqual(data.journal);
 		expect(final.previous).toEqual(data.previous);
 		expect([...result.scores]).toEqual([["B", 1]]);
 		expect([...result.depthWeights!]).toEqual([[1, 0.05]]);
 		expect([...result.alerts!]).toEqual([["A", { authorized: true, reason: "operator explicitly requested max" }]]);
+	});
+
+	it("classifies operator prose ending in protocol lines using the JEV decision reply", async () => {
+		const jev = getBundledModel("typesafe", "jev-1.14.0");
+		if (!jev) throw new Error("Bundled JEV model unavailable");
+		const operator = "Run Astra at max\n---\n<protocol>Reply to me in Markdown.</protocol>";
+		const history = renderClassifierProse([message({ role: "user", content: operator })]);
+		const data = { ...input(), proseBlocks: history.blocks, proseMode: "seed" as const, historyComplete: true };
+		const local = { ...haiku, provider: "local", id: "tiny", api: "local-inference" } as const;
+		const settings = Settings.isolated({
+			modelRoles: { judge: "typesafe/jev-1.14.0", tiny: "local/tiny" },
+			"retry.fallbackChains": { judge: ["@tiny", "anthropic/claude-haiku-4-5"] },
+		});
+		const registry = {
+			getAvailable: () => [jev, local, haiku],
+			standardContextWindow: () => 200_000,
+			getApiKey: async () => "test-key",
+			resolver: () => async () => "test-key",
+			resolveModelHeaders: async () => undefined,
+		} as unknown as ModelRegistry;
+		const wire = spyOn(globalThis, "fetch").mockImplementation(
+			asGlobalFetch(async (url, init) => {
+				expect(String(url)).toEndWith("/v1/systemone");
+				const request = JSON.parse(String(init?.body));
+				expect(request.state.snapshot.seed).toContain(operator);
+				expect(request.state.rubric).toBe(systemPrompt);
+				const score = { type: "score", score: 0.75, probabilities: { "0": 0.25, "1": 0.75 }, confidence: 0.75 };
+				return Response.json({
+					model: jev.id,
+					answers: {
+						"score:A": score,
+						"score:B": score,
+						"depth:1": score,
+						"alert:A": {
+							type: "choice",
+							choice: "authorized",
+							probabilities: { authorized: 0.95, unauthorized: 0.05, uncertain: 0 },
+							confidence: 0.95,
+						},
+						"alert:B": {
+							type: "choice",
+							choice: "unauthorized",
+							probabilities: { authorized: 0.05, unauthorized: 0.95, uncertain: 0 },
+							confidence: 0.95,
+						},
+					},
+					usage: { input_tokens: 5, output_tokens: 1 },
+				});
+			}),
+		);
+		try {
+			const selected = resolveClassifierSelections(settings, registry);
+			expect(selected.map(({ model }) => model.id)).toEqual([jev.id, haiku.id]);
+			const result = await classifySubagentImportance(data, {
+				settings,
+				modelRegistry: registry,
+				selection: selected[0],
+				signal: new AbortController().signal,
+			});
+			expect(result.failure).toBeUndefined();
+			expect(wire).toHaveBeenCalledTimes(1);
+			expect([...result.scores]).toEqual([
+				["A", 0.75],
+				["B", 0.75],
+			]);
+			expect([...result.depthWeights!]).toEqual([[1, 0.75]]);
+			expect(result.alerts?.get("A")?.authorized).toBe(true);
+			expect(result.alerts?.get("B")?.authorized).toBe(false);
+		} finally {
+			wire.mockRestore();
+		}
 	});
 
 	it("preserves a provider failure instead of returning an unexplained empty score map", async () => {

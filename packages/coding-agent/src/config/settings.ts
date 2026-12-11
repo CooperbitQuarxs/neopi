@@ -747,6 +747,80 @@ function migrateKokoroSpeechSettings(raw: RawSettings): void {
 	}
 }
 
+/** Retire the live Classifier role without replacing any explicit Judge configuration in the same layer. */
+function migrateLiveClassifierRole(raw: RawSettings): void {
+	const rolePaths = [
+		["modelRoles"],
+		["roleEffortSelections"],
+		["roleSettings"],
+		["modelTags"],
+		["retry", "fallbackChains"],
+		["retry", "fallbackEffortSelections"],
+	];
+	for (const path of rolePaths) {
+		const key = path.join(".");
+		const legacyKey = `${key}.classifier`;
+		const judgeKey = `${key}.judge`;
+		const nested = getByPath(raw, path);
+		const dotted = path.length > 1 ? raw[key] : undefined;
+		const nestedRoles = isRecord(nested) ? nested : undefined;
+		const dottedRoles = isRecord(dotted) ? dotted : undefined;
+		const roles = { ...dottedRoles, ...nestedRoles };
+		if (!Object.hasOwn(roles, "classifier") && !Object.hasOwn(raw, legacyKey)) continue;
+		if (!Object.hasOwn(roles, "judge")) {
+			roles.judge = Object.hasOwn(raw, judgeKey)
+				? raw[judgeKey]
+				: Object.hasOwn(roles, "classifier")
+					? roles.classifier
+					: raw[legacyKey];
+		}
+		delete roles.classifier;
+		if (dottedRoles) delete raw[key];
+		delete raw[judgeKey];
+		setByPath(raw, path, roles);
+		delete raw[legacyKey];
+	}
+	if (Array.isArray(raw.cycleOrder) && raw.cycleOrder.includes("classifier")) {
+		raw.cycleOrder = raw.cycleOrder.includes("judge")
+			? raw.cycleOrder.filter(role => role !== "classifier")
+			: raw.cycleOrder.map(role => (role === "classifier" ? "judge" : role));
+	}
+
+	const migrateSelector = (selector: string): string =>
+		selector.replace(/(^|,)(\s*)(@|pi\/)classifier(?=[:\s,]|$)/g, "$1$2$3judge");
+	const modelRoles = raw.modelRoles;
+	if (isRecord(modelRoles)) {
+		for (const [role, selector] of Object.entries(modelRoles)) {
+			if (typeof selector === "string") setOwn(modelRoles, role, migrateSelector(selector));
+		}
+	}
+	for (const chains of [getByPath(raw, ["retry", "fallbackChains"]), raw["retry.fallbackChains"]]) {
+		if (!isRecord(chains)) continue;
+		for (const [role, selectors] of Object.entries(chains)) {
+			if (!Array.isArray(selectors)) continue;
+			const migrated = selectors.map(selector =>
+				typeof selector === "string" ? migrateSelector(selector) : selector,
+			);
+			if (migrated.some((selector, index) => selector !== selectors[index])) setOwn(chains, role, migrated);
+		}
+	}
+	for (const efforts of [
+		getByPath(raw, ["retry", "fallbackEffortSelections"]),
+		raw["retry.fallbackEffortSelections"],
+	]) {
+		if (!isRecord(efforts)) continue;
+		for (const selectors of Object.values(efforts)) {
+			if (!isRecord(selectors)) continue;
+			for (const [selector, effort] of Object.entries(selectors)) {
+				const migrated = migrateSelector(selector);
+				if (migrated === selector) continue;
+				if (!Object.hasOwn(selectors, migrated)) setOwn(selectors, migrated, effort);
+				delete selectors[selector];
+			}
+		}
+	}
+}
+
 function stringArrayFromUnknown(value: unknown): string[] {
 	if (typeof value === "string") return [value];
 	if (Array.isArray(value)) return value.filter((item): item is string => typeof item === "string");
@@ -1795,6 +1869,7 @@ export class Settings {
 				)
 			: layers.yaml;
 		assertKnownSettingPaths(parsed);
+		migrateLiveClassifierRole(parsed);
 		for (const setting of allSettings()) {
 			const value = getByPath(parsed, setting.segments);
 			if (value !== undefined) setting.assertWritable(value);
@@ -4149,6 +4224,7 @@ export class Settings {
 		);
 		const source = await settingsTomlSource(this.#agentDir);
 		const toml = source ? parseSettingsToml(source.content, source.filePath) : {};
+		migrateLiveClassifierRole(toml);
 		for (const filename of MAIN_CONFIG_FILENAMES) {
 			const configPath = path.join(this.#agentDir, filename);
 			const loaded = startup
@@ -4260,6 +4336,7 @@ export class Settings {
 		const source = await settingsTomlSource(projectConfigDir);
 		const toml = source ? parseSettingsToml(source.content, source.filePath) : {};
 		const newSources = new Set(projectItems.map(item => item.path).filter(filePath => !files.has(filePath)));
+		migrateLiveClassifierRole(toml);
 		for (const [filePath, stamp] of await checkSettingsFiles(newSources, this.#projectSettingsFiles)) {
 			files.set(filePath, stamp);
 		}
@@ -5172,6 +5249,7 @@ export class Settings {
 		);
 
 		migrateKokoroSpeechSettings(raw);
+		migrateLiveClassifierRole(raw);
 
 		// BM25 tool discovery removal: tools.discoveryMode / tools.essentialOverride /
 		// mcp.discoveryMode / mcp.discoveryDefaultServers are gone with no
@@ -5567,6 +5645,7 @@ export class Settings {
 		const source = await settingsTomlSource(path.dirname(configPath));
 		if (!source) return { loaded: yaml, writePath: yamlWritePath, sourceMatches: !expectedTomlPath };
 		const toml = parseSettingsToml(source.content, source.filePath);
+		migrateLiveClassifierRole(toml);
 		return {
 			loaded: {
 				settings: overlaySettingsToml(yaml.settings ?? {}, toml),

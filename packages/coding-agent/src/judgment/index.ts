@@ -482,6 +482,18 @@ function allowedJudgeCandidates(
 	return provider ? candidates.filter(candidate => candidate.model.provider === provider) : [];
 }
 
+/** Connect a catalog model to its native judgment transport. The caller owns attempt scheduling. */
+export async function connectNativeJudge(
+	registry: ModelRegistry,
+	model: Model,
+	sessionId: string | undefined,
+	signal?: AbortSignal,
+): Promise<NativeJudge> {
+	const apiKey = registry.resolver(model, sessionId);
+	const headers = await registry.resolveModelHeaders(model, signal);
+	return createNativeJudge(model, { apiKey, headers });
+}
+
 /** Resolve a live judge-role chain. Candidates resolve lazily and are reused for {@link CANDIDATE_TTL_MS}. With `deps.leadModel`, that model is tried first. */
 export function resolveJudge(deps: JudgeDeps): ChainJudge {
 	return new ChainJudge(deps);
@@ -873,15 +885,14 @@ export class ChainJudge implements Judge {
 			return new TextJudge(new LocalTextBackend(model.id, attempt => this.#report(attempt)));
 		}
 		if (!(await this.#deps.registry.getApiKey(model, this.#deps.sessionId, { signal }))) return undefined;
-		const apiKey = this.#deps.registry.resolver(model, this.#deps.sessionId);
 		if (isJudgmentApi(model.api)) {
-			const headers = await this.#deps.registry.resolveModelHeaders(model, signal);
-			const judge = createNativeJudge(model, { apiKey, headers });
+			const judge = await connectNativeJudge(this.#deps.registry, model, this.#deps.sessionId, signal);
 			return withCandidateSignal(
 				nativeJudge(judge, model, this.#deps.cache, attempt => this.#report(attempt)),
 				signal,
 			);
 		}
+		const apiKey = this.#deps.registry.resolver(model, this.#deps.sessionId);
 		// Resolve metadata after getApiKey so the session-sticky credential is recorded first.
 		const metadata = this.#deps.metadataResolver?.(model.provider);
 		const effort =
