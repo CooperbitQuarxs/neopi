@@ -306,7 +306,14 @@ import {
 } from "@oh-my-pi/pi-tui/thinking";
 import { isAttachmentOnlyTitleInput, isLowSignalTitleInput } from "../tiny/text";
 import type { ImageAttachmentEntry, ToolSession } from "../tools";
-import { listEnabledTools, type ToolCatalogSession, toolCatalogDocs, toolCatalogListing } from "../tools/tool-catalog";
+import {
+	listEnabledTools,
+	listToolInventory,
+	type ToolCatalogEntry,
+	type ToolCatalogSession,
+	toolCatalogDocs,
+	toolCatalogListing,
+} from "../tools/tool-catalog";
 import { toolSummary } from "../tools/xdev";
 import { resolveApproval } from "../tools/approval";
 import { type ApprovalGrantStore, getApprovalGrants } from "../tools/approval-cache";
@@ -8904,6 +8911,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			name: tool.name,
 			description: toolSummary(tool),
 		}));
+	}
+
+	getToolInventory(): ToolCatalogEntry[] {
+		return listToolInventory(
+			this.#toolCatalogSource(),
+			new Set(this.getMountedXdevToolNames()),
+			new Set(this.getEvalBoundToolNames()),
+			this.#tools.deviceOnlyWrite,
+		);
 	}
 
 	getToolCatalogDocs(name?: string): string {

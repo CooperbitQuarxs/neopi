@@ -1,4 +1,4 @@
-import { provenanceGlyph, provenanceSuffix } from "../theme/provenance";
+import { provenanceGlyph, provenanceSuffix, uiProvenanceSuffix } from "../theme/provenance";
 import { slugify } from "@oh-my-pi/pi-utils";
 import { getLocale, t, type Locale } from "@oh-my-pi/pi-utils/i18n";
 import type { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
@@ -42,6 +42,7 @@ import {
 	type SettingTab,
 	type SettingsHost,
 	type SettingsDisplayEntry,
+	type SettingsToolEntry,
 } from "./settings-defs";
 import type { TspPrefsControl, TspPrefsProps } from "@oh-my-pi/pi-wire";
 import { prefsSectionId, type SettingsListNavigationState } from "../components/settings-list";
@@ -64,7 +65,7 @@ import { editorKey } from "../chrome/keybinding-hints";
 import type { DescribeContext, NativeChild, NativeNode, NativeUiEvent } from "../native/node";
 import { col, node, span, text } from "../native/describe";
 import { actionHint, hintsRow, type NativeHint, overlayCard } from "../native/overlay";
-import { styledSpans } from "../native/spans";
+import { plainLine, styledSpans } from "../native/spans";
 import { sameItems } from "../native/memo";
 import {
 	MenuKeyReader,
@@ -98,6 +99,13 @@ const PREVIEWED_SETTINGS = new Set([
 /** The byte a cancel key sends: native menu closes go through the same cancel handling as the key. */
 const ESCAPE = "\x1b";
 
+const TOOL_ROW_PREFIX = "__tool:";
+const TOOL_GROUPS = ["In This Session", "Other Tools"] as const;
+
+function settingItemTab(item: SettingItem, entries: readonly SettingsDisplayEntry[]): SettingTab | undefined {
+	return item.id.startsWith(TOOL_ROW_PREFIX) ? "tools" : getSettingDef(entries, item.id)?.tab;
+}
+
 /** Footer hint set of the settings overlay, by what currently owns the keys. */
 type SettingsHintMode = "search" | "search-results" | "plugins" | "sections" | "rows" | "rows-sections";
 
@@ -115,19 +123,19 @@ function settingsTabsNode(tabs: readonly Tab[], active: string | undefined): Nat
 }
 
 /** Footer hints for `mode`, mirroring the ANSI footer line. */
-function settingsHintsNode(mode: SettingsHintMode, scoped: boolean): NativeNode {
+function settingsHintsNode(mode: SettingsHintMode, scoped: boolean, toolLink: boolean): NativeNode {
 	const confirmKeys: readonly KeyName[] = actionHint("tui.select.confirm", "")?.keys ?? [];
+	const openToolSettings = toolLink ? actionHint("tui.select.confirm", t("settings.tools.open_settings")) : undefined;
 	const close = actionHint("tui.select.cancel", t("settings.selector.close"));
 	const switchTabs: NativeHint = { keys: ["left", "right"], label: t("settings.selector.switch_tabs") };
-	const unset: NativeHint | undefined = scoped
-		? { keys: ["backspace"], label: t("settings.selector.unset") }
-		: undefined;
+	const unset: NativeHint | undefined =
+		scoped && !toolLink ? { keys: ["backspace"], label: t("settings.selector.unset") } : undefined;
 	let hints: (NativeHint | undefined)[];
 	switch (mode) {
 		case "search":
 		case "search-results":
 			hints = [
-				actionHint("tui.select.confirm", t("settings.selector.change")),
+				openToolSettings ?? actionHint("tui.select.confirm", t("settings.selector.change")),
 				mode === "search-results" ? unset : undefined,
 				{ keys: ["tab"], label: t("settings.selector.jump_tabs") },
 				actionHint("tui.select.cancel", t("settings.selector.exit_search")),
@@ -147,7 +155,7 @@ function settingsHintsNode(mode: SettingsHintMode, scoped: boolean): NativeNode 
 		case "rows":
 		case "rows-sections":
 			hints = [
-				{ keys: [...confirmKeys, "space"], label: t("settings.selector.change") },
+				openToolSettings ?? { keys: [...confirmKeys, "space"], label: t("settings.selector.change") },
 				unset,
 				...(mode === "rows-sections"
 					? [{ keys: ["tab"], label: t("settings.selector.jump_sections") } satisfies NativeHint, switchTabs]
@@ -167,7 +175,7 @@ interface SettingsNativeMemo {
 	tabs?: { tabs: readonly Tab[]; active: string | undefined; node: NativeNode };
 	search?: { input: Input; count: number; locale: Locale; node: NativeNode };
 	preview?: { source: string; node: NativeNode };
-	hints: Partial<Record<SettingsHintMode, NativeNode>>;
+	hints: Partial<Record<`${SettingsHintMode}:${boolean}`, NativeNode>>;
 	root?: { children: readonly NativeChild[]; node: NativeNode };
 }
 
@@ -805,6 +813,8 @@ function getSettingsTabs(): Tab[] {
  */
 export interface SettingsRuntimeContext {
 	settings: SettingsHost;
+	/** Live catalogue, independent of the scope being edited. */
+	tools?: () => readonly SettingsToolEntry[];
 	plugins: PluginSettingsHost;
 	/** Available thinking levels (from session) */
 	availableThinkingLevels: Effort[];
@@ -873,6 +883,7 @@ export class SettingsSelectorComponent implements Component {
 	readonly #native: SettingsNativeMemo = { hints: {} };
 	/** Changed-setting counts per tab for the native page nav, cleared whenever the items rebuild. */
 	readonly #changedCounts = new Map<SettingTab, number>();
+	#tools: readonly SettingsToolEntry[] = [];
 	#currentList: SettingsList | null = null;
 	#searchList: SettingsList | null = null;
 	#pluginComponent: PluginSettingsComponent | null = null;
@@ -1028,9 +1039,11 @@ export class SettingsSelectorComponent implements Component {
 		const confirm = editorKey("tui.select.confirm");
 		const cancel = editorKey("tui.select.cancel");
 		const tab = formatKeyHint("tab");
-		const unset = this.#context.settings.resolve
-			? ` · ${formatKeyHint("backspace")} ${t("settings.selector.unset")}`
-			: "";
+		const toolRow = this.#displayList?.getSelectedItem()?.id.startsWith(TOOL_ROW_PREFIX);
+		const unset =
+			!toolRow && this.#context.settings.resolve
+				? ` · ${formatKeyHint("backspace")} ${t("settings.selector.unset")}`
+				: "";
 		if (this.#searchList) {
 			return this.#search.focused
 				? t("settings.selector.search_focused_hint", { confirm, cancel })
@@ -1048,6 +1061,7 @@ export class SettingsSelectorComponent implements Component {
 			return t("settings.selector.sections_hint", { tab, confirm, cancel });
 		}
 		const nav = t(this.#hasSectionJump ? "settings.selector.nav_sections" : "settings.selector.nav_tabs", { tab });
+		if (toolRow) return t("settings.tools.rows_hint", { confirm, nav, cancel });
 		return t("settings.selector.rows_hint", {
 			confirm,
 			unset,
@@ -1102,6 +1116,7 @@ export class SettingsSelectorComponent implements Component {
 	 */
 	render(width: number): readonly string[] {
 		this.#refreshLocale();
+		this.#refreshTools();
 		const height = Math.max(14, process.stdout.rows || 40);
 		const innerWidth = Math.max(1, width - 4);
 		const hints = menuHintLines(
@@ -1178,6 +1193,7 @@ export class SettingsSelectorComponent implements Component {
 	 */
 	describe(cx: DescribeContext): NativeNode {
 		this.#refreshLocale();
+		this.#refreshTools();
 		if (this.#help.open) return this.#help.describe();
 		return cx.supports("prefs") ? this.#describePrefs() : this.#describeCard();
 	}
@@ -1222,19 +1238,26 @@ export class SettingsSelectorComponent implements Component {
 			sections = list.prefsSections(
 				item => {
 					const def = getSettingDef(entries, item.id);
-					const group = def?.group ?? "General";
+					const group = item.id.startsWith(TOOL_ROW_PREFIX)
+						? TOOL_GROUPS[item.muted ? 1 : 0]
+						: (def?.group ?? "General");
 					const id = prefsSectionId(group);
-					const title = settingsGroupLabel(group);
-					return searching && def ? { id: `${def.tab}/${id}`, title, page: def.tab } : { id, title };
+					const title = plainLine(this.#groupLabel(group));
+					const page = searching ? settingItemTab(item, entries) : undefined;
+					return page ? { id: `${page}/${id}`, title, page } : { id, title };
 				},
-				item => this.#prefsControl(item.id, item.currentValue),
+				item =>
+					item.id.startsWith(TOOL_ROW_PREFIX)
+						? { k: "action", label: item.currentValue, act: "tool-settings" }
+						: this.#prefsControl(item.id, item.currentValue),
 			);
 			const at = list.prefsFocus();
-			const focusedDef = at.section ? getSettingDef(entries, list.getSelectedItem()?.id ?? "") : undefined;
-			const focusedGroup = prefsSectionId(focusedDef?.group ?? "General");
-			focus =
-				at.row ??
-				(at.section ? (searching && focusedDef ? `${focusedDef.tab}/${focusedGroup}` : focusedGroup) : null);
+			const focused = list.getSelectedItem();
+			const page = searching && focused ? settingItemTab(focused, entries) : undefined;
+			const toolSection = at.section && TOOL_GROUPS.find(group => this.#groupLabel(group) === at.section);
+			const group = toolSection || (focused ? getSettingDef(entries, focused.id)?.group : undefined) || "General";
+			const id = prefsSectionId(group);
+			focus = at.row ?? (at.section ? (page ? `${page}/${id}` : id) : null);
 			editing = list.prefsEditing(id => this.#inlineMenu(id));
 			const open = list.openSubmenu;
 			if (open && !editing) {
@@ -1438,6 +1461,8 @@ export class SettingsSelectorComponent implements Component {
 				} else if (event.act === "close") {
 					if (event.value === undefined) this.#callbacks.onCancel();
 					else if (list?.openSubmenu?.id === event.value) list.handleInput(ESCAPE);
+				} else if (event.act === "tool-settings" && event.value?.startsWith(TOOL_ROW_PREFIX)) {
+					list?.handleNativeEvent({ type: "activate", key: event.key, item: event.value });
 				} else if (event.act === "edit" && event.value) {
 					list?.openSubmenuFor(event.value);
 				}
@@ -1459,7 +1484,8 @@ export class SettingsSelectorComponent implements Component {
 				return;
 			}
 			case "activate":
-				list?.openSubmenuFor(event.item);
+				if (event.item.startsWith(TOOL_ROW_PREFIX)) list?.handleNativeEvent(event);
+				else list?.openSubmenuFor(event.item);
 				return;
 			case "change":
 				if (list) this.#applyPrefsChange(list, event.item, event.value);
@@ -1670,8 +1696,11 @@ export class SettingsSelectorComponent implements Component {
 					: this.#hasSectionJump
 						? "rows-sections"
 						: "rows";
-		memo.hints[mode] ??= settingsHintsNode(mode, this.#context.settings.resolve !== undefined);
-		children.push(memo.hints[mode]);
+		const toolLink =
+			mode !== "search" && mode !== "sections" && this.#displayList?.getSelectedItem()?.activate !== undefined;
+		const hintKey = `${mode}:${toolLink}` as const;
+		memo.hints[hintKey] ??= settingsHintsNode(mode, this.#context.settings.resolve !== undefined, toolLink);
+		children.push(memo.hints[hintKey]);
 
 		if (memo.root && sameItems(memo.root.children, children)) return memo.root.node;
 		const root = overlayCard("omp.overlay.settings", t("settings.selector.title"), children);
@@ -1768,6 +1797,7 @@ export class SettingsSelectorComponent implements Component {
 		this.#preSearchTabId = this.#currentTabId;
 		this.#preSearchList = this.#currentList?.navigationSnapshot();
 		this.#searchCorpora = null;
+		this.#tools = this.#context.tools?.() ?? [];
 		this.#search.setValue(initialQuery);
 		this.#search.focused = true;
 		const list = new SettingsList(
@@ -1811,6 +1841,7 @@ export class SettingsSelectorComponent implements Component {
 		let total = 0;
 		this.#searchCorpora ??= SETTING_TABS.map(tab => {
 			const candidates: SettingItem[] = [];
+			if (tab === "tools") candidates.push(...this.#tools.map(tool => this.#toolItem(tool)));
 			for (const def of getSettingsForTab(this.#context.settings.entries, tab)) {
 				const item = this.#defToItem(def);
 				if (item) candidates.push(item);
@@ -1868,8 +1899,7 @@ export class SettingsSelectorComponent implements Component {
 	#endSearch(jumpToSelection: boolean): void {
 		if (!this.#searchList) return;
 		const selected = jumpToSelection ? this.#searchList.getSelectedItem() : undefined;
-		const selectedDef = selected ? getSettingDef(this.#context.settings.entries, selected.id) : undefined;
-		const targetTab: SettingTab | "plugins" = selectedDef?.tab ?? this.#preSearchTabId;
+		const targetTab = (selected && settingItemTab(selected, this.#context.settings.entries)) ?? this.#preSearchTabId;
 		const previousList = this.#preSearchList;
 		this.#preSearchList = undefined;
 
@@ -1883,8 +1913,8 @@ export class SettingsSelectorComponent implements Component {
 		this.#tabBar.setTabs(this.#tabs, targetTab);
 		this.#switchToTab(targetTab);
 		if (!jumpToSelection && previousList) this.#currentList?.restoreNavigation(previousList);
-		if (selectedDef) {
-			this.#currentList?.selectItem(selectedDef.path);
+		if (selected) {
+			this.#currentList?.selectItem(selected.id);
 		}
 	}
 
@@ -1923,8 +1953,8 @@ export class SettingsSelectorComponent implements Component {
 
 	#syncTabBarToSelection(item: SettingItem | undefined): void {
 		if (!this.#hasSearchResults || !item) return;
-		const def = getSettingDef(this.#context.settings.entries, item.id);
-		if (def) this.#tabBar.setActiveById(def.tab);
+		const tab = settingItemTab(item, this.#context.settings.entries);
+		if (tab) this.#tabBar.setActiveById(tab);
 	}
 
 	/** Value-change dispatch for the search result list (any tab's setting). */
@@ -2353,6 +2383,7 @@ export class SettingsSelectorComponent implements Component {
 	 * Show a settings tab using definitions.
 	 */
 	#showSettingsTab(tabId: SettingTab): void {
+		if (tabId === "tools") this.#tools = this.#context.tools?.() ?? [];
 		const defs = getSettingsForTab(this.#context.settings.entries, tabId);
 
 		const items = this.#buildItemsForDefs(defs);
@@ -2406,6 +2437,15 @@ export class SettingsSelectorComponent implements Component {
 	#buildItemsForDefs(defs: SettingDef[]): SettingItem[] {
 		this.#changedCounts.clear();
 		const items: SettingItem[] = [];
+		if (this.#currentTabId === "tools") {
+			for (const group of TOOL_GROUPS) {
+				const available = group === TOOL_GROUPS[0];
+				const rows = this.#tools.filter(tool => tool.available === available);
+				if (rows.length === 0) continue;
+				items.push({ id: `__heading:${group}`, label: this.#groupLabel(group), currentValue: "", heading: true });
+				for (const tool of rows) items.push(this.#toolItem(tool));
+			}
+		}
 		let lastGroup: string | undefined;
 		for (const def of defs) {
 			const item = this.#defToItem(def);
@@ -2422,6 +2462,68 @@ export class SettingsSelectorComponent implements Component {
 			items.push(item);
 		}
 		return items;
+	}
+
+	#groupLabel(group: string): string {
+		return (
+			settingsGroupLabel(group) +
+			(TOOL_GROUPS.some(candidate => candidate === group)
+				? uiProvenanceSuffix("features", "settings-tool-catalogue", true)
+				: "")
+		);
+	}
+
+	#toolItem(tool: SettingsToolEntry): SettingItem {
+		const def = getSettingDef(this.#context.settings.entries, tool.setting);
+		const target = def && (!def.condition || def.condition()) ? def : undefined;
+		const destination =
+			target &&
+			[t(`settings.tab.${target.tab}.label`), target.group && settingsGroupLabel(target.group), target.label]
+				.filter(Boolean)
+				.join(" › ");
+		return {
+			id: TOOL_ROW_PREFIX + tool.name,
+			label: plainLine(tool.name),
+			currentValue: tool.status,
+			description: [
+				destination && t("settings.tools.link", { confirm: editorKey("tui.select.confirm"), destination }),
+				plainLine(tool.description),
+			]
+				.filter(Boolean)
+				.join("\n"),
+			muted: !tool.available,
+			activate: target && (() => this.#followToolSetting(target)),
+		};
+	}
+
+	#followToolSetting(def: SettingDef): void {
+		const before = this.navigationSnapshot();
+		if (this.#searchList) this.#endSearch(false);
+		this.#tabBar.selectTab(def.tab);
+		this.#currentList?.selectItem(def.path);
+		if (!this.#restoringNavigation) this.onNavigationVisit?.(`${def.tab}:${def.path}`, before);
+	}
+
+	/** The session can register or re-route tools while Settings is open, e.g. deferred MCP. */
+	#refreshTools(): void {
+		if (!this.#context.tools || (this.#currentTabId !== "tools" && !this.#searchList)) return;
+		const next = this.#context.tools();
+		if (
+			next.length === this.#tools.length &&
+			next.every((tool, i) => {
+				const previous = this.#tools[i]!;
+				return (
+					tool.name === previous.name &&
+					tool.available === previous.available &&
+					tool.status === previous.status &&
+					tool.description === previous.description &&
+					tool.setting === previous.setting
+				);
+			})
+		)
+			return;
+		this.#tools = next;
+		this.#refreshItems();
 	}
 
 	/** Re-evaluate condition gates against the current settings and refresh the active list. */
@@ -2571,6 +2673,7 @@ export class SettingsSelectorComponent implements Component {
 		if (!action && !vimPrefix && matchesKey(data, "backspace") && this.#context.settings.resolve) {
 			const list = this.#displayList;
 			if (list && !list.sectionFocused) {
+				if (list.getSelectedItem()?.id.startsWith(TOOL_ROW_PREFIX)) return;
 				const item = list.getHoveredItem() ?? list.getSelectedItem();
 				const def = item && getSettingDef(this.#context.settings.entries, item.id);
 				if (def) this.#unsetSetting(def, list);

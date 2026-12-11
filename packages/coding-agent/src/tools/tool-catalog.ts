@@ -2,7 +2,7 @@ import { normalizeTools } from "@oh-my-pi/pi-agent-core";
 import { toolWireSchema } from "@oh-my-pi/pi-ai";
 import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
 import { getPromptAsset } from "../prompts/catalog";
-import { BUILTIN_TOOL_NAMES, HIDDEN_TOOL_NAMES } from "./builtin-names";
+import { BUILTIN_TOOL_NAMES, HIDDEN_TOOL_NAMES, isMCPToolName } from "./builtin-names";
 import { editDistance } from "../utils/edit-distance";
 import type { Tool, ToolSession } from "./index";
 import { cfgToolsIntentTracing } from "./settings";
@@ -37,6 +37,46 @@ export function listEnabledTools(session: ToolCatalogSession): Tool[] {
 			? enabled.has(tool.name)
 			: session.isToolActive?.(tool.name) === true || session.xdev?.mountedNames.has(tool.name) === true,
 	);
+}
+
+export interface ToolCatalogEntry {
+	name: string;
+	description?: string;
+	wireName?: string;
+	origin: "builtin" | "mcp" | "registered";
+	route?: "direct" | "xd" | "eval" | "device-write";
+	registered: boolean;
+}
+
+/** The current session's inventory, including known tools that were not installed or enabled. */
+export function listToolInventory(
+	session: ToolCatalogSession,
+	mountedNames: ReadonlySet<string>,
+	evalNames: ReadonlySet<string>,
+	deviceOnlyWrite: boolean,
+): ToolCatalogEntry[] {
+	const registry = session.toolRegistry ?? session.xdev?.tools;
+	const enabled = new Set(listEnabledTools(session).map(tool => tool.name));
+	const builtins = new Set<string>([...BUILTIN_TOOL_NAMES, ...HIDDEN_TOOL_NAMES]);
+	const names = new Set([...builtins, ...(registry?.keys() ?? [])]);
+	return Array.from(names, name => {
+		const tool = registry?.get(name);
+		let route: ToolCatalogEntry["route"];
+		if (enabled.has(name)) {
+			if (evalNames.has(name)) route = "eval";
+			else if (mountedNames.has(name)) route = "xd";
+			else if (name === "write" && deviceOnlyWrite) route = "device-write";
+			else route = "direct";
+		}
+		return {
+			name,
+			description: tool && toolSummary(tool),
+			wireName: tool?.customWireName,
+			origin: builtins.has(name) ? "builtin" : isMCPToolName(name) ? "mcp" : "registered",
+			route,
+			registered: tool !== undefined,
+		};
+	});
 }
 
 export function toolCatalogListing(session: ToolCatalogSession): string {

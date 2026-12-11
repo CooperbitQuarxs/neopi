@@ -917,6 +917,11 @@ export class SessionTools {
 		return [...this.#evalBoundNames];
 	}
 
+	/** Whether write is limited to device calls and session scratch. */
+	get deviceOnlyWrite(): boolean {
+		return this.#isDeviceOnlyWrite?.() === true;
+	}
+
 	/** Whether the edit tool is registered. */
 	get hasEditTool(): boolean {
 		return this.#toolRegistry.has("edit");
