@@ -25,7 +25,7 @@ import {
 	visibleWidth,
 } from "../index";
 import { MenuHelp, menuHintLines } from "../components/menu-hints";
-import { adjacentScope, ScopeSection } from "../components/scope-section";
+import { adjacentScope, scopeLabel, ScopeSection } from "../components/scope-section";
 import { ScrollView } from "../components/scroll-view";
 import type { ShapeTarget } from "@oh-my-pi/snapcompact";
 import type {
@@ -956,6 +956,7 @@ export class SettingsSelectorComponent implements Component {
 	#stopReload?: () => void;
 	#stopPersonaSelectionChange?: () => void;
 	#editingSetting?: { path: string; baseline: string | undefined; changedElsewhere: boolean };
+	#historyFeedback?: string;
 	readonly #menuKeys = new MenuKeyReader();
 	readonly #help = new MenuHelp();
 	readonly #scopeSection: ScopeSection;
@@ -972,6 +973,7 @@ export class SettingsSelectorComponent implements Component {
 	#tabRowCount = 0;
 	#contentRowStart = 0;
 	#contentRowCount = 0;
+	#contentLineOffset = 0;
 	#sidebarWidth: number;
 	#locale = getLocale();
 	readonly #context: SettingsRuntimeContext;
@@ -1155,7 +1157,7 @@ export class SettingsSelectorComponent implements Component {
 			this.#help.open ||
 			this.#externalEditPending ||
 			this.#applyPending ||
-			(this.#searchList ?? this.#currentList)?.hasOpenSubmenu() === true
+			this.#displayList?.hasOpenSubmenu() === true
 		);
 	}
 
@@ -1339,15 +1341,17 @@ export class SettingsSelectorComponent implements Component {
 		const scopeLines = this.#showScope
 			? [row(this.#scopeSection.render(innerWidth, false), width), divider(width)]
 			: [];
-		const valuesLines = values
-			? [
-					...settingsValuesRows(values, Math.max(1, innerWidth - 2)).map(line =>
-						row(theme.fg("muted", line), width),
-					),
-					divider(width),
-				]
-			: [];
-		const feedback = this.#getReloadConflict() ?? this.#personaFeedback;
+		const valuesLines =
+			this.#showScope && list
+				? [
+						...settingsValuesRows(values, Math.max(1, innerWidth - 2)).map(line =>
+							row(theme.fg("muted", line), width),
+						),
+						divider(width),
+					]
+				: [];
+		const feedback =
+			this.#pendingOperationReason() ?? this.#getReloadConflict() ?? this.#historyFeedback ?? this.#personaFeedback;
 		const hints = menuHintLines(
 			editing ? (feedback ?? "") : this.#footerWithChrome(feedback ?? this.#footerHintText(), !!inspected),
 			innerWidth,
@@ -1372,6 +1376,7 @@ export class SettingsSelectorComponent implements Component {
 		const contentRows = bodyRows - (helpRows > 0 ? helpRows + 1 : 0);
 		this.#contentRowStart = 1 + scopeLines.length + valuesLines.length + tabLines.length + 1 + (showSearch ? 1 : 0);
 		this.#contentRowCount = contentRows;
+		this.#contentLineOffset = 0;
 
 		let contentLines: readonly string[];
 		if (list) {
@@ -1380,6 +1385,9 @@ export class SettingsSelectorComponent implements Component {
 			if (submenu && "setAvailableRows" in submenu && typeof submenu.setAvailableRows === "function")
 				submenu.setAvailableRows(contentRows);
 			contentLines = list.render(innerWidth);
+			if (submenu && contentLines.length > contentRows) {
+				return this.#renderTightEditor(width, height, list, submenu, feedback);
+			}
 			const pointer = this.#hoverPoint;
 			if (hovered && pointer && list.hoverTest(pointer.row - this.#contentRowStart, pointer.col) !== hovered.id) {
 				list.setHoverItem(null);
@@ -1420,6 +1428,38 @@ export class SettingsSelectorComponent implements Component {
 		return this.#help.render(out, width);
 	}
 
+	/** An editor's controls take priority over the parent tabs, inspector, and preview. */
+	#renderTightEditor(
+		width: number,
+		height: number,
+		list: SettingsList,
+		editor: Component,
+		feedback: string | undefined,
+	): string[] {
+		const innerWidth = Math.max(1, width - 4);
+		const hints = feedback ? menuHintLines(feedback, innerWidth, "") : [];
+		const out = [topBorder(width, t("settings.selector.title"))];
+		this.#scopeRow = this.#showScope ? out.length : -1;
+		if (this.#showScope) out.push(row(this.#scopeSection.render(innerWidth, false), width), divider(width));
+		const rows = Math.max(1, height - out.length - hints.length - 1);
+		list.setMaxVisible(rows);
+		if ("setAvailableRows" in editor && typeof editor.setAvailableRows === "function") editor.setAvailableRows(rows);
+		const lines = list.render(innerWidth);
+		let field = editor;
+		while (field instanceof Container && field.children.length === 1) field = field.children[0]!;
+		// Long form help is above its input. Keep the input, following
+		// spacer and validation message in view before showing that prose.
+		const inputRow = field instanceof TextFormField ? lines.findIndex((_, i) => field.controlLineAt(i) === 0) : -1;
+		const start = Math.max(0, inputRow + (field instanceof TextFormField && field.hasError ? 3 : 1) - rows);
+		this.#contentRowStart = out.length;
+		this.#contentRowCount = rows;
+		this.#contentLineOffset = start;
+		for (let index = 0; index < rows; index++) out.push(row(lines[start + index] ?? "", width));
+		for (const hint of hints) out.push(row(theme.fg("dim", hint), width));
+		out.push(bottomBorder(width));
+		return out;
+	}
+
 	/**
 	 * Over a live session the native page is its own sheet: the backend puts
 	 * it in `layer`, where a terminal with the `aside` feature docks it at the
@@ -1448,14 +1488,14 @@ export class SettingsSelectorComponent implements Component {
 		return cx.supports("prefs") ? this.#describePrefs() : this.#describeCard();
 	}
 
-	#nativeChrome(): SettingsNativeMemo["chrome"] {
+	#nativeChrome(includeValues: boolean): SettingsNativeMemo["chrome"] {
 		if (!this.#showScope) return undefined;
-		const inspected = this.#inspectedItem();
-		const values = this.#inspectedValues(inspected);
+		const values = includeValues ? this.#inspectedValues(this.#inspectedItem()) : undefined;
 		const valuesText = values ? settingsValuesText(values, 42) : undefined;
 		const signature = JSON.stringify([this.#locale, this.#context.settings.scope, this.#scopeLocked, valuesText]);
 		if (this.#native.chrome?.signature === signature) return this.#native.chrome;
-		const children = [this.#scopeSection.describe(), keyed(node("rule"), "after-scope")];
+		const scope = [this.#scopeSection.describe(), keyed(node("rule"), "after-scope")];
+		const children = [...scope];
 		if (valuesText) {
 			children.push(
 				keyed(text([span(valuesText, "muted")], { wrap: "word", role: "omp.settings.values" }), "values"),
@@ -1465,7 +1505,7 @@ export class SettingsSelectorComponent implements Component {
 		return (this.#native.chrome = {
 			signature,
 			children,
-			prefs: node("col", { slot: `section:${PREFS_CHROME}`, gap: "xs" }, children, PREFS_CHROME),
+			prefs: node("col", { slot: `section:${PREFS_CHROME}`, gap: "xs" }, scope, PREFS_CHROME),
 		});
 	}
 
@@ -1573,6 +1613,21 @@ export class SettingsSelectorComponent implements Component {
 			const group = toolSection || (focused ? getSettingDef(entries, focused.id)?.group : undefined) || "General";
 			const id = prefsSectionId(group);
 			focus = at.row ?? (at.section ? (page ? `${page}/${id}` : id) : null);
+			const values = this.#inspectedValues(focused);
+			if (this.#showScope && at.row) {
+				const scope = t("settings.inspector.write_scope", {
+					scope: scopeLabel(this.#context.settings.scope ?? "global"),
+				});
+				const inspection = values ? `${scope} · ${settingsValuesText(values, 20)}` : scope;
+				// Tern scrolls section slots with the document. Its row hint
+				// keeps the inspector next to keyboard focus even at the end.
+				for (const section of sections) {
+					const row = section.rows.find(row => row.id === at.row);
+					if (!row) continue;
+					row.hint = row.hint ? `${inspection} — ${row.hint}` : inspection;
+					break;
+				}
+			}
 			editing = list.prefsEditing(id => this.#inlineMenu(id));
 			const open = list.openSubmenu;
 			if (open && !editing) {
@@ -1603,7 +1658,7 @@ export class SettingsSelectorComponent implements Component {
 			}
 			children.push(memo.prefsPreview.node);
 		}
-		const chrome = this.#nativeChrome();
+		const chrome = this.#nativeChrome(false);
 		if (chrome) {
 			// Preferences places a section-slot child even when its section has
 			// no rows. Reserve the first section for shared Settings chrome.
@@ -1626,7 +1681,7 @@ export class SettingsSelectorComponent implements Component {
 					: searching
 						? undefined
 						: (pluginPage?.lead ?? (tab ? t(`settings.tab.${tab}.lead`) : undefined)),
-				this.#applyFeedback,
+				this.#pendingOperationReason() ?? this.#historyFeedback ?? this.#applyFeedback,
 				this.#personaFeedback,
 				this.#getReloadConflict(),
 			]
@@ -1772,6 +1827,10 @@ export class SettingsSelectorComponent implements Component {
 				return;
 		}
 		if (event.type === "action" && event.act === "close" && event.value === undefined) {
+			if (this.#pendingOperationReason()) {
+				this.#requestClose();
+				return;
+			}
 			if (
 				(this.#searchList && (this.#search.focused || this.#searchQuery.length > 0)) ||
 				list?.filterFocused ||
@@ -1800,7 +1859,7 @@ export class SettingsSelectorComponent implements Component {
 				if (event.act === "page" && event.value) {
 					this.#showPage(event.value);
 				} else if (event.act === "close") {
-					if (event.value === undefined) this.#callbacks.onCancel();
+					if (event.value === undefined) this.#requestClose();
 					else if (list?.openSubmenu?.id === event.value) list.handleInput(ESCAPE);
 				} else if (event.act === "tool-settings" && event.value?.startsWith(TOOL_ROW_PREFIX)) {
 					list?.handleNativeEvent({ type: "activate", key: event.key, item: event.value });
@@ -1859,10 +1918,12 @@ export class SettingsSelectorComponent implements Component {
 				return;
 			case "enum": {
 				if (typeof value !== "string") return;
-				// A committed native pick closes the menu, even while its filter owns Escape.
 				const open = list.openSubmenu;
-				if (open?.id === id && open.component instanceof SelectFormField) open.component.selectList.onCancel?.();
-				list.applyValue(id, value);
+				if (open?.id === id && open.component instanceof SelectFormField) {
+					open.component.selectList.handleNativeEvent({ type: "activate", key: "", item: value });
+				} else {
+					list.applyValue(id, value);
+				}
 				return;
 			}
 			case "submenu": {
@@ -1962,7 +2023,7 @@ export class SettingsSelectorComponent implements Component {
 		}
 		const searching = this.#hasSearchResults;
 		const children: NativeChild[] = [];
-		children.push(...(this.#nativeChrome()?.children ?? []));
+		children.push(...(this.#nativeChrome(true)?.children ?? []));
 
 		const active = this.#tabBar.getActiveTab()?.id;
 		if (memo.tabs?.tabs !== this.#tabs || memo.tabs.active !== active) {
@@ -2031,7 +2092,9 @@ export class SettingsSelectorComponent implements Component {
 		}
 
 		if (!editing) children.push(this.#nativeFooter(!!inspected));
-		if (this.#personaFeedback) children.push(text([span(this.#personaFeedback, "muted")]));
+		const feedback =
+			this.#pendingOperationReason() ?? this.#historyFeedback ?? this.#applyFeedback ?? this.#personaFeedback;
+		if (feedback) children.push(keyed(text([span(feedback, "muted")]), "operation"));
 
 		if (memo.root && sameItems(memo.root.children, children)) return memo.root.node;
 		const root = overlayCard("omp.overlay.settings", t("settings.selector.title"), children);
@@ -2058,7 +2121,7 @@ export class SettingsSelectorComponent implements Component {
 			return;
 		}
 		if ((event.type !== "select" && event.type !== "activate") || event.key !== "tabs") return;
-		if ((this.#searchList ?? this.#currentList)?.hasOpenSubmenu()) return;
+		if (this.#displayList?.hasOpenSubmenu()) return;
 		this.#tabBar.selectTab(event.item);
 	}
 
@@ -2085,7 +2148,7 @@ export class SettingsSelectorComponent implements Component {
 		// An open submenu owns the pointer: wheel, hover, and clicks route into
 		// it (text-input submenus ignore routed events).
 		if (list?.hasOpenSubmenu()) {
-			if (overContent) list.routeSubmenuMouse(event, contentLine, innerCol);
+			if (overContent) list.routeSubmenuMouse(event, contentLine + this.#contentLineOffset, innerCol);
 			return true;
 		}
 
@@ -2434,8 +2497,17 @@ export class SettingsSelectorComponent implements Component {
 						? value => options.find(option => option.value === value)?.label ?? value
 						: undefined,
 					menu: (cv, done) =>
-						createSettingsSelectField(def.label, def.description, options ?? enumOptions(def), cv, done, () =>
-							done(),
+						this.#editSetting(def.path, done, (finish, canWrite) =>
+							createSettingsSelectField(
+								def.label,
+								def.description,
+								options ?? enumOptions(def),
+								cv,
+								value => {
+									if (canWrite()) finish(value);
+								},
+								() => finish(),
+							),
 						),
 				};
 			}
@@ -2838,7 +2910,7 @@ export class SettingsSelectorComponent implements Component {
 				// immediately instead of waiting for the next tab switch.
 				this.#refreshCurrentTabItems(getSettingsForTab(this.#context.settings.entries, tabId));
 			},
-			() => this.#callbacks.onCancel(),
+			() => this.#requestClose(),
 			// The selector owns type-to-search and the footer hint; pin the
 			// split sidebar width so the divider never jumps between tabs.
 			{ typeToSearch: false, hint: "", sidebarWidth: this.#sidebarWidth, externalDescription: true },
@@ -2975,7 +3047,7 @@ export class SettingsSelectorComponent implements Component {
 
 	#showPluginsTab(): void {
 		this.#pluginComponent = new PluginSettingsComponent(this.#context.plugins, {
-			onClose: () => this.#callbacks.onCancel(),
+			onClose: () => this.#requestClose(),
 			onPluginChanged: () => this.#callbacks.onPluginsChanged?.(),
 			onPendingWrite: delta => {
 				this.#pendingPluginWrites += delta;
@@ -3008,6 +3080,7 @@ export class SettingsSelectorComponent implements Component {
 			return;
 		}
 		this.#personaFeedback = undefined;
+		this.#historyFeedback = undefined;
 		if (this.#help.open && this.#help.handleInput(data)) return;
 		// SGR mouse reports (the fullscreen overlay enables tracking).
 		if (data.startsWith("\x1b[<")) {
@@ -3015,7 +3088,7 @@ export class SettingsSelectorComponent implements Component {
 			this.#handleMouse(data);
 			return;
 		}
-		const activeList = this.#searchList ?? this.#currentList;
+		const activeList = this.#displayList;
 		if (activeList?.hasOpenSubmenu() || activeList?.filterFocused) {
 			this.#menuKeys.reset();
 			activeList.handleInput(data);
@@ -3035,13 +3108,14 @@ export class SettingsSelectorComponent implements Component {
 		if (this.#scopeSection.handleInput(data)) return;
 		if (!this.#search.focused && this.#help.handleInput(data)) return;
 		if (matchesKey(data, "ctrl+g") && !this.#menuKeys.read(data) && this.#callbacks.onOpenConfigFile) {
-			if (!this.#externalEditPending) {
+			if (!this.#pendingOperationReason()) {
 				this.#externalEditPending = true;
 				void this.#callbacks.onOpenConfigFile().finally(() => {
 					this.#externalEditPending = false;
 					this.#refreshItems();
 					this.#context.requestRender?.();
 				});
+				this.#context.requestRender?.();
 			}
 			return;
 		}
@@ -3051,7 +3125,7 @@ export class SettingsSelectorComponent implements Component {
 			return;
 		}
 		if (matchesKey(data, "f6") && this.#callbacks.onApply) {
-			if (!this.#applyPending) {
+			if (!this.#pendingOperationReason()) {
 				this.#applyPending = true;
 				this.#applyFeedback = t("settings.selector.applying");
 				void this.#callbacks
@@ -3149,7 +3223,7 @@ export class SettingsSelectorComponent implements Component {
 	}
 
 	get blocksMenuHistory(): boolean {
-		const list = this.#searchList ?? this.#currentList;
+		const list = this.#displayList;
 		return (
 			this.#personaPage !== undefined ||
 			this.#externalEditPending ||
@@ -3162,8 +3236,29 @@ export class SettingsSelectorComponent implements Component {
 		);
 	}
 
+	#pendingOperationReason(): string | undefined {
+		if (this.#applyPending) return t("settings.selector.applying");
+		if (this.#externalEditPending) return t("settings.selector.external_edit_pending");
+	}
+
+	#requestClose(): void {
+		const reason = this.#pendingOperationReason();
+		if (reason) this.onMenuHistoryBlocked(reason);
+		else this.#callbacks.onCancel();
+	}
+
+	onMenuHistoryBlocked(reason: string): void {
+		// Pending operations carry their own live notice, so completion replaces
+		// it rather than leaving an old history failure in the footer.
+		if (!this.#pendingOperationReason()) this.#historyFeedback = reason;
+		this.#context.requestRender?.();
+	}
+
 	menuHistoryBlockedReason(snapshot: unknown): string | undefined {
-		if (!(this.#searchList ?? this.#currentList)?.hasOpenSubmenu()) return;
+		const pending = this.#pendingOperationReason();
+		if (pending) return pending;
+		if (this.blocksMenuHistory) return t("overlaysModel.controller.menu.finish_prompt");
+		if (!this.#displayList?.hasOpenSubmenu()) return;
 		if (
 			snapshot &&
 			typeof snapshot === "object" &&
@@ -3173,7 +3268,7 @@ export class SettingsSelectorComponent implements Component {
 			return t("overlaysModel.controller.menu.finish_prompt");
 	}
 	navigationSnapshot(): unknown {
-		const list = this.#searchList ?? this.#currentList;
+		const list = this.#displayList;
 		let listSnapshot = list?.navigationSnapshot();
 		if (this.#secretSubmenuOpen(list) && typeof listSnapshot === "object" && listSnapshot !== null) {
 			listSnapshot = { ...listSnapshot, submenu: undefined };
@@ -3196,9 +3291,10 @@ export class SettingsSelectorComponent implements Component {
 	}
 
 	leaveMenu(): void {
+		const list = this.#displayList;
 		this.#search.focused = false;
 		if (this.#searchList && this.#search.query !== this.#searchQuery) this.#setSearchQuery(this.#search.query);
-		(this.#searchList ?? this.#currentList)?.leaveMenu();
+		list?.leaveMenu();
 		this.#editingSetting = undefined;
 		if (isMenuHistoryLeaver(this.#pluginComponent)) this.#pluginComponent.leaveMenu();
 	}
@@ -3239,7 +3335,7 @@ export class SettingsSelectorComponent implements Component {
 				if (typeof state.searchCursor === "number") this.#search.input.setCursor(state.searchCursor);
 				if (state.search !== undefined) this.#search.restoreNavigation(state.search);
 			}
-			(this.#searchList ?? this.#currentList)?.restoreNavigation(state.list);
+			this.#displayList?.restoreNavigation(state.list);
 			if (isMenuHistoryParticipant(this.#pluginComponent)) this.#pluginComponent.restoreNavigation(state.plugin);
 		} finally {
 			this.#restoringNavigation = false;
@@ -3247,16 +3343,17 @@ export class SettingsSelectorComponent implements Component {
 	}
 
 	#wireNavigation(): void {
-		const list = this.#searchList ?? this.#currentList;
-		if (list)
+		for (const list of [this.#currentList, this.#searchList]) {
+			if (!list) continue;
 			list.onNavigationVisit = (page, previousList) => {
-				if (list !== (this.#searchList ?? this.#currentList)) return;
+				if (list !== this.#displayList) return;
 				if (!this.#restoringNavigation)
 					this.onNavigationVisit?.(page ? `${this.#currentTabId}:${page}` : "", {
 						...(this.navigationSnapshot() as object),
 						list: previousList,
 					});
 			};
+		}
 		const plugin = this.#pluginComponent;
 		if (isMenuHistoryParticipant(plugin))
 			plugin.onNavigationVisit = (page, previousPlugin) => {

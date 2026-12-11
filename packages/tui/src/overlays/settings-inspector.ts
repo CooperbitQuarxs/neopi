@@ -27,16 +27,24 @@ export function settingsValuesText(details: SettingsValueDetails, compactWidth?:
 	).join(" · ");
 }
 
-export function settingsValuesRows(details: SettingsValueDetails, width: number, full = false): string[] {
-	const text = settingsValuesText(details);
+export function settingsValuesRows(details: SettingsValueDetails | undefined, width: number, full = false): string[] {
+	const text = details ? settingsValuesText(details) : "";
 	if (full) return menuHintLines(text, width, "");
-	// Reserve the same band for adjacent rows. Keep normal scalar values, but
-	// summarize a long path/collection so the band cannot consume the list.
-	const height = width >= 64 ? 2 : 4;
+	// The height belongs to the frame, not the hovered row. This also
+	// reserves it when a catalogue row (which has no file values) is selected.
+	const height = width >= 72 ? 2 : width >= 64 ? 3 : width >= 36 ? 4 : 8;
 	let lines = menuHintLines(text, width, "");
-	if (lines.length > height) {
-		lines = menuHintLines(settingsValuesText(details, Math.max(12, Math.floor(width / 3))), width, "");
+	if (details && lines.length > height) {
+		lines = menuHintLines(settingsValuesText(details, Math.max(12, Math.floor(width / 6))), width, "");
+		if (lines.length > height) {
+			lines = menuHintLines(
+				fields(details, detail => (visibleWidth(detail.value) > 8 ? "…" : detail.value)).join(" · "),
+				width,
+				"",
+			);
+		}
 	}
+	lines.length = Math.min(lines.length, height);
 	while (lines.length < height) lines.push("");
 	return lines;
 }

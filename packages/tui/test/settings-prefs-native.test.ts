@@ -9,6 +9,7 @@ import {
 	type SettingsFileScope,
 	type SettingsHost,
 	type SettingsResolution,
+	type SettingsToolEntry,
 } from "@oh-my-pi/pi-tui/overlays/settings-defs";
 import { SettingsSelectorComponent } from "@oh-my-pi/pi-tui/overlays/settings-selector";
 import { getCurrentThemeName, getThemeByName, setThemeInstance, theme } from "@oh-my-pi/pi-tui/theme";
@@ -133,6 +134,7 @@ interface HarnessOptions {
 	settings?: SettingsHost;
 	plugins?: PluginSettingsHost;
 	providers?: string[];
+	tools?: () => readonly SettingsToolEntry[];
 	onPluginsChanged?: () => void | Promise<void>;
 	onCancel?: () => void;
 	requestRender?: () => void;
@@ -189,6 +191,7 @@ function harness(initial: Record<string, unknown> = {}, options: HarnessOptions 
 		{
 			settings,
 			plugins: options.plugins ?? pluginHost(),
+			tools: options.tools,
 			availableThinkingLevels: [],
 			thinkingLevel: undefined,
 			availableThemes: ["dark", "light", "titanium"],
@@ -266,8 +269,9 @@ function scopedSettings(
 	global: Record<string, unknown>,
 	project: Record<string, unknown>,
 	initialScope: SettingsFileScope = "project",
+	options?: HarnessOptions,
 ) {
-	const entries = [...ENTRIES, LIMITS, BRANCH_FLOOR];
+	const entries = options?.entries ?? [...ENTRIES, LIMITS, BRANCH_FLOOR];
 	const layers: Record<SettingsFileScope, Map<string, unknown>> = {
 		global: new Map(Object.entries(global)),
 		project: new Map(Object.entries(project)),
@@ -336,11 +340,12 @@ function scopedSettings(
 		validateProviderLimits: providerLimits,
 	};
 	return {
-		...harness({}, { entries, settings }),
+		...harness({}, { ...options, entries, settings }),
 		writes,
 		unsets,
 		global: layers.global,
 		project: layers.project,
+		session: layers.session,
 		reload: () => reload?.(),
 	};
 }
@@ -448,15 +453,33 @@ describe("settings as a native prefs page", () => {
 		selector.handleInput(DOWN);
 		const selected = prefs(selector);
 		expect(selected.props.focus).toBe(COLOR_BLIND);
-		expect(row(selected.props, COLOR_BLIND).hint).toBe("Blue additions");
-		expect(JSON.stringify(selected.node.c?.[0])).toContain(
-			"Global: true · Project: inherit · Session: inherit · Effective: true (global)",
+		expect(row(selected.props, COLOR_BLIND).hint).toBe(
+			"Write scope: Session · Global: true · Project: inherit · Session: inherit · Effective: true (global) — Blue additions",
 		);
+		expect(row(selected.props, "theme.dark").hint).toBe("Theme on dark");
 		const describeCard = () => selector.describe({ ...PREFS, supports: kind => kind !== "prefs" });
 		expect(describeCard()).toMatchObject({ k: "card", p: { head: "Settings" } });
 		expect(JSON.stringify(describeCard().c)).toContain("Effective: true (global)");
 		send(selector, { type: "select", key: "scope/tabs", item: "global" });
 		expect(selector.navigationSnapshot()).toMatchObject({ scope: "global" });
+	});
+
+	it("keeps the native inspector beside a keyboard selection near the end of a long page", () => {
+		const entries = Array.from({ length: 80 }, (_, index): SettingsDisplayEntry => ({
+			path: `test.appearance${index}`,
+			type: "boolean",
+			defaultValue: false,
+			ui: { tab: "appearance", group: "Long Page", label: `Test setting ${index}`, description: `Help ${index}` },
+		}));
+		const last = entries[79]!.path;
+		const { selector } = scopedSettings({}, { [last]: true }, "project", { entries });
+		for (let i = 0; i < 79; i++) selector.handleInput(DOWN);
+		const selected = prefs(selector).props;
+		expect(selected.focus).toBe(last);
+		expect(row(selected, last).hint).toContain(
+			"Write scope: Project · Global: inherit · Project: true · Session: inherit · Effective: true (project)",
+		);
+		expect(row(selected, entries[0]!.path).hint).toBe("Help 0");
 	});
 
 	it("rejects keyboard, ANSI pointer, native scope and old history targets while an editor owns a draft", () => {
@@ -483,6 +506,69 @@ describe("settings as a native prefs page", () => {
 		expect(global.get("shell.path")).toBe("global-path");
 		selector.handleInput(NEXT_SCOPE);
 		expect(selector.navigationSnapshot()).toMatchObject({ scope: "session" });
+	});
+
+	it("commits the Preferences Edit Mode popup to Project with an empty search field open", () => {
+		const { selector, project, session } = scopedSettings({}, { "edit.mode": "hashline" });
+		send(selector, { type: "action", key: "", act: "page", value: "files", mods: [] });
+		selector.handleInput("/");
+		expect(prefs(selector).props.query).toBe("");
+		send(selector, { type: "activate", key: "", item: "edit.mode" });
+		expect(prefs(selector).props.editing?.row).toBe("edit.mode");
+		selector.handleInput(NEXT_SCOPE);
+		send(selector, { type: "change", key: "", item: "edit.mode", value: "replace" });
+		expect(project.get("edit.mode")).toBe("replace");
+		expect(session.has("edit.mode")).toBe(false);
+		expect(selector.navigationSnapshot()).toMatchObject({ scope: "project" });
+	});
+
+	it("keeps Tools row geometry fixed when hovering from a catalogue row onto a setting", () => {
+		const id = "test.tool.enabled";
+		const label = "Tool toggle setting";
+		const { selector, writes } = scopedSettings({}, { [id]: true }, "project", {
+			entries: [
+				{
+					path: id,
+					type: "boolean",
+					defaultValue: false,
+					ui: { tab: "tools", group: "Available Tools", label, description: "Turn on the test tool." },
+				},
+			],
+			tools: () => [
+				{ name: "test-tool", available: true, status: "Direct", description: "Test tool.", setting: id },
+			],
+		});
+		send(selector, { type: "action", key: "", act: "page", value: "tools", mods: [] });
+		const y = selector.render(80).findIndex(line => line.includes(label));
+		expect(y).toBeGreaterThan(0);
+		expect(prefs(selector).props.focus).toBe("__tool:test-tool");
+		selector.handleInput(`\x1b[<35;20;${y + 1}M`);
+		const hovered = selector.render(80).map(Bun.stripANSI);
+		expect(hovered[y]).toContain(label);
+		expect(hovered.join("\n")).toContain("Project: true");
+		expect(prefs(selector).props.focus).toBe("__tool:test-tool");
+		expect(writes).toEqual([]);
+	});
+
+	it("keeps a short-terminal provider limit's invalid input and error visible together", () => {
+		const { selector, writes } = scopedSettings({}, {}, "project", { providers: ["one-provider"] });
+		const original = Object.getOwnPropertyDescriptor(process.stdout, "rows");
+		Object.defineProperty(process.stdout, "rows", { configurable: true, value: 14 });
+		try {
+			send(selector, { type: "action", key: "", act: "page", value: "providers", mods: [] });
+			send(selector, { type: "activate", key: "", item: LIMITS.path });
+			selector.handleInput(ENTER);
+			selector.handleInput("-12");
+			selector.handleInput(ENTER);
+			const screen = selector.render(80).map(Bun.stripANSI);
+			expect(screen.length).toBeLessThanOrEqual(14);
+			expect(screen.join("\n")).toContain("-12");
+			expect(screen.join("\n")).toContain("Limit must be a positive number.");
+			expect(writes).toEqual([]);
+		} finally {
+			if (original) Object.defineProperty(process.stdout, "rows", original);
+			else Reflect.deleteProperty(process.stdout, "rows");
+		}
 	});
 
 	it("keeps the end of a description reachable when it is taller than the whole terminal", () => {
@@ -1603,6 +1689,7 @@ describe("settings as a native prefs page", () => {
 it("Ctrl-G reloads the settings rows after editing and ignores repeated launches", async () => {
 	const edited = Promise.withResolvers<void>();
 	let opens = 0;
+	let cancelled = false;
 	const h = harness(
 		{},
 		{
@@ -1611,16 +1698,26 @@ it("Ctrl-G reloads the settings rows after editing and ignores repeated launches
 				await edited.promise;
 				h.values.set("display.colorBlind", true);
 			},
+			onCancel: () => {
+				cancelled = true;
+			},
 		},
 	);
 	const rendered = h.whenRendered(props => row(props, "display.colorBlind").changed === true);
 	h.selector.handleInput("\x07");
 	h.selector.handleInput("\x07");
 	expect(opens).toBe(1);
+	expect(h.selector.menuHistoryBlockedReason(undefined)).toBe("Finish the external settings edit first.");
+	expect(prefs(h.selector).props.lead).toContain("Finish the external settings edit first.");
+	send(h.selector, { type: "action", key: "", act: "close", mods: [] });
+	h.selector.handleInput("\x1b");
+	expect(cancelled).toBe(false);
 	edited.resolve();
 	await rendered;
 	expect(h.changes).toEqual([]);
 	expect(h.values.get("display.colorBlind")).toBe(true);
+	h.selector.handleInput("\x1b");
+	expect(cancelled).toBe(true);
 });
 
 it("an existing menu Ctrl-G binding wins over opening the settings file", () => {

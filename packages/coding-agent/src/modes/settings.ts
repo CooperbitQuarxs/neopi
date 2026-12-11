@@ -69,7 +69,7 @@ export const cfgSettingsDefaultScope = register({
 		tab: "interaction",
 		group: "Settings",
 		label: "Default Settings Scope",
-		description: "Scope edited by /settings without an explicit scope. Ctrl+S cycles scopes in the menu.",
+		description: "Scope edited by /settings without an explicit scope.",
 	},
 });
 

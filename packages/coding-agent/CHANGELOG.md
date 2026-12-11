@@ -403,7 +403,7 @@
 
 ### Changed
 
-- Settings shows scope and effective values separately from help. Use Ctrl+S or Ctrl+Shift+S to cycle editable scopes, and F2 to read full details.
+- Settings shows scope and effective values separately from help. Use Ctrl+S or Ctrl+Shift+S to cycle editable scopes, and F2 to read full details. Native Preferences keeps scope and values beside the selected row on long pages.
 - The Alt+I IRC client separates messages with a blank line and marks each with a rail and name in the sender's Agent Hub colour, its body faintly tinted toward that colour.
 - The Alt+I IRC client and Traffic viewer mark the focused pane or popup with a heading marker and accent-colored borders.
 - The Alt+T side panel is usable from the keyboard: `Alt+T` opens it with focus and then switches focus between it and the transcript, arrows select agents or IRC messages, `→` opens the selection, `←`/`Esc` return to the transcript, `Tab` switches views, and `q` closes it. The `Alt+T` `t`/`a`/`i` chords are gone.

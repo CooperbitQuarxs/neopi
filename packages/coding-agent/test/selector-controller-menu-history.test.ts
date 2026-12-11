@@ -27,6 +27,8 @@ import { PluginSelectorComponent } from "@oh-my-pi/pi-tui/overlays/plugin-select
 import { SettingsSelectorComponent } from "@oh-my-pi/pi-tui/overlays/settings-selector";
 import { executeBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { createSettingsHost } from "@oh-my-pi/pi-coding-agent/config/settings-ui";
+import { createPluginSettingsHost } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/settings-host";
 import { initTheme } from "@oh-my-pi/pi-tui/theme";
 import * as piUtils from "@oh-my-pi/pi-utils";
 import { createInteractiveModeContext, type SessionOverrides } from "./helpers/interactive-mode-context";
@@ -158,6 +160,82 @@ beforeAll(async () => {
 
 afterAll(() => {
 	resetSettingsForTest();
+});
+
+it("blocks Ctrl+O, Alt+O and native Close during Settings Apply, even with composer focus", async () => {
+	const h = harness({ getAvailableThinkingLevels: () => [], getAvailableModels: () => [] });
+	Object.assign(h.ctx.editor, {
+		setActionKeys: () => {},
+		clearCustomKeyHandlers: () => {},
+		setCustomKeyHandler: () => {},
+		spaceHold: {},
+	});
+	h.ctx.dictationSpaceHold = () => ({ enabled: () => false, onStart: () => {}, onEnd: () => {} });
+	h.ctx.navigateMenuHistory = direction => h.controller.navigateMenuHistory(direction);
+	new InputController(h.ctx).setupKeyHandlers();
+	const press = (data: string) => {
+		for (const listener of h.inputListeners) if (listener(data)?.consume) return;
+		h.focused()?.handleInput?.(data);
+	};
+	const back = "\x0f";
+	const forward = "\x1bo";
+	h.open("model-hub");
+	const host = h.controller.openMenu("settings", () => {});
+	if (!host) throw new Error("expected Settings host");
+	const write = Promise.withResolvers<string>();
+	const settled = Promise.withResolvers<void>();
+	const apply = vi.fn(() => write.promise);
+	let handle: OverlayHandle;
+	const settings = new SettingsSelectorComponent(
+		{
+			settings: createSettingsHost(h.ctx.settings, "session"),
+			plugins: createPluginSettingsHost(h.ctx.sessionManager.getCwd()),
+			availableThinkingLevels: [],
+			thinkingLevel: undefined,
+			availableThemes: [],
+			providers: [],
+			requestRender: () => {
+				if (screen().includes("Apply complete")) settled.resolve();
+			},
+		},
+		{
+			onApply: apply,
+			onChange: () => {},
+			onCancel: () => {
+				host.close();
+				handle.hide();
+			},
+		},
+	);
+	const screen = () => Bun.stripANSI(settings.render(138).join("\n"));
+	host.mount(settings, () => (handle = h.showOverlay(settings)));
+	settings.handleNativeEvent({ type: "action", key: "", act: "page", value: "files", mods: [] });
+	settings.handleNativeEvent({ type: "activate", key: "", item: "edit.mode" });
+	expect(settings.navigationSnapshot()).toMatchObject({ tab: "files", list: { submenuId: "edit.mode" } });
+	press(back); // Now Settings has Models before it and the popup after it.
+	expect(settings.navigationSnapshot()).toMatchObject({ tab: "files", list: { submenuId: null } });
+	try {
+		settings.handleInput("\x1b[17~"); // F6 in Settings.
+		expect(settings.menuHistoryBlockedReason(undefined)).toBe("Applying…");
+		expect(apply).toHaveBeenCalledWith("session");
+		h.ctx.ui.setFocus(h.ctx.editor);
+		for (const key of [back, forward]) {
+			press(key);
+			expect(h.status.at(-1)).toBe("Applying…");
+			expect(h.overlayStack.some(entry => entry.component === settings)).toBe(true);
+			expect(settings.navigationSnapshot()).toMatchObject({ tab: "files", list: { submenuId: null } });
+		}
+		settings.handleNativeEvent({ type: "action", key: "", act: "close", mods: [] });
+		expect(h.overlayStack.some(entry => entry.component === settings)).toBe(true);
+		expect(screen()).toContain("Applying…");
+		write.resolve("Apply complete");
+		await settled.promise;
+		press(forward);
+		expect(settings.navigationSnapshot()).toMatchObject({ tab: "files", list: { submenuId: "edit.mode" } });
+	} finally {
+		write.resolve("Apply complete");
+		settings.dispose();
+	}
 });
 
 it("Ctrl+O / Alt+O cannot move a dirty Advisor draft to a roster or another scope", async () => {
