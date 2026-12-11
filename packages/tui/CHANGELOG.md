@@ -12,6 +12,7 @@
 
 ### Changed
 
+- In `/agents`, use Tab or Shift+Tab to switch between the roster and definition without losing your draft, and `n` to start a new agent. The editor has more room and shares one shortcut footer with the roster.
 - Cycle User, Project, and Session in `/advisor configure` with Ctrl+S and Ctrl+Shift+S. Project shows both root and `.omp` advisor files without moving them.
 - Retry the last failed turn with Ctrl+Alt+R instead of F5 or Alt+R.
 - Ctrl+R redoes edits in Vim Normal mode alongside Alt+U; prompt-history search moves to Ctrl+H on terminals that distinguish it from Backspace.

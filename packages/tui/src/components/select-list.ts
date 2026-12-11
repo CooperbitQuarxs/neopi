@@ -471,7 +471,7 @@ export class SelectList implements Component, MouseRoutable {
 		// No cached state to invalidate currently
 	}
 
-	render(width: number): readonly string[] {
+	render(width: number, showSelection = true): readonly string[] {
 		const lines: string[] = [];
 		this.#hitRows = [];
 		let showSearchStatus = this.#shouldRenderSearchStatus();
@@ -540,7 +540,7 @@ export class SelectList implements Component, MouseRoutable {
 			const context = this.#renderContext(item, i, rowWidth);
 			const itemRows = this.layout.renderItem
 				? [...this.layout.renderItem(context)]
-				: this.#renderItem(item, isSelected, rowWidth, primaryColumnWidth, iconColumnWidth);
+				: this.#renderItem(item, isSelected && showSelection, rowWidth, primaryColumnWidth, iconColumnWidth);
 			for (let line = i === startIndex ? window.lineOffset : 0; line < itemRows.length; line++) {
 				const row = itemRows[line]!;
 				if (rows.length >= visualBudget) break;

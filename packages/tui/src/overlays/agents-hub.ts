@@ -32,12 +32,13 @@ import {
 import { code, col, md, node, row, span, text } from "../native/describe";
 import type { DescribeContext, NativeChild, NativeNode, NativeUiEvent } from "../native/node";
 import { actionHint, type NativeHint, hintsRow } from "../native/overlay";
-import { CLOSE_ACTION, type PickerEvent, picker, pickerEvent, pickerQuery } from "../native/picker";
+import { bindingKeys, CLOSE_ACTION, type PickerEvent, picker, pickerEvent, pickerQuery } from "../native/picker";
 import type { AgentSource } from "../tools/task";
 import { shortenPath } from "../render/render-utils";
 import { sanitizeDisplaySingleLine } from "./extensions/display-text";
 import { theme } from "../theme";
 import { matchesSelectCancel } from "../keybinding-matchers";
+import { getKeybindings } from "../keybindings";
 import { formatKeyHint } from "../app-keybindings";
 import { editorKey } from "../chrome/keybinding-hints";
 import { MenuHelp, menuHintLines } from "../components/menu-hints";
@@ -70,6 +71,7 @@ import {
 	AgentDefinitionEditor,
 	type AgentDefinitionDraft,
 	type AgentDefinitionInspection,
+	type AgentDefinitionNavigationState,
 	type AgentEditorDeps,
 } from "./agent-definition-editor";
 
@@ -211,7 +213,8 @@ interface AgentsHubNavigationSnapshot {
 		browser: unknown;
 		parent: AgentStripNavigationState | null;
 	};
-	create?: { definition: AgentDefinitionDraft; original?: HubAgent };
+	create?: AgentDefinitionNavigationState & { original?: HubAgent };
+	definitionFocused?: boolean;
 }
 
 /** Stable native list-item id of an agent-list row. */
@@ -254,13 +257,18 @@ export class AgentsHubComponent implements Component {
 	readonly #viewport = new MenuViewport();
 	#rowCounts: number[] = [];
 	readonly #keys = new MenuKeyReader();
-	readonly #help = new MenuHelp();
+	readonly #help = new MenuHelp(undefined, () =>
+		this.#definitionFocused
+			? `r ${t("overlays.agents_hub.generate_field")} · R ${t("overlays.agents_hub.generate_with_comment")}${this.#canDeleteDefinition(this.#editingOriginal) ? t("overlays.agent_definition_editor.delete_key") : ""}`
+			: "",
+	);
 	readonly #rowMotion = {
 		move: (delta: number) => this.#moveRow(this.#rowIndex + delta),
 		moveToBoundary: (edge: "first" | "last") => this.#moveRow(edge === "first" ? 0 : this.#rows.length - 1),
 	};
 	/** Explicit slash-focused search; normal-mode letters never edit it. */
 	readonly #search = new MenuSearchField();
+	#retargetBlocked = false;
 	#notice: string | null = null;
 	#loadError: string | null = null;
 
@@ -279,6 +287,7 @@ export class AgentsHubComponent implements Component {
 	#editingOriginal: HubAgent | undefined;
 	#definitionFocused = false;
 	#scopeHeight = 0;
+	#bodyStatusRows = 0;
 
 	/** Bumped on every visible-state change; the described node is rebuilt when it moves. */
 	#nativeVersion = 0;
@@ -286,13 +295,15 @@ export class AgentsHubComponent implements Component {
 
 	#renderBodyPane = (width: number, height: number | undefined): readonly string[] => {
 		const rows = Math.max(1, Math.floor(height ?? 10));
-		const lines: string[] = [this.#statusRow(width)];
+		const status = this.#statusRow(width);
+		const lines: string[] = status ? [status] : [];
+		this.#bodyStatusRows = lines.length;
 		if (this.#assigning) {
-			this.#browser.setMaxVisible(rows - 1 - 5);
+			this.#browser.setMaxVisible(rows - lines.length - 5);
 			this.#browser.setFocused(true);
 			lines.push(...this.#browser.render(width));
 		} else if (this.#definitionEditor) {
-			lines.push(...this.#definitionEditor.render(width, rows - 1));
+			lines.push(...this.#definitionEditor.renderEmbedded(width, rows - lines.length, this.#definitionFocused));
 		} else {
 			lines.push(theme.fg("dim", t("overlays.agents_hub.create_agent_hint")));
 		}
@@ -309,7 +320,12 @@ export class AgentsHubComponent implements Component {
 				this.#entries,
 				width,
 				scopeRows,
-				{ id: this.#activeEntryId, focused: this.#focus === "scope", follow: this.#sidebarFollow, clamp: true },
+				{
+					id: this.#activeEntryId,
+					focused: this.#focus === "scope" && !this.#definitionFocused,
+					follow: this.#sidebarFollow,
+					clamp: true,
+				},
 				this.#sidebarStyle,
 			);
 			this.#sidebarFollow = false;
@@ -405,21 +421,25 @@ export class AgentsHubComponent implements Component {
 		return !!agent?.filePath && agent.source !== "bundled" && !!this.#deps.openDefinitionFile;
 	}
 
+	#canDeleteDefinition(agent: HubAgent | undefined): agent is HubAgent & { filePath: string } {
+		return !!agent?.filePath && agent.source !== "bundled" && !!this.#deps.deleteDefinition;
+	}
+
 	async #openConfigFile(agent = this.#selectedAgent()): Promise<void> {
+		if (this.#draftPinned) return;
 		if (agent?.source === "bundled") {
 			this.#notice = t("overlays.agents_hub.bundled_file_hint");
 			this.#requestRender();
 			return;
 		}
 		const open = this.#deps.openDefinitionFile;
-		if (!open || !this.#canOpenDefinitionFile(agent) || this.#pendingOperations || this.#definitionEditor?.dirty)
-			return;
+		if (!open || !this.#canOpenDefinitionFile(agent) || this.#pendingOperations) return;
 		const editor = this.#definitionEditor;
 		this.#pendingOperations++;
 		try {
 			await open(agent.filePath);
 			await this.#reload();
-			if (this.#definitionEditor === editor && this.#definitionEditor?.dirty !== true) this.#clearCreateFlow();
+			if (this.#definitionEditor === editor && !this.#draftPinned) this.#clearCreateFlow();
 		} catch (error) {
 			this.#notice = error instanceof Error ? error.message : String(error);
 		} finally {
@@ -529,7 +549,8 @@ export class AgentsHubComponent implements Component {
 		}
 		this.#deps.setAgentOverride(property, agent.name, trimmed);
 		this.#notice = this.#describeProperty(agent, property);
-		if (!this.#createActive && this.#editingOriginal === agent) this.#clearCreateFlow(false);
+		if (!this.#draftPinned && !this.#definitionFocused && this.#editingOriginal === agent)
+			this.#clearCreateFlow(false);
 		this.#requestRender();
 	}
 
@@ -764,29 +785,68 @@ export class AgentsHubComponent implements Component {
 	// Create flow
 	// ═══════════════════════════════════════════════════════════════════════
 
-	get #createActive(): boolean {
-		return this.#definitionFocused;
+	get #fullEditor(): boolean {
+		return this.#definitionFocused && !this.#definitionEditor?.rosterVisible;
 	}
 
-	get #fullEditor(): boolean {
-		return this.#definitionFocused && (!this.#editingOriginal || !this.#definitionEditor?.rosterVisible);
+	/** A dirty or new draft is not replaced by browsing the roster in the other pane. */
+	get #draftPinned(): boolean {
+		const editor = this.#definitionEditor;
+		return editor !== null && (!this.#editingOriginal || editor.dirty);
+	}
+
+	#focusDefinition(focused: boolean): void {
+		this.#definitionFocused = focused;
+		this.#keys.reset();
+		this.#definitionEditor?.resetNavigationKeys();
+		if (focused) this.#search.focused = false;
+	}
+
+	#switchPane(): void {
+		if (this.#definitionFocused) {
+			this.#focusDefinition(false);
+		} else {
+			this.#syncDefinitionEditor();
+			if (this.#definitionEditor) this.#focusDefinition(true);
+		}
+	}
+
+	#canRetargetDraft(): boolean {
+		if (this.#definitionEditor?.busy || this.#pendingOperations) return false;
+		if (!this.#draftPinned) return true;
+		this.#retargetBlocked = true;
+		return false;
+	}
+
+	#newAgent(): void {
+		if (this.#search.focused) return;
+		if (this.#definitionEditor && !this.#editingOriginal) this.#focusDefinition(true);
+		else if (this.#canRetargetDraft()) this.#beginCreateFlow();
+	}
+
+	#cancelRoster(): void {
+		if (this.#draftPinned) {
+			this.#focusDefinition(true);
+			this.#definitionEditor?.handleInput("\x1b");
+		} else this.#callbacks.onCancel();
 	}
 
 	#syncDefinitionEditor(): void {
-		if (this.#createActive) return;
+		if (this.#definitionFocused || this.#draftPinned) return;
 		const agent = this.#selectedAgent();
 		if (agent && agent !== this.#editingOriginal) this.#beginCreateFlow(agent, undefined, false);
 		else if (!agent && this.#definitionEditor) this.#clearCreateFlow(false);
 	}
 
-	#beginCreateFlow(agent?: HubAgent, draft?: AgentDefinitionDraft, focus = true): void {
+	#beginCreateFlow(
+		agent?: HubAgent,
+		draft?: AgentDefinitionDraft,
+		focus = true,
+		navigation?: AgentDefinitionNavigationState,
+	): void {
 		const previous = !focus || this.#restoringNavigation ? undefined : this.navigationSnapshot();
-		if (focus) {
-			this.#keys.reset();
-			this.#search.focused = false;
-		}
-		this.#definitionFocused = focus;
-		if (agent && agent === this.#editingOriginal && draft === undefined && this.#definitionEditor) {
+		if (focus) this.#focusDefinition(true);
+		if (agent && agent === this.#editingOriginal && draft === undefined && !navigation && this.#definitionEditor) {
 			if (!this.#restoringNavigation && previous) this.onNavigationVisit?.("definition", previous);
 			return;
 		}
@@ -798,7 +858,6 @@ export class AgentsHubComponent implements Component {
 				...this.#deps.editor,
 				browserSource: this.#deps.browserSource,
 				getAvailableModels: this.#deps.editor.getAvailableModels ?? this.#deps.getAvailableModels,
-				embedded: agent !== undefined,
 				openDefinitionFile: this.#canOpenDefinitionFile(agent) ? () => this.#openConfigFile(agent) : undefined,
 				existing: this.#allAgents,
 				saveScopeEditable: !agent?.filePath || agent.source === "bundled",
@@ -812,19 +871,18 @@ export class AgentsHubComponent implements Component {
 					const index = this.#rows.findIndex(
 						rowDef => rowDef.kind === "agent" && rowDef.agent.filePath === filePath,
 					);
-					if (index >= 0) this.#moveRow(index);
+					if (index >= 0) this.#rowIndex = index;
 				},
-				remove:
-					agent?.filePath && agent.source !== "bundled" && this.#deps.deleteDefinition
-						? async () => {
-								await this.#deps.deleteDefinition!(agent);
-								this.#notice = t("overlays.agents_hub.agent_deleted", {
-									name: `${agent.name}`,
-									value: `${shortenPath(agent.filePath!)}`,
-								});
-								await this.#reload();
-							}
-						: undefined,
+				remove: this.#canDeleteDefinition(agent)
+					? async () => {
+							await this.#deps.deleteDefinition!(agent);
+							this.#notice = t("overlays.agents_hub.agent_deleted", {
+								name: `${agent.name}`,
+								value: `${shortenPath(agent.filePath)}`,
+							});
+							await this.#reload();
+						}
+					: undefined,
 				createMissing: name => this.#beginCreateFlow(undefined, { name, description: "", systemPrompt: "" }),
 				inspect: this.#deps.inspectDefinition
 					? definition => this.#deps.inspectDefinition!(definition, agent)
@@ -837,17 +895,18 @@ export class AgentsHubComponent implements Component {
 			},
 			agent?.source === "user" ? "user" : "project",
 			agent?.name,
+			navigation,
 		);
 		if (!this.#restoringNavigation && previous) this.onNavigationVisit?.("definition", previous);
 	}
 
 	#clearCreateFlow(visit = true): void {
-		const previous = visit && this.#createActive ? this.navigationSnapshot() : undefined;
+		const previous = visit && this.#definitionFocused ? this.navigationSnapshot() : undefined;
 		this.#definitionEditor?.dispose();
 		this.#definitionEditor = null;
-		this.#definitionFocused = false;
+		this.#focusDefinition(false);
 		this.#editingOriginal = undefined;
-		this.#keys.reset();
+		this.#retargetBlocked = false;
 		if (previous !== undefined && !this.#restoringNavigation) this.onNavigationVisit?.("", previous);
 	}
 
@@ -859,7 +918,7 @@ export class AgentsHubComponent implements Component {
 		this.#nativeVersion++;
 		const textFocused =
 			this.#strip?.kind === "pattern" ||
-			this.#createActive ||
+			(this.#definitionFocused && !this.#definitionEditor?.atNavigationRoot) ||
 			(this.#assigning ? this.#browser.filterFocused : !this.#strip && this.#search.focused);
 		if (!textFocused && this.#help.handleInput(data)) {
 			this.#keys.reset();
@@ -883,12 +942,26 @@ export class AgentsHubComponent implements Component {
 			return;
 		}
 
-		if (this.#createActive) {
-			if (!this.#fullEditor && this.#editingOriginal?.source === "bundled" && matchesKey(data, "ctrl+g")) {
-				void this.#openConfigFile(this.#editingOriginal);
-				return;
+		if (this.#definitionFocused) {
+			const editor = this.#definitionEditor;
+			if (editor?.atNavigationRoot) {
+				const bindings = getKeybindings();
+				if (bindings.matches(data, "tui.select.nextContext") || bindings.matches(data, "tui.select.prevContext")) {
+					this.#switchPane();
+					this.#requestRender();
+					return;
+				}
+				if (matchesKey(data, "n")) {
+					this.#newAgent();
+					this.#requestRender();
+					return;
+				}
+				if (this.#editingOriginal?.source === "bundled" && matchesKey(data, "ctrl+g")) {
+					void this.#openConfigFile(this.#editingOriginal);
+					return;
+				}
 			}
-			this.#definitionEditor?.handleInput(data);
+			editor?.handleInput(data);
 			this.#requestRender();
 			return;
 		}
@@ -909,7 +982,7 @@ export class AgentsHubComponent implements Component {
 			return;
 		}
 		const before = this.#search.query;
-		const field = this.#search.handleInput(data);
+		const field = this.#draftPinned ? "pass" : this.#search.handleInput(data);
 		if (field !== "pass") {
 			this.#keys.reset();
 			if (this.#search.query !== before) {
@@ -921,20 +994,23 @@ export class AgentsHubComponent implements Component {
 			this.#requestRender();
 			return;
 		}
-		const action = this.#keys.read(data);
-		if (action === "pending") return;
-		if (action) {
-			if (this.#search.focused && (action.kind === "confirm" || action.kind === "context"))
-				this.#search.focused = false;
-			else this.#handleMenuAction(action);
+		if (matchesKey(data, "n")) {
+			this.#newAgent();
 			this.#requestRender();
 			return;
 		}
-		if (!this.#search.focused && matchesKey(data, "ctrl+r")) void this.#reload();
+		const action = this.#keys.read(data);
+		if (action === "pending") return;
+		if (action) {
+			this.#handleMenuAction(action);
+			this.#requestRender();
+			return;
+		}
+		if (matchesKey(data, "ctrl+r") && this.#canRetargetDraft()) void this.#reload();
 		if (!this.#search.focused && matchesKey(data, "ctrl+g")) void this.#openConfigFile();
 		if (!this.#search.focused && matchesKey(data, "o")) {
 			const agent = this.#selectedAgent();
-			if (agent) this.#openAgentStrip(agent);
+			if (agent && this.#canRetargetDraft()) this.#openAgentStrip(agent);
 			this.#requestRender();
 		}
 	}
@@ -962,6 +1038,7 @@ export class AgentsHubComponent implements Component {
 		} else if (applyMenuMotion(action, this.#rowMotion, this.#viewport).handled) return;
 		switch (action.kind) {
 			case "search":
+				if (!this.#canRetargetDraft()) return;
 				this.#search.focused = true;
 				this.#focus = "list";
 				this.#keys.reset();
@@ -969,23 +1046,23 @@ export class AgentsHubComponent implements Component {
 			case "horizontal":
 				if (action.delta < 0) this.#focus = "scope";
 				else if (this.#focus === "scope") this.#focus = "list";
-				else if (this.#selectedAgent()) this.#beginCreateFlow(this.#selectedAgent());
+				else this.#switchPane();
 				return;
 			case "context":
-				this.#focus = this.#focus === "scope" ? "list" : "scope";
+				this.#switchPane();
 				return;
 			case "cancel":
-				this.#callbacks.onCancel();
+				this.#cancelRoster();
 				return;
 			case "confirm":
 				if (this.#focus === "scope") {
-					if (this.#activeEntry().kind === "new") this.#beginCreateFlow();
+					if (this.#activeEntry().kind === "new") this.#newAgent();
 					else this.#focus = "list";
 				} else this.#activateRow(this.#rows[this.#rowIndex]);
 				return;
 			case "toggle":
 				if (this.#focus === "scope") {
-					if (this.#activeEntry().kind === "new") this.#beginCreateFlow();
+					if (this.#activeEntry().kind === "new") this.#newAgent();
 					else this.#focus = "list";
 				} else {
 					const agent = this.#selectedAgent();
@@ -998,6 +1075,7 @@ export class AgentsHubComponent implements Component {
 	#moveRow(index: number): boolean {
 		const next = Math.max(0, Math.min(index, this.#rows.length - 1));
 		const changed = next !== this.#rowIndex;
+		if (changed && !this.#canRetargetDraft()) return false;
 		this.#rowIndex = next;
 		return changed;
 	}
@@ -1005,10 +1083,10 @@ export class AgentsHubComponent implements Component {
 	#activateRow(rowDef: ListRow | undefined): void {
 		if (!rowDef) return;
 		if (rowDef.kind === "new") {
-			this.#beginCreateFlow();
+			this.#newAgent();
 			return;
 		}
-		this.#beginCreateFlow(rowDef.agent);
+		if (this.#editingOriginal === rowDef.agent || this.#canRetargetDraft()) this.#beginCreateFlow(rowDef.agent);
 	}
 
 	#handleStripInput(data: string): void {
@@ -1058,7 +1136,7 @@ export class AgentsHubComponent implements Component {
 			case "context":
 				this.#closeStrip();
 				this.#search.focused = false;
-				this.#focus = this.#focus === "scope" ? "list" : "scope";
+				this.#switchPane();
 				return;
 			case "confirm":
 			case "toggle":
@@ -1094,7 +1172,7 @@ export class AgentsHubComponent implements Component {
 
 	#selectSidebar(index: number): void {
 		const entry = this.#scopeEntries[index];
-		if (!entry) return;
+		if (!entry || entry.id === this.#activeEntryId || !this.#canRetargetDraft()) return;
 		this.#activeEntryId = entry.id;
 		this.#sidebarFollow = true;
 		if (entry.kind !== "new") {
@@ -1127,9 +1205,13 @@ export class AgentsHubComponent implements Component {
 			return true;
 		}
 		if (this.#strip) return true;
-		if (overBody && this.#definitionEditor && bodyLine >= 0) {
-			if (event.leftClick && !this.#createActive) this.#beginCreateFlow(this.#selectedAgent());
-			return this.#definitionEditor.routeMouse({ ...event, row: bodyLine, col: contentColumn });
+		if (overBody && this.#definitionEditor) {
+			if (event.leftClick && !this.#definitionFocused) this.#focusDefinition(true);
+			return this.#definitionEditor.routeMouse({
+				...event,
+				row: contentLine - this.#bodyStatusRows,
+				col: contentColumn,
+			});
 		}
 		if (!overSidebar) return false;
 		const rosterRow = contentLine - this.#scopeHeight - this.#listRowStart + this.#listScroll;
@@ -1137,13 +1219,9 @@ export class AgentsHubComponent implements Component {
 			this.#rowHover = rosterRow >= 0 && rosterRow < this.#rows.length ? rosterRow : null;
 			return true;
 		}
-		if (this.#createActive) {
-			if (this.#definitionEditor?.busy || !event.leftClick) return true;
-			if (this.#definitionEditor?.dirty) {
-				this.#definitionEditor.handleInput("\x1b");
-				return true;
-			}
-			this.#clearCreateFlow();
+		if (this.#definitionFocused && event.leftClick) {
+			if (!this.#definitionEditor?.atNavigationRoot) return true;
+			this.#focusDefinition(false);
 		}
 		if (event.wheel !== null) {
 			if (contentLine < this.#scopeHeight) {
@@ -1158,7 +1236,7 @@ export class AgentsHubComponent implements Component {
 		if (!event.leftClick) return true;
 		if (contentLine < this.#scopeHeight) {
 			const clicked = this.#entries[this.#frame.sidebarScroll + contentLine];
-			if (clicked?.kind === "new") this.#beginCreateFlow();
+			if (clicked?.kind === "new") this.#newAgent();
 			else if (clicked && clicked.kind !== "separator") {
 				this.#selectSidebar(this.#scopeEntries.findIndex(entry => entry.id === clicked.id));
 				this.#focus = "scope";
@@ -1211,14 +1289,10 @@ export class AgentsHubComponent implements Component {
 				width,
 			);
 		}
+		if (this.#retargetBlocked)
+			return truncateToWidth(theme.fg("warning", t("overlays.agents_hub.save_or_discard")), width);
 		if (this.#notice) return truncateToWidth(theme.fg("success", ` ${this.#notice}`), width);
-		const entry = this.#activeEntry();
-		const scopeLabel =
-			entry.kind === "source"
-				? t("overlays.agents_hub.source_agents", { label: `${entry.label}` })
-				: t("overlays.agents_hub.all_agents");
-		const count = this.#rows.filter(rowDef => rowDef.kind === "agent").length;
-		return truncateToWidth(theme.fg("muted", ` ${scopeLabel} · ${count}`), width);
+		return "";
 	}
 
 	#renderList(width: number, rows: number): string[] {
@@ -1231,7 +1305,7 @@ export class AgentsHubComponent implements Component {
 		const window = this.#viewport.layout(this.#rowCounts, this.#rowIndex, visibleRows);
 		this.#listScroll = window.startIndex;
 
-		const listFocused = this.#focus === "list" && !this.#createActive;
+		const listFocused = this.#focus === "list" && !this.#definitionFocused;
 		for (let i = window.startIndex; i < window.endIndex; i++) {
 			const rowDef = this.#rows[i];
 			if (!rowDef) continue;
@@ -1284,36 +1358,17 @@ export class AgentsHubComponent implements Component {
 		if (this.#assigning) {
 			return t("overlays.agents_hub.model_browser_hint", { enter: `${enter}`, cancel: `${cancel}` });
 		}
-		if (this.#createActive) {
-			const fileHint =
-				this.#editingOriginal?.source === "bundled" ? ` · ${t("overlays.agents_hub.bundled_file_hint")}` : "";
-			return t("overlays.agents_hub.edit_field_hint", {
-				enter: `${enter}`,
-				fileHint: `${fileHint}`,
-				cancel: `${cancel}`,
-			});
-		}
-		if (this.#focus === "scope") {
-			return t("overlays.agents_hub.scope_footer_hint", { cancel: `${cancel}` });
-		}
-		const agent = this.#selectedAgent();
-		const fileHint = this.#canOpenDefinitionFile(agent)
-			? t("overlays.agents_hub.open_file_hint")
-			: agent?.source === "bundled"
-				? ` · ${t("overlays.agents_hub.bundled_file_hint")}`
-				: "";
-		return t("overlays.agents_hub.agent_footer_hint", {
-			enter: `${enter}`,
-			fileHint: `${fileHint}`,
-			cancel: `${cancel}`,
-		});
+		return this.#footerHints()
+			.filter(hint => hint !== undefined)
+			.map(hint => (hint.keys.length ? `${hint.keys.map(formatKeyHint).join("/")} ${hint.label}` : hint.label))
+			.join(" · ");
 	}
 
 	#renderFooter(width: number): string[] {
 		const strip = this.#strip;
 		const editing =
 			strip?.kind === "pattern" ||
-			this.#createActive ||
+			(this.#definitionFocused && !this.#definitionEditor?.atNavigationRoot) ||
 			(this.#assigning ? this.#browser.filterFocused : this.#search.focused);
 		const lines = menuHintLines(
 			editing ? this.#footerHint() : t("overlays.agents_hub.help_hint", { footerHint: `${this.#footerHint()}` }),
@@ -1380,7 +1435,7 @@ export class AgentsHubComponent implements Component {
 		if (this.#help.open) return false;
 		if (this.#fullEditor) return this.#definitionEditor?.nativeSheet(cx) ?? false;
 		if (cx.supports("prefs") && !this.#assigning && !this.#strip && !this.#search.focused) return cx.feature("aside");
-		if (this.#createActive) return this.#definitionEditor?.nativeSheet(cx) ?? false;
+		if (this.#definitionFocused) return this.#definitionEditor?.nativeSheet(cx) ?? false;
 		return cx.supports("picker") && !this.#assigning && this.#strip?.kind !== "pattern";
 	}
 
@@ -1388,10 +1443,25 @@ export class AgentsHubComponent implements Component {
 		this.#syncDefinitionEditor();
 		if (this.#fullEditor && this.#definitionEditor) return this.#definitionEditor.describe(cx);
 		if (this.#help.open) return this.#help.describe();
-		if (cx.supports("prefs") && !this.#assigning && !this.#strip && !this.#search.focused)
+		if (
+			cx.supports("prefs") &&
+			!this.#assigning &&
+			!this.#strip &&
+			!this.#search.focused &&
+			(!this.#definitionFocused || this.#definitionEditor?.atNavigationRoot)
+		)
 			return this.#describePrefs();
-		if (this.#createActive && this.#definitionEditor && cx.supports("picker"))
-			return this.#definitionEditor.describe(cx);
+		if (this.#definitionFocused && this.#definitionEditor && cx.supports("picker")) {
+			const described = this.#definitionEditor.describe(cx);
+			if (described.k !== "picker" || !described.p || !this.#definitionEditor.atNavigationRoot) return described;
+			return {
+				...described,
+				p: {
+					...described.p,
+					actions: [this.#paneAction(), this.#newAction(), ...(described.p.actions ?? [])],
+				},
+			};
+		}
 		const sheet = this.nativeSheet(cx);
 		const cached = this.#nativeCache;
 		if (cached?.version === this.#nativeVersion && cached.sheet === sheet) return cached.node;
@@ -1425,7 +1495,9 @@ export class AgentsHubComponent implements Component {
 
 	#describePrefs(): NativeNode {
 		const editor = this.#definitionEditor;
-		const agent = this.#selectedAgent();
+		const creating = editor !== null && !this.#editingOriginal;
+		const agent = creating ? undefined : this.#selectedAgent();
+		const lock = this.#draftPinned ? t("overlays.agents_hub.save_or_discard") : undefined;
 		const pages: TspPrefsProps["pages"] = this.#rows.map(rowDef =>
 			rowDef.kind === "agent"
 				? {
@@ -1436,6 +1508,7 @@ export class AgentsHubComponent implements Component {
 					}
 				: { id: "new", label: t("overlays.agents_hub.new_agent_ellipsis"), icon: "plus" },
 		);
+		const page = creating ? "new" : listRowId(this.#rows[this.#rowIndex] ?? { kind: "new" });
 		const rows: TspPrefsRow[] = agent
 			? [
 					{
@@ -1447,39 +1520,42 @@ export class AgentsHubComponent implements Component {
 						id: "overrides",
 						label: t("overlays.agents_hub.settings_overrides"),
 						hint: t("overlays.agents_hub.overrides_hint"),
-						disabled: editor?.dirty ? t("overlays.agents_hub.save_or_discard") : undefined,
+						disabled: lock,
 						control: { k: "action", act: "edit", label: t("overlays.agents_hub.configure") },
 					},
 				]
-			: [
-					{
-						id: "create-agent",
-						label: t("overlays.agents_hub.create_agent"),
-						control: { k: "action", act: "edit", label: t("overlays.agents_hub.create_ellipsis") },
-					},
-				];
+			: creating
+				? []
+				: [
+						{
+							id: "create-agent",
+							label: t("overlays.agents_hub.create_agent"),
+							control: { k: "action", act: "edit", label: t("overlays.agents_hub.create_ellipsis") },
+						},
+					];
 		if (this.#activeEntryId !== "all") {
 			rows.push({
 				id: "all-agents",
 				label: t("overlays.agents_hub.show_all_agents"),
-				disabled: editor?.dirty ? t("overlays.agents_hub.save_or_discard") : undefined,
+				disabled: lock,
 				control: { k: "action", act: "edit", label: t("tui.ask.show") },
 			});
 		}
 		return node("prefs", {
 			title: editor?.dirty ? t("overlays.agents_hub.title_unsaved") : t("settings.option.sidebar.view.agents.label"),
-			pages,
-			page: listRowId(this.#rows[this.#rowIndex] ?? { kind: "new" }),
+			pages: lock ? pages.map(item => (item.id === page ? item : { ...item, disabled: lock })) : pages,
+			page,
 			lead:
 				this.#loadError ??
 				editor?.detailNotice ??
+				(this.#retargetBlocked ? lock : undefined) ??
 				this.#notice ??
 				(agent ? sanitizeDisplaySingleLine(agent.description) : undefined),
 			sections: [
 				...(editor?.detailSections() ?? []),
 				{ id: "roster", title: t("overlays.agents_hub.roster"), rows },
 			],
-			focus: this.#createActive ? editor?.selectedDetailItem : null,
+			focus: this.#definitionFocused ? editor?.selectedDetailItem : null,
 		});
 	}
 
@@ -1497,22 +1573,22 @@ export class AgentsHubComponent implements Component {
 		if (editor?.busy) return true;
 		if (event.type === "action" && event.act === "page") {
 			const index = this.#rows.findIndex(rowDef => listRowId(rowDef) === event.value);
-			if (index < 0 || index === this.#rowIndex) return true;
-			if (editor?.dirty) {
-				editor.handleInput("\x1b");
-				return true;
-			}
-			if (this.#createActive) this.#clearCreateFlow(false);
+			if (index < 0 || !this.#canRetargetDraft()) return true;
+			this.#focusDefinition(false);
 			this.#focus = "list";
 			this.#moveRow(index);
 			this.#viewport.reveal();
 			return true;
 		}
-		if (event.type === "change" && event.item === "enabled" && typeof event.value === "boolean") {
-			if (agent && event.value === agent.disabled) this.#toggleAgent(agent);
+		if (event.type === "action" && event.act === "close" && this.#draftPinned && !this.#definitionFocused) {
+			this.#cancelRoster();
 			return true;
 		}
-		if (event.type === "action" && event.act === "close" && this.#createActive) {
+		if (event.type === "change" && event.item === "enabled" && typeof event.value === "boolean") {
+			if (agent && this.#editingOriginal && event.value === agent.disabled) this.#toggleAgent(agent);
+			return true;
+		}
+		if (event.type === "action" && event.act === "close" && this.#definitionFocused) {
 			editor?.handleNativeEvent(event);
 			return true;
 		}
@@ -1524,12 +1600,12 @@ export class AgentsHubComponent implements Component {
 					: undefined;
 		if (!item) return false;
 		if (item === "create-agent") {
-			if (event.type !== "select") this.#beginCreateFlow();
+			if (event.type !== "select") this.#newAgent();
 			return true;
 		}
 		if (item === "overrides" || item === "all-agents") {
-			if (event.type !== "select" && !editor?.dirty) {
-				if (this.#createActive) this.#clearCreateFlow(false);
+			if (event.type !== "select" && this.#canRetargetDraft()) {
+				this.#focusDefinition(false);
 				if (item === "overrides" && agent) this.#openAgentStrip(agent);
 				else if (item === "all-agents") this.#selectSidebar(0);
 			}
@@ -1541,7 +1617,7 @@ export class AgentsHubComponent implements Component {
 			.find(rowDef => rowDef.id === item);
 		if (!editor || !field) return false;
 		if (field.disabled) return true;
-		if (!this.#createActive) this.#beginCreateFlow(agent);
+		this.#focusDefinition(true);
 		editor.handleNativeEvent({ type: event.type === "select" ? "select" : "activate", key: "", item });
 		return true;
 	}
@@ -1552,15 +1628,30 @@ export class AgentsHubComponent implements Component {
 			this.#definitionEditor?.handleNativeEvent(event);
 			return;
 		}
+		const editor = this.#definitionEditor;
+		if (this.#definitionFocused && !editor?.atNavigationRoot) {
+			editor?.handleNativeEvent(event);
+			this.#requestRender();
+			return;
+		}
+		if (event.type === "action" && (event.act === "switch-pane" || event.act === "new")) {
+			if (!this.#strip && !this.#assigning && !this.#search.focused && !this.#help.open) {
+				if (event.act === "switch-pane") this.#switchPane();
+				else this.#newAgent();
+			}
+			this.#requestRender();
+			return;
+		}
 		if (this.#handlePrefsEvent(event)) {
 			this.#requestRender();
 			return;
 		}
-		if (this.#createActive) {
-			this.#definitionEditor?.handleNativeEvent(event);
+		const target = event.key.slice(event.key.lastIndexOf("/") + 1);
+		if (this.#definitionFocused && target !== "agents" && target !== "scopes") {
+			editor?.handleNativeEvent(event);
+			this.#requestRender();
 			return;
 		}
-		const target = event.key.slice(event.key.lastIndexOf("/") + 1);
 		const pick = pickerEvent(event);
 		if (pick) {
 			this.#handlePickerEvent(pick);
@@ -1576,20 +1667,21 @@ export class AgentsHubComponent implements Component {
 				strip.index = index;
 				if (activate) this.#activateStripChip();
 			} else if (target === "agents") {
-				// Like the mouse path: the list is inert under a strip, the create flow, or the model browser.
-				if (this.#strip || this.#createActive || this.#assigning) return;
+				if (this.#strip || this.#assigning || !this.#canRetargetDraft()) return;
 				const index = this.#rows.findIndex(rowDef => listRowId(rowDef) === event.item);
 				if (index < 0) return;
+				this.#focusDefinition(false);
 				this.#focus = "list";
-				this.#rowIndex = index;
+				this.#moveRow(index);
 				this.#viewport.reveal();
 				if (activate) this.#activateRow(this.#rows[index]);
 			} else if (target === "scopes") {
-				if (this.#strip || this.#createActive || this.#assigning) return;
+				if (this.#strip || this.#assigning || !this.#canRetargetDraft()) return;
 				const entry = this.#entries.find(candidate => candidate.id === event.item);
 				if (!entry || entry.kind === "separator") return;
+				this.#focusDefinition(false);
 				if (entry.kind === "new") {
-					this.#beginCreateFlow();
+					if (activate) this.#newAgent();
 				} else {
 					this.#selectSidebar(this.#scopeEntries.findIndex(candidate => candidate.id === entry.id));
 					this.#focus = activate ? "list" : "scope";
@@ -1607,19 +1699,17 @@ export class AgentsHubComponent implements Component {
 	#handlePickerEvent(pick: PickerEvent): void {
 		const strip = this.#strip;
 		if (pick.kind !== "action") {
-			if (strip) return; // the list is inert under a strip, like the mouse path
+			if (strip || !this.#canRetargetDraft()) return;
 			const index = this.#rows.findIndex(rowDef => listRowId(rowDef) === pick.item);
 			if (index < 0) return;
 			this.#focus = "list";
-			this.#rowIndex = index;
+			this.#moveRow(index);
 			this.#viewport.reveal();
 			if (pick.kind === "activate") this.#activateRow(this.#rows[index]);
 			return;
 		}
 		if (pick.act === "close") {
-			const searching = this.#assigning
-				? this.#browser.filterFocused
-				: !this.#strip && !this.#createActive && this.#search.focused;
+			const searching = this.#assigning ? this.#browser.filterFocused : !this.#strip && this.#search.focused;
 			this.handleInput(searching ? "\x03" : "\x1b");
 			return;
 		}
@@ -1646,7 +1736,7 @@ export class AgentsHubComponent implements Component {
 				return;
 			}
 			case "configure":
-				if (agent) this.#openAgentStrip(agent);
+				if (agent && this.#canRetargetDraft()) this.#openAgentStrip(agent);
 				return;
 			case "edit-definition":
 				this.#activateRow(this.#rows[this.#rowIndex]);
@@ -1655,18 +1745,35 @@ export class AgentsHubComponent implements Component {
 				if (agent) this.#toggleAgent(agent);
 				return;
 			case "model":
-				if (agent) this.#openPropertyStrip(agent, "model");
-				return;
-			case "new":
-				this.#beginCreateFlow();
+				if (agent && this.#canRetargetDraft()) this.#openPropertyStrip(agent, "model");
 				return;
 			case "reload":
-				void this.#reload();
+				if (this.#canRetargetDraft()) void this.#reload();
 				return;
 			case "edit-file":
 				void this.#openConfigFile();
 				return;
 		}
+	}
+
+	#paneAction(): TspPickerAction {
+		return {
+			id: "switch-pane",
+			label: t("overlays.agents_hub.switch_pane"),
+			keys: bindingKeys("tui.select.nextContext"),
+		};
+	}
+
+	#newAction(): TspPickerAction {
+		const disabled = this.#draftPinned
+			? t("overlays.agents_hub.save_or_discard")
+			: this.#search.focused || this.#pendingOperations > 0;
+		return {
+			id: "new",
+			label: t("overlays.agents_hub.new_agent"),
+			keys: disabled ? undefined : ["n"],
+			disabled: disabled || undefined,
+		};
 	}
 
 	/** The config hub as a `picker` (§9.1): source scopes, override columns, prompt preview. */
@@ -1685,7 +1792,7 @@ export class AgentsHubComponent implements Component {
 					counts[source] === 0 ? t("overlays.agents_hub.no_source_agents", { source: `${source}` }) : undefined,
 			})),
 		];
-		const entry = this.#activeEntry();
+		const entry = this.#entries.find(candidate => candidate.id === this.#listScopeId);
 		const strip = this.#strip?.kind === "chips" ? this.#strip : null;
 		const agent = this.#selectedAgent();
 		let actions: TspPickerAction[];
@@ -1705,16 +1812,18 @@ export class AgentsHubComponent implements Component {
 				},
 			];
 		} else {
+			const locked = this.#draftPinned ? t("overlays.agents_hub.save_or_discard") : undefined;
 			const noAgent = agent ? undefined : t("overlays.agents_hub.select_agent");
-			const canOpenFile = this.#canOpenDefinitionFile(agent);
+			const canOpenFile = !locked && !this.#pendingOperations && this.#canOpenDefinitionFile(agent);
 			actions = [
+				...(this.#definitionEditor && !this.#search.focused ? [this.#paneAction()] : []),
 				{
 					id: "edit-definition",
 					label: agent ? t("overlays.agents_hub.edit_fields") : t("overlays.agents_hub.create"),
 					keys: ["enter"],
 					primary: true,
 				},
-				{ id: "configure", label: t("overlays.agents_hub.overrides"), keys: ["o"], disabled: noAgent },
+				{ id: "configure", label: t("overlays.agents_hub.overrides"), keys: ["o"], disabled: locked ?? noAgent },
 				{
 					id: "toggle",
 					label: t("overlays.agents_hub.toggle"),
@@ -1722,17 +1831,18 @@ export class AgentsHubComponent implements Component {
 					on: agent ? !agent.disabled : undefined,
 					disabled: noAgent,
 				},
-				{ id: "model", label: t("settings.tab.model.label"), disabled: noAgent },
-				{ id: "new", label: t("overlays.agents_hub.new_agent") },
+				{ id: "model", label: t("settings.tab.model.label"), disabled: locked ?? noAgent },
+				this.#newAction(),
 				{
 					id: "edit-file",
 					label: t("overlays.agents_hub.open_file"),
 					keys: canOpenFile ? ["ctrl", "g"] : undefined,
 					disabled: canOpenFile
 						? undefined
-						: agent?.source === "bundled"
-							? t("overlays.agents_hub.bundled_file_hint")
-							: t("overlays.agents_hub.no_editable_file"),
+						: (locked ??
+							(agent?.source === "bundled"
+								? t("overlays.agents_hub.bundled_file_hint")
+								: t("overlays.agents_hub.no_editable_file"))),
 				},
 				{ id: "reload", label: t("overlays.agents_hub.reload"), keys: ["ctrl", "r"] },
 				{ ...CLOSE_ACTION, label: this.#search.focused ? t("tui.picker.back_to_list") : t("tui.picker.close") },
@@ -1751,11 +1861,11 @@ export class AgentsHubComponent implements Component {
 				...pickerQuery(this.#search.input),
 				placeholder: t("overlays.agents_hub.search_agents"),
 				scopes,
-				scope: entry.kind === "source" ? entry.id : "all",
-				columns: entry.kind === "source" ? AGENT_COLUMNS : [...AGENT_COLUMNS, SOURCE_COLUMN],
+				scope: entry?.kind === "source" ? entry.id : "all",
+				columns: entry?.kind === "source" ? AGENT_COLUMNS : [...AGENT_COLUMNS, SOURCE_COLUMN],
 				items: this.#rows.map(rowDef => this.#pickerItem(rowDef)),
 				selected: selectedRow ? listRowId(selectedRow) : null,
-				total: entry.kind === "source" && entry.source ? counts[entry.source] : this.#allAgents.length,
+				total: entry?.kind === "source" && entry.source ? counts[entry.source] : this.#allAgents.length,
 				state: this.#loadError ? "error" : "ready",
 				message: this.#loadError ?? undefined,
 				strip: strip
@@ -1876,19 +1986,26 @@ export class AgentsHubComponent implements Component {
 	}
 
 	#describeBody(): NativeNode {
-		const children: NativeChild[] = [
-			node("text", { spans: this.#statusSpans(), truncate: "end" }, undefined, "status"),
-		];
+		const status = this.#statusSpans();
+		const children: NativeChild[] = status.length
+			? [node("text", { spans: status, truncate: "end" }, undefined, "status")]
+			: [];
 		if (this.#assigning) {
 			this.#browser.setFocused(true);
 			children.push(this.#browser);
 		} else {
 			const editor = this.#definitionEditor;
 			if (editor) {
+				children.push(text([span(sanitizeDisplaySingleLine(editor.title), "strong")]));
+				if (editor.detailNotice) children.push(text([span(editor.detailNotice, "warning")]));
 				children.push(
 					node(
 						"list",
-						{ selected: this.#createActive ? (editor.selectedDetailItem ?? null) : null, virtual: true, grow: 1 },
+						{
+							selected: this.#definitionFocused ? (editor.selectedDetailItem ?? null) : null,
+							virtual: true,
+							grow: 1,
+						},
 						editor.detailSections().flatMap(section => [
 							node("text", { spans: [span(section.title, "muted")] }, undefined, section.id),
 							...section.rows.map(field =>
@@ -1929,13 +2046,7 @@ export class AgentsHubComponent implements Component {
 			];
 		}
 		if (this.#notice) return [span(this.#notice, "success")];
-		const entry = this.#activeEntry();
-		const scopeLabel =
-			entry.kind === "source"
-				? t("overlays.agents_hub.source_agents", { label: `${entry.label}` })
-				: t("overlays.agents_hub.all_agents");
-		const count = this.#rows.filter(rowDef => rowDef.kind === "agent").length;
-		return [span(`${scopeLabel} · ${count}`, "muted")];
+		return this.#retargetBlocked ? [span(t("overlays.agents_hub.save_or_discard"), "warning")] : [];
 	}
 
 	#describeList(): NativeNode[] {
@@ -2136,37 +2247,61 @@ export class AgentsHubComponent implements Component {
 				cancel(t("tui.ask.hint.cancel")),
 			];
 		}
-		if (this.#createActive)
-			return [
-				{ keys: ["r"], label: t("overlays.agents_hub.generate_field") },
-				{ keys: ["shift+r"], label: t("overlays.agents_hub.generate_with_comment") },
-				this.#editingOriginal?.source === "bundled"
+		if (this.#search.focused || (this.#definitionFocused && !this.#definitionEditor?.atNavigationRoot))
+			return [cancel(t("overlays.agents_hub.back_to_list_lower"))];
+		const agent = this.#selectedAgent();
+		const locked = this.#draftPinned || this.#pendingOperations > 0;
+		const newAgent: NativeHint | undefined = locked
+			? undefined
+			: { keys: ["n"], label: t("overlays.agents_hub.new_agent") };
+		const peer = this.#definitionEditor
+			? actionHint(["tui.select.nextContext", "tui.select.prevContext"], t("overlays.agents_hub.switch_pane"))
+			: undefined;
+		const search =
+			locked && !this.#definitionFocused
+				? undefined
+				: actionHint("tui.select.search", t("overlays.agents_hub.search_lower"));
+		const file: NativeHint | undefined =
+			this.#canOpenDefinitionFile(agent) && !locked
+				? { keys: ["ctrl+g"], label: t("overlays.agents_hub.open_file_lower") }
+				: agent?.source === "bundled" && !this.#draftPinned
 					? { keys: [], label: t("overlays.agents_hub.bundled_file_hint") }
-					: undefined,
+					: undefined;
+		if (this.#definitionFocused) {
+			return [
+				actionHint("tui.select.confirm", t("overlays.agents_hub.edit_field")),
+				peer,
+				search,
+				file,
+				{ keys: ["c"], label: t("overlays.agents_hub.copy") },
+				newAgent,
 				cancel(t("overlays.agents_hub.back_lower")),
 			];
-		if (this.#search.focused) return [cancel(t("overlays.agents_hub.back_to_list_lower"))];
-		if (this.#focus === "scope") {
-			return [
-				upDown(t("overlays.native_hint.scopes")),
-				{ keys: ["right", "enter"], label: t("tools.count.agent.many") },
-				cancel(t("settings.selector.close")),
-			];
 		}
-		const agent = this.#selectedAgent();
 		return [
-			{ keys: ["enter"], label: t("overlays.agents_hub.edit_fields_lower") },
-			{ keys: ["o"], label: t("overlays.native_hint.overrides") },
-			{ keys: ["space"], label: t("overlays.native_hint.enable_disable") },
-			upDown(t("overlays.native_hint.rows")),
-			{ keys: ["/"], label: t("overlays.agents_hub.search_lower") },
-			{ keys: ["ctrl+r"], label: t("overlays.native_hint.reload") },
-			this.#canOpenDefinitionFile(agent)
-				? { keys: ["ctrl+g"], label: t("overlays.agents_hub.open_file_lower") }
-				: agent?.source === "bundled"
-					? { keys: [], label: t("overlays.agents_hub.bundled_file_hint") }
-					: undefined,
-			cancel(t("settings.selector.close")),
+			newAgent,
+			peer,
+			this.#focus === "scope"
+				? actionHint(
+						"tui.select.confirm",
+						this.#activeEntry().kind === "new"
+							? t("overlays.agents_hub.create")
+							: t("overlays.agents_hub.roster"),
+					)
+				: actionHint(
+						"tui.select.confirm",
+						agent ? t("overlays.agents_hub.edit_fields_lower") : t("overlays.agents_hub.create"),
+					),
+			this.#focus === "list" && agent && !locked
+				? { keys: ["o"], label: t("overlays.native_hint.overrides") }
+				: undefined,
+			this.#focus === "list" && agent
+				? actionHint("tui.select.toggle", t("overlays.native_hint.enable_disable"))
+				: undefined,
+			search,
+			file,
+			locked ? undefined : { keys: ["ctrl+r"], label: t("overlays.native_hint.reload") },
+			cancel(this.#draftPinned ? t("overlays.agents_hub.back_lower") : t("settings.selector.close")),
 		];
 	}
 
@@ -2241,9 +2376,10 @@ export class AgentsHubComponent implements Component {
 					}
 				: undefined,
 			create:
-				this.#createActive && this.#definitionEditor
-					? { definition: this.#definitionEditor.definition, original: this.#editingOriginal }
+				(this.#definitionFocused || this.#draftPinned) && this.#definitionEditor
+					? { ...this.#definitionEditor.navigationSnapshot(), original: this.#editingOriginal }
 					: undefined,
+			definitionFocused: this.#definitionFocused,
 		};
 	}
 
@@ -2277,7 +2413,19 @@ export class AgentsHubComponent implements Component {
 					this.#browser.restoreNavigation(state.assigning.browser);
 				}
 			} else if (state.create) {
-				this.#beginCreateFlow(state.create.original, state.create.definition);
+				const original = state.create.original;
+				const current =
+					original &&
+					this.#allAgents.find(agent =>
+						original.filePath
+							? agent.filePath === original.filePath
+							: agent.source === original.source && agent.name === original.name,
+					);
+				if (current) {
+					const index = this.#rows.findIndex(rowDef => rowDef.kind === "agent" && rowDef.agent === current);
+					if (index >= 0) this.#rowIndex = index;
+				}
+				this.#beginCreateFlow(current ?? original, undefined, state.definitionFocused ?? true, state.create);
 			}
 		} finally {
 			this.#restoringNavigation = false;
@@ -2301,6 +2449,8 @@ export class AgentsHubComponent implements Component {
 		return this.#help.render(
 			this.#frame.render(width, this.#terminalRows(), this.#entries, this.#renderFooter(width - 4), {
 				sidebarFit,
+				narrow: this.#definitionFocused || this.#assigning ? "right" : "left",
+				splitAt: 52,
 			}),
 			width,
 		);
