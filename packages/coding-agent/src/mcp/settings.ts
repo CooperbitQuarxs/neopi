@@ -26,7 +26,8 @@ export const cfgMcpStartupTimeoutMs = register({
 		tab: "tools",
 		group: "Discovery & MCP",
 		label: "MCP Startup Window",
-		description: "Wait this many milliseconds for initial MCP tool discovery; 0 waits until connections settle",
+		description:
+			"Set the initial MCP discovery wait in ms. Slower servers can appear later. With 0, discovery waits for all initial attempts to finish.",
 	},
 });
 
@@ -100,6 +101,6 @@ export const cfgMcpNotificationDebounceMs = register({
 		group: "Discovery & MCP",
 		label: "MCP Notification Debounce",
 		description:
-			"Debounce window in milliseconds for MCP resource updates before injecting them into the conversation",
+			"With MCP notices on, wait this many ms after the last update notification for a subscribed resource before queuing a notice. Each server and resource pair has its own timer.",
 	},
 });

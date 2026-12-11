@@ -77,7 +77,8 @@ export const cfgEffortPolicyMode = register({
 		tab: "model",
 		group: "Thinking",
 		label: "Effort Policy",
-		description: "Replacement implicit effort sets or legacy coarse subagent hints",
+		description:
+			"Configurable Effort uses model and role rules for implicit effort. Legacy Hints uses lo/med/hi for subagents and the legacy ceiling.",
 		options: [
 			{
 				value: "replacement",
@@ -87,7 +88,7 @@ export const cfgEffortPolicyMode = register({
 			{
 				value: "legacy",
 				label: "Legacy Hints",
-				description: "Use coarse lo/med/hi subagent hints and the old effort ceiling",
+				description: "Use lo/med/hi for subagents. The legacy ceiling also applies to per-call models.",
 			},
 		],
 	},

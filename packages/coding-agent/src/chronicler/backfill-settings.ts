@@ -13,7 +13,7 @@ export const cfgChroniclerBackfillConcurrency = register({
 		group: "Chronicler",
 		label: "Backfill parallel sessions",
 		description:
-			"Stored sessions captured at once by npi chronicle backfill. Only runs on demand; --concurrency overrides this value.",
+			"How many saved sessions npi chronicle backfill processes at once. It runs only on demand; --concurrency overrides this setting. More parallel sessions can use more resources.",
 		options: [{ value: "4", label: "4 sessions" }],
 		customInput: true,
 	},
@@ -32,7 +32,7 @@ export const cfgChroniclerBackfillScanConcurrency = register({
 		group: "Chronicler",
 		label: "Backfill parallel coverage scans",
 		description:
-			"Stored transcript coverage reads performed at once when selecting sessions for an on-demand backfill.",
+			"How many saved transcripts to check at once when finding sessions that still need capture for an on-demand backfill.",
 		options: [{ value: "8", label: "8 scans" }],
 		customInput: true,
 	},
@@ -51,7 +51,7 @@ export const cfgChroniclerBackfillTimeoutMs = register({
 		group: "Chronicler",
 		label: "Backfill capture deadline (ms)",
 		description:
-			"Per-session capture budget before final drain during on-demand backfill, in milliseconds. --timeout overrides this value.",
+			"Milliseconds available to capture each saved session during on-demand backfill, before the final drain. --timeout overrides this setting.",
 		options: [{ value: "7200000", label: "2 hours" }],
 		customInput: true,
 	},
@@ -68,9 +68,9 @@ export const cfgChroniclerBackfillDrainMs = register({
 	ui: {
 		tab: "chronicler",
 		group: "Chronicler",
-		label: "Backfill final drain (ms)",
+		label: "Backfill final wait (ms)",
 		description:
-			"Time allowed for a stored session's final capture pass before aborting it, in milliseconds. --drain overrides this value.",
+			"Milliseconds to let model work finish after backfill stops. Disk writes can finish after this limit. --drain overrides it.",
 		options: [{ value: "600000", label: "10 minutes" }],
 		customInput: true,
 	},
@@ -89,7 +89,7 @@ export const cfgChroniclerBackfillPollMs = register({
 		group: "Chronicler",
 		label: "Backfill coverage poll (ms)",
 		description:
-			"Interval between committed coverage reads while an on-demand stored-session capture runs, in milliseconds. This does not schedule backfill or indexing.",
+			"During an on-demand backfill, how often to check committed coverage, in milliseconds. This does not schedule backfills or indexing.",
 		options: [{ value: "5000", label: "5 seconds" }],
 		customInput: true,
 	},
