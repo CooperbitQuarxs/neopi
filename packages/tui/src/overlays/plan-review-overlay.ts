@@ -964,7 +964,7 @@ export class PlanReviewOverlay implements Component {
 	 * feedback). False when nothing was committed.
 	 */
 	selectOption(id: string): boolean {
-		if (this.#committed) return false;
+		if (!this.#canDecide) return false;
 		if (this.#refine?.id === id) {
 			this.#commit(id, this.#refine.label);
 			return true;
@@ -981,8 +981,19 @@ export class PlanReviewOverlay implements Component {
 		this.callbacks.onPick(id);
 	}
 
+	/** The parent review can act only while neither annotation child owns input. */
+	get #canDecide(): boolean {
+		return !this.#committed && !this.#annotating && !this.#annotationChooser;
+	}
+
+	/** Whether a caller can act on the review without interrupting an annotation. */
+	get canDecide(): boolean {
+		return this.#canDecide;
+	}
+
 	/** Run the option at `index`: Save keeps the review open, the others commit. */
 	#runEntry(index: number): void {
+		if (!this.#canDecide) return;
 		const entry = this.#entries()[index];
 		if (!entry || this.#isDisabled(index)) return;
 		if (entry.kind === "save") this.#save();
@@ -1095,7 +1106,7 @@ export class PlanReviewOverlay implements Component {
 				this.#captureScrollProgress();
 				return true;
 			}
-			if (event.release) return true;
+			if (!this.#canDecide || event.release) return true;
 			if (event.motion) {
 				// Motion (hover or drag): light up the option row under the pointer so a
 				// mouse user gets the same affordance the keyboard cursor gives. Any
@@ -2034,7 +2045,7 @@ export class PlanReviewOverlay implements Component {
 		if (this.#nativeRoot && sig === this.#nativeSig && content === this.#nativeRootContent) return this.#nativeRoot;
 
 		const children: NativeChild[] = [];
-		if (!dock && !this.#committed && !this.#annotating && !chooser) children.push(this.#describeCancelTool());
+		if (!dock && this.#canDecide) children.push(this.#describeCancelTool());
 		const bodyCol = doc ? this.#describeDocBody(content) : this.#describeMdBody(content);
 		if (this.#sidebarShown) {
 			const tocSection = this.#toc[this.#tocCursor];
@@ -2064,10 +2075,9 @@ export class PlanReviewOverlay implements Component {
 					"footer",
 				),
 			);
-		} else if (dock) {
+		} else if (this.#canDecide && dock) {
 			children.push(this.#describeDock());
-			children.push(...this.#describeFooter());
-		} else {
+		} else if (this.#canDecide) {
 			children.push(...this.#describeSlider());
 			// The decision bar: Tern lays the list out as buttons, the first one the hero.
 			const optionItems = this.#entries().map((entry, i) => {
@@ -2085,8 +2095,8 @@ export class PlanReviewOverlay implements Component {
 					tone: this.#focus === "actions" ? "accent" : undefined,
 				}),
 			);
-			children.push(...this.#describeFooter());
 		}
+		if (!this.#committed) children.push(...this.#describeFooter());
 
 		this.#nativeSig = sig;
 		this.#nativeRootContent = content;
@@ -2257,14 +2267,14 @@ export class PlanReviewOverlay implements Component {
 				this.#setAnnotationNote(event.comment, "");
 				return;
 			case "action":
-				// While a note is drafted in omp's editor, the draft owns the sheet.
-				if (!this.#annotating && !this.#annotationChooser) this.#handleNativeAction(event.key, event.act);
+				if (this.#canDecide) this.#handleNativeAction(event.key, event.act);
 				return;
 		}
 		if (event.type !== "select" && event.type !== "activate") return;
 		const activate = event.type === "activate";
 		switch (leafKey(event.key)) {
 			case "toc": {
+				if (!this.#canDecide) return;
 				const pos = this.#toc.indexOf(itemIndex(event.item, "h"));
 				if (pos < 0) return;
 				this.#focus = "toc";
@@ -2274,6 +2284,7 @@ export class PlanReviewOverlay implements Component {
 				return;
 			}
 			case "options": {
+				if (!this.#canDecide) return;
 				const index = itemIndex(event.item, "o");
 				if (index < 0 || index >= this.#entries().length || this.#isDisabled(index)) return;
 				this.#focus = "actions";
@@ -2282,6 +2293,7 @@ export class PlanReviewOverlay implements Component {
 				return;
 			}
 			case "tabs": {
+				if (!this.#canDecide) return;
 				const index = itemIndex(event.item, "t");
 				if (index >= 0) this.#moveSlider(index - this.#sliderIndex);
 				return;
@@ -2598,11 +2610,16 @@ export class PlanReviewOverlay implements Component {
 		const bodyContentWidth = sidebarShown ? splitBodyWidth(width, sidebarWidth) : innerWidth;
 
 		const committed = this.#committed;
-		const sliderLines = committed ? [] : this.#renderSliderLines();
+		const canDecide = this.#canDecide;
+		const sliderLines = canDecide ? this.#renderSliderLines() : [];
 		const submittingLabel = this.#committedLabel
 			? t("overlays.plan_review_overlay.label_submitting", { committedLabel: `${this.#committedLabel}` })
 			: t("overlays.plan_review_overlay.submitting");
-		const optionLines = committed ? [theme.bold(theme.fg("accent", submittingLabel))] : this.#renderOptionLines();
+		const optionLines = committed
+			? [theme.bold(theme.fg("accent", submittingLabel))]
+			: canDecide
+				? this.#renderOptionLines()
+				: [];
 		const promptLines = this.#promptTitle ? [theme.bold(theme.fg("accent", this.#promptTitle))] : [];
 		const baseChrome = 4 + promptLines.length + sliderLines.length + optionLines.length;
 		const chooserFooterRows = this.#annotationChooser
@@ -2655,7 +2672,7 @@ export class PlanReviewOverlay implements Component {
 		for (const line of promptLines) out.push(row(line, width));
 		for (const line of sliderLines) out.push(row(line, width));
 		for (let i = 0; i < optionLines.length; i++) {
-			if (!committed) this.#optionClickRows.set(out.length, i);
+			if (canDecide) this.#optionClickRows.set(out.length, i);
 			out.push(row(optionLines[i]!, width));
 		}
 		out.push(divider(width));

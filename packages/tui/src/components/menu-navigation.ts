@@ -518,6 +518,10 @@ export interface MenuHistoryParticipant {
 	onNavigationVisit?: (page: string, previousSnapshot: unknown) => void;
 	/** True only during an in-flight operation or credential prompt, not a pending second-press confirmation. */
 	readonly blocksMenuHistory?: boolean;
+	/** Why history cannot restore this snapshot, or leave the menu (no snapshot). Check before moving the cursor. */
+	menuHistoryBlockedReason?(snapshot: unknown): string | undefined;
+	/** Render the rejection in a fullscreen view whose ANSI transcript is hidden. */
+	onMenuHistoryBlocked?(reason: string): void;
 }
 
 export function isMenuHistoryParticipant(value: unknown): value is MenuHistoryParticipant {

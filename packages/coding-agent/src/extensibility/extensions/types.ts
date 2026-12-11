@@ -870,9 +870,9 @@ export interface ExtensionContext {
 	 * `input.role` selects an approval's execution tier, matched against `plan_review_requested`'s
 	 * `tiers` by role name; without it the approval runs on the tier selected in the
 	 * overlay's model slider. `role` applies only to approvals (`execute`, `compact`, `keep`).
-	 * False when that review is not open, the choice is disabled or missing its feedback,
-	 * `input.role` names no selectable tier or accompanies a non-approval choice, or the
-	 * mode has no plan review.
+	 * False while the annotation editor or chooser is open, when the review is not open, the
+	 * choice is disabled or missing its feedback, or `input.role` names no selectable tier or
+	 * accompanies a non-approval choice.
 	 */
 	resolvePlanReview(reviewId: string, choice: PlanReviewChoice, input?: { feedback?: string; role?: string }): boolean;
 	/**
@@ -1066,6 +1066,8 @@ export interface ToolDefinition<TParams extends TSchema = TSchema, TDetails = un
 	label: string;
 	/** Description for LLM */
 	description: string;
+	/** Search-only spellings for this tool's slash command. */
+	slashCommandTags?: readonly string[];
 	/** Parameter schema (Zod, or TypeBox for legacy/extension compat). */
 	parameters: TParams;
 	/** If true, tool is excluded unless explicitly listed in --tools or agent's tools field */
@@ -1872,6 +1874,8 @@ export type {
 export interface RegisteredCommand {
 	name: string;
 	description?: string;
+	/** Search-only spellings for this command. */
+	tags?: readonly string[];
 	/** Display-only origin marker; bundled commands use the shared provenance registry. */
 	provenance?: EntryProvenance;
 	/** Read-only live session state for argument providers. */
@@ -2093,6 +2097,7 @@ export interface ExtensionAPI {
 		name: string,
 		options: {
 			description?: string;
+			tags?: RegisteredCommand["tags"];
 			provenance?: RegisteredCommand["provenance"];
 			getArgumentCompletions?: RegisteredCommand["getArgumentCompletions"];
 			handler: RegisteredCommand["handler"];

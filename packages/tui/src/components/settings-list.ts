@@ -70,6 +70,8 @@ export interface SettingItem {
 	scopedValue?: boolean;
 	/** If provided, Enter/Space cycles through these values */
 	values?: string[];
+	/** Enter follows a link without changing the setting or opening an inline editor. */
+	openLink?: () => void;
 	/** If provided, Enter opens this submenu. Receives current value and done callback. */
 	submenu?: SettingEditor;
 	/**
@@ -511,6 +513,15 @@ export class SettingsList implements Component {
 		this.selectItem(id);
 		item.currentValue = value;
 		this.#onChange(item.id, value);
+	}
+
+	/** Follow a visible link without moving the current selection or viewport. */
+	openLinkFor(id: string): boolean {
+		if (this.#submenuComponent) return false;
+		const open = this.#filteredItems.find(item => item.id === id)?.openLink;
+		if (!open) return false;
+		open();
+		return true;
 	}
 
 	/**
@@ -1240,7 +1251,9 @@ export class SettingsList implements Component {
 		const item = this.#filteredItems[this.#selectedIndex];
 		if (!item || item.heading) return;
 
-		if (item.submenu && openSubmenu) {
+		if (item.openLink && openSubmenu) {
+			item.openLink();
+		} else if (item.submenu && openSubmenu) {
 			this.#openSubmenu(item, item.submenu);
 		} else if (item.values && item.values.length > 0) {
 			// Cycle through values

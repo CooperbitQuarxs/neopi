@@ -40,6 +40,7 @@ import {
 	type SubmenuOption,
 	TAB_METADATA,
 	type SettingTab,
+	type SettingsFileScope,
 	type SettingsHost,
 	type SettingsDisplayEntry,
 } from "./settings-defs";
@@ -836,12 +837,28 @@ export interface StatusLinePreviewSettings {
 	compactThinkingLevel?: boolean;
 }
 
+function personaEditorFor(path: string): "personality" | "live" | undefined {
+	if (path === "personality") return "personality";
+	if (path === "live.persona") return "live";
+	return undefined;
+}
+
 export interface SettingsCallbacks {
-	/** Allow the host to provide a richer personality picker. */
-	createPersonalityManager?: (currentValue: string, done: (value?: string) => void) => Component;
-	personalityOptions?: () => readonly SubmenuOption[];
-	/** Live personas (built-in and custom) for the `live.persona` picker. */
-	livePersonaOptions?: () => readonly SubmenuOption[];
+	/** Build the slash-command editor, pinned to the captured Settings scope. */
+	openPersonaEditor?: (
+		variant: "personality" | "live",
+		scope: SettingsFileScope,
+		close: () => void,
+	) => Promise<Component>;
+	/** Configured winner and provenance can differ from the persona that will actually run. */
+	personaSelection?: (variant: "personality" | "live") => {
+		configured: string;
+		source: string;
+		effective: string;
+		fallback?: "missing" | "unavailable";
+	};
+	/** Subscribe to changes in the checked persona definitions. */
+	onPersonaSelectionChange?: (refresh: () => void) => () => void;
 	/** Called when any setting value changes */
 	onChange: (path: string, newValue: unknown) => void;
 	/** Called for theme preview while browsing */
@@ -879,11 +896,16 @@ export class SettingsSelectorComponent implements Component {
 	#pendingPluginWrites = 0;
 	#currentTabId: SettingTab | "plugins" = "appearance";
 	#preSearchTabId: SettingTab | "plugins" = "appearance";
+	#personaPage?: { component?: Component; close: () => void };
+	#personaFeedback?: string;
 	#preSearchList: SettingsListNavigationState | undefined;
 	#searchQuery = "";
 	/** Single-line editor backing the search banner (cursor, word ops, paste). */
 	readonly #search = new MenuSearchField();
 	#searchMatchCount = 0;
+	#searchItems: SettingItem[] = [];
+	/** Returning from a persona editor holds the result set while the query, scope, and visibility stay unchanged. */
+	#heldSearchScope?: SettingsFileScope;
 	/** First matching item id per tab id, for Tab-key jumps while searching. */
 	#searchFirstMatch = new Map<string, string>();
 	/**
@@ -898,6 +920,7 @@ export class SettingsSelectorComponent implements Component {
 	#applyPending = false;
 	#applyFeedback = "";
 	#stopReload?: () => void;
+	#stopPersonaSelectionChange?: () => void;
 	#editingSetting?: { path: string; baseline: string | undefined; changedElsewhere: boolean };
 	readonly #menuKeys = new MenuKeyReader();
 	readonly #help = new MenuHelp();
@@ -938,15 +961,20 @@ export class SettingsSelectorComponent implements Component {
 		// Initialize with first tab
 		this.#switchToTab("appearance");
 		this.#stopReload = context.settings.onReload?.(() => this.#refreshReloadedSettings());
+		this.#stopPersonaSelectionChange = callbacks.onPersonaSelectionChange?.(() => this.refreshValues());
 	}
 
 	dispose(): void {
 		this.#stopReload?.();
 		this.#stopReload = undefined;
+		this.#stopPersonaSelectionChange?.();
+		this.#stopPersonaSelectionChange = undefined;
+		this.#personaPage = undefined;
 	}
 
 	/** Refresh existing lists: setItems preserves their cursor, filter, viewport and open editor. */
 	#refreshReloadedSettings(): void {
+		if (this.#personaPage) return;
 		const edit = this.#editingSetting;
 		if (edit && JSON.stringify(this.#getSettingEditValue(edit.path)) !== edit.baseline) edit.changedElsewhere = true;
 		this.#refreshItems();
@@ -984,21 +1012,50 @@ export class SettingsSelectorComponent implements Component {
 	}
 
 	invalidate(): void {
+		this.#personaPage?.component?.invalidate?.();
 		this.#tabBar.invalidate();
 		this.#currentList?.invalidate();
 		this.#searchList?.invalidate();
 		this.#pluginComponent?.invalidate();
 	}
 
-	/** Open the same personality manager used by the settings row. */
-	openPersonalityManager(): boolean {
-		this.#tabBar.selectTab("model");
-		const opened = this.#currentList?.openSubmenuFor("personality") !== undefined;
+	#openPersonaEditor(variant: "personality" | "live"): void {
+		const open = this.#callbacks.openPersonaEditor;
+		if (!open || this.#personaPage || this.#externalEditPending || this.#applyPending) return;
+		const scope = this.#context.settings.scope ?? "global";
+		const list = this.#displayList;
+		const navigation = list?.navigationSnapshot();
+		const tab = this.#tabBar.getActiveTab().id;
+		const page: { component?: Component; close: () => void } = {
+			close: () => {
+				if (this.#personaPage !== page) return;
+				this.#personaPage = undefined;
+				this.#heldSearchScope = list !== null && list === this.#searchList ? scope : undefined;
+				this.#refreshItems();
+				list?.restoreNavigation(navigation);
+				this.#tabBar.setActiveById(tab);
+				this.#context.requestRender?.();
+			},
+		};
+		this.#personaPage = page;
+		this.#personaFeedback = t("settings.selector.persona_loading");
+		void open(variant, scope, page.close)
+			.then(component => {
+				if (this.#personaPage !== page) return;
+				page.component = component;
+				this.#personaFeedback = undefined;
+				this.#context.requestRender?.();
+			})
+			.catch((error: unknown) => {
+				if (this.#personaPage !== page) return;
+				this.#personaFeedback = t("settings.selector.persona_load_failed", { error: String(error) });
+				page.close();
+			});
 		this.#context.requestRender?.();
-		return opened;
 	}
 
 	refreshValues(): void {
+		if (this.#personaPage) return;
 		this.#refreshItems();
 		this.#context.requestRender?.();
 	}
@@ -1101,11 +1158,12 @@ export class SettingsSelectorComponent implements Component {
 	 * then a footer hint pinned above the bottom border.
 	 */
 	render(width: number): readonly string[] {
+		if (this.#personaPage?.component) return this.#personaPage.component.render(width);
 		this.#refreshLocale();
 		const height = Math.max(14, process.stdout.rows || 40);
 		const innerWidth = Math.max(1, width - 4);
 		const hints = menuHintLines(
-			this.#getReloadConflict() ?? this.#footerHintText(),
+			this.#getReloadConflict() ?? this.#personaFeedback ?? this.#footerHintText(),
 			innerWidth,
 			this.#search.focused || this.#textInputActive ? "" : undefined,
 		);
@@ -1169,7 +1227,7 @@ export class SettingsSelectorComponent implements Component {
 	 * fills a screen surface instead.
 	 */
 	nativeSheet(cx: DescribeContext): boolean {
-		return cx.supports("prefs") && cx.feature("aside");
+		return !this.#personaPage && cx.supports("prefs") && cx.feature("aside");
 	}
 
 	/**
@@ -1177,6 +1235,12 @@ export class SettingsSelectorComponent implements Component {
 	 * root card of today's generic composition.
 	 */
 	describe(cx: DescribeContext): NativeNode {
+		if (this.#personaPage) {
+			const child = this.#personaPage.component;
+			return col(child ? [child] : [text([span(t("settings.selector.persona_loading"), "muted")])], {
+				role: "omp.settings.persona-editor",
+			});
+		}
 		this.#refreshLocale();
 		if (this.#help.open) return this.#help.describe();
 		return cx.supports("prefs") ? this.#describePrefs() : this.#describeCard();
@@ -1281,6 +1345,7 @@ export class SettingsSelectorComponent implements Component {
 					apply_hint: this.#callbacks.onApply ? t("settings.selector.apply_hint") : "",
 				}),
 				this.#applyFeedback,
+				this.#personaFeedback,
 				this.#getReloadConflict(),
 			]
 				.filter(Boolean)
@@ -1318,7 +1383,6 @@ export class SettingsSelectorComponent implements Component {
 
 	/** Whether row `id`'s choices fit its popup menu (else the submenu opens as a picker over the page). */
 	#inlineMenu(id: string): boolean {
-		if (id === "personality" && this.#callbacks.createPersonalityManager) return false;
 		const def = getSettingDef(this.#context.settings.entries, id);
 		return def?.type !== "submenu" || this.#submenuOptions(def).length <= PREFS_MENU_MAX;
 	}
@@ -1327,6 +1391,7 @@ export class SettingsSelectorComponent implements Component {
 	#prefsControl(id: string, shown: string): TspPrefsControl | undefined {
 		const def = getSettingDef(this.#context.settings.entries, id);
 		if (!def) return undefined;
+		if (personaEditorFor(id)) return { k: "action", label: shown, act: "edit" };
 		const value = this.#context.settings.get(def.path);
 		switch (def.type) {
 			case "boolean":
@@ -1439,7 +1504,7 @@ export class SettingsSelectorComponent implements Component {
 					if (event.value === undefined) this.#callbacks.onCancel();
 					else if (list?.openSubmenu?.id === event.value) list.handleInput(ESCAPE);
 				} else if (event.act === "edit" && event.value) {
-					list?.openSubmenuFor(event.value);
+					if (!list?.openLinkFor(event.value)) list?.openSubmenuFor(event.value);
 				}
 				return;
 			case "select": {
@@ -1459,7 +1524,7 @@ export class SettingsSelectorComponent implements Component {
 				return;
 			}
 			case "activate":
-				list?.openSubmenuFor(event.item);
+				if (!list?.openLinkFor(event.item)) list?.openSubmenuFor(event.item);
 				return;
 			case "change":
 				if (list) this.#applyPrefsChange(list, event.item, event.value);
@@ -1482,13 +1547,9 @@ export class SettingsSelectorComponent implements Component {
 		value: boolean | number | string | readonly string[] | null,
 	): void {
 		const def = getSettingDef(this.#context.settings.entries, id);
-		if (!def) return;
+		if (!def || personaEditorFor(id) || (def.condition && !def.condition())) return;
 		if (value === null) {
 			this.#unsetSetting(def, list);
-			return;
-		}
-		if (id === "personality" && this.#callbacks.createPersonalityManager) {
-			list.openSubmenuFor(id);
 			return;
 		}
 		switch (def.type) {
@@ -1551,6 +1612,7 @@ export class SettingsSelectorComponent implements Component {
 	}
 
 	#unsetSetting(def: SettingDef, list: SettingsList): void {
+		if (personaEditorFor(def.path)) return;
 		const settings = this.#context.settings;
 		// Ownership follows presence, the same rule as the yellow colour: a key set to null in the
 		// selected file is present and removable even though its own value reads as undefined.
@@ -1672,6 +1734,7 @@ export class SettingsSelectorComponent implements Component {
 						: "rows";
 		memo.hints[mode] ??= settingsHintsNode(mode, this.#context.settings.resolve !== undefined);
 		children.push(memo.hints[mode]);
+		if (this.#personaFeedback) children.push(text([span(this.#personaFeedback, "muted")]));
 
 		if (memo.root && sameItems(memo.root.children, children)) return memo.root.node;
 		const root = overlayCard("omp.overlay.settings", t("settings.selector.title"), children);
@@ -1685,6 +1748,8 @@ export class SettingsSelectorComponent implements Component {
 	 * jump, while searching), unless an open submenu owns the pointer.
 	 */
 	handleNativeEvent(event: NativeUiEvent): void {
+		if (this.#personaPage) return;
+		this.#personaFeedback = undefined;
 		this.#menuKeys.reset();
 		if (event.key === "") {
 			this.#handlePrefsEvent(event);
@@ -1768,6 +1833,7 @@ export class SettingsSelectorComponent implements Component {
 		this.#preSearchTabId = this.#currentTabId;
 		this.#preSearchList = this.#currentList?.navigationSnapshot();
 		this.#searchCorpora = null;
+		this.#heldSearchScope = undefined;
 		this.#search.setValue(initialQuery);
 		this.#search.focused = true;
 		const list = new SettingsList(
@@ -1801,6 +1867,22 @@ export class SettingsSelectorComponent implements Component {
 	 */
 	#setSearchQuery(query: string): void {
 		if (!this.#searchList) return;
+		const settings = this.#context.settings;
+		if (this.#heldSearchScope === (settings.scope ?? "global") && query === this.#searchQuery) {
+			const refreshed: SettingItem[] = [];
+			for (const item of this.#searchItems) {
+				const def = item.heading ? undefined : getSettingDef(settings.entries, item.id);
+				const next = item.heading ? item : def && this.#defToItem(def);
+				if (!next) break;
+				refreshed.push(next);
+			}
+			if (refreshed.length === this.#searchItems.length) {
+				this.#searchItems = refreshed;
+				this.#searchList.setItems(refreshed);
+				return;
+			}
+		}
+		this.#heldSearchScope = undefined;
 		this.#searchQuery = query;
 		this.#changedCounts.clear();
 
@@ -1845,6 +1927,7 @@ export class SettingsSelectorComponent implements Component {
 			items.push(...result.matched);
 		}
 
+		this.#searchItems = items;
 		this.#searchList.setItems(items);
 		this.#searchMatchCount = total;
 		if (this.#hasSearchResults) {
@@ -1877,6 +1960,8 @@ export class SettingsSelectorComponent implements Component {
 		this.#search.setValue("");
 		this.#search.focused = false;
 		this.#searchCorpora = null;
+		this.#searchItems = [];
+		this.#heldSearchScope = undefined;
 		this.#searchFirstMatch.clear();
 		this.#searchMatchCount = 0;
 		this.#tabs = getSettingsTabs();
@@ -1977,6 +2062,34 @@ export class SettingsSelectorComponent implements Component {
 			valueSymbol,
 			defaultLabel: changed ? this.#defaultLabel(def) : undefined,
 		};
+		const editor = personaEditorFor(def.path);
+		if (editor) {
+			const effective = this.#callbacks.personaSelection?.(editor);
+			const value = String(currentValue ?? "");
+			const summary = !effective
+				? value
+				: effective.fallback
+					? (value === effective.configured ? "" : `${value} · `) +
+						t("settings.selector.persona_fallback", {
+							configured: effective.configured,
+							source: effective.source,
+							reason: t(`settings.selector.persona_${effective.fallback}`),
+							effective: effective.effective,
+						})
+					: effective.effective === value
+						? t("settings.selector.persona_effective", { value, source: effective.source })
+						: t("settings.selector.persona_shadowed", {
+								value,
+								effective: effective.effective,
+								source: effective.source,
+							});
+			return {
+				...item,
+				description: effective?.fallback ? `${def.description}\n${summary}` : item.description,
+				currentValue: t("settings.selector.persona_link", { value: summary }),
+				openLink: () => this.#openPersonaEditor(editor),
+			};
+		}
 		const localized = getLocale() !== "en";
 
 		switch (def.type) {
@@ -2069,9 +2182,6 @@ export class SettingsSelectorComponent implements Component {
 
 	/** A submenu's choices: the declared ones, or the runtime ones (thinking levels, themes, composer shapes). */
 	#submenuOptions(def: SettingDef & { type: "submenu" }): readonly SubmenuOption[] {
-		if (def.path === "personality" && this.#callbacks.personalityOptions) return this.#callbacks.personalityOptions();
-		if (def.path === "live.persona" && this.#callbacks.livePersonaOptions)
-			return this.#callbacks.livePersonaOptions();
 		if (def.path === "defaultThinkingLevel") {
 			// Prepend `auto`; the rest are the model's runtime-supported efforts.
 			const levels: ConfiguredThinkingLevel[] = [AUTO_THINKING, ...this.#context.availableThinkingLevels];
@@ -2105,9 +2215,6 @@ export class SettingsSelectorComponent implements Component {
 		currentValue: string,
 		done: (value?: string) => void,
 	): Component {
-		if (def.path === "personality" && this.#callbacks.createPersonalityManager) {
-			return this.#callbacks.createPersonalityManager(currentValue, done);
-		}
 		if (def.customInput) {
 			return new NumericSettingsField(
 				def,
@@ -2467,17 +2574,19 @@ export class SettingsSelectorComponent implements Component {
 	}
 
 	handleInput(data: string): void {
-		// Nested managers own scope and external-editor shortcuts while open.
-		const nested = (this.#searchList ?? this.#currentList)?.openSubmenu?.component;
-		if (
-			nested &&
-			"managesScope" in nested &&
-			nested.managesScope === true &&
-			(matchesKey(data, "ctrl+s") || matchesKey(data, "ctrl+g"))
-		) {
-			nested.handleInput?.(data);
+		if (this.#personaPage) {
+			const page = this.#personaPage;
+			if (page.component) page.component.handleInput?.(data);
+			else {
+				const action = this.#menuKeys.read(data);
+				if (action && action !== "pending" && action.kind === "cancel") {
+					this.#personaFeedback = undefined;
+					page.close();
+				}
+			}
 			return;
 		}
+		this.#personaFeedback = undefined;
 		if (
 			(this.#help.open ||
 				(!this.#search.focused &&
@@ -2643,6 +2752,7 @@ export class SettingsSelectorComponent implements Component {
 	get blocksMenuHistory(): boolean {
 		const list = this.#searchList ?? this.#currentList;
 		return (
+			this.#personaPage !== undefined ||
 			this.#externalEditPending ||
 			list?.blocksMenuHistory === true ||
 			this.#pendingPluginWrites > 0 ||

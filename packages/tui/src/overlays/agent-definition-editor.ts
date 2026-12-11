@@ -25,6 +25,7 @@ import {
 } from "../index";
 import { Checklist, type ChecklistOptions as ChecklistSelectionOptions } from "../components/checklist";
 import { MenuKeyReader } from "../components/menu-navigation";
+import type { SelectListNavigationState } from "../components/select-list";
 import { isLayoutMouseRoutable } from "../components/layout/geometry";
 import { SplitPane } from "../components/layout/split-pane";
 import { Stack } from "../components/layout/stack";
@@ -233,6 +234,18 @@ function splitList(value: string): string[] | undefined {
 	return items.length ? items : undefined;
 }
 
+const FRAME_EDGE_LEFT = () => `${theme.fg("border", theme.boxRound.vertical)} `;
+const FRAME_SPLIT_DIVIDER = () => ` ${theme.fg("border", theme.boxRound.vertical)} `;
+const FRAME_EDGE_RIGHT = () => ` ${theme.fg("border", theme.boxRound.vertical)}`;
+
+/** State owned by a definition draft, separate from its backing agent. */
+export interface AgentDefinitionNavigationState {
+	definition: AgentDefinitionDraft;
+	saved: string;
+	scope: "project" | "user";
+	detail?: SelectListNavigationState;
+}
+
 export class AgentDefinitionEditor implements Component {
 	#draft: AgentDefinitionDraft;
 	#deps: AgentEditorDeps;
@@ -240,6 +253,7 @@ export class AgentDefinitionEditor implements Component {
 	#close: () => void;
 	#scope: "project" | "user";
 	#saved: string;
+	readonly #savedName: string;
 	#title: string;
 	#screen: Screen = "detail";
 	#active: Component;
@@ -262,13 +276,15 @@ export class AgentDefinitionEditor implements Component {
 	#inspection: { key: string; value: AgentDefinitionInspection | undefined } | undefined;
 	#previewScroll = 0;
 	#bodyRows = 3;
+	#embeddedHeaderRows: number | undefined;
+	#showSelection = true;
 	readonly #split = new SplitPane({
 		left: (width, height) => this.#renderActive(width, height),
 		right: (width, height) => this.#renderPreview(width, height),
 		leftSize: { ratio: 0.46, min: 34, max: 72 },
-		prefix: () => `${theme.fg("border", theme.boxRound.vertical)} `,
-		divider: () => ` ${theme.fg("border", theme.boxRound.vertical)} `,
-		suffix: () => ` ${theme.fg("border", theme.boxRound.vertical)}`,
+		prefix: FRAME_EDGE_LEFT,
+		divider: FRAME_SPLIT_DIVIDER,
+		suffix: FRAME_EDGE_RIGHT,
 	});
 	readonly #frameTop = new PanelRows();
 	readonly #frameDivider = new PanelRows();
@@ -290,23 +306,37 @@ export class AgentDefinitionEditor implements Component {
 		definition: AgentDefinitionDraft,
 		close: () => void,
 		scope: "project" | "user" = "project",
+		// History can restore a draft whose name differs from the saved removal target.
+		savedName = definition.name,
+		navigation?: AgentDefinitionNavigationState,
 	) {
 		this.#tui = tui;
 		this.#deps = deps;
-		this.#draft = structuredClone(definition);
+		this.#draft = structuredClone(navigation?.definition ?? definition);
 		this.#close = close;
-		this.#scope = scope;
-		this.#saved = deps.serialize(this.#draft);
-		if (deps.embedded) this.#split.setLeftSize({ ratio: 0.46, min: 22, max: 72 });
+		this.#scope = navigation?.scope ?? scope;
+		this.#saved = navigation?.saved ?? deps.serialize(this.#draft);
+		this.#savedName = savedName;
 		this.#title = definition.name
 			? t("overlays.agent_definition_editor.edit_title", { name: `${definition.name}` })
 			: t("overlays.agent_definition_editor.new_title");
 		this.#active = new SelectList([], 1, getSelectListTheme());
 		this.#showDetail();
+		if (navigation?.detail && this.#active instanceof SelectList) {
+			this.#active.restoreNavigationState(navigation.detail);
+		}
 	}
 
 	get definition(): AgentDefinitionDraft {
 		return structuredClone(this.#draft);
+	}
+	navigationSnapshot(): AgentDefinitionNavigationState {
+		return {
+			definition: this.definition,
+			saved: this.#saved,
+			scope: this.#scope,
+			detail: this.rosterVisible && this.#active instanceof SelectList ? this.#active.navigationState() : undefined,
+		};
 	}
 	get busy(): boolean {
 		return this.#busy;
@@ -316,6 +346,16 @@ export class AgentDefinitionEditor implements Component {
 	}
 	get rosterVisible(): boolean {
 		return !this.#closed && this.#screen === "detail";
+	}
+	/** The hub can switch panes only while the definition list owns navigation. */
+	get atNavigationRoot(): boolean {
+		return this.rosterVisible && !this.#busy && !this.#textFocused();
+	}
+	get title(): string {
+		return this.#frameTitle();
+	}
+	resetNavigationKeys(): void {
+		this.#keys.reset();
 	}
 	get selectedDetailItem(): string | undefined {
 		return this.rosterVisible && this.#active instanceof SelectList
@@ -330,7 +370,11 @@ export class AgentDefinitionEditor implements Component {
 		const sections: { id: string; title: string; rows: TspPrefsRow[] }[] = [];
 		const selected = this.selectedDetailItem;
 		let section: (typeof sections)[number] | undefined;
-		for (const item of this.#active.pickerView().items) {
+		const items = this.#active.items;
+		const matches = this.#active.pickerView().items;
+		const visible = items === matches ? undefined : new Set(matches);
+		// Section markers structure the preferences view even when they don't match the query.
+		for (const item of items) {
 			if (item.value.startsWith("group:")) {
 				const group = item.value.slice("group:".length);
 				section = {
@@ -338,15 +382,16 @@ export class AgentDefinitionEditor implements Component {
 					title: group === "actions" ? t("overlays.agent_definition_editor.author_file_section") : group,
 					rows: [],
 				};
-				sections.push(section);
 				continue;
 			}
+			if (!section || (visible && !visible.has(item))) continue;
+			if (section.rows.length === 0) sections.push(section);
 			const field = FIELD_BY_KEY.get(item.value as AgentDefinitionField);
 			const value = item.description || t("overlays.agent_definition_editor.open");
 			// A prefs `action` button draws its label whole; a long value (a prompt, a tool list) would run past the sheet.
 			const label = truncateToWidth(value, PREFS_VALUE_WIDTH);
 			const focused = item.value === selected;
-			section?.rows.push({
+			section.rows.push({
 				id: item.value,
 				label: item.label.trim(),
 				hint: focused
@@ -2333,6 +2378,7 @@ export class AgentDefinitionEditor implements Component {
 	#confirmDelete(): void {
 		const remove = this.#deps.remove;
 		if (!remove) return;
+		const name = this.#savedName;
 		const list = this.#list(
 			[
 				{
@@ -2343,7 +2389,7 @@ export class AgentDefinitionEditor implements Component {
 				{
 					value: "confirm",
 					label: t("overlays.agent_definition_editor.delete_definition"),
-					description: this.#draft.name,
+					description: name,
 				},
 			],
 			"cancel",
@@ -2367,18 +2413,13 @@ export class AgentDefinitionEditor implements Component {
 				},
 			);
 		};
-		this.#setScreen(
-			"confirm",
-			list,
-			t("overlays.agent_definition_editor.delete_navigation", { name: `${this.#draft.name}` }),
-			{
-				sheet: {
-					title: t("overlays.agent_definition_editor.delete_title", { name: `${this.#draft.name}` }),
-					subtitle: t("overlays.agent_definition_editor.delete_help"),
-					noun: "options",
-				},
+		this.#setScreen("confirm", list, t("overlays.agent_definition_editor.delete_navigation", { name }), {
+			sheet: {
+				title: t("overlays.agent_definition_editor.delete_title", { name }),
+				subtitle: t("overlays.agent_definition_editor.delete_help"),
+				noun: "options",
 			},
-		);
+		});
 	}
 
 	/** Leaving with unsaved changes asks first; a clean draft closes at once. */
@@ -2559,7 +2600,10 @@ export class AgentDefinitionEditor implements Component {
 		const rows = Math.max(0, Math.floor(height ?? this.#bodyRows));
 		if (this.#active instanceof SelectList) this.#active.setMaxVisible(Math.max(1, rows - 1));
 		else if (this.#active instanceof ModelBrowser) this.#active.setMaxVisible(Math.max(1, rows - 5));
-		const lines = [...this.#active.render(width)];
+		const lines =
+			this.#active instanceof SelectList
+				? [...this.#active.render(width, this.#showSelection)]
+				: [...this.#active.render(width)];
 		while (lines.length < rows) lines.push("");
 		return lines.slice(0, rows);
 	}
@@ -2593,17 +2637,36 @@ export class AgentDefinitionEditor implements Component {
 		return `${sanitizeDisplaySingleLine(this.#title)}${uiProvenanceSuffix("features", "agent-definition-editor", true)}${state}`;
 	}
 
-	render(width: number, availableHeight?: number): readonly string[] {
-		const height =
-			this.#deps.embedded && availableHeight !== undefined
-				? Math.max(0, Math.floor(availableHeight))
-				: Math.max(14, this.#tui.terminal?.rows ?? process.stdout.rows ?? 40);
-		const bodyRows = Math.max(0, height - 4);
+	#layoutSplit(bodyRows: number, embedded: boolean): void {
 		this.#bodyRows = bodyRows;
-		const title = this.#frameTitle();
-		this.#split.setNarrowPane(!this.#preview || this.#deps.embedded ? "left" : undefined);
-		this.#split.setSplitAt(this.#preview ? (this.#deps.embedded ? 54 : 0) : Number.MAX_SAFE_INTEGER);
+		this.#split.setDecorations(
+			embedded ? undefined : FRAME_EDGE_LEFT,
+			FRAME_SPLIT_DIVIDER,
+			embedded ? undefined : FRAME_EDGE_RIGHT,
+		);
+		this.#split.setLeftSize({ ratio: 0.46, min: embedded ? 22 : 34, max: 72 });
+		this.#split.setNarrowPane("left");
+		this.#split.setSplitAt(this.#preview ? (embedded ? 54 : 0) : Number.MAX_SAFE_INTEGER);
 		this.#split.setHeight(bodyRows);
+	}
+
+	/** Paint a hub pane, leaving its enclosing frame and action footer to the hub. */
+	renderEmbedded(width: number, height: number, focused: boolean): readonly string[] {
+		this.#showSelection = focused;
+		const lines = [truncateToWidth(theme.fg(focused ? "accent" : "muted", this.#frameTitle()), width)];
+		if (this.#notice)
+			lines.push(truncateToWidth(theme.fg("warning", sanitizeDisplaySingleLine(this.#notice)), width));
+		this.#embeddedHeaderRows = lines.length;
+		this.#layoutSplit(Math.max(0, height - lines.length), true);
+		return [...lines, ...this.#split.render(width)];
+	}
+
+	render(width: number): readonly string[] {
+		this.#embeddedHeaderRows = undefined;
+		this.#showSelection = true;
+		const height = Math.max(14, this.#tui.terminal?.rows ?? process.stdout.rows ?? 40);
+		this.#layoutSplit(height - 4, false);
+		const title = this.#frameTitle();
 		const geometry = this.#split.measure(width);
 		const isSplit = geometry.mode === "split";
 		const leftWidth = geometry.left?.width ?? 0;
@@ -2633,11 +2696,6 @@ export class AgentDefinitionEditor implements Component {
 	}
 
 	handleInput(data: string): void {
-		if (this.rosterVisible && this.#deps.openDefinitionFile && matchesKey(data, "ctrl+g")) {
-			this.#keys.reset();
-			void this.#openDefinitionFile();
-			return;
-		}
 		if (data.startsWith("\x1b[<")) {
 			this.#keys.reset();
 			routeSgrMouseInput(data, event => this.routeMouse(event));
@@ -2650,6 +2708,11 @@ export class AgentDefinitionEditor implements Component {
 			if (printable !== undefined && active instanceof Input) active.insertText(printable);
 			else active.handleInput?.(data);
 			this.#render();
+			return;
+		}
+		if (this.rosterVisible && this.#deps.openDefinitionFile && matchesKey(data, "ctrl+g")) {
+			this.#keys.reset();
+			void this.#openDefinitionFile();
 			return;
 		}
 		if (this.#screen === "generating" && active instanceof SelectList) {
@@ -2737,10 +2800,15 @@ export class AgentDefinitionEditor implements Component {
 	}
 
 	routeMouse(event: SgrMouseEvent): boolean {
-		const hit = this.#frame.locate(event.row, event.col);
-		if (!hit || hit.index !== 1) return false;
+		let pane;
+		if (this.#embeddedHeaderRows !== undefined) {
+			pane = this.#split.locate(event.row - this.#embeddedHeaderRows, event.col);
+		} else {
+			const hit = this.#frame.locate(event.row, event.col);
+			if (!hit || hit.index !== 1) return false;
+			pane = this.#split.locate(hit.line, hit.col);
+		}
 		if (this.#busy && this.#screen !== "generating") return true;
-		const pane = this.#split.locate(hit.line, hit.col);
 		if (pane?.pane === "right") {
 			if (event.wheel !== null) {
 				this.#previewScroll = Math.max(0, this.#previewScroll + event.wheel);
@@ -2798,15 +2866,15 @@ export class AgentDefinitionEditor implements Component {
 			);
 		}
 		if (active instanceof SelectList) {
-			const props = selectListPicker(
-				active,
-				this.#sheet ?? {
+			const props = selectListPicker(active, {
+				...(this.#sheet ?? {
 					title: `${this.#title}${uiProvenanceSuffix("features", "agent-definition-editor")}${this.dirty ? t("overlays.agent_definition_editor.unsaved_suffix") : ""}`,
 					noun: "fields",
-				},
-			);
+				}),
+				...(active.filterFocused ? { confirm: t("tui.picker.keep_filter") } : {}),
+			});
 			const actions =
-				this.#screen === "detail"
+				this.#screen === "detail" && !active.filterFocused
 					? [
 							pickerAction("confirm", t("overlays.agent_definition_editor.edit_action"), "enter", {
 								primary: true,
@@ -2838,6 +2906,16 @@ export class AgentDefinitionEditor implements Component {
 		const picked = pickerEvent(event);
 		if (!picked) return;
 		if (this.#busy && this.#screen !== "generating" && !(picked.kind === "action" && picked.act === "close")) return;
+		if (active instanceof SelectList && active.filterFocused) {
+			if (picked.kind === "action" && picked.act === "confirm") active.handleInput("\r");
+			else if (
+				picked.kind === "select" ||
+				(picked.kind === "action" && (picked.act === "close" || picked.act === "cancel"))
+			)
+				routeSelectListPicker(active, event);
+			this.#render();
+			return;
+		}
 		if (picked.kind === "action" && picked.act === "open-file") {
 			void this.#openDefinitionFile();
 			return;

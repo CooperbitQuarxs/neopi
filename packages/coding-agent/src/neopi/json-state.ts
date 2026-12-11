@@ -49,6 +49,22 @@ export class JsonStateStore<T> {
 		}
 	}
 
+	/** Inspect state without adopting the legacy filename. Suitable for read-only status surfaces. */
+	async peek(): Promise<T> {
+		const target = this.path;
+		try {
+			return this.#validate(await Bun.file(target).json());
+		} catch (error) {
+			if (!isEnoent(error)) throw error;
+		}
+		try {
+			return this.#validate(await Bun.file(nodePath.join(nodePath.dirname(target), this.#legacyFileName)).json());
+		} catch (error) {
+			if (isEnoent(error)) return this.#empty();
+			throw error;
+		}
+	}
+
 	async write(state: T): Promise<void> {
 		this.#validate(state);
 		const target = this.path;

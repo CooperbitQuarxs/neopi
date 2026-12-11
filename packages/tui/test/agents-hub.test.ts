@@ -171,7 +171,8 @@ describe("AgentsHub layout", () => {
 		hub.handleInput("\x1b[D"); // left → scope focus
 		hub.handleInput("\x1b[B"); // down → Project
 		const rendered = strip();
-		expect(rendered).toContain("Project agents · 1");
+		expect(rendered).toMatch(/Project\s+1/);
+		expect(rendered).not.toContain("Project agents · 1");
 		expect(rendered).toContain("dev");
 		expect(rendered).not.toContain("scout");
 	});
@@ -388,6 +389,313 @@ describe("AgentsHub configurator", () => {
 	});
 });
 
+describe("AgentsHub peer panes", () => {
+	const tab = "\t";
+	const reverseTab = "\x1b[Z";
+	const prefsAction = (act: string, value?: string) => ({ type: "action", key: "", act, value, mods: [] }) as const;
+
+	test.each([true, false])("both Tab directions visit the definition without activating it (Vim: %s)", async vim => {
+		setMenuSearchVimMode(vim);
+		const { hub } = await createHub(new TestSettings());
+		const visits: string[] = [];
+		hub.onNavigationVisit = page => visits.push(page);
+		for (const width of [112, 44]) {
+			const selected = prefsProps(hub).page;
+			for (const chord of [tab, reverseTab]) {
+				hub.handleInput(chord);
+				expect(prefsProps(hub).focus).toBe("name");
+				const body = hub.render(width).join("\n").replace(ANSI_PATTERN, "");
+				expect(body).toContain("Edit dev");
+				expect(body).not.toContain("Enter edit");
+				expect(body).not.toContain("back to agents");
+				expect(body.match(/╭/g)).toHaveLength(1);
+				expect(body.match(/edit field/g)).toHaveLength(1);
+				expect(body).not.toContain("All agents · 3");
+				if (width === 44) expect(body).not.toContain("All agents");
+				hub.handleInput(chord);
+				expect(prefsProps(hub)).toMatchObject({ focus: null, page: selected });
+				expect(hub.render(width).join("\n")).toContain("All agents");
+			}
+		}
+		expect(visits).toEqual([]);
+		hub.dispose();
+	});
+
+	test("a text field owns Tab and n; the dirty draft and its field cursor survive leaving the pane", async () => {
+		const { hub, cancelled } = await createHub(new TestSettings());
+		hub.handleInput(tab);
+		hub.handleInput("\x1b[B"); // Description
+		hub.handleInput("\r");
+		expect(hub.describe(prefsCx).k).not.toBe("prefs");
+		hub.handleInput(tab);
+		hub.handleInput(reverseTab);
+		hub.handleInput("n");
+		hub.handleInput("\r");
+		expect(prefsProps(hub).focus).toBe("description");
+		expect(hub.navigationSnapshot().create?.definition.description).toBe("Development agentn");
+		hub.handleInput(tab);
+		expect(prefsProps(hub).focus).toBeNull();
+		hub.handleInput("\x1b[B"); // Cannot retarget a retained dirty draft.
+		hub.handleNativeEvent(prefsAction("page", "agent:bundled:scout"));
+		expect(prefsProps(hub).page).toBe("agent:project:dev");
+		hub.handleNativeEvent(prefsAction("switch-pane"));
+		expect(prefsProps(hub).focus).toBe("description");
+		expect(hub.navigationSnapshot().create?.definition.description).toBe("Development agentn");
+		hub.handleInput(tab);
+		hub.handleInput("\x1b");
+		expect(cancelled()).toBe(false);
+		expect(pickerProps(hub).items?.map(item => item.id)).toContain("discard");
+		hub.dispose();
+	});
+
+	test("history remount keeps a roster-side draft pinned to its backing file and selected field", async () => {
+		const agent: HubAgent = {
+			name: "dev",
+			description: "Development agent",
+			systemPrompt: "",
+			source: "project",
+			disabled: false,
+			filePath: "/project/.omp/agents/dev.md",
+		};
+		const writes: string[] = [];
+		const saveDefinition: AgentsHubDeps["saveDefinition"] = async (_scope, draft) => {
+			writes.push(draft.name);
+			return agent.filePath!;
+		};
+		const { hub } = await createHub(new TestSettings(), { loadAgents: async () => [agent], saveDefinition });
+		hub.handleInput(tab);
+		hub.handleNativeEvent(prefsAction("edit", "description"));
+		hub.handleInput("!");
+		hub.handleInput("\r");
+		hub.handleInput(tab);
+		const snapshot = hub.navigationSnapshot();
+		const { hub: restored } = await createHub(new TestSettings(), {
+			loadAgents: async () => [
+				{ ...agent, filePath: "/other/.omp/agents/dev.md" },
+				{ ...agent, name: "renamed-on-disk" },
+			],
+			saveDefinition,
+		});
+		restored.restoreNavigation(snapshot);
+		restored.render(112);
+		expect(prefsProps(restored)).toMatchObject({ page: "agent:project:renamed-on-disk", focus: null });
+		restored.handleInput("n");
+		expect(prefsProps(restored)).toMatchObject({ page: "agent:project:renamed-on-disk", focus: null });
+		restored.handleInput(tab);
+		expect(prefsProps(restored).focus).toBe("description");
+		expect(restored.navigationSnapshot().create?.definition.description).toBe("Development agent!");
+		expect(writes).toEqual([]);
+		hub.dispose();
+		restored.dispose();
+	});
+
+	test("New from the User filter still saves to Project unless a destination is chosen", async () => {
+		const saved = Promise.withResolvers<{ scope: "project" | "user"; name: string }>();
+		const { hub } = await createHub(new TestSettings(), {
+			loadAgents: async () => [{ name: "dev", description: "", systemPrompt: "", source: "user", disabled: false }],
+			saveDefinition: async (scope, definition) => {
+				saved.resolve({ scope, name: definition.name });
+				return "/project/.omp/agents/fresh.md";
+			},
+		});
+		hub.handleNativeEvent(prefsAction("scope", "source:user"));
+		expect(pickerProps(hub).scope).toBe("source:user");
+		hub.handleInput("n");
+		hub.handleInput("\r");
+		hub.handleInput("fresh");
+		hub.handleInput("\r");
+		hub.handleNativeEvent(prefsAction("edit", "save"));
+		expect(await saved.promise).toEqual({ scope: "project", name: "fresh" });
+		await timers.setImmediate();
+		hub.dispose();
+	});
+
+	test("roster backing-file actions cannot replace a retained new definition", async () => {
+		const opened: string[] = [];
+		const { hub } = await createHub(new TestSettings(), {
+			loadAgents: async () => [
+				{
+					name: "dev",
+					description: "",
+					systemPrompt: "",
+					filePath: "/project/.omp/agents/dev.md",
+					source: "project",
+					disabled: false,
+				},
+			],
+			openDefinitionFile: async file => {
+				opened.push(file);
+			},
+		});
+		hub.handleInput("n");
+		hub.handleNativeEvent(prefsAction("edit", "scope"));
+		hub.handleInput(tab);
+		hub.handleInput("\x07");
+		hub.handleNativeEvent(prefsAction("edit-file"));
+		await timers.setImmediate();
+		expect(opened).toEqual([]);
+		hub.handleInput(tab);
+		const scope = prefsProps(hub)
+			.sections.flatMap(section => section.rows)
+			.find(row => row.id === "scope");
+		expect(scope?.control).toMatchObject({ label: "user" });
+		expect(prefsProps(hub)).toMatchObject({ page: "new", focus: "scope" });
+		hub.dispose();
+	});
+
+	test.each(["keyboard", "native"])("%s confirms a definition filter without activating Save", async confirm => {
+		const writes: string[] = [];
+		const { hub, type } = await createHub(new TestSettings(), {
+			saveDefinition: async (_scope, definition) => {
+				writes.push(definition.name);
+				return "/project/.omp/agents/dev.md";
+			},
+		});
+		hub.handleInput(tab);
+		hub.handleNativeEvent(prefsAction("edit", "description"));
+		hub.handleInput("!");
+		hub.handleInput("\r");
+		hub.handleInput("/");
+		type("Save definition");
+		hub.handleInput("r");
+		hub.handleInput("R");
+		expect(pickerProps(hub).query).toBe("Save definitionrR");
+		hub.handleInput("\x7f");
+		hub.handleInput("\x7f");
+		const props = pickerProps(hub);
+		expect(props.selected).toBe("save");
+		expect(props.actions?.map(({ id, label }) => ({ id, label }))).toEqual([
+			{ id: "confirm", label: "Keep filter" },
+			{ id: "close", label: "Back to list" },
+		]);
+		hub.handleNativeEvent({ type: "activate", key: "", item: "save" });
+		expect(writes).toEqual([]);
+		if (confirm === "native") hub.handleNativeEvent(prefsAction(props.actions![0]!.id));
+		else hub.handleInput("\r");
+		expect(pickerProps(hub)).toMatchObject({ selected: "save", query: "Save definition" });
+		expect(pickerProps(hub).actions?.some(action => action.id === "generate")).toBe(true);
+		expect(writes).toEqual([]);
+		expect(hub.navigationSnapshot().create?.definition.description).toBe("Development agent!");
+		hub.dispose();
+	});
+
+	test("a confirmed definition filter keeps its matched action visible and clickable in preferences", async () => {
+		const writes: string[] = [];
+		const { hub, type } = await createHub(new TestSettings(), {
+			saveDefinition: async (_scope, definition) => {
+				writes.push(definition.name);
+				return "/project/.omp/agents/dev.md";
+			},
+		});
+		hub.handleInput(tab);
+		expect(prefsProps(hub).focus).toBe("name");
+		hub.handleInput("/");
+		type("Save definition");
+		const picker = hub.describe(prefsCx);
+		if (picker.k !== "picker") throw new Error(`expected a picker during filtering, got ${picker.k}`);
+		const keep = picker.p?.actions?.find(action => action.id === "confirm");
+		expect(keep?.label).toBe("Keep filter");
+		hub.handleNativeEvent(prefsAction(keep!.id));
+		expect(writes).toEqual([]);
+
+		const prefs = prefsProps(hub);
+		expect(prefs.focus).toBe("save");
+		const section = prefs.sections.find(section => section.id === "actions");
+		const save = section?.rows.find(row => row.id === "save");
+		expect(save).toMatchObject({ label: "Save definition", control: { k: "action", act: "edit" } });
+		hub.handleNativeEvent(prefsAction("edit", save!.id));
+		await timers.setImmediate();
+		expect(writes).toEqual(["dev"]);
+		hub.dispose();
+	});
+
+	test("n types literally in search but creates directly from the roster or a clean definition", async () => {
+		const { hub } = await createHub(new TestSettings());
+		hub.handleInput("/");
+		hub.handleInput("n");
+		hub.handleInput(tab);
+		hub.handleInput(reverseTab);
+		expect(hub.navigationSnapshot().search).toMatchObject({ value: "n", focused: true });
+		expect(hub.navigationSnapshot().create).toBeUndefined();
+		hub.handleInput("\x03");
+		hub.handleInput("n");
+		expect(hub.navigationSnapshot().create).toMatchObject({
+			definition: { name: "", description: "", systemPrompt: "" },
+			original: undefined,
+		});
+		hub.handleInput(reverseTab);
+		expect(prefsProps(hub).focus).toBeNull();
+		hub.handleInput(tab);
+		expect(prefsProps(hub).focus).toBe("name");
+		hub.handleInput("\x1b");
+		hub.handleInput(tab);
+		expect(prefsProps(hub).page).toBe("agent:project:dev");
+		hub.handleInput("n");
+		expect(prefsProps(hub)).toMatchObject({ page: "new", focus: "name" });
+		hub.dispose();
+	});
+
+	test("native picker pane switching and New act without activating a field or writing", async () => {
+		const { hub } = await createHub(new TestSettings(), { loadAgents: async () => [] });
+		expect(pickerProps(hub).actions?.find(action => action.id === "new")?.keys).toEqual(["n"]);
+		hub.handleNativeEvent(prefsAction("new"));
+		expect(pickerProps(hub).selected).toBe("name");
+		hub.handleNativeEvent(prefsAction("switch-pane"));
+		expect(pickerProps(hub).selected).toBe("new");
+		hub.handleNativeEvent(prefsAction("switch-pane"));
+		expect(pickerProps(hub).selected).toBe("name");
+		expect(hub.navigationSnapshot().create?.definition.name).toBe("");
+		hub.dispose();
+	});
+
+	test("a narrow right pane routes clicks to the painted field, without an inner frame offset", async () => {
+		const { hub } = await createHub(new TestSettings());
+		hub.handleInput(tab);
+		const lines = hub.render(44).map(line => line.replace(ANSI_PATTERN, ""));
+		const y = lines.findIndex(line => line.includes("Description"));
+		expect(y).toBeGreaterThan(0);
+		const x = lines[y]!.indexOf("Description");
+		hub.handleInput(`\x1b[<0;${x + 1};${y + 1}M`);
+		expect(hub.describe(prefsCx).k).not.toBe("prefs");
+		hub.handleInput("!");
+		hub.handleInput("\r");
+		expect(hub.navigationSnapshot().create?.definition.description).toBe("Development agent!");
+		hub.dispose();
+	});
+
+	test("raw, copy, delete and model child actions are still reachable from the embedded definition", async () => {
+		const agent: HubAgent = {
+			name: "dev",
+			description: "Development agent",
+			systemPrompt: "",
+			source: "project",
+			disabled: false,
+			filePath: "/project/.omp/agents/dev.md",
+		};
+		const removed: string[] = [];
+		const { hub, strip } = await createHub(new TestSettings(), {
+			loadAgents: async () => [agent],
+			deleteDefinition: async definition => {
+				removed.push(definition.name);
+			},
+		});
+		hub.handleInput(tab);
+		hub.handleNativeEvent(prefsAction("edit", "raw"));
+		expect(strip()).toContain("Definition file contents");
+		hub.handleInput("\x03"); // Cancel the raw editor even in Vim Insert mode.
+		hub.handleInput("c");
+		expect(strip()).toContain("dev-copy");
+		hub.handleInput("\x1b");
+		hub.handleInput("\x1b[3~");
+		expect(pickerProps(hub).items?.map(item => item.id)).toContain("confirm");
+		expect(removed).toEqual([]);
+		hub.handleInput("\x1b");
+		hub.handleNativeEvent(prefsAction("edit", "model"));
+		expect(hub.describe(prefsCx).k).not.toBe("prefs");
+		hub.dispose();
+	});
+});
+
 describe("AgentsHub definition editing", () => {
 	test("Ctrl+G explains how to edit a bundled definition instead of opening a file", async () => {
 		const message = "Save a copy to edit the file";
@@ -399,7 +707,7 @@ describe("AgentsHub definition editing", () => {
 		});
 		hub.handleNativeEvent({ type: "select", key: "", item: "agent:bundled:scout" });
 		expect(strip()).toContain(message);
-		expect(strip()).not.toContain("Ctrl-G open file");
+		expect(strip()).not.toMatch(/Ctrl-G open file|⌃G open file/);
 		expect(pickerProps(hub).actions?.find(action => action.id === "edit-file")).toMatchObject({
 			disabled: message,
 		});
@@ -427,7 +735,7 @@ describe("AgentsHub definition editing", () => {
 				opened.resolve();
 			},
 		});
-		expect(strip()).toContain("Ctrl-G open file");
+		expect(strip()).toContain("open file");
 		hub.handleInput("\x07");
 		await opened.promise;
 		await timers.setImmediate();
@@ -468,6 +776,45 @@ describe("AgentsHub definition editing", () => {
 		expect(prefsProps(hub).page).toBe("agent:project:dev-updated");
 		hub.dispose();
 	});
+
+	test.each(["current", "restored"] as const)(
+		"deleting a definition with a %s unsaved rename names and removes the saved agent",
+		async draft => {
+			const filePath = "/project/.omp/agents/dev.md";
+			const original: HubAgent = {
+				name: "dev",
+				description: "Development",
+				systemPrompt: "",
+				source: "project",
+				disabled: false,
+				filePath,
+			};
+			const deleted: HubAgent[] = [];
+			const { hub, strip } = await createHub(new TestSettings(), {
+				loadAgents: async () => (deleted.length ? [] : [{ ...original }]),
+				deleteDefinition: async agent => {
+					deleted.push(agent);
+				},
+			});
+			hub.handleNativeEvent({ type: "action", key: "", act: "edit", value: "name", mods: [] });
+			hub.handleInput("-updated");
+			hub.handleInput("\r");
+			if (draft === "restored") hub.restoreNavigation(hub.navigationSnapshot());
+			expect(hub.navigationSnapshot().create?.definition.name).toBe("dev-updated");
+
+			hub.handleInput("\x1b[3~");
+			expect(strip()).toContain("Delete dev? · Enter choose · Esc cancel");
+			const prompt = pickerProps(hub);
+			expect(prompt.title).toBe("Delete dev?");
+			expect(prompt.items?.find(item => item.id === "confirm")?.detail).toBe("dev");
+			expect(deleted).toEqual([]);
+
+			hub.handleNativeEvent({ type: "activate", key: "", item: "confirm" });
+			await timers.setImmediate();
+			expect(deleted).toEqual([expect.objectContaining({ name: "dev", filePath })]);
+			hub.dispose();
+		},
+	);
 
 	test("native Edit opens bundled definitions as editable drafts", async () => {
 		const { hub } = await createHub(new TestSettings());
@@ -663,7 +1010,7 @@ describe("AgentsHub navigation history", () => {
 			hub.handleInput("g");
 			expect(hub.navigationSnapshot().strip).toMatchObject({ index: 0 });
 			hub.handleInput("\t");
-			expect(hub.navigationSnapshot()).toMatchObject({ focus: "scope", strip: null });
+			expect(hub.navigationSnapshot()).toMatchObject({ focus: "list", strip: null, definitionFocused: true });
 			expect(settings.writes).toEqual([]);
 			expect(visits).toEqual([]);
 		} finally {

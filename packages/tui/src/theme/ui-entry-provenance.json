@@ -66,6 +66,7 @@
 			"composerShapes": [],
 			"features": [
 				"advisor-activation-sets",
+				"advisor-scope-section",
 				"agent-definition-editor",
 				"agent-menu",
 				"irc-client",
@@ -75,6 +76,7 @@
 				"model-variants",
 				"neoproxy-panel",
 				"new-models",
+				"persona-inherit",
 				"personality-editor",
 				"proxy-admin",
 				"proxy-login",
