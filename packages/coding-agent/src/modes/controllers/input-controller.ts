@@ -1586,7 +1586,7 @@ export class InputController {
 			if (unknownSlash) {
 				this.#unknownSlashWarned = text;
 				const newerDraft = Boolean(this.ctx.editor.getText());
-				this.#showUnknownSlashWarning(unknownSlash, newerDraft);
+				this.#showUnknownSlashWarning(unknownSlash, newerDraft ? undefined : "Enter");
 				if (newerDraft) {
 					// An input hook may have awaited while the operator started a new draft.
 					this.ctx.editor.addToHistory(text);
@@ -2240,16 +2240,16 @@ export class InputController {
 		return picked;
 	}
 
-	#showUnknownSlashWarning(command: UnknownSlashCommand, newerDraft = false): void {
+	#showUnknownSlashWarning(command: UnknownSlashCommand, confirmKey?: string): void {
 		const hint = command.suggestion
 			? translate("overlays.input_controller.command_suggestion", { suggestion: command.suggestion })
 			: "";
 		this.ctx.showWarning(
 			translate(
-				newerDraft
-					? "overlays.input_controller.unknown_command_draft"
-					: "overlays.input_controller.unknown_command_confirm",
-				{ name: command.name, hint },
+				confirmKey
+					? "overlays.input_controller.unknown_command_confirm"
+					: "overlays.input_controller.unknown_command_draft",
+				{ name: command.name, hint, key: confirmKey ?? "" },
 			),
 		);
 	}
@@ -3234,18 +3234,9 @@ export class InputController {
 			return;
 		}
 
-		// A former command spelling must not silently become a queued prompt.
-		// Leave the draft (and its images) in place until the operator confirms.
 		const warnedSlashText = this.#unknownSlashWarned;
 		this.#unknownSlashWarned = undefined;
-		if (!this.ctx.collabGuest && text !== warnedSlashText) {
-			const unknown = findUnknownSlashCommand(text, this.ctx.slashCommandNames, { tagsOnly: true });
-			if (unknown && !this.ctx.isKnownSlashCommand(text) && !isKnownSkillCommand(this.ctx, text)) {
-				this.#unknownSlashWarned = text;
-				this.#showUnknownSlashWarning(unknown);
-				return;
-			}
-		}
+		const submitted = { text, images, imageLinks };
 
 		// Detach before the first await: another Ctrl+Enter cannot submit the
 		// same draft, and later typing belongs to the next submission.
@@ -3290,6 +3281,19 @@ export class InputController {
 				}
 			} finally {
 				hooksDone.resolve();
+			}
+			// The final command token is known only after deferred extensions and input hooks.
+			if (!this.ctx.collabGuest && text !== warnedSlashText) {
+				const unknown = findUnknownSlashCommand(text, this.ctx.slashCommandNames, { tagsOnly: true });
+				if (unknown && !this.ctx.isKnownSlashCommand(text) && !isKnownSkillCommand(this.ctx, text)) {
+					this.#unknownSlashWarned = text;
+					restoreDetachedDraft(this.ctx.editor, submitted.text, submitted.images, submitted.imageLinks);
+					this.#showUnknownSlashWarning(
+						unknown,
+						this.ctx.keybindings.getDisplayString("app.message.followUp") || "Ctrl+Enter",
+					);
+					return;
+				}
 			}
 			await this.#dispatchFollowUp(text, images, imageLinks, origin, admitted, draft);
 		} finally {

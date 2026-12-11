@@ -192,7 +192,7 @@ For a builtin verb, declare `subcommands[].arguments` in usage order: use `argum
 
 The slash menu shows `/language` in English and `/idioma` in Spanish. Type another spelling, such as `/idioma` in English or `/Sprache` in either locale, and accept the suggestion to insert the current spelling. `/language` remains runnable in every locale; other spellings are only runnable in their own locale.
 
-Submit a search-only spelling without accepting a suggestion, and NeoPi suggests the active spelling without running it. The warning keeps any arguments in the proposed command, including on Ctrl+Enter follow-ups.
+Submit a search-only spelling without accepting a suggestion, and NeoPi suggests the active spelling without running it. The warning keeps any arguments in the proposed command. For a follow-up, NeoPi checks the input after extensions finish; use the same follow-up shortcut again if you intend to send it as a message instead.
 
 To switch without restarting, follow the localized command with a code (`en`, `es`) or a name (`English`, `Inglés`, `Spanish`, `Español`). Tab completes these arguments; case and accents do not matter. Run the command without an argument to see the current language and available choices.
 

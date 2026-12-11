@@ -67,6 +67,7 @@ function makeCtx(isStreaming = false, messages: AgentMessage[] = []) {
 	};
 	const ctx = {
 		editor,
+		keybindings: KeybindingsManager.inMemory(),
 		slashCommandNames: new Set(["rename", "hotkeys", "mcp", "queue", "exit", "quit", "q"]),
 		isKnownSlashCommand: (command: string) =>
 			Boolean(ctx.session.extensionRunner?.getCommand(command.slice(1).split(/\s+/, 1)[0]!)),
@@ -333,8 +334,9 @@ describe("input controller — slash command history (#3148)", () => {
 					editor.setText("/idioma es");
 					await controller.handleFollowUp();
 				}
+				const confirmKey = key === "enter" ? "Enter" : ctx.keybindings.getDisplayString("app.message.followUp");
 				expect(ctx.showWarning).toHaveBeenCalledWith(
-					"Unknown command /idioma. Did you mean /language es? Press Enter again to send it as a message.",
+					`Unknown command /idioma. Did you mean /language es? Press ${confirmKey} again to send it as a message.`,
 				);
 				expect(editor.getText()).toBe("/idioma es");
 				expect(prompt).not.toHaveBeenCalled();
