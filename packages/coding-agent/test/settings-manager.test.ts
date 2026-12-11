@@ -19,18 +19,17 @@ import { all as allSettings, bindEffects } from "@oh-my-pi/pi-coding-agent/confi
 import * as discovery from "@oh-my-pi/pi-coding-agent/discovery";
 import { editVariantForModel } from "@oh-my-pi/pi-coding-agent/utils/edit-mode";
 import { roleDefaultModels } from "@oh-my-pi/pi-catalog/compat/behavior";
-import { getBundledModels, getBundledProviders } from "@oh-my-pi/pi-catalog/models";
+import { getBundledModels } from "@oh-my-pi/pi-catalog/models";
 import { getModelPreset } from "@oh-my-pi/pi-coding-agent/config/model-presets";
 import {
 	resolveModelRoleValue,
-	formatModelStringWithRouting,
 	resolveModelScope,
 	resolveRoleChain,
 } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import { getKnownRoleIds } from "@oh-my-pi/pi-coding-agent/config/model-roles";
 import { cfgCycleOrder, cfgModelTags } from "@oh-my-pi/pi-coding-agent/config/model-settings";
 import type { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
-import { hasNativeJudge } from "@oh-my-pi/pi-coding-agent/judgment";
+import { hasNativeJudge, judgeRoleChain } from "@oh-my-pi/pi-coding-agent/judgment";
 import { cfgFallbackEffortSelections, cfgRoleEffortSelections } from "@oh-my-pi/pi-coding-agent/config/effort-policy";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import { getPrewalkPatterns, resolvePrewalkCrewSelection } from "@oh-my-pi/pi-coding-agent/session/prewalk-crew";
@@ -2833,10 +2832,30 @@ describe("Settings", () => {
 			expect(cfgRetryFallbackChains.get(settings).judge).toEqual(["old/chat", "other/chat"]);
 		});
 
-		it("keeps the Judge selected by the older judgmentProvider migration", async () => {
-			await writeSettings({ providers: { judgmentProvider: "llm" }, modelRoles: { classifier: "old/chat" } });
+		it("keeps legacy llm judgment chat-only with a quoted TOML retry map", async () => {
+			const [tiny, smol, main] = ["tiny", "smol", "main"].map(id =>
+				createMockModel({ provider: "migration-fixture", id }),
+			);
+			const jev = getBundledModels("typesafe").find(model => model.id === "jev-1.14.0");
+			if (!jev) throw new Error("JEV catalog fixture missing");
+			await Bun.write(
+				path.join(agentDir, "settings.toml"),
+				[
+					'"retry.fallbackChains" = { classifier = ["old/fallback"] }',
+					"[providers]",
+					'judgmentProvider = "llm"',
+					"[modelRoles]",
+					'classifier = "old/chat"',
+					'tiny = "migration-fixture/tiny"',
+					'smol = "migration-fixture/smol"',
+					'default = "migration-fixture/main"',
+				].join("\n"),
+			);
 			const settings = await Settings.init({ cwd: projectDir, agentDir });
 			expect(settings.getModelRole("judge")).toBe("@tiny");
+			expect(cfgRetryFallbackChains.get(settings).judge).toEqual(["@smol", "@default"]);
+			const registry = { getAvailable: () => [jev, main, smol, tiny] } as unknown as ModelRegistry;
+			expect(judgeRoleChain(settings, registry).map(candidate => candidate.model)).toEqual([tiny, smol, main]);
 		});
 
 		it.each([true, false])("migrates quoted TOML retry maps in place (custom entries: %s)", async withCustom => {
@@ -2878,6 +2897,36 @@ describe("Settings", () => {
 				expect(Object.hasOwn(raw, "retry.fallbackEffortSelections")).toBe(false);
 			}
 			expect((await readSettings()).retry).toEqual(savedRetry);
+		});
+
+		it.each([false, true])("keeps a stale quoted TOML task override inert (YAML Classifier: %s)", async legacy => {
+			const task = { agentModelOverrides: { scout: "migration-fixture/nested" } };
+			await writeSettings({ task, ...(legacy ? { modelRoles: { classifier: "migration-fixture/old" } } : {}) });
+			await Bun.write(
+				path.join(agentDir, "settings.toml"),
+				'"task.agentModelOverrides" = { scout = "migration-fixture/stale", extra = "migration-fixture/extra" }\n',
+			);
+
+			const settings = await Settings.loadIsolated({ cwd: projectDir, agentDir });
+			expect(cfgTaskAgentModelOverrides.get(settings)).toEqual(task.agentModelOverrides);
+		});
+
+		it("persists an actually migrated quoted TOML selector without masking unrelated YAML siblings", async () => {
+			await writeSettings({
+				modelRoles: { classifier: "migration-fixture/old" },
+				task: { disabledAgents: ["not-in-use"] },
+			});
+			await Bun.write(
+				path.join(agentDir, "settings.toml"),
+				'"task.agentModelOverrides" = { scout = "@classifier" }\n',
+			);
+			const first = await Settings.loadIsolated({ cwd: projectDir, agentDir });
+			expect(cfgTaskAgentModelOverrides.get(first)).toEqual({ scout: "migration-fixture/old" });
+			cfgSetupVersion.set(first, 42);
+			await first.flush();
+			const restarted = await Settings.loadIsolated({ cwd: projectDir, agentDir });
+			expect(cfgTaskAgentModelOverrides.get(restarted)).toEqual({ scout: "migration-fixture/old" });
+			expect(restarted.getGlobalSettings()).toMatchObject({ task: { disabledAgents: ["not-in-use"] } });
 		});
 
 		it("keeps explicit Judge assignments and empty fallback lists in TOML", async () => {
@@ -2936,16 +2985,15 @@ describe("Settings", () => {
 		});
 
 		it.each([false, true])(
-			"keeps one Classifier candidate in enabledModels and Prewalk (scoped: %s)",
+			"keeps the first Classifier selector even when only a later one is bundled (scoped: %s)",
 			async scoped => {
-				const bundled = getBundledModels("anthropic");
-				const first = bundled.find(model => model.id === "claude-sonnet-4-5");
-				const second = bundled.find(model => model.id === "claude-haiku-4-5");
-				if (!first || !second) throw new Error("Classifier migration catalog fixtures missing");
+				const first = createMockModel({ provider: "migration-fixture", id: "private-chat", reasoning: true });
+				const second = getBundledModels("anthropic").find(model => model.id === "claude-haiku-4-5");
+				if (!second) throw new Error("Classifier migration catalog fixture missing");
 				const firstSelector = `${first.provider}/${first.id}:medium`;
 				const secondSelector = `${second.provider}/${second.id}:low`;
-				const missing = "migration-fixture/not-in-catalog";
-				const classifier = [missing, firstSelector, secondSelector];
+				const missing = "migration-fixture/unavailable";
+				const classifier = [firstSelector, secondSelector];
 				await writeSettings({
 					modelRoles: { classifier },
 					enabledModels: scoped ? [{ path: projectDir, models: ["@classifier"] }] : ["@classifier"],
@@ -2957,17 +3005,16 @@ describe("Settings", () => {
 					},
 				});
 				const settings = await Settings.loadIsolated({ cwd: projectDir, agentDir });
-				// Reverse catalog order so resolution must follow the original selector order.
+				// The runtime can discover the private model even though migration cannot find it in the catalog.
 				const pool = [second, first];
 				const registry = {
 					getAvailable: () => pool,
 					getAll: () => pool,
 					hasConfiguredAuth: () => true,
 				};
-				const original = resolveModelRoleValue(classifier.join(","), pool);
-				expect(original.model).toBe(first);
-				expect(original.thinkingLevel).toBe(ThinkingLevel.Medium);
-				expect(await resolveModelScope(cfgEnabledModels.get(settings), registry, undefined, settings)).toEqual([
+				const scope = cfgEnabledModels.get(settings);
+				expect(await resolveModelScope(scope, { getAvailable: () => [second] }, undefined, settings)).toEqual([]);
+				expect(await resolveModelScope(scope, registry, undefined, settings)).toEqual([
 					{ model: first, thinkingLevel: ThinkingLevel.Medium, explicitThinkingLevel: true },
 				]);
 				expect(cfgPrewalkPlannerFallbacks.get(settings)).toEqual([firstSelector]);
@@ -2985,8 +3032,8 @@ describe("Settings", () => {
 			},
 		);
 
-		it("retains a lone explicit uncatalogued Classifier selector in list settings", async () => {
-			const explicit = "migration-fixture/private-chat:medium";
+		it("preserves a private model-id suffix on a catalogued base verbatim in list settings", async () => {
+			const explicit = "anthropic/claude-haiku-4-5:private-revision";
 			await writeSettings({
 				modelRoles: { classifier: explicit },
 				enabledModels: ["@classifier"],
@@ -3002,37 +3049,94 @@ describe("Settings", () => {
 			}
 		});
 
-		it("does not reopen the entire scope when all former Classifier candidates are unresolved", async () => {
+		it("fails closed and reports a nonmatching entry when Classifier has no usable pattern", async () => {
 			await writeSettings({
-				modelRoles: { classifier: ["migration-fixture/unknown", "migration-fixture/unlisted"] },
+				modelRoles: { classifier: ["@classifier", "pi/classifier"] },
 				enabledModels: ["@classifier"],
 			});
 			const settings = await Settings.loadIsolated({ cwd: projectDir, agentDir });
 			const scope = cfgEnabledModels.get(settings);
-			expect(scope).toHaveLength(1);
+			expect(scope).toEqual(["re:(?!)"]);
+			expect(settings.startupWarnings).toContain(
+				"Replaced a retired Classifier list entry: enabledModels[0]: @classifier → matches nothing",
+			);
 			const registry = { getAvailable: () => getBundledModels("anthropic") };
 			expect(await resolveModelScope(scope, registry, undefined, settings)).toEqual([]);
 		});
 
-		it("keeps the first fallback attempt's effort when inlining creates a model collision", async () => {
-			const model = createMockModel({ provider: "migration-fixture", id: "backup", reasoning: true });
-			const selector = `${model.provider}/${model.id}`;
-			const first = { mode: "fixed", level: ThinkingLevel.Low } as const;
+		it.each([
+			[false, true],
+			[true, true],
+			[true, false],
+		])(
+			"keeps the first attempt's effort (project loaded after restart: %s, alias first: %s)",
+			async (projectEffort, aliasFirst) => {
+				const model = createMockModel({ provider: "migration-fixture", id: "backup", reasoning: true });
+				const selector = `${model.provider}/${model.id}`;
+				const aliasEffort = { mode: "fixed", level: ThinkingLevel.Low } as const;
+				const literalEffort = { mode: "fixed", level: ThinkingLevel.High } as const;
+				const fallbackEffortSelections = {
+					reviewer: { [selector]: literalEffort, "@classifier": aliasEffort },
+				};
+				await writeSettings({
+					modelRoles: { classifier: selector },
+					retry: {
+						fallbackChains: { reviewer: aliasFirst ? ["@classifier", selector] : [selector, "@classifier"] },
+						...(projectEffort ? {} : { fallbackEffortSelections }),
+					},
+				});
+				if (projectEffort) {
+					const global = await Settings.loadIsolated({ cwd: projectDir, agentDir });
+					cfgSetupVersion.set(global, 42);
+					await global.flush();
+					await Bun.write(
+						path.join(getProjectAgentDir(projectDir), "config.yml"),
+						YAML.stringify({ retry: { fallbackEffortSelections } }, null, 2),
+					);
+				}
+				const settings = await Settings.loadIsolated({ cwd: projectDir, agentDir });
+				const chain = resolveRoleChain("reviewer", settings, [model]);
+				expect(chain).toEqual([expect.objectContaining({ model, selector })]);
+				const candidate = parseRetryFallbackSelector(selector);
+				if (!candidate) throw new Error("Invalid fallback fixture selector");
+				expect(getFallbackEffortSelection(settings, "reviewer", candidate)).toEqual(
+					aliasFirst ? aliasEffort : literalEffort,
+				);
+			},
+		);
+
+		it("uses the edited chain rather than retired provenance for a project opened after restart", async () => {
+			const selector = "migration-fixture/backup";
 			await writeSettings({
 				modelRoles: { classifier: selector },
-				retry: {
-					fallbackChains: { reviewer: ["@classifier", selector] },
-					fallbackEffortSelections: {
-						reviewer: { [selector]: { mode: "fixed", level: ThinkingLevel.High }, "@classifier": first },
-					},
-				},
+				retry: { fallbackChains: { reviewer: ["@classifier", selector] } },
 			});
-			const settings = await Settings.loadIsolated({ cwd: projectDir, agentDir });
-			const chain = resolveRoleChain("reviewer", settings, [model]);
-			expect(chain).toEqual([expect.objectContaining({ model, selector })]);
-			const candidate = parseRetryFallbackSelector(selector);
-			if (!candidate) throw new Error("Invalid fallback fixture selector");
-			expect(getFallbackEffortSelection(settings, "reviewer", candidate)).toEqual(first);
+			const original = await Settings.loadIsolated({ cwd: projectDir, agentDir });
+			cfgSetupVersion.set(original, 42);
+			await original.flush();
+			const edited = await Settings.loadIsolated({ cwd: projectDir, agentDir });
+			edited.setFallbackChainAndEfforts("reviewer", [selector], {});
+			await edited.flush();
+
+			const literal = { mode: "fixed", level: ThinkingLevel.High } as const;
+			await Bun.write(
+				path.join(getProjectAgentDir(projectDir), "config.yml"),
+				YAML.stringify({
+					retry: {
+						fallbackEffortSelections: {
+							reviewer: {
+								"@classifier": { mode: "fixed", level: ThinkingLevel.Low },
+								[selector]: literal,
+							},
+						},
+					},
+				}),
+			);
+			const restarted = await Settings.loadIsolated({ cwd: projectDir, agentDir });
+			const fallback = parseRetryFallbackSelector(selector);
+			if (!fallback) throw new Error("Invalid fallback fixture selector");
+			expect(cfgRetryFallbackChains.get(restarted).reviewer).toEqual([selector]);
+			expect(getFallbackEffortSelection(restarted, "reviewer", fallback)).toEqual(literal);
 		});
 
 		it("preserves effective models and efforts across a profile with independent saved Classifier presets", async () => {
@@ -3148,13 +3252,10 @@ describe("Settings", () => {
 			}
 		});
 
-		it("uses explicit Slow or its catalog priorities for an unassigned legacy Classifier", async () => {
+		it("uses the first Slow selector for an unassigned legacy Classifier", async () => {
 			await writeSettings({ modelRoles: { default: "other/default" }, enabledModels: ["@classifier"] });
 			const implicit = await Settings.loadIsolated({ cwd: projectDir, agentDir });
-			const catalog = getBundledProviders().flatMap(getBundledModels);
-			const first = resolveModelRoleValue(roleDefaultModels().slow.join(","), catalog).model;
-			if (!first) throw new Error("No model in the legacy Slow catalog priority");
-			expect(cfgEnabledModels.get(implicit)).toEqual([formatModelStringWithRouting(first)]);
+			expect(cfgEnabledModels.get(implicit)).toEqual([roleDefaultModels().slow[0]]);
 			await writeSettings({ modelRoles: { slow: "anthropic/claude-sonnet-4-5" }, enabledModels: ["@classifier"] });
 			const explicit = await Settings.loadIsolated({ cwd: projectDir, agentDir });
 			expect(cfgEnabledModels.get(explicit)).toEqual(["anthropic/claude-sonnet-4-5"]);
@@ -3194,14 +3295,18 @@ describe("Settings", () => {
 			expect(Object.hasOwn(restarted.getGlobalSettings(), "migrations.legacyClassifier")).toBe(false);
 		});
 
-		it("persists the YAML Classifier marker across a role edit with an unrelated TOML sibling", async () => {
+		it("removes the YAML Classifier assignment when saving a role with an unrelated TOML sibling", async () => {
 			const classifier = "migration-fixture/legacy:medium";
 			await writeSettings({ modelRoles: { classifier, default: "migration-fixture/main" } });
 			const toml = Bun.file(path.join(agentDir, "settings.toml"));
 			await Bun.write(toml, "[retry]\nmaxRetries = 7\n");
 			const first = await Settings.loadIsolated({ cwd: projectDir, agentDir });
+			expect(first.startupWarnings).toEqual(
+				expect.arrayContaining([expect.stringContaining("Live narration now uses Judge")]),
+			);
 			first.setModelRole("advisor", "migration-fixture/edited");
 			await first.flush();
+			expect((await readSettings()).modelRoles ?? {}).not.toHaveProperty("classifier");
 			expect(Bun.TOML.parse(await toml.text())).toEqual({
 				modelRoles: { default: "migration-fixture/main", advisor: "migration-fixture/edited" },
 				"migrations.legacyClassifier": classifier,
@@ -3216,6 +3321,7 @@ describe("Settings", () => {
 			expect(restarted.getModelRole("reviewer")).toBe(classifier);
 			expect(restarted.getModelRole("advisor")).toBe("migration-fixture/edited");
 			expect(restarted.getModelRole("classifier")).toBeUndefined();
+			expect(restarted.startupWarnings.filter(line => line.includes("Classifier"))).toEqual([]);
 		});
 
 		it("keeps overlay selectors in source order and carries their assignments into a session", async () => {

@@ -94,21 +94,25 @@ export interface ClassifierInput {
 	historyComplete?: boolean;
 }
 
-export interface ClassifierSelection {
-	model: Model<Api>;
-	thinkingLevel: ThinkingLevel;
-	tokenizer: Tokenizer;
-	window: number;
-	effectiveOutputAllowance: number | undefined;
-	judgeEffort?: {
-		candidate: RoleChainCandidate;
-		selection?: EffortSelection;
-		origin: EffortOrigin;
-		allowedProvider?: string;
-	};
-	/** Shared Judge effort policy permits no effort for this chat candidate; it is skipped, not attempted. */
-	effortFailure?: string;
-}
+export type ClassifierSelection = { model: Model<Api> } & (
+	| {
+			thinkingLevel: ThinkingLevel;
+			tokenizer: Tokenizer;
+			window: number;
+			effectiveOutputAllowance: number | undefined;
+			judgeEffort?: {
+				candidate: RoleChainCandidate;
+				selection?: EffortSelection;
+				origin: EffortOrigin;
+				allowedProvider?: string;
+			};
+			effortFailure?: undefined;
+	  }
+	| {
+			/** Candidate-local planning failure; skip this model and retain its identity for the notice. */
+			effortFailure: string;
+	  }
+);
 
 export interface ClassifierResult {
 	scores: Map<string, number>;
@@ -200,15 +204,6 @@ export function renderClassifierProse(messages: readonly AgentMessage[], numbere
 	return { blocks, subject, historyComplete };
 }
 
-function candidateChatEffort<T>(resolve: () => T): { effort?: T; effortFailure?: string } {
-	try {
-		return { effort: resolve() };
-	} catch (error) {
-		if (!(error instanceof EffortPolicyError)) throw error;
-		return { effortFailure: error.message };
-	}
-}
-
 export function resolveClassifierSelections(
 	settings: Settings,
 	registry: ModelRegistry,
@@ -223,33 +218,40 @@ export function resolveClassifierSelections(
 	// Unlike calibrated ChainJudge callers, live ingest intentionally tries chat after native failure.
 	let carried = initialJudgmentEffortCarry("judge");
 	return resolveRoleChain("judge", settings, pool).map(candidate => {
-		const { selection, origin, carried: next } = judgmentCandidateEffort(settings, "judge", candidate, carried);
-		carried = next;
-		const judgeEffort = { candidate, selection, origin, allowedProvider: provider };
-		const native = isJudgmentApi(candidate.model.api);
-		// A broken candidate must not block healthier ones, so a policy rejection stays with its candidate.
-		const { effort, effortFailure } = candidateChatEffort(() =>
-			native ? undefined : judgmentChatEffort({ settings, registry }, candidate, selection, origin),
-		);
-		const thinkingLevel = concreteThinkingLevel(effort?.reasoning) ?? ThinkingLevel.Inherit;
-		const output = native ? 0 : getSimpleStreamMaxTokens(candidate.model, { reasoning: effort?.reasoning });
-		const effectiveOutputAllowance = effort?.resolveReasoning
-			? Math.max(
-					output ?? 0,
-					...getSupportedEfforts(candidate.model).map(
-						reasoning => getSimpleStreamMaxTokens(candidate.model, { reasoning }) ?? 0,
-					),
-				)
-			: output;
-		return {
-			model: candidate.model,
-			thinkingLevel,
-			tokenizer: new Tokenizer(candidate.model),
-			window: registry.standardContextWindow(candidate.model, LIVE_INGEST_FALLBACK_WINDOW_TOKENS),
-			effectiveOutputAllowance: effortFailure === undefined ? effectiveOutputAllowance : undefined,
-			judgeEffort,
-			...(effortFailure === undefined ? {} : { effortFailure }),
-		};
+		let next = carried;
+		try {
+			const {
+				selection,
+				origin,
+				carried: nextCarry,
+			} = judgmentCandidateEffort(settings, "judge", candidate, carried);
+			next = nextCarry;
+			const native = isJudgmentApi(candidate.model.api);
+			const effort = native ? undefined : judgmentChatEffort({ settings, registry }, candidate, selection, origin);
+			carried = next;
+			const thinkingLevel = concreteThinkingLevel(effort?.reasoning) ?? ThinkingLevel.Inherit;
+			const output = native ? 0 : getSimpleStreamMaxTokens(candidate.model, { reasoning: effort?.reasoning });
+			const effectiveOutputAllowance = effort?.resolveReasoning
+				? Math.max(
+						output ?? 0,
+						...getSupportedEfforts(candidate.model).map(
+							reasoning => getSimpleStreamMaxTokens(candidate.model, { reasoning }) ?? 0,
+						),
+					)
+				: output;
+			return {
+				model: candidate.model,
+				thinkingLevel,
+				tokenizer: new Tokenizer(candidate.model),
+				window: registry.standardContextWindow(candidate.model, LIVE_INGEST_FALLBACK_WINDOW_TOKENS),
+				effectiveOutputAllowance,
+				judgeEffort: { candidate, selection, origin, allowedProvider: provider },
+			};
+		} catch (error) {
+			// An otherwise valid effort rejected by one model can still work on the next.
+			if (error instanceof EffortPolicyError) carried = next;
+			return { model: candidate.model, effortFailure: error instanceof Error ? error.message : String(error) };
+		}
 	});
 }
 
@@ -259,6 +261,7 @@ export function budgetClassifierInput(
 	selection: ClassifierSelection,
 	systemText?: string,
 ): string | undefined {
+	if (selection.effortFailure !== undefined) return undefined;
 	const { effectiveOutputAllowance: output, window, tokenizer } = selection;
 	if (
 		!Number.isSafeInteger(output) ||
@@ -498,12 +501,15 @@ export async function classifySubagentImportance(
 	deps: ClassifierDependencies,
 ): Promise<ClassifierResult> {
 	const result: ClassifierResult = { scores: new Map() };
+	const selection = deps.selection;
+	if (selection.effortFailure !== undefined)
+		return { ...result, failure: selection.effortFailure, skipCandidate: true };
 	const rubric = resolvePromptAsset("live/subagent-importance.md", systemPrompt).text;
-	const questions = isJudgmentApi(deps.selection.model.api) ? nativeQuestions(input) : undefined;
+	const questions = isJudgmentApi(selection.model.api) ? nativeQuestions(input) : undefined;
 	if (questions && Object.keys(questions).length === 0) return result;
 	const finalJson = budgetClassifierInput(
 		input,
-		deps.selection,
+		selection,
 		questions ? JSON.stringify({ rubric, questions }) : rubric,
 	);
 	if (!finalJson || deps.signal.aborted) return result;
@@ -535,8 +541,8 @@ export async function classifySubagentImportance(
 			if (deps.signal.aborted) return result;
 			return timeout.signal.aborted ? timeoutFailure : judged;
 		}
-		const config = deps.selection.judgeEffort;
-		let thinkingLevel = deps.selection.thinkingLevel;
+		const config = selection.judgeEffort;
+		let thinkingLevel = selection.thinkingLevel;
 		if (config) {
 			const effort = judgmentChatEffort(
 				{
