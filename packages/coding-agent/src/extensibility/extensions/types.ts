@@ -1066,6 +1066,8 @@ export interface ToolDefinition<TParams extends TSchema = TSchema, TDetails = un
 	label: string;
 	/** Description for LLM */
 	description: string;
+	/** Search-only spellings for this tool's slash command. */
+	slashCommandTags?: readonly string[];
 	/** Parameter schema (Zod, or TypeBox for legacy/extension compat). */
 	parameters: TParams;
 	/** If true, tool is excluded unless explicitly listed in --tools or agent's tools field */
@@ -1872,6 +1874,8 @@ export type {
 export interface RegisteredCommand {
 	name: string;
 	description?: string;
+	/** Search-only spellings for this command. */
+	tags?: readonly string[];
 	/** Display-only origin marker; bundled commands use the shared provenance registry. */
 	provenance?: EntryProvenance;
 	/** Read-only live session state for argument providers. */
@@ -2093,6 +2097,7 @@ export interface ExtensionAPI {
 		name: string,
 		options: {
 			description?: string;
+			tags?: RegisteredCommand["tags"];
 			provenance?: RegisteredCommand["provenance"];
 			getArgumentCompletions?: RegisteredCommand["getArgumentCompletions"];
 			handler: RegisteredCommand["handler"];

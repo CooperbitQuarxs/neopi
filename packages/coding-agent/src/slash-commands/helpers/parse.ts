@@ -36,6 +36,14 @@ export function parseSlashCommand(text: string): ParsedSlashCommand | null {
 	};
 }
 
+/** Opt-in frontmatter search spellings, not invocable aliases. */
+export function readSlashCommandTags(frontmatter: Readonly<Record<string, unknown>> | undefined): string[] | undefined {
+	const value = frontmatter?.commandTags;
+	return Array.isArray(value)
+		? value.filter((tag): tag is string => typeof tag === "string" && tag.length > 0)
+		: undefined;
+}
+
 /**
  * Mark a command as fully consumed in the ACP shape.
  *

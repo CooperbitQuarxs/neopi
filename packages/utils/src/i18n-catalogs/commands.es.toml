@@ -532,7 +532,7 @@ notParticipant = "No participas en el IRC de esta sesión."
 usage = "Uso: /irc [<peer>[,<peer>...]|#<group>|all <message>] o /irc group <list|mine|members|create|add|remove|leave|keep> …"
 
 [commands.language]
-description = "Cambiar el idioma de la interfaz / Change the UI language"
+description = "Cambiar el idioma de la interfaz"
 
 [commands.lifecycle]
 addDirectoryAcpDescription = "Agrega un directorio al espacio de trabajo de esta sesión"
