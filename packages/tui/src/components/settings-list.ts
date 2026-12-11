@@ -125,6 +125,7 @@ export function settingPrefsRow(item: SettingItem, control: TspPrefsControl): Ts
 		warning: item.warning ? plainLine(item.warning) : undefined,
 		changed: item.changed === true ? true : undefined,
 		defaultLabel: item.changed && item.defaultLabel ? plainLine(item.defaultLabel) : undefined,
+		muted: item.muted === true ? true : undefined,
 		control,
 	};
 	return row;

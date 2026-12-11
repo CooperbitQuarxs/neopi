@@ -3177,6 +3177,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			createThinkTool: config.createThinkTool,
 			builtInToolNames: config.builtInToolNames,
 			mcpManagerToolNames: config.mcpManagerToolNames,
+			pendingMcpToolNames: config.pendingMcpToolNames,
+			settingsManagedTools: config.settingsManagedTools,
+			toolUnavailableReasons: config.toolUnavailableReasons,
 			presentationPinnedToolNames: config.presentationPinnedToolNames,
 			ensureWriteRegistered: config.ensureWriteRegistered,
 			isDeviceOnlyWrite: config.isDeviceOnlyWrite,
@@ -8914,12 +8917,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	getToolInventory(): ToolCatalogEntry[] {
-		return listToolInventory(
-			this.#toolCatalogSource(),
-			new Set(this.getMountedXdevToolNames()),
-			new Set(this.getEvalBoundToolNames()),
-			this.#tools.deviceOnlyWrite,
-		);
+		return listToolInventory(this.#toolCatalogSource(), {
+			mountedNames: new Set(this.getMountedXdevToolNames()),
+			evalNames: new Set(this.getEvalBoundToolNames()),
+			deviceOnlyWrite: this.#tools.deviceOnlyWrite,
+			registration: tool => this.#tools.getInventoryRegistration(tool),
+			unavailableReasons: this.#tools.toolUnavailableReasons,
+		});
 	}
 
 	getToolCatalogDocs(name?: string): string {

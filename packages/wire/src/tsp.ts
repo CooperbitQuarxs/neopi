@@ -948,6 +948,8 @@ export interface TspPrefsRow {
 	changed?: boolean;
 	/** Default shown in the changed dot's title. */
 	defaultLabel?: string;
+	/** Draw in a muted tone without affecting interaction. */
+	muted?: boolean;
 	disabled?: string;
 	control: TspPrefsControl;
 }

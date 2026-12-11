@@ -41,12 +41,13 @@ function harness(inventory = false) {
 		examples: [{ call: { path: "notes.txt" } }],
 		execute,
 	});
-	const read = { ...makeTool("read"), customWireName: inventory ? "fixture_read" : undefined };
+	const read = makeTool("read");
 	const device = { ...makeTool("mcp:Server/Query"), loadMode: "discoverable" as const };
 	const inactive = makeTool("inactive");
 	const registry = new Map([read, device, inactive].map(tool => [tool.name, tool]));
 	const evalBound = inventory ? makeTool("mcp__fixture_eval") : undefined;
 	if (evalBound) registry.set(evalBound.name, evalBound);
+	if (inventory) registry.set("edit", { ...makeTool("edit"), customWireName: "apply_patch" });
 	const settings = Settings.isolated();
 	const source: ToolSession = {
 		cwd: os.tmpdir(),
@@ -74,6 +75,7 @@ function harness(inventory = false) {
 		modelRegistry: new ModelRegistry(auth, path.join(os.tmpdir(), "tool-slash-models.yml")),
 		evalBoundToolNames: evalBound ? [evalBound.name] : undefined,
 		toolRegistry: registry,
+		builtInToolNames: ["read", "edit"],
 		xdev,
 	});
 	disposals.push(async () => {
@@ -139,7 +141,7 @@ describe("Settings Tools catalogue", () => {
 			.map(tool => tool.name)
 			.sort();
 		expect(available?.rows.map(row => row.label).sort()).toEqual(enabled);
-		expect(available?.rows.find(row => row.label === "read")?.hint).toContain("Called as fixture_read");
+		expect(other?.rows.find(row => row.label === "edit")?.hint).toContain("Called as apply_patch");
 		const allNames = [...available!.rows, ...other!.rows].map(row => row.label).sort();
 		expect(allNames).toEqual(
 			[...BUILTIN_TOOL_NAMES, ...HIDDEN_TOOL_NAMES, device.name, "mcp__fixture_eval", "inactive"].sort(),
@@ -161,10 +163,26 @@ describe("Settings Tools catalogue", () => {
 		expect(other?.rows.find(row => row.label === "irc")?.control).toMatchObject({
 			label: "Not loaded for this session",
 		});
+		expect(other?.rows.find(row => row.label === "inactive")).toMatchObject({
+			muted: true,
+			control: { k: "action", act: "tool-settings" },
+		});
 		for (const row of settingsToolEntries(session.getToolInventory())) {
 			expect(host.entries.filter(entry => entry.path === row.setting)).toHaveLength(1);
 		}
 		expect(execute).not.toHaveBeenCalled();
+	});
+
+	it("never reads live descriptions or displays arbitrary server metadata in Settings", () => {
+		const { prefs, registry, device } = settingsPanel();
+		const readDescription = vi.fn(() => "/private/workspace/profile.txt");
+		for (const name of ["read", "inactive", device.name]) {
+			Object.defineProperty(registry.get(name)!, "description", { get: readDescription });
+		}
+		const describe = () => JSON.stringify(prefs().sections);
+		expect(describe()).not.toContain("/private/workspace");
+		expect(describe()).not.toContain("Summary for");
+		expect(readDescription).not.toHaveBeenCalled();
 	});
 
 	it("updates a mounted tool arriving in an open panel without leaking a removed registration", () => {

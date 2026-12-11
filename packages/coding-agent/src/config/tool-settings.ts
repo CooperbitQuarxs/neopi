@@ -48,7 +48,7 @@ const sdkLinks: Readonly<Record<string, string>> = {
 };
 
 export function settingsToolEntries(entries: readonly ToolCatalogEntry[]): SettingsToolEntry[] {
-	return entries.map(({ name, description, wireName, origin, route, registered }) => {
+	return entries.map(({ name, wireName, origin, route, pending, unavailableReason, registered, settingsManaged }) => {
 		const builtin = origin === "builtin";
 		const help = builtin ? BUILTIN_TOOL_HELP[name as BuiltinToolName]?.summary : undefined;
 		const source = t(`settings.tools.origin.${origin}`);
@@ -59,11 +59,13 @@ export function settingsToolEntries(entries: readonly ToolCatalogEntry[]): Setti
 				? localized
 				: help
 					? t("settings.tools.builtin_summary", { summary: help })
-					: description;
+					: undefined;
 		return {
 			name,
 			available: route !== undefined,
-			status: t(`settings.tools.status.${route ?? (registered ? "not_enabled" : "not_loaded")}`),
+			status: t(
+				`settings.tools.status.${route ?? (pending ? "connecting" : (unavailableReason ?? (registered ? "not_enabled" : "not_loaded")))}`,
+			),
 			description: [
 				source,
 				wireName && wireName !== name && t("settings.tools.wire_name", { name: wireName }),
@@ -71,13 +73,14 @@ export function settingsToolEntries(entries: readonly ToolCatalogEntry[]): Setti
 			]
 				.filter(Boolean)
 				.join(" · "),
-			setting: builtin
-				? builtinLinks[name as keyof typeof builtinLinks]
-				: origin === "mcp"
-					? "mcp.evalNamespaces"
-					: Object.hasOwn(sdkLinks, name)
-						? sdkLinks[name]!
-						: "tools.xdev",
+			setting:
+				builtin && Object.hasOwn(builtinLinks, name)
+					? builtinLinks[name as keyof typeof builtinLinks]
+					: origin === "mcp"
+						? "mcp.evalNamespaces"
+						: settingsManaged && Object.hasOwn(sdkLinks, name)
+							? sdkLinks[name]!
+							: "tools.xdev",
 		};
 	});
 }
