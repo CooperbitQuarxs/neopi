@@ -1178,7 +1178,7 @@ export const cfgDevAutoqa = register({
 		group: "Developer",
 		label: "Auto QA",
 		description:
-			"While consent is unset, the TUI asks before saving reports locally or sending them to the collector. When Auto QA is enabled, PI_AUTO_QA_PUSH can bypass those consent checks.",
+			"If undecided, the TUI asks before saving or sending reports. When Auto QA is on, PI_AUTO_QA_PUSH can bypass those checks.",
 	},
 });
 

@@ -359,7 +359,7 @@ export const cfgModelLoopGuardEnabled = register({
 		group: "Thinking",
 		label: "Loop Guard",
 		description:
-			"Stop supported streams when reasoning loops are detected. NeoPi can retry on the same model if the retry budget allows it. Loop Guard Scan Prose also checks visible text.",
+			"Stop reasoning loops in supported streams. Retries need budget. Scan Prose also checks visible text.",
 	},
 });
 

@@ -143,7 +143,7 @@ export const cfgHindsightAutoRetain = register({
 		group: "Hindsight",
 		label: "Hindsight Auto Retain",
 		description:
-			"When a run ends or yields, send user and assistant text to Hindsight if enough text user turns have accrued. Off does not block manual saves or delete data.",
+			"Send both sides’ text to Hindsight on end or yield after enough user text turns. Off keeps manual saves and data.",
 		condition: "hindsightActive",
 	},
 });
