@@ -15,6 +15,10 @@ import type {
 	WatchdogConfigDoc,
 } from "../src/overlays/advisor-config";
 import { AdvisorScopeOverlayComponent, type AdvisorConfigFile } from "../src/overlays/advisor-scopes";
+import { type AuthorGenerationDeps, AuthorOverrideMemory, type AuthorTarget } from "../src/overlays/author-generation";
+import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
+import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { getThemeByName, setThemeInstance } from "../src/theme";
 
 const deps: AdvisorConfigDeps = {
@@ -35,6 +39,31 @@ const deps: AdvisorConfigDeps = {
 	defaultToolNames: new Set(["read"]),
 	scopedModels: [],
 	availableToolNames: ["read"],
+};
+const authorModel = buildModel({
+	id: "role-model",
+	name: "Role model",
+	provider: "example",
+	api: "openai-completions",
+	baseUrl: "http://127.0.0.1:1/v1",
+	reasoning: true,
+	thinking: { mode: "effort", efforts: [Effort.Low, Effort.High] },
+	input: ["text"],
+	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+	contextWindow: 32768,
+	maxTokens: 1024,
+});
+const alternateModel = { ...authorModel, id: "alternate", name: "Alternate model" };
+const ONCE = { kind: "once", selector: "example/alternate", effort: Effort.High } as const;
+const UP = "\x1b[A";
+const DOWN = "\x1b[B";
+const author: Omit<AuthorGenerationDeps, "memory"> = {
+	browserSource: deps.browserSource,
+	models: () => [authorModel, alternateModel],
+	preview: target =>
+		target.kind === "once"
+			? { selector: target.selector, effort: target.effort, model: alternateModel }
+			: { selector: "example/role-model", effort: ThinkingLevel.Low, model: authorModel },
 };
 const cx: DescribeContext = { cols: 200, reduceMotion: false, dark: true, supports: () => true, feature: () => true };
 const NEXT_SCOPE = "\x13"; // Legacy Ctrl+S (also how some terminals report the shifted chord).
@@ -89,37 +118,48 @@ function fixture(
 	let applies = 0;
 	let closes = 0;
 	const prompts: string[] = [];
-	const overlay = new AdvisorScopeOverlayComponent({} as TUI, deps, files, {
-		loadFile: async path => {
-			await options.beforeLoad?.();
-			return structuredClone(disk.get(path)!);
+	const memory = new AuthorOverrideMemory();
+	const overlay = new AdvisorScopeOverlayComponent(
+		{ terminal: { rows: 40 }, requestRender: () => {} } as unknown as TUI,
+		{ ...deps, author: { ...author, memory } },
+		files,
+		{
+			loadFile: async path => {
+				await options.beforeLoad?.();
+				return structuredClone(disk.get(path)!);
+			},
+			saveFile: async (path, doc) => {
+				await options.beforeSave?.();
+				disk.set(path, structuredClone(doc));
+				writes.push(path);
+			},
+			apply: async () => {
+				applies++;
+			},
+			close: () => {
+				closes++;
+			},
+			requestRender: () => {},
+			notify: () => {},
+			copyPrompt: prompt => {
+				prompts.push(prompt);
+			},
+			generateAdvisor,
+			activationSets: options.activationSets,
 		},
-		saveFile: async (path, doc) => {
-			await options.beforeSave?.();
-			disk.set(path, structuredClone(doc));
-			writes.push(path);
-		},
-		apply: async () => {
-			applies++;
-		},
-		close: () => {
-			closes++;
-		},
-		requestRender: () => {},
-		notify: () => {},
-		copyPrompt: prompt => {
-			prompts.push(prompt);
-		},
-		generateAdvisor,
-		activationSets: options.activationSets,
-	});
+	);
 	const action = (act: string) => overlay.handleNativeEvent({ type: "action", key: "", act, mods: [] });
+	const press = (...keys: string[]) => {
+		for (const key of keys) overlay.handleInput(key);
+	};
 	const nativeScope = (value: string) =>
 		overlay.handleNativeEvent({ type: "action", key: "", act: "tab", value, mods: [] });
 	const select = (item: string) => overlay.handleNativeEvent({ type: "select", key: "", item });
 	const activate = (item: string) => overlay.handleNativeEvent({ type: "activate", key: "", item });
 	return {
 		overlay,
+		memory,
+		press,
 		files,
 		disk,
 		writes,
@@ -549,17 +589,20 @@ describe("advisor file scopes", () => {
 	});
 
 	it("keeps a generated advisor editable and only persists it on save", async () => {
-		const f = fixture(undefined, async () => ({ name: "User", instructions: "A combined review", tools: ["read"] }));
+		let target: AuthorTarget | undefined;
+		const f = fixture(undefined, async (_bases, _comment, _signal, authorTarget) => {
+			target = authorTarget;
+			return { name: "User", instructions: "A combined review", tools: ["read"] };
+		});
 		f.action("confirm");
 		await settle();
 		f.overlay.handleNativeEvent({ type: "action", key: "", act: "generate", mods: [] });
 		await settle();
-		f.overlay.handleInput("\r");
-		f.overlay.handleInput("G");
-		f.overlay.handleInput("\r");
-		f.overlay.handleInput("Keep it concise");
-		f.overlay.handleInput("\x11");
+		f.press("\r", "Keep it concise", "\x11", UP, "\r");
 		await settle();
+		f.press(DOWN, " ", "\x1b", DOWN, "\r");
+		await settle();
+		expect(target).toEqual({ kind: "role" });
 		expect(strip(f.overlay)).toContain("User 2");
 		expect(f.writes).toEqual([]);
 		f.overlay.handleInput("\x1b");
@@ -583,37 +626,39 @@ describe("advisor file scopes", () => {
 		expect(f.writes).toEqual([f.files[0].path]);
 	});
 
-	it("uses Ctrl+C to cancel generation and ignores a late result", async () => {
+	it("sends a one-run route as the fourth callback argument, and Ctrl+C cancels back into the panel", async () => {
 		const result = Promise.withResolvers<AdvisorConfig>();
-		let received: { bases: readonly AdvisorConfig[]; comment: string; signal: AbortSignal } | undefined;
-		const f = fixture(undefined, async (bases, comment, signal) => {
-			received = { bases, comment, signal };
+		let received:
+			| { bases: readonly AdvisorConfig[]; comment: string; signal: AbortSignal; target: AuthorTarget }
+			| undefined;
+		const f = fixture(undefined, async (bases, comment, signal, target) => {
+			received = { bases, comment, signal, target };
 			return result.promise;
 		});
+		f.memory.remember("advisor", ONCE);
 		f.action("confirm");
 		await settle();
 		f.overlay.handleNativeEvent({ type: "action", key: "", act: "generate", mods: [] });
 		await settle();
-		expect(strip(f.overlay)).toContain("Generate from selected advisors");
-		f.overlay.handleInput("\r");
-		f.overlay.handleInput("G");
-		f.overlay.handleInput("\r");
-		expect(strip(f.overlay)).toContain("Describe the new advisor");
-		f.overlay.handleInput("Combine their strengths");
-		f.overlay.handleInput("\x11");
+		expect(strip(f.overlay)).not.toContain("Choose a model");
+		f.press("\r", "Combine their strengths", "\x11", DOWN, "\r", "\r", "\r");
+		expect(strip(f.overlay)).toContain("example/alternate");
+		f.press(UP, "\r");
+		await settle();
+		f.press(DOWN, " ", "\x1b", DOWN, "\r");
+		await settle();
 		expect(received?.bases.map(base => base.name)).toEqual(["User"]);
 		expect(received?.comment).toBe("Combine their strengths");
-		expect(strip(f.overlay)).toContain("Generating advisor");
-		f.overlay.handleInput("\x1b");
-		expect(received?.signal.aborted).toBe(false);
-		f.overlay.handleInput("\x03");
+		expect(received?.target).toEqual(ONCE);
+		f.action("save");
+		expect(f.writes).toEqual([]);
+		f.press("\x03");
 		expect(received?.signal.aborted).toBe(true);
 		result.resolve({ name: "Late result" });
 		await settle();
 		expect(strip(f.overlay)).not.toContain("Late result");
 		expect(f.writes).toEqual([]);
-		f.overlay.handleInput("\x1b");
-		f.overlay.handleInput("\x1b");
+		f.press("\x1b", "\x1b", "\x1b");
 		expect(f.closes()).toBe(1);
 	});
 });

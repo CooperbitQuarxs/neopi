@@ -4,11 +4,12 @@ import { getMenuSearchVimMode, setMenuSearchVimMode } from "@oh-my-pi/pi-tui/com
  * scope filtering, external editing, and separate per-agent settings overrides.
  */
 import { beforeAll, describe, expect, test, beforeEach, afterEach } from "bun:test";
-import { Effort } from "@oh-my-pi/pi-ai";
+import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import type { TspPickerProps, TspPrefsProps } from "@oh-my-pi/pi-wire";
 import * as timers from "node:timers/promises";
 import { AgentsHubComponent, type AgentsHubDeps, type HubAgent } from "../src/overlays/agents-hub";
+import { type AuthorGenerationDeps, AuthorOverrideMemory } from "../src/overlays/author-generation";
 import { initTheme } from "../src/theme";
 import type { TUI } from "../src/index";
 import type { DescribeContext, NativeChild, NativeNode } from "../src/native/node";
@@ -57,6 +58,25 @@ const sonnet = buildModel({
 	contextWindow: 200000,
 	maxTokens: 8192,
 });
+
+/** The host-supplied author slot; quick `r` must reach `editor.generate` with the panel's target. */
+const author: AuthorGenerationDeps = {
+	browserSource: {
+		revision: 0,
+		defaultThinkingLevel: "high",
+		modelProviderOrder: [],
+		knownRoleIds: [],
+		mruOrder: [],
+		modelPerf: new Map(),
+		getModelRole: () => undefined,
+		getRoleInfo: name => ({ name, section: "chat", accepts: () => true }),
+		defaultRoleChain: () => [],
+		resolveRoleValue: () => ({ model: undefined, explicitThinkingLevel: false }),
+	},
+	models: () => [sonnet],
+	preview: () => ({ selector: "anthropic/claude-sonnet-4-5", effort: Effort.High, model: sonnet }),
+	memory: new AuthorOverrideMemory(),
+};
 
 async function createHub(
 	settings: TestSettings,
@@ -118,6 +138,7 @@ async function createHub(
 				settings.setMember("task.disabledAgents", name, { member: disabled }),
 			setAgentOverride: (property, name, value) => settings.setEntry(OVERRIDE_KEYS[property], name, value),
 			editor: {
+				author,
 				tools: [{ name: "read", description: "Read files" }],
 				listAdvisors: async () => [],
 				parse: raw => JSON.parse(raw),
@@ -206,6 +227,74 @@ describe("AgentsHub layout", () => {
 		expect(strip()).toContain("dev");
 		hub.handleInput("\x1b");
 		expect(cancelled()).toBe(true);
+	});
+});
+
+describe("AgentsHub author adapter", () => {
+	test("quick r runs through the host's author slot and the generated patch pins history until saved", async () => {
+		const pending = Promise.withResolvers<{ fields: { description: string } }>();
+		const requests: unknown[] = [];
+		const { hub, strip } = await createHub(new TestSettings(), {
+			editor: {
+				author,
+				tools: [],
+				listAdvisors: async () => [],
+				parse: raw => JSON.parse(raw),
+				serialize: definition => JSON.stringify(definition),
+				generate: request => {
+					requests.push(request);
+					return pending.promise;
+				},
+			},
+		});
+		hub.handleInput("\t");
+		hub.handleInput("r");
+		expect(requests).toMatchObject([{ target: "name", authorTarget: { kind: "role" } }]);
+		expect(strip()).toContain("Name · Project");
+		expect(strip()).not.toContain("Choose a model");
+		expect(hub.blocksMenuHistory).toBe(true);
+		pending.resolve({ fields: { description: "Generated description" } });
+		await timers.setImmediate();
+		expect(hub.navigationSnapshot().create?.definition.description).toBe("Generated description");
+		expect(hub.blocksMenuHistory).toBe(true);
+		hub.dispose();
+	});
+
+	test("SGR clicks reach the mounted author panel's rows while clicks outside it stay blocked", async () => {
+		const requests: unknown[] = [];
+		const { hub, strip } = await createHub(new TestSettings(), {
+			editor: {
+				author,
+				tools: [],
+				listAdvisors: async () => [],
+				parse: raw => JSON.parse(raw),
+				serialize: definition => JSON.stringify(definition),
+				generate: request => {
+					requests.push(request);
+					return Promise.withResolvers<{ fields: { description: string } }>().promise;
+				},
+			},
+		});
+		hub.handleInput("\t");
+		hub.handleInput("R");
+		const at = (label: string) => {
+			const rendered = hub.render(120).map(line => line.replace(ANSI_PATTERN, ""));
+			const y = rendered.findIndex(line => line.includes(label));
+			expect(y).toBeGreaterThan(0);
+			return { x: rendered[y]!.indexOf(label), y };
+		};
+		const click = ({ x, y }: { x: number; y: number }) => {
+			hub.handleInput(`\x1b[<0;${x + 1};${y + 1}M`);
+			hub.handleInput(`\x1b[<0;${x + 1};${y + 1}m`);
+		};
+		// The panel fills the editor; its frame border on the Generate row lies outside the panel and stays inert.
+		const generate = at("Generate with Agent author");
+		click({ x: 0, y: generate.y });
+		expect(strip()).toContain("Generate with Agent author");
+		expect(requests).toEqual([]);
+		click(generate);
+		expect(requests).toMatchObject([{ target: "name", authorTarget: { kind: "role" } }]);
+		hub.dispose();
 	});
 });
 
