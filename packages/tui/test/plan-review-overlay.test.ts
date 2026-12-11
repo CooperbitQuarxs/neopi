@@ -1111,6 +1111,45 @@ describe("PlanReviewOverlay", () => {
 		expect(onPick).toHaveBeenCalledWith("Refine plan");
 	});
 
+	it.each(["draft", "chooser"] as const)("ignores stale decision clicks while an annotation %s is open", child => {
+		const onPick = vi.fn();
+		const onFeedbackChange = vi.fn();
+		const overlay = new PlanReviewOverlay(
+			SECTION_PLAN,
+			{ options: APPROVAL_OPTIONS },
+			{ onPick, onCancel: vi.fn(), onFeedbackChange },
+		);
+		const row = render(overlay)
+			.split("\n")
+			.findIndex(line => line.includes("Refine plan"));
+		expect(row).toBeGreaterThan(0);
+		overlay.handleInput(TAB);
+		overlay.handleInput("a");
+		overlay.handleInput("first note");
+		if (child === "chooser") {
+			overlay.handleInput(ENTER);
+			overlay.handleInput("a");
+			overlay.handleInput("second note");
+			overlay.handleInput(ENTER);
+			overlay.handleInput("e");
+		}
+
+		// The click coordinates belong to the last frame, before the annotation opened.
+		overlay.handleInput(`\x1b[<0;10;${row + 1}M`);
+		expect(onPick).not.toHaveBeenCalled();
+		const modal = render(overlay);
+		expect(modal).toContain(child === "chooser" ? "Edit annotation" : "first note");
+		expect(modal).not.toContain("Refine plan");
+		if (child === "draft") {
+			overlay.handleInput(ENTER);
+			expect(onFeedbackChange.mock.lastCall?.[0]).toContain("first note");
+		} else {
+			overlay.handleInput(CANCEL);
+		}
+		expect(clickRow(overlay, "Refine plan", 10)).toBe(true);
+		expect(onPick.mock.calls).toEqual([["Refine plan"]]);
+	});
+
 	it("selects a ToC section on click and scrubs the body to it", () => {
 		const overlay = new PlanReviewOverlay(
 			SECTION_PLAN,

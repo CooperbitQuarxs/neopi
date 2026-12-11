@@ -535,26 +535,37 @@ export class SelectorController {
 			}
 		}
 		const focusedOverlay = this.ctx.ui.overlayStack.findLast(entry => !entry.hidden && entry.component === focused);
-		if (
-			(focusedOverlay && !focusedMenu) ||
-			(isMenuHistoryParticipant(focused) && focused.blocksMenuHistory === true)
-		) {
-			this.ctx.showStatus(t("overlaysModel.controller.menu.finish_prompt"));
+		const participant = isMenuHistoryParticipant(focused) ? focused : undefined;
+		if ((focusedOverlay && !focusedMenu) || participant?.blocksMenuHistory === true) {
+			const reason = t("overlaysModel.controller.menu.finish_prompt");
+			participant?.onMenuHistoryBlocked?.(reason);
+			this.ctx.showStatus(reason);
 			return true;
 		}
-		if (!this.#menuHistory.canGo(direction)) return false;
+		const target = this.#menuHistory.peek(direction);
+		if (!target) return false;
+		this.#snapshotOpenMenus();
+		const currentKind = this.#menuHistory.current.state?.kind;
+		const targetKind = target.state?.kind;
+		const sameMenu =
+			targetKind === currentKind && targetKind !== undefined ? this.#openMenus.get(targetKind) : undefined;
+		for (const menu of this.#openMenus.values()) {
+			if ((sameMenu && menu !== sameMenu) || !isMenuHistoryParticipant(menu.component)) continue;
+			const reason = menu.component.menuHistoryBlockedReason?.(sameMenu ? target.state?.snapshot : undefined);
+			if (reason) {
+				menu.component.onMenuHistoryBlocked?.(reason);
+				this.ctx.showStatus(reason);
+				return true;
+			}
+		}
 		this.#navigatingHistory = true;
 		try {
-			this.#snapshotOpenMenus();
 			this.#pendingRestore = undefined;
-			const currentKind = this.#menuHistory.current.state?.kind;
-			const target = direction < 0 ? this.#menuHistory.back() : this.#menuHistory.forward();
-			const targetKind = target?.state?.kind;
-			const sameMenu =
-				targetKind === currentKind && targetKind !== undefined ? this.#openMenus.get(targetKind) : undefined;
+			if (direction < 0) this.#menuHistory.back();
+			else this.#menuHistory.forward();
 			// Moving between pages of the open menu must not settle previews,
 			// dispose live sources, or reopen the same menu.
-			if (sameMenu && target && isMenuHistoryParticipant(sameMenu.component)) {
+			if (sameMenu && isMenuHistoryParticipant(sameMenu.component)) {
 				sameMenu.location = target.location;
 				sameMenu.component.restoreNavigation(target.state?.snapshot);
 				this.ctx.ui.setFocus(sameMenu.component);
@@ -572,8 +583,8 @@ export class SelectorController {
 				}
 				menu.handle?.hide();
 			}
-			const reopen = target?.state?.reopen;
-			if (!target || target.location === "conversation" || !targetKind || !reopen) {
+			const reopen = target.state?.reopen;
+			if (target.location === "conversation" || !targetKind || !reopen) {
 				this.focusActiveEditorArea();
 			} else {
 				this.#pendingRestore = { kind: targetKind, location: target.location, snapshot: target.state?.snapshot };
@@ -1557,9 +1568,22 @@ export class SelectorController {
 						);
 						this.ctx.ui.requestRender();
 					},
-					activate: async selectedName => {
-						if (!this.ctx.session.getRegisteredMixture(selectedName))
+					activate: async (scope, selectedName) => {
+						const registered = this.ctx.session.getRegisteredMixture(selectedName);
+						if (!registered)
 							throw new Error(t("overlaysModel.controller.mixture.not_registered", { name: selectedName }));
+						const requestedPath = path.resolve(mixturesConfigFilePath(scope, dirs));
+						if (registered.sourcePath !== requestedPath) {
+							throw new Error(
+								t("overlaysModel.controller.mixture.source_mismatch", {
+									name: sanitizeDisplaySingleLine(selectedName),
+									registered: registered.sourcePath
+										? sanitizeDisplaySingleLine(shortenPath(registered.sourcePath))
+										: t("overlaysModel.controller.mixture.unknown_source"),
+									requested: sanitizeDisplaySingleLine(shortenPath(requestedPath)),
+								}),
+							);
+						}
 						const model = registration.registry.find("mixture", selectedName);
 						if (!model)
 							throw new Error(t("overlaysModel.controller.mixture.unavailable", { name: selectedName }));

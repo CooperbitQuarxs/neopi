@@ -67,7 +67,7 @@ Everything below is in `nightly` today and absent from upstream Oh My Pi. Upstre
 - **Navigation:** **Ctrl+O** goes back to the previous menu; **Escape** leaves the current view; **Ctrl+D** in the main composer opens the agent menu.
 - **Transcript copy mode:** **Ctrl+\\** then **Ctrl+N** from the composer's Vim Normal mode.
 - **Alt+S** opens Settings without touching your draft; **Alt+X** cancels a pending ask dialog.
-- `/statusline` arranges status-line widgets. `/language` (or `/idioma`) switches the interface between English and Spanish.
+- `/statusline` arranges status-line widgets. Use `/language` in English or `/idioma` in Spanish to switch the interface language; either spelling finds the current one in autocomplete.
 
 ### Configuration
 

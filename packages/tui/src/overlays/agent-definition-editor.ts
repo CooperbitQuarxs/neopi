@@ -253,6 +253,7 @@ export class AgentDefinitionEditor implements Component {
 	#close: () => void;
 	#scope: "project" | "user";
 	#saved: string;
+	readonly #savedName: string;
 	#title: string;
 	#screen: Screen = "detail";
 	#active: Component;
@@ -305,6 +306,8 @@ export class AgentDefinitionEditor implements Component {
 		definition: AgentDefinitionDraft,
 		close: () => void,
 		scope: "project" | "user" = "project",
+		// History can restore a draft whose name differs from the saved removal target.
+		savedName = definition.name,
 		navigation?: AgentDefinitionNavigationState,
 	) {
 		this.#tui = tui;
@@ -313,6 +316,7 @@ export class AgentDefinitionEditor implements Component {
 		this.#close = close;
 		this.#scope = navigation?.scope ?? scope;
 		this.#saved = navigation?.saved ?? deps.serialize(this.#draft);
+		this.#savedName = savedName;
 		this.#title = definition.name
 			? t("overlays.agent_definition_editor.edit_title", { name: `${definition.name}` })
 			: t("overlays.agent_definition_editor.new_title");
@@ -2369,6 +2373,7 @@ export class AgentDefinitionEditor implements Component {
 	#confirmDelete(): void {
 		const remove = this.#deps.remove;
 		if (!remove) return;
+		const name = this.#savedName;
 		const list = this.#list(
 			[
 				{
@@ -2379,7 +2384,7 @@ export class AgentDefinitionEditor implements Component {
 				{
 					value: "confirm",
 					label: t("overlays.agent_definition_editor.delete_definition"),
-					description: this.#draft.name,
+					description: name,
 				},
 			],
 			"cancel",
@@ -2403,18 +2408,13 @@ export class AgentDefinitionEditor implements Component {
 				},
 			);
 		};
-		this.#setScreen(
-			"confirm",
-			list,
-			t("overlays.agent_definition_editor.delete_navigation", { name: `${this.#draft.name}` }),
-			{
-				sheet: {
-					title: t("overlays.agent_definition_editor.delete_title", { name: `${this.#draft.name}` }),
-					subtitle: t("overlays.agent_definition_editor.delete_help"),
-					noun: "options",
-				},
+		this.#setScreen("confirm", list, t("overlays.agent_definition_editor.delete_navigation", { name }), {
+			sheet: {
+				title: t("overlays.agent_definition_editor.delete_title", { name }),
+				subtitle: t("overlays.agent_definition_editor.delete_help"),
+				noun: "options",
 			},
-		);
+		});
 	}
 
 	/** Leaving with unsaved changes asks first; a clean draft closes at once. */

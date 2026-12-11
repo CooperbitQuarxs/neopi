@@ -894,6 +894,7 @@ export class AgentsHubComponent implements Component {
 				this.#requestRender();
 			},
 			agent?.source === "user" ? "user" : "project",
+			agent?.name,
 			navigation,
 		);
 		if (!this.#restoringNavigation && previous) this.onNavigationVisit?.("definition", previous);
