@@ -174,6 +174,7 @@ export async function savePersonaConfigDoc(
 	doc: PersonaConfigDoc,
 	host: PersonaHost,
 	selection?: LivePersonaSelectionScope,
+	beforeSelectionWrite?: () => void,
 ): Promise<string> {
 	if (scope === "live") {
 		const personas: Record<string, { instructions: string; ingest: LiveIngestPersonaSettings }> = {};
@@ -193,7 +194,7 @@ export async function savePersonaConfigDoc(
 		if (!selection) return saved;
 		const next = doc.active ?? DEFAULT_LIVE_PERSONA;
 		if ((await live.data(selection.scope)).active === next) return saved;
-		return `${saved} ${await live.use(next, selection.scope)}`;
+		return `${saved} ${await live.use(next, selection.scope, beforeSelectionWrite)}`;
 	}
 	const personas: Record<string, PersonaDefinition> = {};
 	const renames = new Map<string, string>();

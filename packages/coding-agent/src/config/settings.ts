@@ -1699,6 +1699,11 @@ export class Settings {
 		return this.#sessionDirty;
 	}
 
+	/** Currently bound session settings sidecar, independent of the session manager's transcript pointer. */
+	get sessionSettingsFile(): string | undefined {
+		return this.#sessionSettingsPath;
+	}
+
 	/** Bind only at a session identity change; changing cwd must not rebind this path. */
 	async attachSessionFile(sessionFile: string | undefined): Promise<void> {
 		if (this.#mirror) return this.#forwardRefresh(this.#mirror, { op: "attachSessionFile", sessionFile });

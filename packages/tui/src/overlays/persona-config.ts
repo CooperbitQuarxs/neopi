@@ -116,6 +116,8 @@ export interface PersonaConfigDoc {
 
 export interface PersonaConfigCallbacks {
 	apply?: (doc: PersonaConfigDoc) => Promise<string>;
+	/** Clear only the scoped selection, leaving unsaved definition edits in the draft. */
+	inherit?: () => Promise<{ active?: string; message: string }>;
 	preview?: (entry: PersonaConfigEntry) => Promise<string>;
 	name?: (initial: string) => Promise<string | undefined>;
 	scopeLabel?: () => string;
@@ -723,9 +725,11 @@ export class PersonaConfigOverlayComponent implements Component {
 				? t("overlaysModel.personaConfig.addPreview", { noun: this.#getNoun() })
 				: value === "save"
 					? t("overlaysModel.personaConfig.savePreview", { noun: this.#getNoun(true) })
-					: value === "close"
-						? t("overlaysModel.personaConfig.closePreview")
-						: "";
+					: value === "inherit"
+						? t("overlaysModel.personaConfig.inheritPreview")
+						: value === "close"
+							? t("overlaysModel.personaConfig.closePreview")
+							: "";
 		return wrap(help, bodyWidth).map(line => truncateToWidth(theme.fg("muted", line), bodyWidth));
 	}
 
@@ -969,6 +973,11 @@ export class PersonaConfigOverlayComponent implements Component {
 			value: "save",
 			label: this.#cb.apply ? t("overlaysModel.personaConfig.save") : t("overlaysModel.personaConfig.saveApply"),
 		});
+		if (this.#cb.inherit)
+			items.push({
+				value: "inherit",
+				label: t("overlaysModel.personaConfig.inherit") + uiProvenanceSuffix("features", "persona-inherit", true),
+			});
 		items.push({ value: "close", label: t("overlaysModel.personaConfig.close") });
 
 		const list = new SelectList(items, Math.max(1, items.length), getSelectListTheme(), { search: "always" });
@@ -1069,6 +1078,22 @@ export class PersonaConfigOverlayComponent implements Component {
 		}
 		if (value === "save") {
 			this.#save(() => this.#showList(value));
+			return;
+		}
+		if (value === "inherit" && this.#cb.inherit) {
+			this.#saving = true;
+			void this.#cb.inherit().then(
+				({ active, message }) => {
+					this.#saving = false;
+					this.#doc.active = active;
+					this.#showList(value);
+					this.#flash(message, "success");
+				},
+				error => {
+					this.#saving = false;
+					this.#flash(String(error));
+				},
+			);
 			return;
 		}
 		if (value === "close") {

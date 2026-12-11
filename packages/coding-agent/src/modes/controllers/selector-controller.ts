@@ -148,6 +148,13 @@ import {
 } from "../../neopi/persona-config";
 import { LIVE_INGEST_DEFAULTS, liveIngestSourceFields } from "../../live/ingest-settings";
 import { createLivePersonaGeneration } from "../../live/persona-generation";
+import {
+	createLivePersonaFeature,
+	DEFAULT_LIVE_PERSONA,
+	LivePersonaStore,
+	type LivePersonaState,
+	validatedLivePersonaName,
+} from "../../live/personas";
 import { cfgLivePersona } from "../../live/settings";
 import { createAgentsHubDeps } from "../agents-hub-deps";
 import type { AgentLauncher, SpawnDraft } from "../../neopi/agent-launcher";
@@ -720,6 +727,10 @@ export class SelectorController {
 		getAvailableThemes()
 			.then(async availableThemes => {
 				await this.ctx.settings.recheckSettingsFiles();
+				const liveStore = new LivePersonaStore();
+				const inspectLivePersonas = () => liveStore.peek().catch(() => undefined);
+				let liveState = await inspectLivePersonas();
+				let latestInspection: Promise<LivePersonaState | undefined> | undefined;
 				const scope = initialScope ?? cfgSettingsDefaultScope.get(this.ctx.settings);
 				const settingsHost = createSettingsHost(this.ctx.settings, scope);
 				// Fullscreen settings editor on the alternate screen: the overlay
@@ -749,16 +760,36 @@ export class SelectorController {
 					},
 					{
 						openPersonaEditor: async (variant, childScope, close) => {
+							// A docked native Settings page may have yielded the keys to the composer.
+							this.ctx.ui.setFocus(selector);
 							const assertTarget = this.#capturePersonaTarget();
-							return variant === "personality"
-								? this.#createPersonalityEditor(childScope, close, assertTarget)
-								: this.#createPersonaEditor("live", childScope, close, assertTarget);
+							if (variant === "personality")
+								return this.#createPersonalityEditor(childScope, close, assertTarget);
+							return this.#createPersonaEditor(
+								"live",
+								childScope,
+								() => {
+									close();
+									const inspection = (latestInspection = inspectLivePersonas());
+									void inspection.then(state => {
+										if (latestInspection !== inspection || this.#openMenus.get("settings") !== menu) return;
+										liveState = state;
+										selector.refreshValues();
+									});
+								},
+								assertTarget,
+							);
 						},
 						personaSelection: variant => {
 							const setting = variant === "personality" ? cfgPersonality : cfgLivePersona;
+							const configured = setting.get(this.ctx.settings);
+							const effective =
+								variant === "live" ? validatedLivePersonaName(configured, liveState) : configured;
 							return {
-								value: setting.get(this.ctx.settings),
+								configured,
+								effective,
 								source: t(`settings.value.${setting.provenance(this.ctx.settings)}`),
+								fallback: effective === configured ? undefined : liveState ? "missing" : "unavailable",
 							};
 						},
 						onChange: (id, value) => this.handleSettingChange(id, lookup(id)?.get(this.ctx.settings) ?? value),
@@ -867,13 +898,15 @@ export class SelectorController {
 		const cwd = manager.getCwd();
 		const sessionId = manager.getSessionId();
 		const sessionFile = manager.getSessionFile();
+		const sessionSettingsFile = settings.sessionSettingsFile;
 		return () => {
 			if (
 				this.ctx.settings !== settings ||
 				this.ctx.sessionManager !== manager ||
 				manager.getCwd() !== cwd ||
 				manager.getSessionId() !== sessionId ||
-				manager.getSessionFile() !== sessionFile
+				manager.getSessionFile() !== sessionFile ||
+				settings.sessionSettingsFile !== sessionSettingsFile
 			) {
 				throw new Error(t("overlaysModel.personaConfig.targetChanged"));
 			}
@@ -1019,6 +1052,16 @@ export class SelectorController {
 			doc,
 			{
 				save,
+				inherit: async () => {
+					assertTarget?.();
+					const settings = this.ctx.settings;
+					settings.writeScopeValue(cfgPersonality, undefined, scope);
+					await settings.flush();
+					return {
+						active: currentPersonalityName(settings),
+						message: t("overlaysModel.personaConfig.inheritSaved", { scope: selectorScopeLabel(scope) }),
+					};
+				},
 				apply: async doc => {
 					await save(doc);
 					const name = doc.active ?? "none";
@@ -1685,12 +1728,23 @@ export class SelectorController {
 			},
 			doc,
 			{
-				save: next => {
+				save: async next => {
 					assertTarget?.();
-					return savePersonaConfigDoc(scope, next, host, selection(selectionScope));
+					return savePersonaConfigDoc(scope, next, host, selection(selectionScope), assertTarget);
 				},
 				...(scope === "live"
 					? {
+							inherit: async () => {
+								assertTarget?.();
+								const live = createLivePersonaFeature(undefined, this.ctx.settings);
+								const active = await live.inherit(selectionScope, assertTarget);
+								return {
+									active: active === DEFAULT_LIVE_PERSONA ? undefined : active,
+									message: t("overlaysModel.personaConfig.inheritSaved", {
+										scope: selectorScopeLabel(selectionScope),
+									}),
+								};
+							},
 							editingScope: () => selectionScope,
 							scopeLabel: () =>
 								assertTarget

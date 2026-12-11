@@ -126,6 +126,22 @@ describe("live personas", () => {
 		expect(await Bun.file(legacyPath).exists()).toBe(false);
 	});
 
+	test("inspects legacy state without adopting its filename or moving its selection into Settings", async () => {
+		const legacyPath = path.join(dir, "omomp-live-personas.json");
+		const content = JSON.stringify({
+			schemaVersion: 1,
+			personas: { iris: { instructions: "Legacy Iris instructions." } },
+			active: "iris",
+		});
+		await Bun.write(legacyPath, content);
+		const state = await new LivePersonaStore(statePath).peek();
+		expect(state.personas.iris?.instructions).toBe("Legacy Iris instructions.");
+		expect(state.active).toBe("iris");
+		expect(await Bun.file(legacyPath).text()).toBe(content);
+		expect(await Bun.file(statePath).exists()).toBe(false);
+		expect(settings.readScopeValue(cfgLivePersona, "global")).toBeUndefined();
+	});
+
 	test("default is immutable: edit, delete, and clone-over are rejected loudly", async () => {
 		await expect(personas.edit("default", "hijacked")).rejects.toThrow(/immutable/);
 		await expect(personas.delete("default")).rejects.toThrow(/immutable/);

@@ -850,8 +850,13 @@ export interface SettingsCallbacks {
 		scope: SettingsFileScope,
 		close: () => void,
 	) => Promise<Component>;
-	/** Effective setting value and localized provenance, which can differ from the edited layer. */
-	personaSelection?: (variant: "personality" | "live") => { value: string; source: string };
+	/** Configured winner and provenance can differ from the persona that will actually run. */
+	personaSelection?: (variant: "personality" | "live") => {
+		configured: string;
+		source: string;
+		effective: string;
+		fallback?: "missing" | "unavailable";
+	};
 	/** Called when any setting value changes */
 	onChange: (path: string, newValue: unknown) => void;
 	/** Called for theme preview while browsing */
@@ -896,6 +901,9 @@ export class SettingsSelectorComponent implements Component {
 	/** Single-line editor backing the search banner (cursor, word ops, paste). */
 	readonly #search = new MenuSearchField();
 	#searchMatchCount = 0;
+	#searchItems: SettingItem[] = [];
+	/** Returning from a persona editor updates the rows but holds the current result set until a new query. */
+	#holdSearchMatches = false;
 	/** First matching item id per tab id, for Tab-key jumps while searching. */
 	#searchFirstMatch = new Map<string, string>();
 	/**
@@ -1016,6 +1024,7 @@ export class SettingsSelectorComponent implements Component {
 			close: () => {
 				if (this.#personaPage !== page) return;
 				this.#personaPage = undefined;
+				this.#holdSearchMatches = list !== null && list === this.#searchList;
 				this.#refreshItems();
 				list?.restoreNavigation(navigation);
 				this.#tabBar.setActiveById(tab);
@@ -1212,7 +1221,7 @@ export class SettingsSelectorComponent implements Component {
 	 * fills a screen surface instead.
 	 */
 	nativeSheet(cx: DescribeContext): boolean {
-		return !this.#personaPage?.component && cx.supports("prefs") && cx.feature("aside");
+		return !this.#personaPage && cx.supports("prefs") && cx.feature("aside");
 	}
 
 	/**
@@ -1220,8 +1229,12 @@ export class SettingsSelectorComponent implements Component {
 	 * root card of today's generic composition.
 	 */
 	describe(cx: DescribeContext): NativeNode {
-		const child = this.#personaPage?.component;
-		if (child) return col([child], { role: "omp.settings.persona-editor" });
+		if (this.#personaPage) {
+			const child = this.#personaPage.component;
+			return col(child ? [child] : [text([span(t("settings.selector.persona_loading"), "muted")])], {
+				role: "omp.settings.persona-editor",
+			});
+		}
 		this.#refreshLocale();
 		if (this.#help.open) return this.#help.describe();
 		return cx.supports("prefs") ? this.#describePrefs() : this.#describeCard();
@@ -1814,6 +1827,7 @@ export class SettingsSelectorComponent implements Component {
 		this.#preSearchTabId = this.#currentTabId;
 		this.#preSearchList = this.#currentList?.navigationSnapshot();
 		this.#searchCorpora = null;
+		this.#holdSearchMatches = false;
 		this.#search.setValue(initialQuery);
 		this.#search.focused = true;
 		const list = new SettingsList(
@@ -1847,6 +1861,16 @@ export class SettingsSelectorComponent implements Component {
 	 */
 	#setSearchQuery(query: string): void {
 		if (!this.#searchList) return;
+		if (this.#holdSearchMatches && query === this.#searchQuery) {
+			const entries = this.#context.settings.entries;
+			this.#searchItems = this.#searchItems.map(item => {
+				const def = item.heading ? undefined : getSettingDef(entries, item.id);
+				return (def && this.#defToItem(def)) || item;
+			});
+			this.#searchList.setItems(this.#searchItems);
+			return;
+		}
+		this.#holdSearchMatches = false;
 		this.#searchQuery = query;
 		this.#changedCounts.clear();
 
@@ -1891,6 +1915,7 @@ export class SettingsSelectorComponent implements Component {
 			items.push(...result.matched);
 		}
 
+		this.#searchItems = items;
 		this.#searchList.setItems(items);
 		this.#searchMatchCount = total;
 		if (this.#hasSearchResults) {
@@ -1923,6 +1948,8 @@ export class SettingsSelectorComponent implements Component {
 		this.#search.setValue("");
 		this.#search.focused = false;
 		this.#searchCorpora = null;
+		this.#searchItems = [];
+		this.#holdSearchMatches = false;
 		this.#searchFirstMatch.clear();
 		this.#searchMatchCount = 0;
 		this.#tabs = getSettingsTabs();
@@ -2029,15 +2056,24 @@ export class SettingsSelectorComponent implements Component {
 			const value = String(currentValue ?? "");
 			const summary = !effective
 				? value
-				: effective.value === value
-					? t("settings.selector.persona_effective", { value, source: effective.source })
-					: t("settings.selector.persona_shadowed", {
-							value,
-							effective: effective.value,
+				: effective.fallback
+					? (value === effective.configured ? "" : `${value} · `) +
+						t("settings.selector.persona_fallback", {
+							configured: effective.configured,
 							source: effective.source,
-						});
+							reason: t(`settings.selector.persona_${effective.fallback}`),
+							effective: effective.effective,
+						})
+					: effective.effective === value
+						? t("settings.selector.persona_effective", { value, source: effective.source })
+						: t("settings.selector.persona_shadowed", {
+								value,
+								effective: effective.effective,
+								source: effective.source,
+							});
 			return {
 				...item,
+				description: effective?.fallback ? `${def.description}\n${summary}` : item.description,
 				currentValue: t("settings.selector.persona_link", { value: summary }),
 				openLink: () => this.#openPersonaEditor(editor),
 			};
