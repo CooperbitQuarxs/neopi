@@ -100,7 +100,7 @@ export class IrcTool implements AgentTool<typeof ircSchema, IrcDetails> {
 					);
 				}
 				if (sessionTarget !== undefined) {
-					if (to !== undefined && (typeof to !== "string" || to.trim() === "all"))
+					if (to !== undefined && typeof to !== "string")
 						return result(
 							"With session + to, give one exact peer ID as a string; use session + group for groups.",
 							true,

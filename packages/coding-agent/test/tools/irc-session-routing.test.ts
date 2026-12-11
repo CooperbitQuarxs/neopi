@@ -149,6 +149,7 @@ describe("session-addressed IRC", () => {
 			const localScout = child(source.registry, "Scout", source.root.id);
 			const remoteScout = child(destination.registry, "Scout", destination.root.id);
 			const reviewer = child(destination.registry, "Reviewer", destination.root.id);
+			const literalAll = child(destination.registry, "all", destination.root.id);
 			const muted = child(destination.registry, "Muted", destination.root.id);
 			destination.registry.register({
 				id: "OtherRoot",
@@ -204,6 +205,8 @@ describe("session-addressed IRC", () => {
 						remote: expect.objectContaining({ sessionId: "source-session", actingId: "Main" }),
 					}),
 				);
+				expect((await send({ to: "all" })).details?.outgoing?.to).toEqual(["all"]);
+				expect(literalAll).toHaveBeenCalledTimes(1);
 				const group = await send({ group: "crew" });
 				expect(group.details?.outgoing?.to).toEqual(["crew"]);
 				expect(remoteScout).toHaveBeenCalledTimes(2);
@@ -370,6 +373,18 @@ describe("session-addressed IRC", () => {
 				attribution: "agent",
 				details: expect.objectContaining({ remote }),
 			}),
+		]);
+		await bus.receiveSessionMessage(
+			root,
+			{ ...origin, actingId: "Scout", role: "agent" },
+			{
+				actingId: "Scout",
+				to: root.id,
+				body: "Can you check this?",
+			},
+		);
+		expect(wakeForIrc).toHaveBeenCalledWith([
+			expect.objectContaining({ content: expect.stringContaining(`session: "${peer.sessionId}", to: "Scout"`) }),
 		]);
 	});
 

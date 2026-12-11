@@ -139,6 +139,22 @@ describe("IRC client feed", () => {
 		expect(text).toContain("#crew");
 	});
 
+	it("distinguishes an inbound remote group message from a DM by the same sender", () => {
+		setThemeInstance(createTheme(getBuiltinThemes().dark!, { mode: "truecolor" }));
+		const run = [undefined, "crew"].map<IrcLogEntry>((group, index) => ({
+			message: {
+				...entry(`in-${index}`, "Scout", `Message ${index}`, index).message,
+				group,
+				remote: { actingId: "Scout", role: "agent", sessionId: "source", primaryId: "Main", direction: "inbound" },
+			},
+			outcome: "injected",
+			broadcast: group !== undefined,
+		}));
+		const lines = new IrcClientFeed().render(run, 60, 30, false, id => id, false).map(Bun.stripANSI);
+		expect(lines.filter(line => line.includes("Scout (agent)"))).toHaveLength(2);
+		expect(lines.find(line => line.includes("#crew"))).toContain("Scout (agent)");
+	});
+
 	it("counts group separators when following the live edge", () => {
 		setThemeInstance(createTheme(getBuiltinThemes().dark!, { mode: "truecolor" }));
 		const many = Array.from({ length: 6 }, (_, index) =>

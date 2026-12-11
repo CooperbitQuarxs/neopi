@@ -36,7 +36,8 @@ function grouping(
 		previous.remote?.actingId === message.remote?.actingId &&
 		previous.remote?.role === message.remote?.role &&
 		message.ts - previous.ts < GROUP_WINDOW_MS &&
-		(!traffic || (previous.group === message.group && previous.to === message.to));
+		(!(traffic || message.remote?.direction === "inbound") || previous.group === message.group) &&
+		(!traffic || previous.to === message.to);
 	return { day, joined };
 }
 
@@ -49,13 +50,13 @@ function entryParties(entry: IrcLogEntry, name: (id: string) => string, traffic:
 	const to =
 		remote?.direction === "outbound"
 			? label
-			: traffic
-				? message.group
-					? `#${message.group}`
-					: broadcast
+			: message.group && (traffic || remote?.direction === "inbound")
+				? `#${message.group}`
+				: traffic
+					? broadcast
 						? "all"
 						: name(message.to)
-				: undefined;
+					: undefined;
 	return { from: sanitizeDisplaySingleLine(from), to: to === undefined ? undefined : sanitizeDisplaySingleLine(to) };
 }
 
