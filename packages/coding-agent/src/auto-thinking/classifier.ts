@@ -132,6 +132,8 @@ export interface ClassifyDifficultyDeps {
 	onContextFallback?: (reason: string) => void;
 	onEffortDisclosure?: (message: string) => void;
 	telemetry?: AgentTelemetryConfig;
+	/** The only provider the classifier may contact; foreign candidates are dropped before dispatch. */
+	allowedProvider?: string;
 }
 
 /** Legacy-only configured ceiling, further limited by the target model. */
@@ -196,6 +198,7 @@ export async function classifyDifficulty(
 			metadataResolver: deps.metadataResolver,
 			onUsage: deps.onUsage,
 			onEffortDisclosure: deps.onEffortDisclosure,
+			allowedProvider: deps.allowedProvider,
 		});
 		const { answers } = await judge.judge({ state, questions: { effort: question } }, { signal: deps.signal });
 		const chosen = answers.effort.choice as ThinkingEffort;
@@ -212,6 +215,7 @@ export async function classifyDifficulty(
 		onUsage: deps.onUsage,
 		telemetry: deps.telemetry,
 		cache: sharedJudgmentCache(),
+		allowedProvider: deps.allowedProvider,
 	});
 	const solutionSpace = input.solutionSpace?.trim();
 	const state: Record<string, string> = solutionSpace

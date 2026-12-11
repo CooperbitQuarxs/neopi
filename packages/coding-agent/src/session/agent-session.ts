@@ -306,7 +306,14 @@ import {
 } from "@oh-my-pi/pi-tui/thinking";
 import { isAttachmentOnlyTitleInput, isLowSignalTitleInput } from "../tiny/text";
 import type { ImageAttachmentEntry, ToolSession } from "../tools";
-import { listEnabledTools, type ToolCatalogSession, toolCatalogDocs, toolCatalogListing } from "../tools/tool-catalog";
+import {
+	listEnabledTools,
+	listToolInventory,
+	type ToolCatalogEntry,
+	type ToolCatalogSession,
+	toolCatalogDocs,
+	toolCatalogListing,
+} from "../tools/tool-catalog";
 import { toolSummary } from "../tools/xdev";
 import { resolveApproval } from "../tools/approval";
 import { type ApprovalGrantStore, getApprovalGrants } from "../tools/approval-cache";
@@ -3170,6 +3177,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			createThinkTool: config.createThinkTool,
 			builtInToolNames: config.builtInToolNames,
 			mcpManagerToolNames: config.mcpManagerToolNames,
+			pendingMcpToolNames: config.pendingMcpToolNames,
+			settingsManagedTools: config.settingsManagedTools,
+			toolUnavailableReasons: config.toolUnavailableReasons,
 			presentationPinnedToolNames: config.presentationPinnedToolNames,
 			ensureWriteRegistered: config.ensureWriteRegistered,
 			isDeviceOnlyWrite: config.isDeviceOnlyWrite,
@@ -8899,11 +8909,22 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/** Slash discovery uses the same enabled instances as tool://. */
-	getToolCatalogEntries(): { name: string; description: string }[] {
+	getToolCatalogEntries(): { name: string; description: string; tags?: readonly string[] }[] {
 		return listEnabledTools(this.#toolCatalogSource()).map(tool => ({
 			name: tool.name,
 			description: toolSummary(tool),
+			tags: tool.slashCommandTags,
 		}));
+	}
+
+	getToolInventory(): ToolCatalogEntry[] {
+		return listToolInventory(this.#toolCatalogSource(), {
+			mountedNames: new Set(this.getMountedXdevToolNames()),
+			evalNames: new Set(this.getEvalBoundToolNames()),
+			deviceOnlyWrite: this.#tools.deviceOnlyWrite,
+			registration: tool => this.#tools.getInventoryRegistration(tool),
+			unavailableReasons: this.#tools.toolUnavailableReasons,
+		});
 	}
 
 	getToolCatalogDocs(name?: string): string {

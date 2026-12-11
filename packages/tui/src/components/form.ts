@@ -133,6 +133,7 @@ export class FormField implements Component, Focusable, MouseRoutable {
 	#focused = false;
 	#controlLineOffset = 0;
 	#controlLineCount = 0;
+	#availableRows?: number;
 	#memoWidth = -1;
 	#memoBefore: readonly string[] | undefined;
 	#memoControl: readonly string[] | undefined;
@@ -290,11 +291,26 @@ export class FormField implements Component, Focusable, MouseRoutable {
 		}
 	}
 
+	/** Leave room for the form chrome when an enclosing viewport bounds a choice field. */
+	setAvailableRows(rows: number): void {
+		this.#availableRows = rows;
+	}
+
+	/** Measure chrome before choosing a viewport; do not render or scroll the choices. */
+	minimumChoiceRows(width: number): number {
+		return this.control instanceof SelectList
+			? this.#beforeControl.render(width).length + this.control.minimumRows + this.#afterControl.render(width).length
+			: 0;
+	}
+
 	render(width: number): readonly string[] {
 		const renderWidth = Math.max(1, width);
 		const before = this.#beforeControl.render(renderWidth);
-		const control = this.control.render(renderWidth);
 		const after = this.#afterControl.render(renderWidth);
+		if (this.#availableRows !== undefined && this.control instanceof SelectList) {
+			this.control.fitRows(this.#availableRows - before.length - after.length);
+		}
+		const control = this.control.render(renderWidth);
 		this.#controlLineOffset = before.length;
 		this.#controlLineCount = control.length;
 		if (

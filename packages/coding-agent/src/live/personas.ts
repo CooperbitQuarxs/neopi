@@ -128,8 +128,10 @@ export interface LivePersonaData {
 export interface LivePersonaFeature {
 	/** `scope` resolves the selection through that settings scope only (the editor's view). */
 	data(scope?: SettingsScope): Promise<LivePersonaData>;
-	/** Select `name` for later live calls by writing `live.persona` at `scope` (default: user). */
-	use(name: string, scope?: SettingsScope): Promise<string>;
+	/** Select `name` for later live calls, optionally checking the target immediately before writing. */
+	use(name: string, scope?: SettingsScope, beforeWrite?: () => void): Promise<string>;
+	/** Remove just this layer's selection and return the validated selection it now inherits. */
+	inherit(scope: SettingsScope, beforeWrite?: () => void): Promise<string>;
 	clone(source: string, name: string): Promise<string>;
 	edit(name: string, instructions: string): Promise<string>;
 	delete(name: string): Promise<string>;
@@ -217,6 +219,14 @@ async function readLivePersonaState(
 	return state;
 }
 
+/** Validate a configured name without adopting, migrating, or writing the inspected state. */
+export function validatedLivePersonaName(name: string, state: LivePersonaState | undefined): string {
+	return state &&
+		(name === DEFAULT_LIVE_PERSONA || name === CODEX_LIVE_PERSONA || state.personas[name]?.instructions?.trim())
+		? name
+		: DEFAULT_LIVE_PERSONA;
+}
+
 /**
  * The selected persona name, validated against `state`: the effective `live.persona`, or
  * the value visible through `scope` alone. Unknown or empty selections fall back to the
@@ -228,10 +238,10 @@ function selectedLivePersona(state: LivePersonaState, settings: Settings | undef
 	const name = scope
 		? String(scoped.resolveFileScopeValue(cfgLivePersona, scope).value ?? DEFAULT_LIVE_PERSONA)
 		: cfgLivePersona.get(scoped);
-	if (name === DEFAULT_LIVE_PERSONA || name === CODEX_LIVE_PERSONA || state.personas[name]?.instructions.trim())
-		return name;
-	logger.warn("Selected live persona missing or empty; using the default live persona", { persona: name });
-	return DEFAULT_LIVE_PERSONA;
+	const active = validatedLivePersonaName(name, state);
+	if (active !== name)
+		logger.warn("Selected live persona missing or empty; using the default live persona", { persona: name });
+	return active;
 }
 
 export async function resolveCodexLivePersona(statePath?: string): Promise<LivePersonaDefinition> {
@@ -321,10 +331,11 @@ export function createLivePersonaFeature(
 	}
 	return {
 		data,
-		async use(name, scope = "global") {
+		async use(name, scope = "global", beforeWrite) {
 			instructionsOf(await readState(), name);
 			const scoped = liveSettings(settings);
 			if (!scoped) throw new Error("Settings are not initialized; cannot select a live persona");
+			beforeWrite?.();
 			// The user scope stores the default as absence; narrower scopes store it to override wider ones.
 			scoped.writeScopeValue(
 				cfgLivePersona,
@@ -334,6 +345,17 @@ export function createLivePersonaFeature(
 			await scoped.flush();
 			notifyLivePersonaStateChanged();
 			return `Live persona '${name}' selected in ${scope === "global" ? "user" : scope} scope.`;
+		},
+		async inherit(scope, beforeWrite) {
+			const state = await store.peek();
+			const scoped = liveSettings(settings);
+			if (!scoped) throw new Error("Settings are not initialized; cannot select a live persona");
+			beforeWrite?.();
+			scoped.writeScopeValue(cfgLivePersona, undefined, scope);
+			const active = selectedLivePersona(state, scoped, scope);
+			await scoped.flush();
+			notifyLivePersonaStateChanged();
+			return active;
 		},
 		async clone(source, name) {
 			validName(name);

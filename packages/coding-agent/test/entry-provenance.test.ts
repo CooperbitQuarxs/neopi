@@ -4,16 +4,18 @@ import { getComposerShapeOption } from "@oh-my-pi/pi-tui/overlays/composer-shape
 import { SettingsSelectorComponent } from "@oh-my-pi/pi-tui/overlays/settings-selector";
 import { createTheme, getBuiltinThemes } from "@oh-my-pi/pi-tui/theme/loader";
 import { ensureThemeSync, setThemeInstance, theme } from "@oh-my-pi/pi-tui/theme/theme";
+import { getLocale, setLocale } from "@oh-my-pi/pi-utils/i18n";
 import { Settings } from "../src/config/settings";
 import { createSettingsHost } from "../src/config/settings-ui";
 import { createPluginSettingsHost } from "../src/extensibility/plugins/settings-host";
-import { BUILTIN_SLASH_COMMAND_DEFS } from "../src/slash-commands/builtin-registry";
+import { buildTuiBuiltinSlashCommands } from "../src/slash-commands/builtin-registry";
 
 test("amethyst Nerd Settings and builtin completions retain upstream stars and distinct NeoPi crescents", () => {
 	ensureThemeSync();
 	const previousTheme = theme;
 	const amethyst = createTheme(getBuiltinThemes().amethyst!, { mode: "truecolor", symbolPresetOverride: "nerd" });
 	setThemeInstance(amethyst);
+	const previousLocale = getLocale();
 	try {
 		// Omitted optional tokens must inherit real, distinct hues, not default foreground.
 		const palette = [
@@ -61,7 +63,8 @@ test("amethyst Nerd Settings and builtin completions retain upstream stars and d
 			expect(rows.join("\n")).toContain(amethyst.fg(color, amethyst.symbol(glyph)));
 		}
 
-		const provider = new CombinedAutocompleteProvider([...BUILTIN_SLASH_COMMAND_DEFS], process.cwd());
+		setLocale("es");
+		const provider = new CombinedAutocompleteProvider([...buildTuiBuiltinSlashCommands()], process.cwd());
 		for (const [name, color, glyph] of [
 			["commit", "provenanceGold", "provenance.star"],
 			["unpin", "provenanceSilver", "provenance.star"],
@@ -82,6 +85,7 @@ test("amethyst Nerd Settings and builtin completions retain upstream stars and d
 		const models = provider.trySyncSlashCompletion("/models")!.items.find(candidate => candidate.value === "models");
 		expect(models?.label).toBe("models");
 	} finally {
+		setLocale(previousLocale);
 		setThemeInstance(previousTheme);
 	}
 });

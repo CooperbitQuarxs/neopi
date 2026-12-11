@@ -3,15 +3,29 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { getAgentDir, logger } from "@oh-my-pi/pi-utils";
-import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { resetSettingsForTest, Settings, type SettingsScope } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { cfgSessionModelPicker } from "@oh-my-pi/pi-coding-agent/config/model-settings";
 import { SelectorController } from "@oh-my-pi/pi-coding-agent/modes/controllers/selector-controller";
 import type { Component, OverlayHandle, OverlayOptions, TUI } from "@oh-my-pi/pi-tui";
 import { AgentsHubComponent } from "@oh-my-pi/pi-tui/overlays/agents-hub";
 import type { ModelPickerRegistry } from "@oh-my-pi/pi-tui/overlays/model-picker";
+import type { DescribeContext } from "@oh-my-pi/pi-tui/native/node";
+import type { PersonaConfigDoc } from "@oh-my-pi/pi-tui/overlays/persona-config";
+import { cfgLivePersona } from "@oh-my-pi/pi-coding-agent/live/settings";
+import {
+	createLivePersonaFeature,
+	LivePersonaStore,
+	type LivePersonaState,
+} from "@oh-my-pi/pi-coding-agent/live/personas";
+import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
+import { CustomEditor } from "@oh-my-pi/pi-tui/prompt/custom-editor";
+import { TspHarness } from "../../tui/test/native/tsp-harness";
+import * as personaConfig from "@oh-my-pi/pi-coding-agent/neopi/persona-config";
+import { cfgCodexResetsAutoRedeem5h, cfgPersonality } from "@oh-my-pi/pi-coding-agent/session/settings";
 import * as activityClient from "@oh-my-pi/pi-coding-agent/stats/activity-client";
 import * as settingsReload from "@oh-my-pi/pi-coding-agent/control/settings-reload";
 import { SessionEnvironment } from "@oh-my-pi/pi-coding-agent/session/environment";
+import type { ToolCatalogEntry } from "@oh-my-pi/pi-coding-agent/tools/tool-catalog";
 import * as externalEditor from "@oh-my-pi/pi-coding-agent/utils/external-editor";
 import * as settingsSelector from "@oh-my-pi/pi-tui/overlays/settings-selector";
 import * as themeModule from "@oh-my-pi/pi-tui/theme";
@@ -39,6 +53,70 @@ const ESC = "\x1b";
 
 function press(component: Component, ...keys: string[]): void {
 	for (const key of keys) component.handleInput?.(key);
+}
+
+const prefsContext: DescribeContext = {
+	cols: 110,
+	dark: true,
+	reduceMotion: true,
+	supports: kind => kind === "prefs",
+	feature: feature => feature === "aside",
+};
+
+/** Isolate definition I/O so these controller tests exercise only their temporary Settings files. */
+function stubLivePersonaStore(personas: LivePersonaState["personas"] = {}, afterRead?: () => Promise<void>) {
+	let saved: LivePersonaState = { schemaVersion: 1, personas };
+	const peek = spyOn(LivePersonaStore.prototype, "peek").mockImplementation(async () => structuredClone(saved));
+	spyOn(LivePersonaStore.prototype, "read").mockImplementation(async () => {
+		const state = structuredClone(saved);
+		await afterRead?.();
+		return state;
+	});
+	spyOn(LivePersonaStore.prototype, "write").mockImplementation(async value => {
+		saved = structuredClone(value);
+	});
+	return { peek, savedPersonas: () => saved.personas };
+}
+
+async function openSettingsChildFixture(
+	settings = Settings.isolated(),
+	scope: SettingsScope = "project",
+	inventory: ToolCatalogEntry[] = [],
+) {
+	const overlays = overlayUi();
+	let onRender: (() => void) | undefined;
+	const ctx = createInteractiveModeContext({
+		settings,
+		session: {
+			getAvailableThinkingLevels: () => [],
+			getAvailableModels: () => [],
+			getToolInventory: () => inventory,
+		},
+		statusLine: { updateSettings: () => {} },
+		refreshSlashCommandState: async () => {},
+		ui: { ...overlays.ui, requestRender: () => onRender?.() },
+	});
+	const controller = new SelectorController(ctx);
+	controller.showSettingsSelector(scope);
+	const component = await overlays.mounted;
+	if (!(component instanceof settingsSelector.SettingsSelectorComponent)) throw new Error("Settings did not open");
+	const frame = () => Bun.stripANSI(component.render(110).join("\n"));
+	const waitForFrame = (text: string) => {
+		const ready = Promise.withResolvers<string>();
+		onRender = () => {
+			const current = frame();
+			if (!current.includes(text)) return;
+			onRender = undefined;
+			ready.resolve(current);
+		};
+		onRender();
+		return ready.promise;
+	};
+	const action = (act: string, value?: string) =>
+		component.handleNativeEvent({ type: "action", key: "", act, value, mods: [] });
+	const change = (item: string, value: string | null) =>
+		component.handleNativeEvent({ type: "change", key: "", item, value });
+	return { ...overlays, controller, component, ctx, action, change, frame, waitForFrame };
 }
 
 function startupStatusLine(leftSegments: StatusLineSegmentId[], rightSegments: StatusLineSegmentId[]) {
@@ -468,6 +546,7 @@ describe("single-instance menus", () => {
 		controller.showSettingsSelector();
 		expect(overlays).toHaveLength(1);
 		expect(setFocus).toHaveBeenLastCalledWith(overlays[0]);
+		overlays[0]?.dispose?.();
 	});
 
 	it.each([
@@ -497,6 +576,418 @@ describe("single-instance menus", () => {
 		expect(opened).toHaveBeenCalledWith(scope);
 	});
 
+	it("opens Personality from the Model tab as a link and applies only in the pinned scope", async () => {
+		const isolated = Settings.isolated();
+		isolated.writeScopeValue(cfgPersonality, "friendly", "project");
+		isolated.writeScopeValue(cfgPersonality, "pragmatic", "session");
+		const { component, action, change, overlayStack, ui, ctx, frame, waitForFrame } =
+			await openSettingsChildFixture(isolated);
+		action("page", "model");
+		component.handleNativeEvent({ type: "select", key: "", item: "personality" });
+		const prefs = component.describe(prefsContext);
+		expect(prefs.k).toBe("prefs");
+		if (prefs.k !== "prefs") throw new Error("Expected native Settings");
+		const link = prefs.p?.sections.flatMap(section => section.rows).find(row => row.id === "personality");
+		expect(link?.control).toEqual({
+			k: "action",
+			act: "edit",
+			label: "friendly · In effect: pragmatic (session) →",
+		});
+		change("personality", "none");
+		change("personality", null);
+		press(component, "\x7f");
+		expect(isolated.readScopeValue(cfgPersonality, "project")).toBe("friendly");
+		frame();
+		const parent = component.navigationSnapshot();
+		action("edit", "personality");
+		expect(await waitForFrame("Esc back to Settings")).toContain("Personalities · project");
+		expect(component.nativeSheet(prefsContext)).toBe(false);
+		press(component, "\x13", "\x1b[115;6u", "a");
+		await waitForFrame("remains active from a higher scope");
+		expect(isolated.readScopeValue(cfgPersonality, "project")).toBe("default");
+		expect(isolated.readScopeValue(cfgPersonality, "session")).toBe("pragmatic");
+		press(component, ESC);
+		expect(component.navigationSnapshot()).toEqual(parent);
+		expect(frame()).toContain("default · In effect: pragmatic (session)");
+		expect(ui.getFocused()).toBe(component);
+		press(component, ESC);
+		expect(overlayStack).toHaveLength(0);
+		expect(ui.getFocused()).toBe(ctx.editor);
+	});
+
+	it("keeps Live Persona field Escape and discard local and restores the Providers search viewport", async () => {
+		const { component, action, change, overlayStack, ui, frame, waitForFrame } = await openSettingsChildFixture();
+		action("page", "providers");
+		press(component, "/", ..."live persona", "\r");
+		const before = frame();
+		const parent = component.navigationSnapshot();
+		expect(before).toContain("default (default) →");
+		press(component, "\r");
+		await waitForFrame("Save & apply");
+		expect(overlayStack).toHaveLength(1);
+		press(component, DOWN, "\r", DOWN, DOWN, "\r");
+		expect(frame()).toContain("Blank restores the Codex default");
+		press(component, "\x13", "\x1b[115;6u", ESC);
+		expect(frame()).toContain("Requested model");
+		action("page", "appearance");
+		action("scope", "session");
+		action("close");
+		change("live.persona", "Codex");
+		press(component, "\x1b[<0;80;2M", ESC, " ", ESC);
+		expect(frame()).toContain("Unsaved changes");
+		expect(overlayStack).toHaveLength(1);
+		press(component, ESC);
+		expect(ui.getFocused()).toBe(component);
+		expect(component.navigationSnapshot()).toEqual(parent);
+		expect(frame()).toBe(before);
+		press(component, ESC, ESC);
+		expect(overlayStack).toHaveLength(0);
+	});
+
+	it("keeps a failed Live Persona load in Settings without accepting stale inline writes", async () => {
+		const isolated = Settings.isolated();
+		isolated.writeScopeValue(cfgLivePersona, "Codex", "session");
+		const pending = Promise.withResolvers<PersonaConfigDoc>();
+		const load = spyOn(personaConfig, "loadPersonaConfigDoc").mockReturnValue(pending.promise);
+		const { component, action, change, overlayStack, ui, frame, waitForFrame } =
+			await openSettingsChildFixture(isolated);
+		action("page", "providers");
+		component.handleNativeEvent({ type: "select", key: "", item: "live.persona" });
+		frame();
+		const parent = component.navigationSnapshot();
+		change("live.persona", "Codex");
+		expect(load).not.toHaveBeenCalled();
+		action("edit", "live.persona");
+		expect(load).toHaveBeenCalledWith("live", expect.any(String), { settings: isolated, scope: "project" });
+		press(component, "\x13");
+		pending.reject(new Error("unreadable persona store"));
+		expect(await waitForFrame("Could not open persona editor")).toContain("[ Project ]");
+		expect(component.navigationSnapshot()).toEqual(parent);
+		expect(overlayStack).toHaveLength(1);
+		expect(ui.getFocused()).toBe(component);
+		expect(isolated.readScopeValue(cfgLivePersona, "project")).toBeUndefined();
+		expect(isolated.readScopeValue(cfgLivePersona, "session")).toBe("Codex");
+		press(component, ESC);
+	});
+
+	it.each(["before save", "during the final read"] as const)(
+		"refuses a live selection write after the session sidecar is rebound %s",
+		async when => {
+			const dir = await fs.mkdtemp(path.join(os.tmpdir(), "persona-save-target-"));
+			const releaseRead = Promise.withResolvers<void>();
+			try {
+				const settings = await Settings.loadIsolated({ agentDir: dir, cwd: dir });
+				let saveReads: number | undefined;
+				const paused = Promise.withResolvers<void>();
+				stubLivePersonaStore({}, async () => {
+					if (saveReads !== undefined && ++saveReads === 3) {
+						paused.resolve();
+						await releaseRead.promise;
+					}
+				});
+				await settings.attachSessionFile(path.join(dir, "guest.jsonl"));
+				const restoredTranscript = path.join(dir, "restored.jsonl");
+				const restoredSidecar = path.join(dir, "restored/settings.yml");
+				const original = "autoResume: true\n";
+				await Bun.write(restoredSidecar, original);
+				const { component, action, frame, waitForFrame } = await openSettingsChildFixture(settings, "session");
+				action("page", "providers");
+				action("edit", "live.persona");
+				await waitForFrame("Save & apply");
+				press(component, DOWN, " ");
+				if (when === "before save") {
+					await settings.attachSessionFile(restoredTranscript);
+					press(component, "s");
+				} else {
+					saveReads = 0;
+					press(component, "s");
+					await paused.promise;
+					await settings.attachSessionFile(restoredTranscript);
+					releaseRead.resolve();
+				}
+				await waitForFrame("The project or session changed");
+				expect(await Bun.file(restoredSidecar).text()).toBe(original);
+				expect(settings.readScopeValue(cfgLivePersona, "session")).toBeUndefined();
+				press(component, ESC, ESC);
+				expect(frame()).toContain("[ Session ]");
+				press(component, ESC);
+			} finally {
+				releaseRead.resolve();
+				await fs.rm(dir, { force: true, recursive: true });
+			}
+		},
+	);
+
+	it("reclaims a docked Settings link immediately and keeps Esc and history local during native loading", async () => {
+		const editor = new CustomEditor(themeModule.getEditorTheme());
+		const h = await TspHarness.start(
+			ui => {
+				ui.addChild(editor);
+				ui.setFocus(editor);
+			},
+			{ features: ["aside"] },
+		);
+		const load = Promise.withResolvers<PersonaConfigDoc>();
+		spyOn(personaConfig, "loadPersonaConfigDoc").mockReturnValue(load.promise);
+		try {
+			const showStatus = vi.fn<(message: string) => void>();
+			const ctx = createInteractiveModeContext({
+				editor,
+				settings: Settings.isolated(),
+				session: { getAvailableThinkingLevels: () => [], getAvailableModels: () => [] },
+				statusLine: { updateSettings: () => {}, getPreviewLines: () => [], describePreview: () => ({ k: "text" }) },
+				dictationSpaceHold: vi.fn(),
+				ui: h.tui,
+				showStatus,
+			});
+			const controller = new SelectorController(ctx);
+			ctx.navigateMenuHistory = direction => controller.navigateMenuHistory(direction);
+			new InputController(ctx).setupKeyHandlers();
+			controller.showSettingsSelector("project");
+			await h.until(() => h.tui.getFocused() instanceof settingsSelector.SettingsSelectorComponent);
+
+			// Put Settings between two real history destinations so either shortcut would leave it.
+			const next: Component = { render: () => ["Next menu"], handleInput: () => {} };
+			controller.openMenu("git", () => {})?.mount(next, () => h.tui.showOverlay(next));
+			expect(controller.navigateMenuHistory(-1)).toBe(true);
+			await h.until(() => h.tui.getFocused() instanceof settingsSelector.SettingsSelectorComponent);
+			const settings = h.tui.getFocused();
+			const sf = h.terminal.surface!;
+			const editorId = h.find(node => node.k === "editor")!.id;
+			const prefsId = h.find(node => node.k === "prefs")!.id;
+			const focusComposer = () => h.event({ ev: "focus", sf, id: editorId });
+			h.event({ ev: "action", sf, id: prefsId, act: "page", value: "providers" });
+			focusComposer();
+			expect(h.tui.getFocused()).toBe(editor);
+			const openLink = () => h.event({ ev: "action", sf, id: prefsId, act: "edit", value: "live.persona" });
+			const expectHistoryHeld = () => {
+				showStatus.mockClear();
+				h.tui.injectDebugInput("\x0f"); // Ctrl+O
+				h.tui.injectDebugInput("\x1bo"); // Alt+O
+				expect(showStatus.mock.calls).toEqual([
+					["Finish or cancel the prompt first"],
+					["Finish or cancel the prompt first"],
+				]);
+				expect(h.tui.getFocused()).toBe(settings);
+			};
+			openLink();
+			expect(h.tui.getFocused()).toBe(settings);
+			expect(h.find(node => node.k === "prefs")).toBeUndefined();
+			focusComposer();
+			expect(h.tui.getFocused()).toBe(settings);
+			expectHistoryHeld();
+			h.tui.injectDebugInput(ESC);
+			await h.render();
+			expect(h.tui.getFocused()).toBe(settings);
+			expect(h.find(node => node.k === "prefs")).toBeDefined();
+
+			openLink();
+			load.resolve({ entries: [] });
+			await h.until(() =>
+				h.findAll(node => node.k === "rows").some(node => JSON.stringify(node.p).includes("Save & apply")),
+			);
+			focusComposer();
+			expect(h.tui.getFocused()).toBe(settings);
+			expectHistoryHeld();
+			h.tui.injectDebugInput(ESC);
+			await h.render();
+			expect(h.find(node => node.k === "prefs")).toBeDefined();
+			expect(h.tui.getFocused()).toBe(settings);
+			h.tui.injectDebugInput(ESC);
+			await h.render();
+		} finally {
+			h.stop();
+		}
+	});
+
+	it.each([
+		{
+			tab: "providers",
+			id: "live.persona",
+			setting: cfgLivePersona,
+			user: "Codex",
+			project: "default",
+			session: "Codex",
+		},
+		{
+			tab: "model",
+			id: "personality",
+			setting: cfgPersonality,
+			user: "friendly",
+			project: "default",
+			session: "pragmatic",
+		},
+	])("Inherit removes only the Project $id selection, not an explicit default or another layer", async fixture => {
+		const settings = Settings.isolated();
+		settings.writeScopeValue(fixture.setting, fixture.user, "global");
+		settings.writeScopeValue(fixture.setting, fixture.project, "project");
+		settings.writeScopeValue(fixture.setting, fixture.session, "session");
+		const { component, action, waitForFrame } = await openSettingsChildFixture(settings);
+		action("page", fixture.tab);
+		action("edit", fixture.id);
+		await waitForFrame("Esc back to Settings");
+		expect(settings.readScopeValue(fixture.setting, "project")).toBe("default");
+		press(component, "\x1b[F", "\x1b[A", "\r"); // End, Up, Enter: Inherit.
+		await waitForFrame("This scope now inherits.");
+		expect(settings.readScopeValue(fixture.setting, "project")).toBeUndefined();
+		expect(settings.readScopeValue(fixture.setting, "global")).toBe(fixture.user);
+		expect(settings.readScopeValue(fixture.setting, "session")).toBe(fixture.session);
+		expect(settings.resolveFileScopeValue(fixture.setting, "project").value).toBe(fixture.user);
+		press(component, ESC, ESC);
+	});
+
+	it("preserves a held Live Persona search result alongside a matching tool until the query changes", async () => {
+		const name = "xyzzyjqa";
+		stubLivePersonaStore({ [name]: { instructions: "Test instructions." } });
+		const settings = Settings.isolated();
+		settings.writeScopeValue(cfgLivePersona, name, "project");
+		const tool = `${name}_tool`;
+		const { component, action, frame, waitForFrame } = await openSettingsChildFixture(settings, "project", [
+			{ name: tool, origin: "extension", route: "direct", registered: true },
+		]);
+		press(component, "/", ...name, "\r");
+		expect(frame()).toContain(`${name} (project) →`);
+		expect(frame()).toContain(tool);
+		const parent = component.navigationSnapshot();
+		action("edit", "live.persona");
+		await waitForFrame("Save & apply");
+		press(component, DOWN, " ", "s");
+		await waitForFrame("Codex' selected in project scope");
+		press(component, ESC);
+		expect(component.navigationSnapshot()).toEqual(parent);
+		expect(frame()).toContain("Codex (project) →");
+		expect(frame()).toContain(tool);
+		press(component, "/", "z", "\r");
+		expect(frame()).not.toContain("Codex (project) →");
+		press(component, ESC, ESC);
+	});
+
+	it("drops held User-only search matches when Settings switches to Project", async () => {
+		stubLivePersonaStore();
+		const settings = Settings.isolated();
+		settings.writeScopeValue(cfgCodexResetsAutoRedeem5h, "no", "global");
+		const { component, action, change, frame, waitForFrame } = await openSettingsChildFixture(settings, "global");
+		press(component, "/", "re:Live Persona|Codex Auto-Redeem", "\r");
+		expect(frame()).toContain("Codex Auto-Redeem Saved Resets (5h)");
+		action("edit", "live.persona");
+		await waitForFrame("Esc back to Settings");
+		press(component, ESC);
+		expect(frame()).toContain("Codex Auto-Redeem Saved Resets (5h)");
+
+		press(component, "\x13");
+		expect(frame()).toContain("[ Project ]");
+		expect(frame()).not.toContain("Codex Auto-Redeem Saved Resets (5h)");
+		expect(frame()).toContain("Live Persona");
+		change(cfgCodexResetsAutoRedeem5h.id, "yes");
+		expect(settings.readScopeValue(cfgCodexResetsAutoRedeem5h, "project")).toBeUndefined();
+		expect(settings.readScopeValue(cfgCodexResetsAutoRedeem5h, "global")).toBe("no");
+		press(component, ESC, ESC);
+	});
+
+	it("saves a Live Persona draft deletion after Inherit without writing a selection", async () => {
+		const store = stubLivePersonaStore({ iris: { instructions: "Iris instructions." } });
+		const settings = Settings.isolated();
+		settings.writeScopeValue(cfgLivePersona, "iris", "global");
+		settings.writeScopeValue(cfgLivePersona, "Codex", "project");
+		const { component, action, frame, waitForFrame } = await openSettingsChildFixture(settings);
+		action("page", "providers");
+		action("edit", "live.persona");
+		await waitForFrame("Save & apply");
+		press(component, DOWN, DOWN, "\x1b[3~", "\x1b[3~"); // Delete the inherited definition in the draft.
+		expect(frame()).not.toContain("iris");
+		press(component, "\x1b[F", "\x1b[A", "\r"); // End, Up, Enter: Inherit.
+		await waitForFrame("This scope now inherits.");
+		expect(frame()).not.toContain("iris");
+		press(component, "s");
+		await waitForFrame("Saved 0 live personas.");
+		expect(store.savedPersonas()).toEqual({});
+		expect(settings.readScopeValue(cfgLivePersona, "project")).toBeUndefined();
+		expect(settings.readScopeValue(cfgLivePersona, "global")).toBe("iris");
+
+		press(component, "\x1b[H", DOWN, " ", "s"); // An explicit selection still overrides inheritance.
+		await waitForFrame("Codex' selected in project scope");
+		expect(settings.readScopeValue(cfgLivePersona, "project")).toBe("Codex");
+		press(component, ESC, ESC);
+	});
+
+	it("keeps a renamed inherited Live Persona inactive until explicitly selected", async () => {
+		stubLivePersonaStore({ iris: { instructions: "Iris instructions." } });
+		const settings = Settings.isolated();
+		settings.writeScopeValue(cfgLivePersona, "iris", "global");
+		settings.writeScopeValue(cfgLivePersona, "Codex", "project");
+		const { component, action, waitForFrame, frame } = await openSettingsChildFixture(settings);
+		try {
+			action("page", "providers");
+			action("edit", "live.persona");
+			await waitForFrame("Save & apply");
+			press(component, "\x1b[F", "\x1b[A", "\r"); // End, Up, Enter: Inherit.
+			expect(await waitForFrame("This scope now inherits.")).toContain("● iris");
+
+			press(component, "\x1b[H", DOWN, DOWN, "\r", "\r"); // Iris → Name.
+			press(component, "\x15", "fern", "\r", ESC, "s"); // Ctrl+U replaces the whole name.
+			const saved = await waitForFrame("Saved 1 live persona.");
+			expect(saved).toContain("● default");
+			expect(saved).toContain("○ fern");
+			expect(settings.readScopeValue(cfgLivePersona, "project")).toBeUndefined();
+			expect(settings.readScopeValue(cfgLivePersona, "global")).toBe("iris");
+
+			press(component, " ");
+			expect(frame()).toContain("● fern");
+			press(component, "s");
+			await waitForFrame("fern' selected in project scope");
+			expect(settings.readScopeValue(cfgLivePersona, "project")).toBe("fern");
+			expect(settings.readScopeValue(cfgLivePersona, "global")).toBe("iris");
+		} finally {
+			component.dispose();
+		}
+	});
+
+	it.each(["escape", "history"] as const)(
+		"refreshes the Live Persona link until Settings leaves via %s",
+		async via => {
+			const store = stubLivePersonaStore({ iris: { instructions: "Iris instructions." } });
+			const settings = Settings.isolated();
+			settings.writeScopeValue(cfgLivePersona, "iris", "project");
+			const { controller, component, action, frame, waitForFrame, overlayStack } =
+				await openSettingsChildFixture(settings);
+			action("page", "providers");
+			component.handleNativeEvent({ type: "select", key: "", item: "live.persona" });
+			expect(frame()).toContain("iris (project) →");
+
+			const feature = createLivePersonaFeature(undefined, settings);
+			await feature.saveAll({});
+			await waitForFrame("iris (missing, project) → default in effect");
+			await feature.saveAll({ iris: { instructions: "Iris is available again." } });
+			await waitForFrame("iris (project) →");
+
+			if (via === "escape") press(component, ESC);
+			else expect(controller.navigateMenuHistory(-1)).toBe(true);
+			expect(overlayStack).toHaveLength(0);
+			const inspections = store.peek.mock.calls.length;
+			await feature.saveAll({});
+			expect(store.peek).toHaveBeenCalledTimes(inspections);
+		},
+	);
+
+	it("names a dangling Live Persona setting separately from its actual fallback", async () => {
+		stubLivePersonaStore();
+		const settings = Settings.isolated();
+		settings.writeScopeValue(cfgLivePersona, "Codex", "project");
+		settings.writeScopeValue(cfgLivePersona, "deleted-name", "session");
+		const { component, action } = await openSettingsChildFixture(settings);
+		action("page", "providers");
+		const prefs = component.describe(prefsContext);
+		if (prefs.k !== "prefs") throw new Error("Expected native Settings");
+		const link = prefs.p?.sections.flatMap(section => section.rows).find(row => row.id === "live.persona");
+		expect(link?.control).toEqual({
+			k: "action",
+			act: "edit",
+			label: "Codex · deleted-name (missing, session) → default in effect →",
+		});
+		expect(settings.readScopeValue(cfgLivePersona, "session")).toBe("deleted-name");
+		press(component, ESC);
+	});
+
 	it("flushes and reloads the session settings sidecar with Ctrl+G after switching scope with Ctrl+S", async () => {
 		const themes = Promise.resolve(["dark"]);
 		spyOn(themeModule, "getAvailableThemes").mockReturnValue(themes);
@@ -524,7 +1015,8 @@ describe("single-instance menus", () => {
 				ui: { ...ui, stop: () => {}, start: () => editorClosed.resolve() },
 			});
 			new SelectorController(ctx).showSettingsSelector("project");
-			press(await mounted, "\x13", "\x07"); // Ctrl+S, Ctrl+G
+			const component = await mounted;
+			press(component, "\x13", "\x07"); // Ctrl+S, Ctrl+G
 			await editorClosed.promise;
 			expect(openEditor).toHaveBeenCalledWith("test-editor", sidecar, environment.snapshot());
 			expect(editorInput).toContain("autoResume: true");
@@ -532,6 +1024,7 @@ describe("single-instance menus", () => {
 				value: true,
 				source: "session",
 			});
+			component.dispose?.();
 		} finally {
 			await fs.rm(dir, { recursive: true, force: true });
 		}

@@ -8,6 +8,7 @@ import {
 	parseFrontmatterFile,
 	prompt,
 } from "@oh-my-pi/pi-utils";
+import { readSlashCommandTags } from "../slash-commands/helpers/parse";
 import { jtdToTypeScript } from "../tools/jtd-to-typescript";
 import { parseCommandArgs, substituteArgs } from "../utils/command-args";
 
@@ -17,6 +18,7 @@ import { parseCommandArgs, substituteArgs } from "../utils/command-args";
 export interface PromptTemplate {
 	name: string;
 	description: string;
+	tags?: readonly string[];
 	content: string;
 	source: string; // e.g., "(user)", "(project)", "(project:frontend)"
 }
@@ -132,6 +134,7 @@ async function loadTemplatesFromDir(
 					templates.push({
 						name,
 						description,
+						tags: readSlashCommandTags(frontmatter),
 						content: body,
 						source: sourceStr,
 					});

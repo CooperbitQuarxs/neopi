@@ -10,6 +10,8 @@ import asset0 from "./advisor/active-repo-watchdog.md" with { type: "text" };
 import asset1 from "./advisor/advise-tool.md" with { type: "text" };
 import asset2 from "./advisor/boundary-guidance.md" with { type: "text" };
 import asset3 from "./advisor/context-files.md" with { type: "text" };
+import advisorGenerationRequest from "./advisor/generate-request.md" with { type: "text" };
+import advisorGenerationSystem from "./advisor/generate-system.md" with { type: "text" };
 import asset4 from "./advisor/memory-context.md" with { type: "text" };
 import asset5 from "./advisor/system.md" with { type: "text" };
 import asset6 from "../../../agent/src/prompts/dsml-tool-call-leak.md" with { type: "text" };
@@ -169,6 +171,8 @@ import asset160 from "../live/prompts/subagent-importance.md" with { type: "text
 import asset161 from "../live/prompts/voice-agent-note.md" with { type: "text" };
 import livePersonaGenerationSystem from "../live/prompts/generate-persona.md" with { type: "text" };
 import livePersonaGenerationUser from "../live/prompts/generate-persona-user.md" with { type: "text" };
+import personalityGenerationSystem from "../neopi/prompts/generate-personality.md" with { type: "text" };
+import sessionPersonaGenerationSystem from "../neopi/prompts/generate-session-persona.md" with { type: "text" };
 import livePrimaryHistory from "../live/prompts/primary-history.md" with { type: "text" };
 import liveOperatorSubmittedMessage from "../live/prompts/operator-submitted-message.md" with { type: "text" };
 import liveSessionInstructions from "../live/prompts/session-instructions.md" with { type: "text" };
@@ -539,6 +543,33 @@ export const promptAssets: readonly PromptAsset[] = [
 			"packages/coding-agent/src/prompts/advisor/context-files.md",
 			"packages/coding-agent/src/advisor/watchdog.ts",
 		],
+	},
+	{
+		id: "advisor/generate-request.md",
+		relPath: "advisor/generate-request.md",
+		bundled: advisorGenerationRequest,
+		scope: "feature:advisor/generate-request",
+		group: "feature",
+		keys: [
+			{ path: "bases", type: "string", resolution: "session-dependent" },
+			{ path: "comment", type: "string", resolution: "session-dependent" },
+			{ path: "definition", type: "string", resolution: "session-dependent" },
+		],
+		fixture: { bases: '[{"name":"Example advisor"}]', comment: "Review only data-loss risks.", definition: "{}" },
+		consumerHints: ["packages/coding-agent/src/advisor/generate.ts"],
+	},
+	{
+		id: "advisor/generate-system.md",
+		relPath: "advisor/generate-system.md",
+		bundled: advisorGenerationSystem,
+		scope: "feature:advisor/generate-system",
+		group: "feature",
+		keys: [
+			{ path: "schema", type: "string", resolution: "session-dependent" },
+			{ path: "tools", type: "string[]", resolution: "session-dependent" },
+		],
+		fixture: { schema: '{"type":"object"}', tools: ["read"] },
+		consumerHints: ["packages/coding-agent/src/advisor/generate.ts"],
 	},
 	{
 		id: "advisor/memory-context.md",
@@ -4739,6 +4770,26 @@ export const promptAssets: readonly PromptAsset[] = [
 			judgeKind: "Example judgeKind",
 		},
 		consumerHints: ["packages/coding-agent/src/prompts/moa/verdict.md", "packages/coding-agent/src/moa/envelopes.ts"],
+	},
+	{
+		id: "neopi/generate-personality.md",
+		relPath: "neopi/generate-personality.md",
+		bundled: personalityGenerationSystem,
+		scope: "feature:neopi/generate-personality",
+		group: "feature",
+		keys: [],
+		fixture: {},
+		consumerHints: ["packages/coding-agent/src/live/persona-generation.ts"],
+	},
+	{
+		id: "neopi/generate-session-persona.md",
+		relPath: "neopi/generate-session-persona.md",
+		bundled: sessionPersonaGenerationSystem,
+		scope: "feature:neopi/generate-session-persona",
+		group: "feature",
+		keys: [],
+		fixture: {},
+		consumerHints: ["packages/coding-agent/src/live/persona-generation.ts"],
 	},
 	{
 		id: "npi-update.md",

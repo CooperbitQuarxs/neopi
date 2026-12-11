@@ -125,6 +125,7 @@ export class MenuSelection<T> {
 	#visibleItems: readonly T[];
 	#query = "";
 	#selectedIndex = -1;
+	#selectionCleared = false;
 	#pendingKey: string | undefined;
 
 	constructor(
@@ -196,6 +197,7 @@ export class MenuSelection<T> {
 	/** Select a visible row, coercing disabled rows to the nearest enabled row. */
 	setSelectedIndex(index: number, direction: -1 | 1 = 1): boolean {
 		const next = this.#coerceIndex(index, direction);
+		if (next >= 0) this.#selectionCleared = false;
 		if (next === this.#selectedIndex) return false;
 		this.#selectedIndex = next;
 		this.#pendingKey = undefined;
@@ -205,6 +207,13 @@ export class MenuSelection<T> {
 	setSelectedKey(key: string): boolean {
 		const index = this.#visibleItems.findIndex(item => this.adapter.getKey(item) === key);
 		return index >= 0 ? this.setSelectedIndex(index) : false;
+	}
+
+	/** Refuse to substitute another target until a row is explicitly selected again. */
+	clearSelection(): void {
+		this.#selectedIndex = -1;
+		this.#pendingKey = undefined;
+		this.#selectionCleared = true;
 	}
 
 	/** Move by item count, optionally wrapping at list edges. */
@@ -261,7 +270,7 @@ export class MenuSelection<T> {
 			? (this.adapter.filter?.(this.#items, query) ??
 				fuzzyFilter([...this.#items], query, item => this.adapter.getSearchText(item)))
 			: this.#items;
-		this.#selectedIndex = this.#findInitialIndex(preferredKey);
+		this.#selectedIndex = this.#selectionCleared ? -1 : this.#findInitialIndex(preferredKey);
 	}
 
 	#findInitialIndex(preferredKey: string | undefined): number {

@@ -11,12 +11,12 @@ export const cfgDisassembler = register({
 		group: "Available Tools",
 		label: "Disassembler",
 		description:
-			"Backend for analysis selectors in read and eval's dsm namespace; bare executable reads show metadata only. Auto uses IDA Pro when installed, else Ghidra (downloaded on first analysis)",
+			"Auto uses IDA Pro with idalib or Ghidra where supported. First use of Ghidra may download dependencies. A bare executable read shows metadata only.",
 		options: [
 			{
 				value: "auto",
 				label: "Auto",
-				description: "IDA Pro when an install with idalib is found, otherwise Ghidra",
+				description: "IDA with idalib if available, otherwise Ghidra on supported hosts, or metadata only.",
 			},
 			{
 				value: "ghidra",
@@ -34,7 +34,7 @@ export const cfgDisassembler = register({
 	},
 });
 
-/** Maximum disassembler hosts per project; another open evicts the least recently used idle host. */
+/** Target across the shared daemon; a new open can evict the least recently used idle, unretained host. */
 export const cfgDisasmMaxOpen = register({
 	id: "disassembler.maxOpen",
 	type: "number",
@@ -44,7 +44,7 @@ export const cfgDisasmMaxOpen = register({
 		group: "Disassembler",
 		label: "Max Open Databases",
 		description:
-			"Most databases (omp.ida.* / omp.ghidra.* daemons in omp ps) open at once per project; opening another evicts an unreferenced idle one. Close retained dsm handles when done",
+			"Target across IDA and Ghidra in the shared daemon. Opening another database can evict the least recently used idle, unretained database. Busy or retained databases can exceed the target.",
 		options: [
 			{ value: "2", label: "2" },
 			{ value: "4", label: "4" },

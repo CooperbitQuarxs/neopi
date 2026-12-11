@@ -70,6 +70,8 @@ export interface SettingItem {
 	scopedValue?: boolean;
 	/** If provided, Enter/Space cycles through these values */
 	values?: string[];
+	/** Enter follows a link without changing the setting or opening an inline editor. */
+	openLink?: () => void;
 	/** If provided, Enter opens this submenu. Receives current value and done callback. */
 	submenu?: SettingEditor;
 	/**
@@ -77,6 +79,8 @@ export interface SettingItem {
 	 * opens it ({@link SettingsList.openSubmenuFor}); Enter/Space still cycle.
 	 */
 	menu?: SettingEditor;
+	/** Style an unavailable entry as muted without making its link unselectable. */
+	muted?: boolean;
 	/** Whether to highlight the row's value as configured. */
 	changed?: boolean;
 	/** The default, as a native settings page names it in the changed dot's title. */
@@ -114,10 +118,12 @@ export function prefsSectionId(title: string): string {
 export function settingPrefsRow(item: SettingItem, control: TspPrefsControl): TspPrefsRow | undefined {
 	if (item.heading) return undefined;
 	const symbol = item.valueSymbol ? activeThemeSymbol(item.valueSymbol) : "";
+	const description = item.description && plainLine(item.description);
+	const status = item.muted && t("settings.tools.unavailable_hint", { reason: item.currentValue });
 	const row: TspPrefsRow = {
 		id: item.id,
 		label: plainLine(symbol ? `${item.label} ${symbol}` : item.label),
-		hint: item.description ? plainLine(item.description) : undefined,
+		hint: status && description ? `${status} · ${description}` : status || description || undefined,
 		warning: item.warning ? plainLine(item.warning) : undefined,
 		changed: item.changed === true ? true : undefined,
 		defaultLabel: item.changed && item.defaultLabel ? plainLine(item.defaultLabel) : undefined,
@@ -177,6 +183,8 @@ export interface SettingsListOptions {
 	hint?: string;
 	/** Fixed split-sidebar width (columns incl. indent+gap); default derives from section names. */
 	sidebarWidth?: number;
+	/** The host places the description outside this viewport. */
+	externalDescription?: boolean;
 }
 
 export interface SettingsListNavigationState {
@@ -513,6 +521,15 @@ export class SettingsList implements Component {
 		this.#onChange(item.id, value);
 	}
 
+	/** Follow a visible link without moving the current selection or viewport. */
+	openLinkFor(id: string): boolean {
+		if (this.#submenuComponent) return false;
+		const open = this.#filteredItems.find(item => item.id === id)?.openLink;
+		if (!open) return false;
+		open();
+		return true;
+	}
+
 	/**
 	 * Opens row `id`'s submenu (a cycling row's `menu`) the way Enter opens a
 	 * submenu, leaving one already open for it; returns it.
@@ -537,7 +554,7 @@ export class SettingsList implements Component {
 
 	/** Resize the visible viewport (fullscreen hosts call this every render). */
 	setMaxVisible(rows: number): void {
-		const next = Math.max(3, Math.floor(rows));
+		const next = Math.max(this.#options.externalDescription ? 1 : 3, Math.floor(rows));
 		if (next === this.#maxVisible) return;
 		this.#maxVisible = next;
 		this.#clampSelectedIndex();
@@ -769,9 +786,7 @@ export class SettingsList implements Component {
 	 * height forces the terminal to re-anchor and can strand scrollback rows.
 	 */
 	#stableHeight(): number {
-		// viewport + blank + 3 description rows, plus the optional search status
-		// row and the optional blank+hint footer.
-		let height = this.#maxVisible + 4;
+		let height = this.#maxVisible + (this.#options.externalDescription ? 0 : 4);
 		if (this.#options.typeToSearch !== false) height += 1;
 		if (this.#options.hint !== "") height += 2;
 		return height;
@@ -863,7 +878,7 @@ export class SettingsList implements Component {
 		const current = settingItemValueLabel(item);
 		const value = plainLine(symbol && current ? `${current} ${symbol}` : symbol || current);
 		const changed = item.changed === true;
-		const signature = `${item.heading === true}\0${item.label}\0${value}\0${changed}\0${item.warning ?? ""}\0${item.description ?? ""}`;
+		const signature = `${item.heading === true}\0${item.label}\0${value}\0${changed}\0${item.muted ?? false}\0${item.warning ?? ""}\0${item.description ?? ""}`;
 		const cached = item[kNativeItem];
 		if (cached?.signature === signature) return cached.node;
 		let described: NativeNode;
@@ -875,7 +890,7 @@ export class SettingsList implements Component {
 				item.id,
 			);
 		} else {
-			const label: TspSpan[] = [span(plainLine(item.label), changed ? "accent" : undefined)];
+			const label: TspSpan[] = [span(plainLine(item.label), changed ? "accent" : item.muted ? "muted" : undefined)];
 			if (item.warning && this.#theme.warningMark)
 				label.push(span(` ${plainText(this.#theme.warningMark)}`, "warning"));
 			const detail: TspSpan[] = [];
@@ -952,8 +967,12 @@ export class SettingsList implements Component {
 			valuePlain = truncateToWidth(current, valueMaxWidth, Ellipsis.Omit);
 		}
 		const hovered = !isSelected && this.#theme.hovered !== undefined && item.id === this.#hoveredItemId;
-		const valueText = this.#theme.value(valuePlain, isSelected && !item.scopedValue, item.changed === true);
-		if (dimmed && !isSelected) {
+		const valueText = this.#theme.value(
+			valuePlain,
+			isSelected && !item.scopedValue && !item.muted,
+			item.changed === true,
+		);
+		if ((dimmed || item.muted) && !isSelected) {
 			// Scoped values retain their presence color outside the active section.
 			const left = `  ${labelPlain}${labelPad}${separator}`;
 			const text = item.scopedValue
@@ -962,8 +981,10 @@ export class SettingsList implements Component {
 			return hovered && this.#theme.hovered ? this.#theme.hovered(text) : text;
 		}
 		const warningStyle = this.#theme.warning ?? this.#theme.description;
-		const labelText =
-			this.#theme.label(item.label, isSelected, item.changed === true) + (mark ? warningStyle(mark) : "") + labelPad;
+		const label = item.muted
+			? this.#theme.hint(item.label)
+			: this.#theme.label(item.label, isSelected, item.changed === true);
+		const labelText = label + (mark ? warningStyle(mark) : "") + labelPad;
 		const text = truncateToWidth(prefix + labelText + separator + valueText, Math.max(0, rowWidth));
 		// Pointer hover paints a band behind the whole row, distinct from the
 		// keyboard selection (cursor glyph + accent) which stays where it is.
@@ -1047,32 +1068,34 @@ export class SettingsList implements Component {
 			while (lines.length < this.#maxVisible) lines.push("");
 		}
 
-		// Description area: 1 blank + exactly 3 rows, clamped with an ellipsis,
-		// so moving between items with/without descriptions never shifts rows.
-		// The risk note leads so it survives the clamp when both are present.
-		lines.push("");
-		const selectedItem = this.#filteredItems[this.#selectedIndex];
-		const descLines: string[] = [];
-		if (selectedItem && !selectedItem.heading) {
-			if (selectedItem.warning) {
-				const warningStyle = this.#theme.warning ?? this.#theme.description;
-				const mark = this.#theme.warningMark ? `${this.#theme.warningMark} ` : "";
-				for (const line of wrapTextWithAnsi(`${mark}${selectedItem.warning}`, width - 4)) {
-					descLines.push(warningStyle(`  ${line}`));
+		if (!this.#options.externalDescription) {
+			// Description area: 1 blank + exactly 3 rows, clamped with an ellipsis,
+			// so moving between items with/without descriptions never shifts rows.
+			// The risk note leads so it survives the clamp when both are present.
+			lines.push("");
+			const selectedItem = this.#filteredItems[this.#selectedIndex];
+			const descLines: string[] = [];
+			if (selectedItem && !selectedItem.heading) {
+				if (selectedItem.warning) {
+					const warningStyle = this.#theme.warning ?? this.#theme.description;
+					const mark = this.#theme.warningMark ? `${this.#theme.warningMark} ` : "";
+					for (const line of wrapTextWithAnsi(`${mark}${selectedItem.warning}`, width - 4)) {
+						descLines.push(warningStyle(`  ${line}`));
+					}
+				}
+				if (selectedItem.description) {
+					for (const line of wrapTextWithAnsi(selectedItem.description, width - 4)) {
+						descLines.push(this.#theme.description(`  ${line}`));
+					}
+				}
+				if (descLines.length > 3) {
+					descLines.splice(3);
+					descLines[2] = truncateToWidth(`${descLines[2]}…`, width);
 				}
 			}
-			if (selectedItem.description) {
-				for (const line of wrapTextWithAnsi(selectedItem.description, width - 4)) {
-					descLines.push(this.#theme.description(`  ${line}`));
-				}
-			}
-			if (descLines.length > 3) {
-				descLines.splice(3);
-				descLines[2] = truncateToWidth(`${descLines[2]}…`, width);
-			}
+			while (descLines.length < 3) descLines.push("");
+			lines.push(...descLines);
 		}
-		while (descLines.length < 3) descLines.push("");
-		lines.push(...descLines);
 
 		// External-search mode: the host renders the query; skip the status row.
 		if (this.#options.typeToSearch !== false) {
@@ -1163,7 +1186,9 @@ export class SettingsList implements Component {
 
 		const separator = this.#theme.hint("│ ");
 		const lines: string[] = [];
-		const height = Math.max(this.#maxVisible, sidebarRows.length);
+		const height = this.#options.externalDescription
+			? this.#maxVisible
+			: Math.max(this.#maxVisible, sidebarRows.length);
 		for (let i = 0; i < height; i++) {
 			const left = sidebarRows[i] ?? padding(sidebarWidth);
 			lines.push(truncateToWidth(left + separator + (paneRows[i] ?? ""), width));
@@ -1240,7 +1265,9 @@ export class SettingsList implements Component {
 		const item = this.#filteredItems[this.#selectedIndex];
 		if (!item || item.heading) return;
 
-		if (item.submenu && openSubmenu) {
+		if (item.openLink && openSubmenu) {
+			item.openLink();
+		} else if (item.submenu && openSubmenu) {
 			this.#openSubmenu(item, item.submenu);
 		} else if (item.values && item.values.length > 0) {
 			// Cycle through values

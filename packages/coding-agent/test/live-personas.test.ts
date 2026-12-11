@@ -110,6 +110,21 @@ describe("live personas", () => {
 		expect((await Bun.file(statePath).json()).active).toBeUndefined();
 	});
 
+	test("Project Inherit leaves an unmigrated legacy selection and file untouched", async () => {
+		const legacyPath = path.join(dir, "omomp-live-personas.json");
+		const original = JSON.stringify({ schemaVersion: 1, personas: {}, active: "Codex" });
+		await Bun.write(legacyPath, original);
+		settings.writeScopeValue(cfgLivePersona, "Codex", "project");
+		settings.writeScopeValue(cfgLivePersona, "Codex", "session");
+
+		expect(await personas.inherit("project")).toBe("default");
+		expect(settings.readScopeValue(cfgLivePersona, "global")).toBeUndefined();
+		expect(settings.readScopeValue(cfgLivePersona, "project")).toBeUndefined();
+		expect(settings.readScopeValue(cfgLivePersona, "session")).toBe("Codex");
+		expect(await Bun.file(legacyPath).text()).toBe(original);
+		expect(await Bun.file(statePath).exists()).toBe(false);
+	});
+
 	test("adopts legacy persona state without losing the selected instructions", async () => {
 		const legacyPath = path.join(dir, "omomp-live-personas.json");
 		await Bun.write(
@@ -124,6 +139,22 @@ describe("live personas", () => {
 		expect(await resolve()).toBe("Legacy Iris instructions.");
 		expect(await Bun.file(statePath).exists()).toBe(true);
 		expect(await Bun.file(legacyPath).exists()).toBe(false);
+	});
+
+	test("inspects legacy state without adopting its filename or moving its selection into Settings", async () => {
+		const legacyPath = path.join(dir, "omomp-live-personas.json");
+		const content = JSON.stringify({
+			schemaVersion: 1,
+			personas: { iris: { instructions: "Legacy Iris instructions." } },
+			active: "iris",
+		});
+		await Bun.write(legacyPath, content);
+		const state = await new LivePersonaStore(statePath).peek();
+		expect(state.personas.iris?.instructions).toBe("Legacy Iris instructions.");
+		expect(state.active).toBe("iris");
+		expect(await Bun.file(legacyPath).text()).toBe(content);
+		expect(await Bun.file(statePath).exists()).toBe(false);
+		expect(settings.readScopeValue(cfgLivePersona, "global")).toBeUndefined();
 	});
 
 	test("default is immutable: edit, delete, and clone-over are rejected loudly", async () => {

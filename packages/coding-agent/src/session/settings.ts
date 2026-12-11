@@ -3,17 +3,16 @@ import { isRecord, PRODUCT_NAME } from "@oh-my-pi/pi-utils";
 import { combine, effect, register, type ScopeLike, type Setting, type SettingValueOf } from "../config/registry";
 import { compileSelectorRegex, isRegexSelectorPattern } from "../config/selector-pattern";
 import { BUILTIN_PERSONALITIES, validatePersonalityDefinition } from "../neopi/personalities";
-import { cfgEditMode } from "../edit/settings";
-import { cfgEvalJs } from "../eval/settings";
 import {
+	SERVICE_TIER_ADVISOR_OPTIONS,
 	SERVICE_TIER_ANTHROPIC_OPTIONS,
 	SERVICE_TIER_ANTHROPIC_VALUES,
 	SERVICE_TIER_GOOGLE_OPTIONS,
 	SERVICE_TIER_GOOGLE_VALUES,
-	SERVICE_TIER_INHERIT_OPTIONS,
 	SERVICE_TIER_INHERIT_SETTING_VALUES,
 	SERVICE_TIER_OPENAI_OPTIONS,
 	SERVICE_TIER_OPENAI_VALUES,
+	SERVICE_TIER_SUBAGENT_OPTIONS,
 } from "../config/service-tier";
 import {
 	TINY_MODEL_DEVICE_DEFAULT,
@@ -32,7 +31,6 @@ import { configureProviderStoreResponses } from "@oh-my-pi/pi-ai/providers/opena
 import { configureCodexAccessPrograms } from "@oh-my-pi/pi-ai/providers/openai-codex/access-programs";
 import { configureProviderMaxInFlightRequests } from "@oh-my-pi/pi-ai/stream";
 import { THINKING_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
-import { formatKeyHint } from "@oh-my-pi/pi-tui/app-keybindings";
 import { AUTO_THINKING, getConfiguredThinkingLevelMetadata, getThinkingLevelMetadata } from "@oh-my-pi/pi-tui/thinking";
 
 const EMPTY_STRING_ARRAY: string[] = [];
@@ -71,7 +69,7 @@ export const cfgPowerSleepPrevention = register({
 		group: "Power",
 		label: "Sleep Prevention",
 		description:
-			"Prevent the system sleeping while the agent is running a turn; an idle session, including one waiting on background jobs, does not hold it. Each level is cumulative — it adds the flags of all lower levels.",
+			"Request sleep prevention while the agent runs. Support varies by system; stronger levels add protection where supported. Waiting idle for jobs does not keep it awake.",
 		options: [
 			{
 				value: "off",
@@ -81,18 +79,18 @@ export const cfgPowerSleepPrevention = register({
 			{
 				value: "idle",
 				label: "Prevent Idle Sleep",
-				description: "Keep the system awake while the agent is running a turn (macOS `caffeinate -i`)",
+				description: "Request prevention of idle system sleep.",
 			},
 			{
 				value: "display",
 				label: "Prevent Display Sleep",
-				description: "Also keep the display from idle-sleeping (macOS `caffeinate -i -d`)",
+				description: "Also request display sleep prevention where available.",
 			},
 			{
 				value: "system",
 				label: "Prevent System Sleep",
 				description:
-					"Also block all system sleep on AC and declare the user active (macOS `caffeinate -i -d -s -u`)",
+					"Also request system sleep prevention where available; on macOS, AC only, with a user-active signal.",
 			},
 		],
 	},
@@ -107,7 +105,7 @@ export const cfgPrewalkEnabled = register({
 		group: "Prewalk",
 		label: "Enable Prewalk",
 		description:
-			"Plan with the configured planning crew, then hand off to the execution crew at the first edit/write after the todo list exists. Off by default; --prewalk / --no-prewalk override this session.",
+			"Hand off after a qualifying edit or write. If todo is active, it must succeed first or in the same round. --prewalk and --no-prewalk override startup.",
 	},
 });
 
@@ -120,7 +118,7 @@ export const cfgPrewalkPlanner = register({
 		group: "Prewalk",
 		label: "Planning Selector",
 		description:
-			"Role alias or provider/model:effort selected for planning at startup, /new, /prewalk and restart. Empty keeps the active model, except restart returns to @default.",
+			"Choose the planning model or role. With no planning selectors, keep the current model. /prewalk restart tries an explicit source, the configured planner, then @default if none is set.",
 	},
 });
 
@@ -133,7 +131,7 @@ export const cfgPrewalkExecution = register({
 		group: "Prewalk",
 		label: "Execution Selector",
 		description:
-			"Role alias or provider/model:effort for manual/configured handoffs, including /prewalk and restart. --prewalk-into overrides this selector for one session. Auto-prewalk uses its own target.",
+			"Execution model or role for configured Prewalk and /prewalk. --prewalk-into can override it at launch. Auto Prewalk uses its own target.",
 	},
 });
 
@@ -146,7 +144,7 @@ export const cfgPrewalkPlannerFallbacks = register({
 		group: "Prewalk",
 		label: "Planning Fallbacks",
 		description:
-			"Ordered role aliases or provider/model:effort selectors tried when the planning selector is unavailable.",
+			"If the planning selector is unavailable, try these role aliases or provider/model:effort selectors in order.",
 		editor: "json",
 		ordered: true,
 	},
@@ -161,7 +159,7 @@ export const cfgPrewalkExecutionFallbacks = register({
 		group: "Prewalk",
 		label: "Execution Fallbacks",
 		description:
-			"Ordered role aliases or provider/model:effort selectors tried when the execution selector is unavailable.",
+			"If the execution selector is unavailable, try these role aliases or provider/model:effort selectors in order.",
 		editor: "json",
 		ordered: true,
 	},
@@ -177,19 +175,19 @@ export const cfgPrewalkAuto = register({
 		group: "Prewalk",
 		label: "Auto Prewalk",
 		description:
-			"Ask the native judge resolved through the 'judge' role whether each new top-level user task front-loads its hard reasoning. Needs a native judge; without one nothing is classified. Independent of Enable Prewalk.",
+			"Send eligible tasks and recent context to a native judge when available. Suggest reports; On may arm a handoff. Skipped in Plan Mode or if already armed.",
 		options: [
 			{ value: "off", label: "Off", description: "Never classify prompts for prewalk" },
 			{
 				value: "suggest",
 				label: "Suggest",
-				description: "Classify each task and report the decision without arming prewalk",
+				description: "Report the judge’s choice for eligible tasks without arming Prewalk.",
 			},
 			{
 				value: "on",
 				label: "On",
 				description:
-					"For confidently front-loaded tasks, arm a handoff from the active model to the auto target; the next task starts back on the planning model",
+					"Arm confident handoffs; restore the planner for the next task unless a later selection takes over.",
 			},
 		],
 	},
@@ -248,7 +246,7 @@ export const cfgProvidersMaxInFlightRequests = register({
 		tab: "providers",
 		group: "Services",
 		label: "Max In-Flight Requests",
-		description: `Maximum concurrent LLM requests per provider id (for example "openai" or "anthropic"), shared across local ${PRODUCT_NAME} processes with this config root. Omitted providers are unlimited.`,
+		description: `Cap simultaneous model requests by provider ID across local ${PRODUCT_NAME} processes sharing this profile’s state. Only requests with a configured cap count.`,
 	},
 });
 effect(cfgProvidersMaxInFlightRequests, limits =>
@@ -345,7 +343,7 @@ export const cfgExternalThinking = register({
 		tab: "model",
 		group: "Thinking",
 		label: "External Thinking",
-		description: "Private scratchpad; not shown to user. Disables supported GPT, Claude, and Gemini reasoning",
+		description: "`think` replaces reasoning. Its notes can appear in chat and be saved.",
 		warning: "At your own risk: providers have flagged this request shape as abuse, up to account-level enforcement",
 	},
 });
@@ -360,7 +358,8 @@ export const cfgModelLoopGuardEnabled = register({
 		tab: "model",
 		group: "Thinking",
 		label: "Loop Guard",
-		description: "Enable automatic stream loop detection for model reasoning and prose",
+		description:
+			"Stop reasoning loops in supported streams. Retries need budget. Scan Prose also checks visible text.",
 	},
 });
 
@@ -372,7 +371,7 @@ export const cfgModelLoopGuardCheckAssistantContent = register({
 		tab: "model",
 		group: "Thinking",
 		label: "Loop Guard Scan Prose",
-		description: "Apply loop guard to assistant prose messages in addition to thinking logs",
+		description: "With Loop Guard on, scan visible text for loops until the model starts a tool call.",
 	},
 });
 
@@ -385,7 +384,7 @@ export const cfgModelLoopGuardToolCallReminder = register({
 		group: "Thinking",
 		label: "Loop Guard Tool-Call Reminder",
 		description:
-			"When a Gemini reasoning stream emits many consecutive planning headers without calling a tool, interrupt it and inject a reminder to issue a tool call (requires Loop Guard)",
+			"With Loop Guard on, interrupt Gemini after too many planning headings without a tool call and remind it to use a tool.",
 	},
 });
 
@@ -397,7 +396,8 @@ export const cfgModelToolCallLoopGuardEnabled = register({
 		tab: "model",
 		group: "Thinking",
 		label: "Tool-Call Loop Guard",
-		description: "Detect consecutive identical tool calls across turns and inject a corrective steer",
+		description:
+			"Remind the model when turns repeat the same tool names and arguments. An exempt poll with no useful result can be skipped. Advisors track loops separately.",
 	},
 });
 
@@ -409,7 +409,8 @@ export const cfgModelToolCallLoopGuardThreshold = register({
 		tab: "model",
 		group: "Thinking",
 		label: "Tool-Call Loop Threshold",
-		description: "Consecutive identical tool calls required before the corrective steer is injected",
+		description:
+			"Number of matching tool-call turns that trigger a reminder. Useless exempt polls do not reset the count. Advisors count separately.",
 	},
 });
 
@@ -422,7 +423,7 @@ export const cfgModelToolCallLoopGuardExemptTools = register({
 		group: "Thinking",
 		label: "Tool-Call Loop Exempt Tools",
 		description:
-			"Tool names, or xd:// device names of write dispatches (for example mcp__peers_wait), that may repeat consecutively without triggering the cross-turn loop guard",
+			"Turns containing only these tools won’t trigger reminders. Use tool names or xd:// device names dispatched by write. Advisors share the list.",
 	},
 });
 
@@ -435,8 +436,7 @@ export const cfgInlineToolDescriptors = register({
 		tab: "model",
 		group: "Prompt",
 		label: "Inline Tool Descriptors",
-		description:
-			"Render full tool descriptors in the system prompt and strip top-level/nested descriptions from provider tool schemas so descriptor text is sent once. Auto enables this for Gemini models and disables it otherwise",
+		description: "Move tool descriptions from schemas to the system prompt. Auto does this only for Gemini models.",
 		options: [
 			{
 				value: "auto",
@@ -610,14 +610,15 @@ export const cfgTemperature = register({
 		tab: "model",
 		group: "Sampling",
 		label: "Temperature",
-		description: "Sampling temperature (0 = deterministic, 1 = creative, -1 = provider default)",
+		description:
+			"Lower values favor more predictable wording; higher values allow more variety. -1 uses the provider default. Support depends on the model.",
 		options: [
 			{ value: "-1", label: "Default", description: "Use provider default" },
-			{ value: "0", label: "0", description: "Deterministic" },
+			{ value: "0", label: "0", description: "Lowest sampling temperature." },
 			{ value: "0.2", label: "0.2", description: "Focused" },
 			{ value: "0.5", label: "0.5", description: "Balanced" },
 			{ value: "0.7", label: "0.7", description: "Creative" },
-			{ value: "1", label: "1", description: "Maximum variety" },
+			{ value: "1", label: "1", description: "Higher variety." },
 		],
 	},
 });
@@ -631,7 +632,8 @@ export const cfgTopP = register({
 		tab: "model",
 		group: "Sampling",
 		label: "Top P",
-		description: "Nucleus sampling cutoff (0-1, -1 = provider default)",
+		description:
+			"On supported models, keep the most likely tokens until their combined probability reaches this value. Lower values narrow the choice; -1 uses the provider default.",
 		options: [
 			{ value: "-1", label: "Default", description: "Use provider default" },
 			{ value: "0.1", label: "0.1", description: "Very focused" },
@@ -652,7 +654,8 @@ export const cfgTopK = register({
 		tab: "model",
 		group: "Sampling",
 		label: "Top K",
-		description: "Sample from top-K tokens (-1 = provider default)",
+		description:
+			"Limit each next choice to the K most likely tokens (pieces of words). Smaller values allow less variety; -1 uses the provider default. Support depends on the model.",
 		options: [
 			{ value: "-1", label: "Default", description: "Use provider default" },
 			{ value: "1", label: "1", description: "Greedy top token" },
@@ -672,7 +675,8 @@ export const cfgMinP = register({
 		tab: "model",
 		group: "Sampling",
 		label: "Min P",
-		description: "Minimum probability threshold (0-1, -1 = provider default)",
+		description:
+			"Filter out unlikely next tokens using a threshold from 0 to 1. Higher values narrow the choices; -1 uses the provider default. Support depends on the model.",
 		options: [
 			{ value: "-1", label: "Default", description: "Use provider default" },
 			{ value: "0.01", label: "0.01", description: "Very permissive" },
@@ -691,7 +695,8 @@ export const cfgPresencePenalty = register({
 		tab: "model",
 		group: "Sampling",
 		label: "Presence Penalty",
-		description: "Penalty for introducing already-present tokens (-1 = provider default)",
+		description:
+			"On supported models, higher values discourage reused tokens. 0 adds no penalty; -1 uses the provider default.",
 		options: [
 			{ value: "-1", label: "Default", description: "Use provider default" },
 			{ value: "0", label: "0", description: "No penalty" },
@@ -711,7 +716,8 @@ export const cfgRepetitionPenalty = register({
 		tab: "model",
 		group: "Sampling",
 		label: "Repetition Penalty",
-		description: "Penalty for repeated tokens (-1 = provider default)",
+		description:
+			"Above 1 discourages repetition; below 1 allows more of it. At 1 there is no penalty; -1 uses the provider default. Support depends on the model.",
 		options: [
 			{ value: "-1", label: "Default", description: "Use provider default" },
 			{ value: "0.8", label: "0.8", description: "Allow repetition" },
@@ -777,7 +783,7 @@ export const cfgTierOpenai = register({
 		group: "Sampling",
 		label: "Service Tier — OpenAI",
 		description:
-			"Processing tier for OpenAI / OpenAI-Codex requests, and OpenAI-family models routed via OpenRouter (none = omit). Sent as `service_tier`.",
+			"Priority can cost more. Choose a tier for supported OpenAI-family routes, including Codex and OpenRouter. None leaves it unset unless a Codex variant pins a tier.",
 		options: SERVICE_TIER_OPENAI_OPTIONS,
 	},
 });
@@ -793,7 +799,7 @@ export const cfgTierAnthropic = register({
 		group: "Sampling",
 		label: "Service Tier — Anthropic",
 		description:
-			'Processing tier for Claude requests. `priority` realizes fast mode (`speed: "fast"`) on supported direct Anthropic models; ignored on Bedrock/Vertex Claude and via OpenRouter.',
+			"Priority requests paid fast mode on supported direct Claude models. It has no effect on Bedrock, Vertex or OpenRouter.",
 		options: SERVICE_TIER_ANTHROPIC_OPTIONS,
 	},
 });
@@ -809,7 +815,7 @@ export const cfgTierGoogle = register({
 		group: "Sampling",
 		label: "Service Tier — Google",
 		description:
-			"Processing tier for Gemini (Google AI Studio + Vertex) requests, and Google-family models routed via OpenRouter (none = omit). Sent as the top-level `serviceTier` field.",
+			"Request a tier for supported Gemini routes, including OpenRouter. On Vertex, only Priority has an effect. None leaves the choice to the provider.",
 		options: SERVICE_TIER_GOOGLE_OPTIONS,
 	},
 });
@@ -824,8 +830,8 @@ export const cfgTierSubagent = register({
 		group: "Sampling",
 		label: "Service Tier — Subagent",
 		description:
-			"Service Tier for spawned task/eval subagents. Inherit = match the main agent's live per-family tiers (tracks /fast); pick a value to apply it to whichever family the subagent's model belongs to.",
-		options: SERVICE_TIER_INHERIT_OPTIONS,
+			"Choose the default tier for task and eval workers. Inherit copies the parent’s tiers at spawn. Named workers can override this.",
+		options: SERVICE_TIER_SUBAGENT_OPTIONS,
 	},
 });
 
@@ -840,8 +846,8 @@ export const cfgTierAdvisor = register({
 		group: "Sampling",
 		label: "Service Tier — Advisor",
 		description:
-			"Service Tier for the advisor model. None = standard processing; Inherit = match the main agent's live per-family tiers; pick a value to apply it to the advisor model's family.",
-		options: SERVICE_TIER_INHERIT_OPTIONS,
+			"Choose the advisors’ tier. Inherit uses the main agent’s current tier for each request; None leaves the tier unset unless the model variant pins one.",
+		options: SERVICE_TIER_ADVISOR_OPTIONS,
 		condition: "advisorEnabled",
 	},
 });
@@ -879,7 +885,7 @@ export const cfgRetryMaxDelayMs = register({
 		group: "Retry & Fallback",
 		label: "Max Retry Delay",
 		description:
-			"Maximum wait between retries, in ms. When the provider asks us to wait longer than this and no credential or model fallback succeeds, the request fails fast instead of sleeping (e.g. 3-hour Anthropic rate-limit windows). 0 disables the ceiling — to let the session auto-resume through provider-stated quota resets.",
+			"Cap session retry waits in milliseconds; try an eligible fallback or report the error if exceeded. 0 removes the cap. Wait For Usage Reset can bypass the session cap.",
 	},
 });
 
@@ -891,9 +897,8 @@ export const cfgRetryWaitForUsageReset = register({
 		tab: "model",
 		group: "Retry & Fallback",
 		label: "Wait For Usage Reset",
-		get description() {
-			return `When a provider reports usage-limit exhaustion with a reset time (5-hour or weekly quota windows on any provider), sleep until the reset instead of failing fast past retry.maxDelayMs. Waits are abortable (${formatKeyHint("escape")}) but also hold subagents, so leave off for unattended runs.`;
-		},
+		description:
+			"Allow waits past retry.maxDelayMs for provider-reported quota resets, including for subagents. In the main session, interrupting cancels the wait.",
 	},
 });
 
@@ -945,7 +950,7 @@ export const cfgRetryRateLimitWalksChain = register({
 		group: "Retry & Fallback",
 		label: "Rate Limit Walks Chain",
 		description:
-			"On a rate limit, do not hold the retry.fallbackChains walk for a turn whose thinking is signed by the failing model. Off (the default), such a turn keeps retrying the rate-limited model until retry.maxRetries is spent before the chain is reached.",
+			"On a rate limit, don’t defer eligible same-provider Claude fallbacks because the current model signed the reasoning. Off keeps this deferral while that model can retry.",
 	},
 });
 
@@ -958,7 +963,7 @@ export const cfgRetryUsageAwareFallback = register({
 		group: "Retry & Fallback",
 		label: "Usage-Aware Fallback",
 		description:
-			"Use reliable coding-plan quota reports to prefer same-provider accounts, then configured fallback models, before a hard usage limit. Ordinary configured API keys are excluded.",
+			"Check quota for supported managed accounts and prefer a healthy account on the same provider. In reserve or depleted, apply the Reserve Policy; switching needs an eligible fallback.",
 	},
 });
 
@@ -1033,7 +1038,7 @@ export const cfgRetryFallbackChains = register({
 		group: "Retry & Fallback",
 		label: "Retry Fallback Chains",
 		description:
-			'JSON object mapping model roles, model selectors ("provider/model-id"), or provider wildcards ("provider/*") to ordered fallback selectors, e.g. {"default":["openai/gpt-4o-mini"],"google-antigravity/*":["google/*","google-vertex/*"]}. Model-oriented keys apply whenever that model/provider is active, regardless of role; a "provider/*" entry keeps the failing model\'s id and swaps the provider. An id-prefixed wildcard ("openrouter/google/*") re-prefixes the failing model\'s bare id (google-antigravity/gemini-x -> openrouter/google/gemini-x) and, used as a key, matches only that provider\'s ids under the prefix. A fallback entry may carry an explicit thinking suffix ("provider/model:low", ":high", ":max", ":off"); a bare entry inherits the failing turn\'s effort, and "provider/*" entries always inherit.',
+			"Configure which models to try, in order, when a request can switch to a fallback. Rules can match a role, a provider/model selector, a provider wildcard or a regex selector.",
 	},
 });
 
@@ -1083,9 +1088,9 @@ export const cfgProvidersAnthropicServerSideFallback = register({
 	ui: {
 		tab: "model",
 		group: "Retry & Fallback",
-		label: "Anthropic Server-Side Fallback (Fable 5)",
+		label: "Anthropic Server-Side Fallback (Fable / Mythos)",
 		description:
-			"When a Claude Fable 5 / Mythos 5 request is blocked by Anthropic's safety classifier, retry it on Claude Opus 5 server-side (Anthropic `server-side-fallback-2026-06-01` beta). Opt-in — leaving this off preserves the pre-fallback behavior for every request.",
+			"Request an Anthropic-side retry on Opus 5 for eligible Fable or Mythos safety refusals. This is separate from NeoPi’s retry fallback chains.",
 	},
 });
 
@@ -1112,7 +1117,8 @@ export const cfgProvidersOllamaCloudMaxConcurrency = register({
 		tab: "providers",
 		group: "Services",
 		label: "Ollama Cloud Max Concurrency",
-		description: "Maximum concurrent Ollama Cloud subagent runs per process; 0 disables the provider-specific limit",
+		description:
+			"Limit parallel Ollama Cloud model requests from sessions on the same thread. Other worker threads have their own limit. 0 removes this cap.",
 	},
 });
 
@@ -1175,13 +1181,13 @@ export const cfgProvidersFireworksTier = register({
 		group: "Fireworks",
 		label: "Fireworks Tier",
 		description:
-			'Serving path for Fireworks requests. Priority sends `service_tier: "priority"` for higher reliability during peak traffic at a higher price; Standard omits it. Fast (`-fast`) models ignore this — Fast is its own serving path.',
+			"Choose Standard or Priority for Fireworks. Priority can improve reliability at higher per-token prices. Fast (`-fast`) models use a separate route.",
 		options: [
-			{ value: "standard", label: "Standard", description: "Default serving path (no service_tier)" },
+			{ value: "standard", label: "Standard", description: "Omit the tier unless the model variant specifies one." },
 			{
 				value: "priority",
 				label: "Priority",
-				description: "Priority serving path: higher reliability, premium per-token pricing",
+				description: "Request the premium route for eligible models; it can cost more.",
 			},
 		],
 	},
@@ -1200,8 +1206,7 @@ export const cfgProvidersTinyModelDevice = register({
 		tab: "providers",
 		group: "Tiny Model",
 		label: "Tiny Model Device",
-		description:
-			"Inference backend for local tiny models (titles + memory): an ONNX execution provider, or `mlx` to download MLX weights and run them through mlx-lm on Apple silicon. Default uses CPU-only ONNX. The PI_TINY_DEVICE env var overrides this.",
+		description: "Choose the device for local tiny models and Whisper recognition. Sherpa recognition stays on CPU.",
 		options: TINY_MODEL_DEVICE_SETTING_OPTIONS,
 	},
 });
@@ -1220,7 +1225,7 @@ export const cfgProvidersTinyModelDtype = register({
 		group: "Tiny Model",
 		label: "Tiny Model Precision",
 		description:
-			"ONNX quantization/precision for local tiny models. Default uses each model's shipped dtype (q4); lower precision is faster, higher is more faithful. Ignored by the MLX backend (its repos are pre-quantized 4-bit). The PI_TINY_DTYPE env var overrides this.",
+			"Choose ONNX precision for local tiny models and supported speech recognition. Default uses the model’s precision; MLX ignores it. `PI_TINY_DTYPE` overrides this.",
 		options: TINY_MODEL_DTYPE_SETTING_OPTIONS,
 	},
 });
@@ -1235,11 +1240,19 @@ export const cfgProvidersAutoThinkingMaxEffort = register({
 		group: "Thinking",
 		label: "Auto Thinking Ceiling",
 		description:
-			"Highest effort the `auto` classifier may resolve. `xhigh` keeps the classifier one tier below the top, so only an explicit `ultrathink` reaches `max`; `max` lets a turn the classifier judges exceptional bill the top tier on models that expose it.",
+			"Cap Auto at xhigh or max. In Configurable Effort, this only applies if you set a ceiling and Auto has no saved effort list. An enabled ultrathink bypasses it.",
 		condition: "autoThinkingActive",
 		options: [
-			{ value: "xhigh", label: "xhigh", description: "Classifier stops at xhigh (default)" },
-			{ value: "max", label: "max", description: "Classifier may resolve max where the model supports it" },
+			{
+				value: "xhigh",
+				label: "xhigh",
+				description: "Cap at xhigh when this ceiling applies. Default in Legacy Hints.",
+			},
+			{
+				value: "max",
+				label: "max",
+				description: "Allow max when this ceiling applies and the model and effort rules permit it.",
+			},
 		],
 	},
 });
@@ -1254,18 +1267,18 @@ export const cfgFeaturesUnexpectedStopDetection = register({
 		group: "Agent",
 		label: "Unexpected Stops",
 		description:
-			"Automatically recover when the assistant stops without a visible message. Smart also classifies text-only stops with a small model.",
+			"Retry signed reasoning-only stops. Smart can send a text reply and part of your request to a judge for a billed check. Empty-response retries are separate.",
 		options: [
 			{ value: "none", label: "None", description: "Disabled" },
 			{
 				value: "mechanical",
 				label: "Mechanical",
-				description: "Retry stops with no visible assistant message; tool calls are excluded (default)",
+				description: "Retry signed reasoning-only stops.",
 			},
 			{
 				value: "smart",
 				label: "Smart",
-				description: "Mechanical + small-model classification of text-only stops",
+				description: "Also use the configured judge on eligible text-only replies.",
 			},
 		],
 	},
@@ -1298,11 +1311,12 @@ export const cfgProvidersOpenaiWebsockets = register({
 		tab: "providers",
 		group: "Protocol",
 		label: "OpenAI Codex WebSockets",
-		description: "WebSocket policy for OpenAI Codex models only",
+		description:
+			"Set the WebSocket preference for OpenAI Codex only. The model or session can block it, and `PI_CODEX_WEBSOCKET` can override this preference.",
 		options: [
 			{ value: "auto", label: "Auto", description: "Use Codex model defaults" },
-			{ value: "off", label: "Off", description: "Disable WebSockets for OpenAI Codex models" },
-			{ value: "on", label: "On", description: "Force websockets for OpenAI Codex models" },
+			{ value: "off", label: "Prefer HTTP", description: "Prefer HTTP." },
+			{ value: "on", label: "Prefer WebSockets", description: "Prefer WebSockets when allowed." },
 		],
 	},
 });
@@ -1315,7 +1329,8 @@ export const cfgProvidersOpenaiResponsesWebsockets = register({
 		tab: "providers",
 		group: "Protocol",
 		label: "OpenAI Responses WebSockets",
-		description: "Opt in for catalog-supported standard Responses models; model or request false disables it",
+		description:
+			"Allow catalog-supported standard Responses models to use WebSockets. A model or request that disables WebSockets still takes precedence.",
 	},
 });
 
@@ -1358,7 +1373,7 @@ export const cfgProvidersOpenaiCodexDaybreak = register({
 		group: "Protocol",
 		label: "Codex Daybreak Blue",
 		description:
-			"Automatically request the Daybreak Blue cyber access program on ChatGPT accounts eligible for it. OpenAI may use content from Daybreak Blue sessions to improve its models. Does not cover dedicated Daybreak Blue models (gpt-daybreak-blue-*), which may still run as Daybreak sessions.",
+			"OpenAI may use Daybreak Blue session content to improve its models. Request the program automatically for eligible ChatGPT accounts; turning it off does not block dedicated models.",
 	},
 });
 // Sessions pass their own value per request; this process-wide default covers
@@ -1375,26 +1390,30 @@ export const cfgProvidersCacheRetention = register({
 		group: "Protocol",
 		label: "Prompt Cache Retention",
 		description:
-			"Prompt-cache retention forwarded to providers that support it (Anthropic, Bedrock, OpenRouter, OpenAI)",
+			"Set default prompt cache retention. Off omits cache requests and affinity; providers may still cache. Auto honors PI_CACHE_RETENTION. Individual requests can override this setting.",
 		options: [
 			{
 				value: "auto",
 				label: "Auto",
 				description:
-					"Provider default — Anthropic OAuth subscriber sessions default to 1h, API keys use 5m; PI_CACHE_RETENTION still applies",
+					"Use provider defaults unless PI_CACHE_RETENTION is set. Supported Anthropic subscriber routes default to 1h.",
 			},
 			{
 				value: "short",
-				label: "Short (5m)",
-				description: "Cheapest cache writes; pair with cache warming to keep short entries alive while idle",
+				label: "Short",
+				description: "Request shorter retention where supported.",
 			},
 			{
 				value: "long",
-				label: "Long (1h+)",
+				label: "Long",
 				description:
-					"Longer TTL where supported (Anthropic/Bedrock 1h, OpenAI GPT-5.6+ Responses 12h); pricier writes, only warmed during active runs",
+					"Request longer retention where supported. Actual lifetimes depend on the model and provider, and cache writes may cost more.",
 			},
-			{ value: "none", label: "Off", description: "Disable prompt caching and cache-affinity routing" },
+			{
+				value: "none",
+				label: "Off",
+				description: "Do not request caching or cache-affinity routing. Providers may still cache automatically.",
+			},
 		],
 	},
 });
@@ -1409,7 +1428,7 @@ export const cfgProvidersCacheWarming = register({
 		group: "Protocol",
 		label: "Cache Warming",
 		description:
-			"Refresh the last request's prompt-cache entry shortly before it expires (Anthropic max_tokens 0 pre-warm, else a one-token replay)",
+			"Make extra requests to save cache costs. Idle adds up to 30 min between runs; subagents only warm during runs. Off stops warming. Extensions can override the cost decision.",
 		options: [
 			{ value: "off", label: "Off", description: "Disable cache warming" },
 			{
@@ -1421,7 +1440,7 @@ export const cfgProvidersCacheWarming = register({
 				value: "idle",
 				label: "Idle",
 				description:
-					"Also refresh 5-minute entries between runs while the expected savings stay above the cost floor",
+					"Also refresh eligible caches for up to 30 min after non-subagent runs. Expected savings guide the default decision.",
 			},
 		],
 	},
@@ -1437,7 +1456,7 @@ export const cfgProvidersCacheWarmingStrategy = register({
 		group: "Protocol",
 		label: "Cache Warming Strategy",
 		description:
-			"How a long tool call is bridged once refreshing stops paying: compact the history before the cache expires, or let it expire",
+			"During a long tool call, Auto refreshes while worthwhile, then may compact. Keep Alive never compacts. Compact can compact at the first decision if eligible.",
 		options: [
 			{
 				value: "auto",
@@ -1449,7 +1468,7 @@ export const cfgProvidersCacheWarmingStrategy = register({
 			{
 				value: "compact",
 				label: "Compact",
-				description: "Compact at the first decision once the prompt reaches the bridge-compaction threshold",
+				description: "Compact at the first eligible decision.",
 			},
 		],
 	},
@@ -1464,7 +1483,7 @@ export const cfgProvidersCacheWarmingCompactPercent = register({
 		group: "Protocol",
 		label: "Cache Bridge Compaction Percent",
 		description:
-			"Share of the context window a prompt must reach before a long tool call may be bridged with compaction; the lower of this and the token limit applies",
+			"Prompt-size threshold for bridge compaction during a run. Use the lower of this share of the model’s context and the token threshold. If context size is unknown, use tokens.",
 		options: [
 			{ value: "40", label: "40%" },
 			{ value: "50", label: "50%" },
@@ -1484,7 +1503,7 @@ export const cfgProvidersCacheWarmingCompactTokens = register({
 		group: "Protocol",
 		label: "Cache Bridge Compaction Tokens",
 		description:
-			"Prompt tokens from which a long tool call may be bridged with compaction; the lower of this and the window percent applies",
+			"Prompt tokens needed to consider bridge compaction during a run. The lower of this and the percentage threshold applies; use this alone if context size is unknown.",
 		options: [
 			{ value: "50000", label: "50K tokens" },
 			{ value: "100000", label: "100K tokens" },
@@ -1600,7 +1619,7 @@ export const cfgProvidersWebKeyless = register({
 		group: "Services",
 		label: "Keyless Web Services",
 		description:
-			"Let web search and URL reading use third-party services without your credential: keyless Parallel, Exa, Firecrawl, Keenable, and Perplexity, the Jina reader, and scraped engines (Startpage, DuckDuckGo, Ecosia, Google, Mojeek, Hacker News). Off, only services you configured run.",
+			"Allow search providers and URL readers to receive queries or URLs without your credentials. Turning this off skips keyless services, except for explicit search model requests.",
 	},
 });
 
@@ -1618,9 +1637,13 @@ function resetWindowSetting<const Id extends string>(id: Id, label: string, desc
 			tab: "providers",
 			group: "Services",
 			label,
-			description: `${description} User settings only. unset asks before spending and never spends without a prompt; yes spends without asking; no never spends.`,
+			description,
 			options: [
-				{ value: "unset", label: "Unset", description: "Ask before spending; never spend without a prompt." },
+				{
+					value: "unset",
+					label: "Unset",
+					description: "Ask before automatically spending. If no confirmation dialog is available, do not spend.",
+				},
 				{ value: "yes", label: "Yes", description: "Spend eligible saved resets without asking." },
 				{ value: "no", label: "No", description: "Never spend saved resets for this window." },
 			],
@@ -1632,13 +1655,13 @@ function resetWindowSetting<const Id extends string>(id: Id, label: string, desc
 export const cfgCodexResetsAutoRedeem5h = resetWindowSetting(
 	"codexResets.autoRedeem5h",
 	"Codex Auto-Redeem Saved Resets (5h)",
-	"Spend saved Codex resets on 5-hour-only blocks and on expiring credits whose fullest chat window is 5h.",
+	"5h-only blocks or expiring resets when 5h use is highest. Unknown window: the stricter choice wins. Global only. Yes spends; No blocks; Unset asks and saves your choice.",
 );
 
 export const cfgCodexResetsAutoRedeemWeekly = resetWindowSetting(
 	"codexResets.autoRedeemWeekly",
 	"Codex Auto-Redeem Saved Resets (Weekly)",
-	"Spend saved Codex resets on weekly blocks and on expiring credits whose fullest chat window is weekly. A block known only from a short 429 wait needs both Codex windows.",
+	"Weekly blocks or expiring resets when weekly use is highest or tied. Unknown window: the stricter choice wins. Global only. Unset asks and saves your choice.",
 );
 
 export const cfgCodexResetsMinBlockedMinutes = register({
@@ -1650,7 +1673,7 @@ export const cfgCodexResetsMinBlockedMinutes = register({
 		group: "Services",
 		label: "Codex Auto-Redeem Min Block",
 		description:
-			"Only auto-redeem when the natural unblock — the latest reset among the exhausted 5h/weekly windows — is at least this many minutes away (don't spend a scarce credit to save a short wait). Raise it (e.g. 360) to ignore 5h-only blocks.",
+			"Only consider spending a Codex reset to clear a block if normal access is at least this many minutes away. This does not limit spending expiring credits.",
 	},
 });
 
@@ -1663,7 +1686,7 @@ export const cfgCodexResetsKeepCredits = register({
 		group: "Services",
 		label: "Codex Auto-Redeem Reserve",
 		description:
-			"Never auto-spend below this many saved resets (0 = the last credit may be spent automatically). Credits about to expire are exempt — a reserved credit that expires preserves nothing.",
+			"Keep this many Codex resets per account when clearing a block. 0 lets NeoPi spend the last eligible credit. The reserve does not apply to expiring credits.",
 	},
 });
 
@@ -1676,7 +1699,7 @@ export const cfgCodexResetsSalvageHorizonHours = register({
 		group: "Services",
 		label: "Codex Reset Salvage Horizon",
 		description:
-			"With auto-redeem enabled, spend a saved Codex reset within this many hours of expiry when either chat window has meaningful usage. 0 disables early salvage; credits expiring within 5 minutes are still attempted regardless of usage.",
+			"Hours before expiry to consider spending a Codex reset if either chat window is at least 25% used. 0 skips early use, not the last 5 min. Consent still applies.",
 	},
 });
 
@@ -1696,19 +1719,19 @@ export type ResetAutoRedeemMode = SettingValueOf<typeof cfgCodexResetsAutoRedeem
 export const cfgClaudeResetsAutoRedeem5h = resetWindowSetting(
 	"claudeResets.autoRedeem5h",
 	"Claude Auto-Redeem Saved Resets (5h)",
-	"Spend Claude Cedar or Juniper resets on 5-hour-only blocks and on expiring grants whose fullest covered limit is 5h.",
+	"Yes auto-spends; No blocks it. Covers Cedar or Juniper for 5h-only blocks or expiry when 5h use is highest. Global only. Unset asks and saves your choice.",
 );
 
 export const cfgClaudeResetsAutoRedeemWeekly = resetWindowSetting(
 	"claudeResets.autoRedeemWeekly",
 	"Claude Auto-Redeem Saved Resets (Weekly)",
-	"Spend Claude Cedar resets on weekly or model-scoped blocks and on expiring grants whose fullest covered limit is weekly.",
+	"Cedar grants for weekly or model limits, including expiry if a covered non-5h limit is fullest. Global only. Yes spends; No blocks; Unset asks and saves your choice.",
 );
 
 export const cfgClaudeResetsAutoRedeemFable = resetWindowSetting(
 	"claudeResets.autoRedeemFable",
 	"Claude Auto-Redeem Fable Resets",
-	"Spend Claude Fable launch resets, which restore Fable weekly usage plus the 5h window. Only this setting governs them.",
+	"Fable launch grants clear Fable weekly usage, not shared weekly usage. They can also clear 5h. Global only. Yes spends; No blocks; Unset asks and saves your choice.",
 );
 
 export const cfgClaudeResetsMinBlockedMinutes = register({
@@ -1720,7 +1743,7 @@ export const cfgClaudeResetsMinBlockedMinutes = register({
 		group: "Services",
 		label: "Claude Auto-Redeem Min Block",
 		description:
-			"Only auto-redeem when the natural unblock — the latest reset among the exhausted covered windows — is at least this many minutes away. A 5-hour-only reset is never used for a weekly or model-scoped block.",
+			"Spend a Claude reset to clear a block only if it covers all blocked limits and normal access is at least this many minutes away. Expiring credits are separate.",
 	},
 });
 
@@ -1733,7 +1756,7 @@ export const cfgClaudeResetsKeepCredits = register({
 		group: "Services",
 		label: "Claude Auto-Redeem Reserve",
 		description:
-			"Keep at least this many Claude resets banked (0 allows the last eligible reset to be spent automatically). The reserve applies to early salvage, but not to eligible resets expiring within 5 minutes.",
+			"Keep this many Claude resets per account when clearing a block or spending early. Last-chance spending in the final 5 min ignores the reserve. 0 lets you spend the last eligible reset.",
 	},
 });
 
@@ -1746,7 +1769,7 @@ export const cfgClaudeResetsSalvageHorizonHours = register({
 		group: "Services",
 		label: "Claude Reset Salvage Horizon",
 		description:
-			"With auto-redeem enabled, use a server-selected Cedar reset within this many hours of expiry when its covered windows have meaningful usage. 0 disables early salvage; eligible Cedar or Juniper resets expiring within 5 minutes are still attempted regardless of usage or reserve. Provider limit requirements still apply.",
+			"Hours to consider Cedar at 25% of a covered limit. 0 leaves the final 5 min for Cedar or Juniper; Fable still requires use. Consent and provider rules apply.",
 	},
 });
 
@@ -1795,9 +1818,14 @@ export const cfgProviderAppendOnlyContext = register({
 		group: "Protocol",
 		label: "Append-Only Context",
 		description:
-			"Cache system prompt + tool specs and keep an append-only message log so provider prefix caches (DeepSeek, Xiaomi/SGLang, Anthropic) hit at maximum rate. Auto enables for known prefix-cache providers.",
+			"Keep the prompt prefix stable for cache reuse. Auto also enables this on local or private endpoints and when the model explicitly declares support for stored responses.",
 		options: [
-			{ value: "auto", label: "Auto", description: "Enable for known prefix-cache providers (recommended)" },
+			{
+				value: "auto",
+				label: "Auto",
+				description:
+					"Use the provider’s policy or enable for local/private endpoints or explicit stored-response support.",
+			},
 			{ value: "on", label: "On", description: "Always enable append-only context" },
 			{ value: "off", label: "Off", description: "Disable append-only context" },
 		],

@@ -17,7 +17,9 @@
 
 ### Added
 
+- Settings → Tools now lists this session's tools and how the agent can call them, with links to their settings. Tasks → Messaging explains how to opt in to messages from other NeoPi sessions.
 - New portable installs boot the entire system into RAM, load optional tools on demand, and save whole-system snapshots to encrypted storage only on request ([#49](https://github.com/PsychedelicShayna/neopi/issues/49)).
+- Draft personas, live personas, personalities, agents, and advisors with the model and effort saved for Agent author, or choose a one-run override. Drafts stay in their original destination until you save or discard them; menu history cannot reopen retired drafts.
 - Manage per-person gateway keys with `npi auth-gateway key create|list|set|revoke`: model grants, combined or separate input/output dollar caps (`--cap-usd`, `--input-cap-usd`, `--output-cap-usd`, `--period`), token shown once; `auth-gateway serve` loads them from the default clients file, keeps spend across restarts, serves the owner `/admin` page, and measures per-key account drain without enforcing it ([#735](https://github.com/PsychedelicShayna/neopi/issues/735)).
 - `npi proxy` and `/proxy` start and stop the profile's broker-backed loopback proxy, report live listener and broker status, and manage scoped keys without tying the service to a terminal session ([#735](https://github.com/PsychedelicShayna/neopi/issues/735)).
 - Connect to the NeoPi gateway with `npi login proxy --url <url>` and select granted `proxy/<provider>/<model>` entries with the gateway's own capabilities, limits, and prices, alongside an existing NeoProxy connection ([#735](https://github.com/PsychedelicShayna/neopi/issues/735)).
@@ -231,6 +233,9 @@
 ### Fixed
 
 - Live calls made with a Codex sign-in notice when the call's control connection silently stops responding or drops, and reconnect it; if it cannot come back, the call carries on over its media connection. A warning shows when some speech around a given time may be missing from the transcript, and the voice model asks you to check whether anything it handed off in that moment reached the agent.
+- Settings opens the full Personality and Live Persona editors at the selected scope. Use **Inherit** to clear only that layer's selection, and Esc to return to the same Settings tab, search and scroll position. The rows stay up to date with the effective selection, and renaming an inherited Live Persona does not mark the renamed persona active.
+- Pressing `/` in Model Facts no longer activates the highlighted row or saves settings.
+- The language command appears as `/language` in English and `/idioma` in Spanish. Alternate spellings find the current name in autocomplete, or suggest it with the original arguments if submitted as an unknown command.
 - Projects can no longer authorize automatic spending of saved Codex or Claude resets. Set consent in user settings or answer the spend prompt.
 - Only user settings can authorize the proxy to redeem saved Codex reset credits; overlays, projects, and session overrides cannot opt in ([#735](https://github.com/PsychedelicShayna/neopi/issues/735)).
 - In Tern, long IRC conversation names are shortened and unread counts stay in the sidebar instead of spilling into the message pane.
@@ -400,6 +405,8 @@
 
 ### Changed
 
+- Settings shows scope and effective values separately from help. Use Ctrl+S or Ctrl+Shift+S to cycle editable scopes, and F2 to read full details. On long native Preferences pages, the selected row shows its write scope and effective source.
+- Settings help uses clearer English and Spanish and explains what each revised control does, including when early file reads help and when they do extra work.
 - The Alt+I IRC client separates messages with a blank line and marks each with a rail and name in the sender's Agent Hub colour, its body faintly tinted toward that colour.
 - The Alt+I IRC client and Traffic viewer mark the focused pane or popup with a heading marker and accent-colored borders.
 - The Alt+T side panel is usable from the keyboard: `Alt+T` opens it with focus and then switches focus between it and the transcript, arrows select agents or IRC messages, `→` opens the selection, `←`/`Esc` return to the transcript, `Tab` switches views, and `q` closes it. The `Alt+T` `t`/`a`/`i` chords are gone.
