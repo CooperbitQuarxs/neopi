@@ -33,7 +33,7 @@ export const cfgBrowserCdpUrl = register({
 		group: "Grep & Browser",
 		label: "Browser CDP URL",
 		description:
-			"Connect to an existing browser’s HTTP CDP discovery endpoint instead of launching one. A browser explicitly chosen for the call takes precedence.",
+			"Use an existing browser’s HTTP CDP endpoint by default, including for subagents. An explicit browser choice or an active relay takes precedence.",
 	},
 });
 
@@ -45,7 +45,7 @@ export const cfgBrowserRelay = register({
 		tab: "tools",
 		group: "Grep & Browser",
 		label: "Browser Relay",
-		description: `Use tabs in your existing Chrome profile for browser tools instead of a separate browser. Install the relay extension first with ${APP_NAME} browser-relay install. This can include tabs you are signed into. The relay takes priority over the default CDP URL; subagents must request it explicitly. PI_BROWSER_RELAY can override the switch.`,
+		description: `Use your Chrome profile, including signed-in tabs. Install with ${APP_NAME} browser-relay install. PI_BROWSER_RELAY overrides this. Relay beats CDP; subagents must opt in.`,
 	},
 });
 
@@ -70,7 +70,7 @@ export const cfgBrowserHeadless = register({
 		group: "Grep & Browser",
 		label: "Headless Browser",
 		description:
-			"Use a browser without a visible window. When you turn this off, window support depends on the engine and platform; Chromium changes mode on its next open.",
+			"Open managed tabs without a window by default. Reused Chromium tabs keep their mode unless the call sets headed. Relay and attached tabs are unaffected.",
 	},
 });
 
@@ -95,7 +95,7 @@ export const cfgBrowserTern = register({
 		tab: "tools",
 		group: "Grep & Browser",
 		label: "Tern Browser",
-		description: `Inside Tern, open browser-tool tabs beside your ${PRODUCT_NAME} pane. If Tern cannot host a new tab, NeoPi uses its own browser. An explicit browser choice, relay or CDP URL takes priority. Subagents do not use Tern automatically. PI_BROWSER_TERN can override this setting. An explicitly selected Tern block has no fallback.`,
+		description: `Open tabs beside your ${PRODUCT_NAME} pane in Tern. Only automatic selection has a fallback, not an explicit Tern choice or block. Subagents must opt in.`,
 	},
 });
 
@@ -107,7 +107,7 @@ export const cfgBrowserWebKit = register({
 		tab: "tools",
 		group: "Grep & Browser",
 		label: "WebKit Browser",
-		description: `Prefer ${PRODUCT_NAME}’s WebKit browser to its managed Chromium for its own new tabs. NeoPi falls back to Chromium when WebKit cannot open a tab or show the requested window, or lacks a required capability. An explicit Chromium choice overrides this for one open; PI_BROWSER_WEBKIT can override the setting.`,
+		description: `Prefer ${PRODUCT_NAME}’s WebKit for managed tabs. It may download or update on open. Automatic opens can use Chromium if WebKit can’t host the tab.`,
 	},
 });
 
@@ -119,7 +119,7 @@ export const cfgBrowserWebKitPath = register({
 		tab: "tools",
 		group: "Grep & Browser",
 		label: "Browser WebKit Path",
-		description: `Location of ${PRODUCT_NAME}’s WebKit engine: choose its executable or ABKit installation folder. Leave blank to use the installed engine. PI_BROWSER_WEBKIT_PATH can override this path.`,
+		description: `Choose an installed WebKit executable or ABKit folder for ${PRODUCT_NAME}. Blank uses the managed path; PI_BROWSER_WEBKIT_PATH takes precedence.`,
 	},
 });
 
@@ -131,7 +131,7 @@ export const cfgBrowserFreezeOnTurnEnd = register({
 		tab: "tools",
 		group: "Grep & Browser",
 		label: "Freeze Browser Tabs On Turn End",
-		description: `Pause ${PRODUCT_NAME}’s own headless Chromium tabs after a turn so idle pages use less CPU. Tabs resume on use; pass persist:true when opening a tab to opt it out. This does not freeze relay tabs.`,
+		description: `After a turn, pause idle Chromium tabs managed by ${PRODUCT_NAME}, including visible ones. They resume on use. Relay and persist:true tabs are excluded.`,
 	},
 });
 
@@ -143,7 +143,7 @@ export const cfgBrowserIdleCloseSec = register({
 		tab: "tools",
 		group: "Grep & Browser",
 		label: "Browser Idle Close Timeout",
-		description: `Close idle ${PRODUCT_NAME}-owned headless tabs and Tern picture-in-pictures after this many seconds. Zero disables idle cleanup; session disposal still closes them. Relay and externally attached tabs are not closed.`,
+		description: `After these seconds, close idle ${PRODUCT_NAME} tabs in Chromium, WebKit and Tern. Skip persist:true and leave adopted blocks open. Never only disables idle cleanup.`,
 		options: [
 			{ value: "0", label: "Never" },
 			{ value: "900", label: "15 minutes" },
@@ -163,7 +163,7 @@ export const cfgBrowserScreenshotMaxWidth = register({
 		group: "Grep & Browser",
 		label: "Browser Screenshot Width",
 		description:
-			"Limit the width in pixels of browser images sent to the model. Smaller images can lose fine detail. Unset or 0 uses normal sizing; explicitly saved full-size files are unchanged. This also sets the width for image comparisons in Chromium and cmux, but Tern comparisons use a fixed size.",
+			"Cap screenshot width in pixels for the model. 0 uses default sizing. Full-size saves stay intact. Diffs use this in Chromium and cmux, not Tern or WebKit.",
 	},
 });
 
@@ -177,7 +177,7 @@ export const cfgBrowserScreenshotMaxHeight = register({
 		group: "Grep & Browser",
 		label: "Browser Screenshot Height",
 		description:
-			"Limit the height in pixels of browser images sent to the model. Smaller images can lose fine detail. Unset or 0 uses normal sizing; explicitly saved full-size files are unchanged. This also sets the height for image comparisons in Chromium and cmux, but Tern comparisons use a fixed size.",
+			"Cap screenshot height in pixels for the model. 0 uses default sizing. Full-size saves stay intact. Diffs use this in Chromium and cmux, not Tern or WebKit.",
 	},
 });
 

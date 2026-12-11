@@ -11,7 +11,7 @@ export const cfgDisassembler = register({
 		group: "Available Tools",
 		label: "Disassembler",
 		description:
-			"Choose the backend for explicit executable analysis in read selectors and eval’s dsm namespace. Bare executable reads show metadata only. Auto prefers IDA Pro with idalib; otherwise it uses Ghidra, which may download on first analysis.",
+			"Auto uses IDA Pro with idalib or Ghidra where supported. First use of Ghidra may download dependencies. A bare executable read shows metadata only.",
 		options: [
 			{
 				value: "auto",
@@ -44,7 +44,7 @@ export const cfgDisasmMaxOpen = register({
 		group: "Disassembler",
 		label: "Max Open Databases",
 		description:
-			"Most analysis databases to keep open per project. Opening another can close an unreferenced idle database; close retained dsm handles when done.",
+			"Target for open analysis databases per project. Opening another can close the least recently used idle database. Databases in use stay open even above the target.",
 		options: [
 			{ value: "2", label: "2" },
 			{ value: "4", label: "4" },

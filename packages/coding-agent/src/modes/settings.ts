@@ -83,7 +83,7 @@ export const cfgAutoResume = register({
 		group: "Startup & Updates",
 		label: "Auto Resume",
 		description:
-			"Start in the latest session for this folder. If its model cannot be restored and fallback is off, NeoPi warns and starts a new session instead.",
+			"Resume the latest session in this folder. If its model cannot be restored, interactive startup warns and starts fresh. Protocol hosts do not use this setting.",
 	},
 });
 
@@ -501,7 +501,7 @@ export const cfgTuiResizeScrollback = register({
 		group: "Display",
 		label: "Resize Scrollback",
 		description:
-			"Choose what happens to earlier transcript lines in terminal scrollback after resizing: replay below existing history, clear and rebuild, or keep the old wrapping.",
+			"When chat width changes, append the rewrapped transcript, erase all terminal scrollback and rebuild the transcript, or preserve old history.",
 		options: [
 			{
 				value: "append",
@@ -557,7 +557,7 @@ export const cfgTerminalProgramStatus = register({
 		group: "Display",
 		label: "Program Status (OSC 7501)",
 		description:
-			"Tell supporting terminals whether the agent is working, waiting, finished or failed, so they can update your tab or inbox.",
+			"Send run status and short blocker or error messages to the terminal. Supporting terminals use them for tab or inbox indicators.",
 	},
 });
 
@@ -973,7 +973,8 @@ export const cfgSidebarWidthRatio = register({
 		tab: "appearance",
 		group: "Side Panel",
 		label: "Width Ratio",
-		description: "Share of terminal width given to the docked panel before applying its minimum and maximum.",
+		description:
+			"Share of terminal width for the docked panel before its limits apply. A width set in columns takes precedence.",
 		options: [
 			{ value: "0.2", label: "20%" },
 			{ value: "0.25", label: "25%" },
@@ -1572,7 +1573,7 @@ export const cfgPasteLargeMenuThreshold = register({
 		group: "Input",
 		label: "Large Paste Menu",
 		description:
-			"At this many pasted lines, offer to wrap the paste in a code block or XML tags, or save it as a file. Zero turns off the menu, not the collapsed paste marker.",
+			"At this many lines, offer a wrapped attachment, local file or inline paste. Zero skips the menu and keeps automatic attachment staging.",
 		options: [
 			{ value: "0", label: "Off" },
 			{ value: "100", label: "100 lines" },
@@ -1630,7 +1631,7 @@ export const cfgUpdateChannel = register({
 		group: "Startup & Updates",
 		label: "Update Channel",
 		description:
-			"Follow stable releases or nightly prereleases. Save a different channel in Global settings or run npi update stable or npi update nightly to release a rollback hold.",
+			"Follow stable releases or nightly prereleases. A new saved Global channel or a successful npi update stable or npi update nightly releases a rollback hold.",
 		options: [
 			{ value: "stable", label: "Stable", description: "Latest stable NeoPi release" },
 			{ value: "nightly", label: "Nightly", description: "Latest NeoPi prerelease" },
@@ -1771,7 +1772,7 @@ export const cfgAskTimeout = register({
 		group: "Notifications",
 		label: "Ask Timeout",
 		description:
-			"After this many seconds, submit the form’s current answers. An unanswered settings-write approval is denied instead. Zero turns off the timer.",
+			"Outside Plan Mode, submit the current ask answers after this many seconds. Unanswered cfg:// writes are denied instead. Zero disables the timer.",
 		options: [
 			{ value: "0", label: "Disabled" },
 			{ value: "15", label: "15 seconds" },

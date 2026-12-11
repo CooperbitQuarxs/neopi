@@ -92,7 +92,7 @@ export const cfgAuthUnpausedProviders = register({
 		group: "Services",
 		label: "Unpaused Providers",
 		description:
-			"Turn a paused provider back on for sign-in, credential refresh and requests. Read the provider’s pause reason and the account risk before enabling it. Project settings cannot unpause providers.",
+			"Project settings cannot unpause providers. Read the pause reason and account risk before re-enabling sign-in, credential refresh and requests.",
 		options: PAUSED_PROVIDER_CHOICES,
 		// The editor writes the global layer; hide it while a project layer supplies a (disregarded) list.
 		condition: "unpausedProvidersNotProject",
@@ -176,7 +176,8 @@ export const cfgSessionModelPicker = register({
 		tab: "model",
 		group: "Prompt",
 		label: "Session model picker",
-		description: "Choose which model picker /model and Alt+P open for this conversation.",
+		description:
+			"Choose the picker for /model and Alt+P in the main session. A focused agent always opens Small picker.",
 		options: [
 			{ value: "big", label: "Big Pickle", description: "Fullscreen provider-sidebar model browser" },
 			{ value: "small", label: "Small picker", description: "Compact picker over the transcript" },

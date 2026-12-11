@@ -37,7 +37,7 @@ export const cfgChroniclerEnabled = register({
 		group: "Chronicler",
 		label: "Chronicler capture",
 		description:
-			"Have the @chronicler model continuously save noteworthy parts of the session as attributed records. Ask requests consent for each session. This is independent of Memory Backend; both may be on.",
+			"Save attributed records from session text using @chronicler. Ask prompts in TUI only. Headless needs On (or --force for backfill). Separate from Memory Backend.",
 	},
 });
 export const cfgChroniclerNotices = register({
@@ -49,7 +49,7 @@ export const cfgChroniclerNotices = register({
 		group: "Chronicler",
 		label: "Tell the primary agent",
 		description:
-			"Tell the main agent when Chronicler capture changes state, such as when you pause or resume it. This does not control capture itself.",
+			"Tell the main agent on its next turn when you enable, disable, pause, resume, or use /chron blind or unblind. Off does not change capture.",
 	},
 });
 export const cfgChroniclerRecallEnabled = register({
@@ -61,7 +61,7 @@ export const cfgChroniclerRecallEnabled = register({
 		group: "Chronicler",
 		label: "Chronicler recall tool",
 		description:
-			"Let top-level sessions use chronicle_recall to search the view built on demand by npi chronicle index. Nothing is injected at session start; subagents need an explicit tool grant.",
+			"Grant chronicle_recall for on-demand index searches; subagents also need an explicit grant. Model ranking can send the query and index data to a model.",
 	},
 });
 export const cfgChroniclerIndexDir = register({
@@ -73,7 +73,7 @@ export const cfgChroniclerIndexDir = register({
 		group: "Chronicler",
 		label: "Index directory",
 		description:
-			"Where to write the derived Chronicle index. Empty uses the chronicle folder under the agent directory; this is not the original session record.",
+			"Use a dedicated folder: indexing can delete files inside it. Recall reads the same index. Leave empty to use chronicle under the agent directory.",
 	},
 });
 export const cfgChroniclerIndexTimezone = register({
@@ -92,21 +92,21 @@ export const cfgChroniclerIndexSummaryTokens = numberSetting(
 	"chronicler.index.summaryTokens",
 	500,
 	"Summary target tokens",
-	"Target length of each index summary in tokens. More room allows more detail.",
+	"Target tokens for a period’s overview and child descriptions combined. The traversal budget and minimum lengths can override this target.",
 	50,
 );
 export const cfgChroniclerIndexHopTokens = numberSetting(
 	"chronicler.index.hopTokens",
 	1000,
 	"Traversal hop tokens",
-	"Maximum routing or ranking tokens per traversal step through the time index.",
+	"Estimated token budget for routing text and each ranking batch. Reindex to change it for recall. It does not cap full-record verification.",
 	200,
 );
 export const cfgChroniclerIndexTerminalAtoms = numberSetting(
 	"chronicler.index.terminalAtoms",
 	8,
 	"Atoms per terminal bucket",
-	"How many records a terminal time period may contain before the index divides it into smaller periods.",
+	"Maximum records per final bucket or page. Busy hours split into shorter spans, and busy minutes into pages. The token budget can split them sooner.",
 );
 export const cfgChroniclerIndexLeadTokens = numberSetting(
 	"chronicler.index.leadTokens",
@@ -123,15 +123,14 @@ export const cfgChroniclerIndexShortNames = register({
 		tab: "chronicler",
 		group: "Chronicler",
 		label: "Short index filenames",
-		description:
-			"Leave title slugs out of generated record filenames in the index. Useful on filesystems with restrictive names.",
+		description: "Leave titles out of index filenames. The titles remain in the index contents.",
 	},
 });
 export const cfgChroniclerIndexConcurrency = numberSetting(
 	"chronicler.index.concurrency",
 	4,
 	"Index summary concurrency",
-	"How many model requests may run at the same time during explicit indexing. More parallel requests can use more resources.",
+	"Index summaries can send record excerpts to a model provider. Set how many summary requests can run at once during indexing.",
 );
 export const cfgChroniclerIndexTitleChars = numberSetting(
 	"chronicler.index.titleChars",
@@ -149,7 +148,7 @@ export const cfgChroniclerIndexOverviewShare = numberSetting(
 	"chronicler.index.overviewShare",
 	0.3,
 	"Summary overview share",
-	"Share of the summary target reserved for describing the whole period rather than its children.",
+	"Target share of the summary for the period overview. The overview minimum and traversal budget can override this share.",
 	0,
 	1,
 );
@@ -157,7 +156,7 @@ export const cfgChroniclerIndexOverviewHopShare = numberSetting(
 	"chronicler.index.overviewHopShare",
 	1 / 3,
 	"Overview hop share",
-	"Largest share of one traversal step’s token budget available for the period overview.",
+	"Usual maximum share of a traversal step’s token budget for the overview. The minimum overview length can override it.",
 	0,
 	1,
 );
@@ -184,7 +183,7 @@ export const cfgChroniclerRecallBeam = numberSetting(
 	"chronicler.recall.beam",
 	2,
 	"Recall beam width",
-	"How many promising paths the search keeps per expansion, including the best. More paths can retain alternatives but require more searching.",
+	"Maximum branches kept per step in judge mode. The model and lexical modes can keep extra branches with nearly tied scores.",
 );
 export const cfgChroniclerRecallResults = numberSetting(
 	"chronicler.recall.results",
@@ -202,7 +201,7 @@ export const cfgChroniclerRecallRanker = register({
 		group: "Chronicler",
 		label: "Recall ranker",
 		description:
-			"Rank matches with the chronicler-recall model, judge-role probabilities (including Jev), or lexical coverage. Unavailable ranking falls back to lexical.",
+			"lexical ranks locally. model sends the query and index excerpts; judge can send full records. Both fall back to lexical if ranking fails.",
 	},
 });
 export const cfgChroniclerRecallBranchFloor = register({
@@ -233,7 +232,7 @@ export const cfgChroniclerRecallBranchFloor = register({
 		group: "Chronicler",
 		label: "Recall branch floors",
 		description:
-			'Minimum judge score by time level for exploring a branch. Enter a JSON object such as {"day": 0.3}, with probabilities from 0 to 1; unspecified levels inherit. Higher floors can prune relevant branches; defaults are uncalibrated.',
+			'Only judge mode applies these floors, even on lexical fallback. Set scores from 0 to 1 by time level, e.g. {"day":0.3}. Omitted levels keep their defaults.',
 		warning:
 			"Higher floors can prune relevant branches before their atoms are checked. The defaults are uncalibrated.",
 	},
@@ -242,13 +241,13 @@ export const cfgChroniclerRecallNeighborhoodMinutes = numberSetting(
 	"chronicler.recall.neighborhoodMinutes",
 	90,
 	"Recall neighborhood minutes",
-	"Minutes around an anchor or confident match to consider for adjacent events and neighbors.",
+	"Minutes on each side of a hint match or a result when looking for nearby records. Only confident or adjacent results list neighbors.",
 );
 export const cfgChroniclerRecallDropRatio = numberSetting(
 	"chronicler.recall.dropRatio",
 	0.5,
 	"Recall relevance drop ratio",
-	"On an uncertain search path, mark it collapsed if the best narrower match falls below this share of its parent’s score.",
+	"Mark a collapse in the trace if the best match falls below both the confidence threshold and this fraction of the current branch’s score. This does not prune branches.",
 	0,
 	1,
 );
@@ -264,7 +263,7 @@ export const cfgChroniclerRecallAtomMin = numberSetting(
 	"chronicler.recall.atomMin",
 	0.25,
 	"Recall minimum atom score",
-	"Lowest score for a record to qualify as a descent result or a temporal hint anchor.",
+	"Minimum score for a direct result or a hint match. For nearby results, this minimum applies only in judge mode.",
 	0,
 	1,
 );
@@ -272,7 +271,7 @@ export const cfgChroniclerRecallTieMargin = numberSetting(
 	"chronicler.recall.tieMargin",
 	0.1,
 	"Recall tie margin",
-	"Treat scores this close as a near tie, keep alternatives and report ambiguity.",
+	"Score margin for keeping near-tied branches in model or lexical mode, and for flagging near-tied results across time periods in any mode.",
 	0,
 	1,
 );
@@ -286,32 +285,32 @@ export const cfgChroniclerRecallMaxHops = numberSetting(
 	"chronicler.recall.maxHops",
 	32,
 	"Recall maximum hops",
-	"Most time-index entries to explore in each search, whether searching by question or by a nearby-event hint.",
+	"Limit index nodes expanded separately for the query and the hint. This does not cap scans for nearby events or the number of ranking requests.",
 );
 export const cfgChroniclerRecallEvidenceChars = numberSetting(
 	"chronicler.recall.evidenceChars",
 	12000,
 	"Recall evidence characters",
-	"Maximum characters of original record text returned per match.",
+	"Caps only the body characters returned per match. Judge mode can still send the full body to its model for verification.",
 );
 export const cfgChroniclerRecallMaxNeighbors = numberSetting(
 	"chronicler.recall.maxNeighbors",
 	6,
 	"Recall neighbor limit",
-	"Maximum links to nearby records returned with each confident or adjacent result. Zero omits the links.",
+	"Maximum nearby record references per confident or adjacent result. Zero omits the references, but recall can still match nearby records.",
 	0,
 );
 export const cfgChroniclerRecallCandidatePeriods = numberSetting(
 	"chronicler.recall.candidatePeriods",
 	5,
 	"Recall candidate period limit",
-	"Most time periods to suggest when a search needs narrowing or is ambiguous.",
+	"Maximum suggested time periods when recall is ambiguous or when you search for periods instead of individual records.",
 );
 export const cfgChroniclerRecallQueryShare = numberSetting(
 	"chronicler.recall.queryShare",
 	0.25,
 	"Recall query hop share",
-	"Largest share of each ranking step’s token budget to spend on the search question or hint, leaving room for records.",
+	"Clip long queries or hints to this share of the ranking batch’s token budget. A larger share leaves less room for candidate text.",
 	0.01,
 	0.9,
 );
@@ -327,7 +326,7 @@ export const cfgChroniclerRecallAdjacentShare = numberSetting(
 	"chronicler.recall.adjacentShare",
 	0.5,
 	"Recall adjacent result share",
-	"Share of result slots initially reserved for records near a matched hint anchor.",
+	"Share of slots initially reserved for records near a hint match, rounded up. Zero reserves none, but nearby records can still fill spare slots.",
 	0,
 	1,
 );
@@ -348,14 +347,14 @@ export const cfgChroniclerRecallCliTraceLimit = numberSetting(
 	"chronicler.recall.cliTraceLimit",
 	200,
 	"Recall CLI trace steps",
-	"Maximum trace steps shown by npi chronicle recall. Zero hides the trace steps.",
+	"Maximum trace steps in the text report from npi chronicle recall. Zero hides the steps. JSON output still includes the full trace.",
 	0,
 );
 export const cfgChroniclerRecallTraceCandidates = numberSetting(
 	"chronicler.recall.traceCandidates",
 	8,
 	"Recall trace candidate limit",
-	"Maximum ranked alternatives shown for each reported search step.",
+	"Maximum candidates shown per step in the text trace. This neither limits the search nor shortens JSON output.",
 );
 export const cfgChroniclerIndexDiagnosticLimit = numberSetting(
 	"chronicler.index.diagnosticLimit",
@@ -387,18 +386,18 @@ export const cfgChroniclerRecallResponseMinTokens = numberSetting(
 	"chronicler.recall.responseMinTokens",
 	256,
 	"Minimum ranking response tokens",
-	"Smallest output-token allowance when a model ranks Chronicle matches.",
+	"In model mode only, set the minimum output-token allowance requested per ranking batch. Judge mode uses a separate budget.",
 );
 export const cfgChroniclerRecallResponseTokensPerCandidate = numberSetting(
 	"chronicler.recall.responseTokensPerCandidate",
 	24,
 	"Ranking response tokens per candidate",
-	"Output tokens to allow per item sent to the ranking model, before adding extra room.",
+	"In model mode only, add this many output tokens per candidate in each ranking batch, before adding padding and applying the minimum.",
 );
 export const cfgChroniclerRecallResponsePaddingTokens = numberSetting(
 	"chronicler.recall.responsePaddingTokens",
 	64,
 	"Ranking response padding tokens",
-	"Extra output tokens to allow beyond the per-item ranking budget.",
+	"In model mode only, add these output tokens once per ranking batch, after the per-candidate allowance and before applying the minimum.",
 	0,
 );

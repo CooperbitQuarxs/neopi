@@ -19,7 +19,7 @@ export const cfgWorkspaceAdditionalDirectories = register({
 		group: "General",
 		label: "Additional Workspace Dirs",
 		description:
-			"Add folders to the workspace so the agent can search and read them. Paths are relative to the working folder unless absolute. Include only folders you want in scope; /add-dir adds a folder for this session.",
+			"Add workspace folders whose instructions can enter the prompt. Relative paths start in the working folder. /add-dir adds a folder for this session.",
 	},
 });
 
@@ -56,7 +56,7 @@ export const cfgContextFilesExtra = register({
 		label: "Extra Context Files",
 		editor: "json",
 		description:
-			'Load extra instruction files alongside AGENTS.md in new sessions. Enter a JSON list of filenames, not paths, such as ["AGENTS.local.md"]; an empty list disables extras.',
+			"Add instructions to the prompt using JSON filenames, not paths or built-in names. User settings can also load files from your NeoPi user directory.",
 	},
 	validate: raw => {
 		if (raw === undefined) return;
@@ -82,7 +82,7 @@ export const cfgContextPromotionEnabled = register({
 		group: "General",
 		label: "Auto-Promote Context",
 		description:
-			"If the current model runs out of context, try its configured larger-context model instead of shortening the conversation. This is separate from switching after provider errors.",
+			"Try the configured larger-context model at the compaction threshold or on overflow. This can switch providers; if promotion fails, compaction can still run.",
 	},
 });
 
@@ -112,7 +112,7 @@ export const cfgCompactionEnabled = register({
 		group: "Compaction",
 		label: "Auto-Compact",
 		description:
-			"When the conversation approaches the model’s context limit, automatically shorten what it must keep in view. Older details may no longer be present in full.",
+			"Compact active context at its threshold or on overflow. Older details may leave the prompt; turning this off still allows manual compaction.",
 	},
 });
 
@@ -137,7 +137,7 @@ export const cfgCompactionMidTurnEnabled = register({
 		group: "Compaction",
 		label: "Mid-Turn Compaction",
 		description:
-			"Check for compaction at safe points during a turn before the next model request. Subagents always check because one assignment can last their entire turn.",
+			"Check for auto-compaction at safe points before the next model request. Task subagents default to checking even if you turn this off for the parent.",
 	},
 });
 
@@ -150,7 +150,7 @@ export const cfgCompactionMethodOrder = register({
 		group: "Compaction",
 		label: "Compaction Method Order",
 		description:
-			"When the conversation needs shortening, try these methods in order. If one is unavailable or fails, try the next.",
+			"Try compaction methods in order, skipping unavailable or failed ones. An empty list leaves regular auto-compaction and plain /compact without a method.",
 		options: COMPACTION_METHOD_CHOICES,
 		ordered: true,
 	},
@@ -165,7 +165,7 @@ export const cfgCompactionThresholdPercent = register({
 		group: "Compaction",
 		label: "Compaction Threshold",
 		description:
-			"Start shortening the conversation when it fills this share of the context window. Default uses the reserved free space instead.",
+			"Set the trigger as a share of the context window. A fixed token limit takes priority; model policies can override this. Default uses reserved space if no fixed limit applies.",
 		options: [
 			{ value: "default", label: "Default", description: "Legacy reserve-based threshold" },
 			{ value: "10", label: "10%", description: "Extremely early maintenance" },
@@ -273,7 +273,7 @@ export const cfgCompactionAsyncEnabled = register({
 		group: "Compaction",
 		label: "Async Compaction",
 		description:
-			"Start preparing a summary as the conversation nears its compaction threshold. The summary can be ready sooner, but an unused summary still takes work.",
+			"Eligible methods can start compaction in the background near its threshold. A model request may cost money even if NeoPi never uses the result.",
 	},
 });
 
@@ -443,7 +443,7 @@ export const cfgSnapcompactSystemPrompt = register({
 		group: "Experimental",
 		label: "Snapcompact System Prompt",
 		description:
-			"Experimental: for vision models, send selected system prompt instructions as images of text to save tokens. Those instructions can no longer use text prompt caching.",
+			"Experimental: convert selected system prompt text to images on eligible vision requests when it saves tokens. Converted sections no longer use text prompt caching.",
 		options: [
 			{ value: "none", label: "None", description: "Keep the system prompt as text." },
 			{
@@ -469,7 +469,7 @@ export const cfgSnapcompactToolResults = register({
 		group: "Experimental",
 		label: "Snapcompact Tool Results",
 		description:
-			"Experimental: for eligible vision models, send large tool results as images of text to save context. Reads stay as text unless the model is known to edit accurately from images.",
+			"Experimental: send eligible large tool results as images to vision models when this saves tokens. Read results stay as text unless the model is opted in.",
 	},
 });
 
@@ -497,7 +497,7 @@ export const cfgToolsFormat = register({
 		group: "Experimental",
 		label: "Tool Calling Mode",
 		description:
-			"Choose how the model requests tools. Auto uses the provider’s tool protocol unless the model is marked as unsupported, then uses NeoPi’s GLM text format. Force a format only if needed.",
+			"Auto uses native calls unless the model is marked as not supporting them. Then it uses its model family’s text format, or GLM if none is known.",
 		options: [
 			{
 				value: "auto",

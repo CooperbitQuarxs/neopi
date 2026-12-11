@@ -100,7 +100,7 @@ export const cfgSpeechEnhanced = register({
 		group: "Services",
 		label: "Enhanced Speech Rewriting",
 		description:
-			"Ask a tiny or smol helper model to turn assistant output into speech-friendly prose before synthesis, describing code and removing links and Markdown. If that fails, use simpler text cleanup.",
+			"Send assistant text to `@tiny` for rewriting before speech. A remote helper may receive and bill for the text even with local synthesis. If rewriting fails, use basic cleanup.",
 	},
 });
 
@@ -140,7 +140,7 @@ export const cfgTtsPacingThreads = register({
 		group: "Services",
 		label: "Paced Kokoro: CPU threads",
 		description:
-			"Choose how many CPU threads the paced Kokoro speech engine can use. Fewer can leave more CPU for other work; 0 uses the runtime default. Changing this reloads the model.",
+			"This setting has no effect in the current speech engine. Local Phonon speech does not use the paced Kokoro thread setting.",
 	},
 });
 
@@ -164,7 +164,7 @@ export const cfgTtsPacingMargin = register({
 		group: "Services",
 		label: "Paced Kokoro: safety margin",
 		description:
-			"Start preparing the next piece of paced Kokoro speech this many milliseconds before its predicted deadline. Raise this if playback pauses between pieces; it starts more work sooner.",
+			"This setting has no effect in the current speech engine. Local Phonon speech does not use Kokoro pacing.",
 	},
 });
 export const cfgTtsSegmentMin = register({
@@ -176,7 +176,7 @@ export const cfgTtsSegmentMin = register({
 		group: "Services",
 		label: "Paced Kokoro: minimum segment",
 		description:
-			"For paced Kokoro speech, wait for at least this many characters before choosing a natural place to split most pieces. A larger value can produce longer pieces. The first and final pieces may be shorter.",
+			"Set the minimum characters for preferred breaks in local TTS files and explicit spoken replies. The first and final segments can be shorter.",
 	},
 });
 export const cfgTtsSegmentMax = register({
@@ -188,7 +188,7 @@ export const cfgTtsSegmentMax = register({
 		group: "Services",
 		label: "Paced Kokoro: maximum segment",
 		description:
-			"Aim to split paced Kokoro speech into pieces no longer than this many characters. Quoted or bracketed phrases and long words stay together, so a piece can be longer. Values are limited to 40–280.",
+			"Set the target maximum (40–280 characters) for local TTS files and explicit spoken replies. A quoted phrase, bracketed phrase or long word can exceed it.",
 	},
 });
 export const cfgTtsSegmentFirst = register({
@@ -200,7 +200,7 @@ export const cfgTtsSegmentFirst = register({
 		group: "Services",
 		label: "Paced Kokoro: first segment",
 		description:
-			"Set the target length in characters of the first piece of paced Kokoro speech. A shorter first piece can start speaking sooner. This target cannot exceed the maximum segment length.",
+			"Set the character target for the first segment of local TTS files and explicit spoken replies. The target cannot exceed the regular maximum.",
 	},
 });
 export const cfgTtsSegmentWords = register({
@@ -212,7 +212,7 @@ export const cfgTtsSegmentWords = register({
 		group: "Services",
 		label: "Paced Kokoro: hard word target",
 		description:
-			"Set a fallback word-count target for splitting paced Kokoro speech when no preferred natural break fits. Quoted or bracketed phrases and long words stay together, so the target is not a hard limit.",
+			"Set a word-count target for splits in local TTS files and explicit spoken replies. It can be exceeded to keep a quote or bracketed phrase together.",
 	},
 });
 export const cfgTtsSegmentSentences = register({

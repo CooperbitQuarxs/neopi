@@ -30,6 +30,6 @@ export const cfgStreamRedactPatterns = register({
 		group: "Stream",
 		label: "Extra Redaction Patterns",
 		description:
-			"Add regular expressions to hide matching text from individual rows of the live stream, in addition to built-in secret checks. Invalid patterns are skipped. Check the stream before sharing sensitive work.",
+			"Hide matching text in each streamed row in addition to built-in checks. Invalid regular expressions are skipped. Check the stream before sharing sensitive work.",
 	},
 });

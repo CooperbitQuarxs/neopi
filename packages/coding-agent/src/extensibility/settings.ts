@@ -163,7 +163,7 @@ export const cfgExtensionHandlersToolCallTimeoutMs = register({
 		tab: "tools",
 		group: "Extensions",
 		label: "Tool Call Handler Timeout (ms)",
-		description: `Limit how many milliseconds an extension can spend deciding what to do with a tool call. If it times out, ${PRODUCT_NAME} blocks the call. Time waiting on a NeoPi dialog is not counted. Invalid values use 30 seconds.`,
+		description: `A pre-call hook that times out blocks the tool call. Set its budget in ms; time in a ${PRODUCT_NAME} dialog does not count. Invalid values use 30 seconds.`,
 	},
 });
 

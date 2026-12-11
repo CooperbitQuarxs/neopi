@@ -143,7 +143,7 @@ export const cfgHindsightAutoRetain = register({
 		group: "Hindsight",
 		label: "Hindsight Auto Retain",
 		description:
-			"Periodically send transcript content to the selected Hindsight server, and again at session boundaries. Turn this off if those conversations should not be retained there automatically.",
+			"Send user and assistant text to the Hindsight server every configured number of user turns. Turning this off does not block manual saves or delete saved data.",
 		condition: "hindsightActive",
 	},
 });
@@ -266,7 +266,7 @@ export const cfgHindsightMentalModelsEnabled = register({
 		group: "Hindsight",
 		label: "Hindsight Mental Models",
 		description:
-			"Include existing curated Hindsight summaries in the session’s starting instructions. This reads them; the separate Auto-Seed option creates missing ones.",
+			"Fetch Hindsight summaries for the starting instructions. Startup can create the bank and, with auto-seeding on by default, missing built-in models.",
 		condition: "hindsightActive",
 	},
 });

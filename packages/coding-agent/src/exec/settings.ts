@@ -135,7 +135,7 @@ export const cfgBashAllowCompoundCommands = register({
 		group: "Bash",
 		label: "Allow Compound Commands",
 		description:
-			"Check each command in a literal && chain against the shell approval rules. Unmatched commands still follow the normal approval policy and mode.",
+			"Apply allow rules per command in literal POSIX && chains. The chain needs an allow match for every command; deny, prompt and normal safety rules still apply.",
 	},
 });
 
@@ -161,7 +161,7 @@ export const cfgBashGitGuard = register({
 		group: "Bash",
 		label: "Git Guard",
 		description:
-			"Block git stash, destructive resets, and checkout, switch or restore outside merge or rebase conflicts in the main checkout. In a linked worktree, save uncommitted changes that would be discarded before running them.",
+			"Git builtin only: blocks switches and destructive operations in shared checkouts, except targeted conflict restores. Private worktrees/ovnfs save edits before discard or refuse.",
 	},
 });
 
@@ -176,7 +176,7 @@ export const cfgBashPatterns = register({
 		group: "Bash",
 		label: "Bash Approval Patterns",
 		description:
-			"Set ordered rules for which shell commands need approval. Each rule has match and approval fields; only * wildcards are supported. Use narrow patterns and check each rule’s approval result. A project rule cannot grant approvals beyond the operator’s policy.",
+			"Set ordered rules with match patterns (* wildcard) and an approval of allow, prompt, or deny. Project rules can’t override the operator’s deny or prompt rules.",
 	},
 });
 
@@ -189,7 +189,7 @@ export const cfgBashAllowedEnvVars = register({
 		group: "Bash",
 		label: "Bash Allowed Environment Variables",
 		description:
-			"List exact variable names that can precede a shell command without invalidating its matching allow rule. Any value for a listed name is accepted. Leave out names that change how a command runs or where it finds executables.",
+			"Ignore leading literal assignments with these exact names when matching allow rules. Values aren’t checked; exclude variables that change execution or executable lookup.",
 	},
 });
 
@@ -224,7 +224,7 @@ export const cfgBashDirenv = register({
 		group: "Bash",
 		label: "direnv Auto-Load",
 		description:
-			"Use this folder’s direnv environment in shell commands, so project tools are available. Only .envrc files you have already approved with direnv allow can run.",
+			"Load shell variables from the nearest .envrc if direnv trusts it, including paths on your direnv whitelist. NeoPi doesn’t approve files itself.",
 	},
 });
 
@@ -237,7 +237,7 @@ export const cfgBashDirenvLoadTimeoutMs = register({
 		group: "Bash",
 		label: "direnv Load Timeout (ms)",
 		description:
-			"Wait this many milliseconds for direnv to load the shell environment. Increase it for slow development environments. If it times out, shell work continues without values from that load.",
+			"Limit each direnv invocation in milliseconds. A shorter command timeout caps it; if direnv times out, the command continues without that load.",
 	},
 });
 

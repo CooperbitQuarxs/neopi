@@ -14,7 +14,7 @@ export const cfgTtsrEnabled = register({
 		group: "Rules (TTSR)",
 		label: "TTSR",
 		description:
-			"Watch streamed output for matching rules. A match can interrupt the reply or add a warning after it, depending on Interrupt Mode.",
+			"Check streaming output and tool arguments for rules, and allow judged rules. Matches can interrupt a reply, block a tool call, or warn the agent.",
 	},
 });
 
@@ -28,7 +28,7 @@ export const cfgTtsrJudge = register({
 		group: "Rules (TTSR)",
 		label: "Judged Rules",
 		description:
-			"Ask the judge role about completed replies, reasoning and tool calls for rules written as questions. A yes adds the rule as a warning. Auto needs a native judge.",
+			"Question rules send eligible reply text, reasoning, or tool arguments to the judge. Auto requires a native judge; violations warn without interrupting.",
 		options: [
 			{
 				value: "auto",
@@ -51,7 +51,7 @@ export const cfgTtsrContextMode = register({
 		group: "Rules (TTSR)",
 		label: "TTSR Context Mode",
 		description:
-			"If a rule interrupts a reply, keep or discard the unfinished output when continuing the conversation.",
+			"Keep or drop the interrupted reply from the model's retry context. This does not delete it from the session log.",
 	},
 });
 
@@ -65,7 +65,7 @@ export const cfgTtsrInterruptMode = register({
 		group: "Rules (TTSR)",
 		label: "TTSR Interrupt Mode",
 		description:
-			"Choose what may interrupt a reply: text and reasoning, tool arguments, both, or neither. With Never, add the warning only after the reply finishes.",
+			"Choose the default interruption scope: text and reasoning, tool calls, both, or neither. Individual rules can override it; matches can still add warnings.",
 		options: [
 			{ value: "always", label: "always", description: "Interrupt on prose and tool streams" },
 			{ value: "prose-only", label: "prose-only", description: "Interrupt only on reply/thinking matches" },
@@ -96,7 +96,8 @@ export const cfgTtsrRepeatGap = register({
 		tab: "context",
 		group: "Rules (TTSR)",
 		label: "TTSR Repeat Gap",
-		description: "In After gap mode, how many messages must pass before the same rule can fire again.",
+		description:
+			"For rules that repeat after a gap, count this many model turns after the warning lands before the same rule can fire again.",
 		options: [
 			{ value: "5", label: "5 messages" },
 			{ value: "10", label: "10 messages" },
@@ -128,7 +129,7 @@ export const cfgTtsrDisabledRules = register({
 		group: "Rules (TTSR)",
 		label: "Disabled Rules",
 		description:
-			"List the names of stream rules NeoPi should not load, whether bundled or custom. Use this to turn off individual rules without disabling the rest.",
+			"List exact names of bundled or custom rules to exclude from streaming checks, always-on instructions, and the rulebook. This does not delete rule files.",
 	},
 });
 

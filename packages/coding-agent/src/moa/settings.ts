@@ -66,7 +66,7 @@ export const cfgMoaConversationBudgetTokens = register({
 		group: "Mixture of Agents",
 		label: "Mixture Conversation Budget",
 		description:
-			"Choose the token budget for earlier conversation available to a mixture run. Lower values save prompt space but can leave members with less background; templates decide whether to use it.",
+			"Cap earlier conversation for mixture handoffs. Templates decide whether to include it. Lower values save prompt space but give members less context.",
 	},
 });
 
@@ -79,7 +79,7 @@ export const cfgMoaBudgetUsd = register({
 		group: "Mixture of Agents",
 		label: "Mixture Budget (USD)",
 		description:
-			"Set the default USD spending threshold per run window that triggers the mixture’s normal limit action. A mixture can override it; 0 disables this threshold. The separate lifetime cap still applies. Checks occur between steps, so a call can exceed it.",
+			"Default USD threshold for the limit action in each run window. A mixture can override it; a call can exceed it. 0 turns it off, not the lifetime cap.",
 	},
 });
 
@@ -105,7 +105,7 @@ export const cfgMoaWallClockMinutes = register({
 		group: "Mixture of Agents",
 		label: "Mixture Time Limit",
 		description:
-			"Choose the default wall-clock minutes per mixture run window before its normal limit action. A mixture can set its own time limit; the deadline also applies to calls.",
+			"Default minutes per run window before the limit action. A mixture can override it. The deadline can interrupt regular calls, but not the final limit-action call.",
 	},
 });
 
@@ -119,7 +119,7 @@ export const cfgMoaOnLimit = register({
 		group: "Mixture of Agents",
 		label: "Mixture Limit Action",
 		description:
-			"When a normal time, step or spending limit is reached, stop, pause for a later resume, or ask a final model. The latter requires a final model in each mixture using this default and may stop instead of repeating the same final model. Hard limits always stop.",
+			"At a normal limit, stop, pause, or judge using a configured final model. If that model ran last, stop instead. Hard caps always stop the run.",
 	},
 });
 
@@ -158,7 +158,7 @@ export const cfgMoaTranscriptBudgetTokens = register({
 		group: "Mixture of Agents",
 		label: "Mixture Transcript Budget",
 		description:
-			"Choose the default token budget for earlier mixture output passed in handoffs. A handoff can override it; when over budget, it can omit or summarize older steps while keeping the latest two verbatim, which may themselves exceed the budget.",
+			"Set the default budget for folding prior mixture output. The newest two steps stay verbatim even over budget, but the separate part limit can still trim them.",
 	},
 });
 
@@ -171,6 +171,6 @@ export const cfgMoaSummaryModel = register({
 		group: "Mixture of Agents",
 		label: "Mixture Summary Model",
 		description:
-			"Choose the model or model role that summarizes earlier steps for mixture handoffs configured to use summaries. Faster models can reduce time and cost; the selector must resolve to an allowed non-mixture model.",
+			"Choose the model or role that summarizes earlier mixture steps when the handoff asks for a summary. It must resolve to an allowed model that is not a mixture.",
 	},
 });

@@ -24,7 +24,7 @@ export const cfgIrcOperatorHandle = register({
 		group: "Messaging",
 		label: "IRC Operator Handle",
 		description:
-			"Choose the name agents use to message you. Messages you send from /irc or the IRC client use this name. Restart NeoPi to change it; blank uses Operator.",
+			"Your name for sending and receiving IRC messages. A taken name or all prevents registration. Restart NeoPi to apply changes; blank uses Operator.",
 	},
 });
 
@@ -49,7 +49,7 @@ export const cfgIrcOperatorDirectMessages = register({
 		group: "Messaging",
 		label: "Receive IRC Direct Messages",
 		description:
-			"Let agents send private messages directly to you. Turn it off to refuse those messages without leaving rooms or disabling room messages.",
+			"Allow direct IRC messages to you. Turning this off rejects delivery, but attempts can still appear in history. Room messages and broadcasts are unaffected.",
 	},
 });
 
@@ -88,7 +88,7 @@ export const cfgIrcRelayToMainTranscript = register({
 		group: "Messaging",
 		label: "Announce Agent-to-Agent IRC",
 		description:
-			"Send messages between other agents to live voice, event sounds and connected clients. Turn it off for fewer interruptions. Those messages stay in IRC Traffic and do not appear as main transcript cards either way.",
+			"Relay IRC to live voice, sounds and connected clients when the main agent isn’t a participant. Off leaves delivery, incoming operator DMs and Traffic unchanged.",
 	},
 });
 effect(cfgIrcRelayToMainTranscript, setIrcRelayToMainTranscript);
@@ -102,7 +102,7 @@ export const cfgIrcHistoryMaxEntries = register({
 		group: "Messaging",
 		label: "IRC History Size",
 		description:
-			"Keep up to this many recent IRC delivery records for each primary session, including failed sends. A larger limit keeps more history; older records drop first.",
+			"Limit recent IRC delivery records per session, including failed sends. Zero uses 1000. Older records can remain on disk until the IRC log is compacted.",
 		options: [
 			{ value: "200", label: "200" },
 			{ value: "1000", label: "1000" },

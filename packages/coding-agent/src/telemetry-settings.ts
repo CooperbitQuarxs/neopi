@@ -29,7 +29,7 @@ export const cfgTelemetryAgentContext = register({
 		group: "Privacy",
 		label: "Agent Context Telemetry",
 		description:
-			"Choose how much local context-usage information the running agent can inspect: none, totals, or a detailed breakdown including costs and agents. Off by default.",
+			"Send context telemetry to the model without saving it in the transcript. “minimal” includes usage and headroom; “full” adds costs and agent details. Default: “off”.",
 	},
 });
 
@@ -44,7 +44,7 @@ export const cfgTelemetryToolResults = register({
 		group: "Privacy",
 		label: "Tool Result Telemetry",
 		description:
-			"Choose how much tool-result telemetry to include: none, a summary or full detail. This is independent of the context-usage setting and is off by default.",
+			"Send tool name, error status and duration with new results. “full” sends runtime context even if agent context telemetry is off. “off” does not hide tool output.",
 	},
 });
 
@@ -70,7 +70,7 @@ export const cfgUsageNoticesEnabled = register({
 		group: "Privacy",
 		label: "Usage and Context Notices",
 		description:
-			"Notify when quota use or conversation context crosses the configured levels. Uses cached usage data without forcing provider refreshes.",
+			"Notify when quota use or conversation context crosses a threshold. Uses cached usage when fresh; missing or stale data can trigger a provider request.",
 	},
 });
 

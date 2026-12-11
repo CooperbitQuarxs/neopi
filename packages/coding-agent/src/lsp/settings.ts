@@ -2,7 +2,6 @@
  * Settings declared by this domain (see `config/registry.ts`). Declaration order is the
  * settings-panel order; `config/all-settings.ts` registers every domain.
  */
-import { APP_NAME } from "@oh-my-pi/pi-utils";
 import { register } from "../config/registry";
 
 // LSP
@@ -41,7 +40,7 @@ export const cfgLspShared = register({
 		group: "LSP",
 		label: "Shared Language Servers",
 		description:
-			"While another NeoPi instance in the project is running, keep a released language server ready for reuse. Each active connection has its own server; if the broker is unavailable, use a private server.",
+			"Reuse matching idle servers in the same project via NeoPi’s broker. Active connections get separate servers; if the broker is unavailable, launch normally.",
 	},
 });
 
@@ -102,7 +101,7 @@ export const cfgLspRequestTimeout = register({
 		group: "LSP",
 		label: "Request Timeout",
 		description:
-			"Default seconds to wait for a language server to reply; late post-edit diagnostics wait at least this long. Increase it for slow startup; individual lsp calls can choose another timeout.",
+			"Default wait in seconds for project-aware diagnostics. It can extend lsp calls and late diagnostics after edit/write; each lsp call can set its own timeout.",
 		options: [
 			{ value: "10", label: "10 seconds", description: "Default" },
 			{ value: "20", label: "20 seconds" },

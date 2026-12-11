@@ -20,7 +20,7 @@ export const cfgMemoryBackend = register({
 		group: "General",
 		label: "Memory Backend",
 		description:
-			"Choose how the agent stores and recalls memories across sessions. Off disables these backends, not the separate Chronicler.",
+			"Choose which backend stores and recalls memories across sessions. Off does not delete saved memories or disable Chronicler capture.",
 		options: [
 			{ value: "off", label: "Off", description: "No memory subsystem runs" },
 			{ value: "local", label: "Local", description: "Local rollout summarisation pipeline (memory_summary.md)" },

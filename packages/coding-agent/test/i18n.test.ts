@@ -2,7 +2,8 @@ import { afterEach, describe, expect, test, vi } from "bun:test";
 import * as i18n from "@oh-my-pi/pi-utils/i18n";
 import { getCatalog, getLocale, setLocale, t } from "@oh-my-pi/pi-utils/i18n";
 import { sanitizeErrorLine } from "@oh-my-pi/pi-tui/chrome/error-block";
-import { getSettingDef, type SettingsDisplayEntry } from "@oh-my-pi/pi-tui/overlays/settings-defs";
+import { getAllSettingDefs, getSettingDef, type SettingsDisplayEntry } from "@oh-my-pi/pi-tui/overlays/settings-defs";
+import { wrapTextWithAnsi } from "@oh-my-pi/pi-tui/utils";
 import { createSettingsHost } from "../src/config/settings-ui";
 import { cfgLanguage } from "../src/modes/settings";
 
@@ -85,9 +86,7 @@ describe("localization catalogs", () => {
 		setLocale("es");
 		const spanish = getSettingDef(entries, path);
 		expect(spanish?.description).toContain("lecturas de archivos de texto locales");
-		expect(spanish?.description).toContain(
-			"no adelanta escrituras, solicitudes de red ni lanzamientos de subagentes",
-		);
+		expect(spanish?.description).toContain("No adelanta escrituras, solicitudes de red ni subagentes");
 		expect(spanish).toMatchObject({ path, type: "boolean", defaultValue: false });
 	});
 
@@ -98,6 +97,57 @@ describe("localization catalogs", () => {
 		expect(entries.some(entry => entry.path === path)).toBe(true);
 		expect(i18n.getCatalogOverrides()[`settings.setting.${path}.description`]).toContain("gasto");
 		expect(getSettingDef(entries, path)).toBeUndefined();
+	});
+
+	test("explains that disabling cache requests does not prevent providers from caching", () => {
+		const path = "providers.cacheRetention";
+		const { entries } = createSettingsHost();
+		const english = getSettingDef(entries, path);
+		expect(
+			english?.type === "submenu" && english.options.find(option => option.value === "none")?.description,
+		).toContain("Providers may still cache automatically");
+
+		setLocale("es");
+		const spanish = getSettingDef(entries, path);
+		expect(
+			spanish?.type === "submenu" && spanish.options.find(option => option.value === "none")?.description,
+		).toContain("Los proveedores aún pueden usar caché automáticamente");
+	});
+
+	test("fits Settings descriptions in three lines at 80 columns in both locales", () => {
+		// Existing Spanish help outside the copy pass; the Settings layout work will give it room.
+		const inheritedSpanishOverflow: Record<string, true> = {
+			"disassembler.idleCloseSec": true,
+			"extensionRenderers.transcriptPresenters": true,
+			"mnemopi.embeddingQueryPrefix": true,
+			"mnemopi.embeddingVariant": true,
+			"out.enabled": true,
+			"providers.muse-code.storeResponses": true,
+			"stt.wake.suppressWhileSpeaking": true,
+			"task.enableLsp": true,
+			"tui.colorfulMarkdown": true,
+			"tui.motion": true,
+		};
+		const overflow: string[] = [];
+		// Settings uses four columns for the frame and four for the help inset.
+		const helpWidth = 80 - 4 - 4;
+		for (const locale of i18n.LOCALES) {
+			setLocale(locale);
+			const entries = createSettingsHost().entries.map(entry => ({ ...entry, descriptionSuffix: undefined }));
+			const defs = new Map(getAllSettingDefs(entries).map(def => [def.path, def]));
+			const overrides = i18n.getCatalogOverrides(locale);
+			for (const entry of entries) {
+				if (!entry.ui || (locale === "es" && Object.hasOwn(inheritedSpanishOverflow, entry.path))) continue;
+				// Hidden controls also carry help; the panel cannot project them into definitions yet.
+				const key = `settings.setting.${entry.path}.description`;
+				const description =
+					defs.get(entry.path)?.description ??
+					(locale !== "en" && overrides[key] ? t(key, entry.descriptionValues) : entry.ui.description);
+				const rows = wrapTextWithAnsi(description, helpWidth).length;
+				if (rows > 3) overflow.push(`${locale}: ${entry.path} (${rows} rows)`);
+			}
+		}
+		expect(overflow).toEqual([]);
 	});
 
 	test("localizes the empty error fallback without translating provider error text", () => {

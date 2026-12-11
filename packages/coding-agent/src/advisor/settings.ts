@@ -37,7 +37,7 @@ function deliverySetting(severity: "nit" | "concern" | "blocker", defaultTiming:
 			group: "Advisor",
 			label: `Advisor ${severity.charAt(0).toUpperCase()}${severity.slice(1)} Delivery`,
 			description:
-				"When the main agent gets notes of this severity: at the end of its run or after a completed tool call. Neither option cancels work.",
+				"On yield waits for the run to end. Next tool call delivers at a safe boundary without cancelling work, even if there is no tool call.",
 			options: [
 				{ value: "on-yield", label: "On yield" },
 				{ value: "next-tool-call", label: "Next tool call" },
@@ -146,7 +146,7 @@ export const cfgAdvisorSyncBacklog = register({
 		group: "Advisor",
 		label: "Advisor Sync Backlog",
 		description:
-			"Let advisors catch up before the main agent continues. A numeric threshold waits at most 30 seconds; Strict waits for all scheduled reviews without a time limit. Abort, failure or disposal releases the wait.",
+			"Wait only for advisors scheduled at this boundary. Numeric modes wait up to 30 seconds for backlog to drop below the threshold; strict has no timeout.",
 		condition: "advisorEnabled",
 	},
 });
@@ -161,7 +161,7 @@ export const cfgAdvisorImmuneTurns = register({
 		group: "Advisor",
 		label: "Advisor Immune Turns",
 		description:
-			"After an advisor concern or blocker triggers the cooldown, route further concerns as non-interrupting asides for this many main-agent turns. Blockers are exempt.",
+			"After advice redirects the main agent, keep non-blocking notes as asides for this many turns, or save them if the agent is idle. 0 disables the cooldown.",
 		options: [
 			{ value: "0", label: "0 steps", description: "No cooldown." },
 			{ value: "1", label: "1 step" },
@@ -206,7 +206,7 @@ export const cfgAdvisorReviewMode = register({
 		group: "Advisor",
 		label: "Advisor Review Mode",
 		description:
-			"Without a WATCHDOG.yml advisor roster, review each eligible main-agent turn or wait until the agent gives its final answer.",
+			"For the default advisor, Every turn reviews each eligible update; Agent end reviews when the agent is about to yield. Configured advisors have their own cadence.",
 		options: [
 			{ value: "turn", label: "Every turn", description: "Review every primary update (tool-call round)." },
 			{ value: "agent-end", label: "Agent end", description: "Review only at final yields (once per run)." },
@@ -225,7 +225,7 @@ export const cfgAdvisorReviewInterval = register({
 		group: "Advisor",
 		label: "Advisor Review Interval",
 		description:
-			"Without a WATCHDOG.yml advisor roster, review every Nth eligible update. 1 reviews every update; skipped updates go into the next review.",
+			"Review every Nth eligible update for the default advisor. Skipped updates are batched for a later review. Configured advisors have their own interval.",
 		options: [
 			{ value: "1", label: "Every eligible update", description: "Default." },
 			{ value: "2", label: "Every 2nd" },
@@ -268,7 +268,7 @@ export const cfgAdvisorEvictStaleResults = register({
 		group: "Advisor",
 		label: "Advisor Evict Stale Results",
 		description:
-			"Before a new review, replace the advisor’s read, grep and glob results from older reviews with short placeholders. Keep the latest review intact.",
+			"Shrink advisor context by replacing some older read, grep and glob results when savings justify it. The last review’s tool results are kept.",
 		condition: "advisorEnabled",
 	},
 });

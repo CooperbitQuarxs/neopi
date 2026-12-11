@@ -77,7 +77,7 @@ export const cfgLiveDelegationDelivery = register({
 		group: "Services",
 		label: "Live Handoff Delivery",
 		description:
-			"When live voice hands a request to the main agent, steer current work, queue it for the next yield, or interrupt and restart. Changes affect the next handoff.",
+			"Choose how the next live handoff reaches the main agent: steer without cancelling, queue until it yields, or interrupt and restart.",
 		options: [
 			{ value: "steer", label: "Steer without cancelling (default)" },
 			{ value: "followUp", label: "Queue for next yield" },
@@ -95,7 +95,7 @@ export const cfgLiveSuppressDelegateKeyword = register({
 		group: "Services",
 		label: "Live Direct-Address Keyword",
 		description:
-			"Say this at the start to address the voice agent only; the main agent will not receive the request. Matching ignores case and punctuation. Leave blank to disable it.",
+			"Say this at the start to address only the voice agent. The main agent may still get the transcript. Matching ignores case and punctuation. Leave blank to disable it.",
 	},
 });
 
@@ -108,7 +108,7 @@ export const cfgLiveForceUtteranceKeyword = register({
 		group: "Services",
 		label: "Live Force-Utterance Keyword",
 		description:
-			"Say this anywhere in a finished utterance to hand it to the main agent. Addressing only the voice agent takes priority. Empty disables it.",
+			"Say this anywhere to delegate once speech is final. Direct address and block phrases take priority. Hold and quiet still apply. Leave blank to disable it.",
 	},
 });
 
@@ -121,7 +121,7 @@ export const cfgLiveHoldMode = register({
 		group: "Services",
 		label: "Live Hold Mode",
 		description:
-			"Hold unsent speech until you submit or force a handoff. A reply already playing is not interrupted.",
+			"Pause new voice replies and handoffs until you submit or force a handoff. This does not mute your microphone or interrupt a reply already playing.",
 	},
 });
 
@@ -137,7 +137,7 @@ export const cfgLiveQuietFloorMs = register({
 		group: "Services",
 		label: "Live Quiet Floor (ms)",
 		description:
-			"Wait at least this many milliseconds after speaking or editing the composer before starting a new voice reply or handoff. Zero disables this wait.",
+			"Delay new voice replies and handoff delivery by this many milliseconds after speech or edits. A manual Interrupt and restart handoff can cancel work sooner. 0 disables the wait.",
 		options: [
 			{ value: "0", label: "Disabled (default)" },
 			{ value: "2000", label: "2000 ms" },
@@ -155,7 +155,7 @@ export const cfgLiveForceDelegateKeyword = register({
 		group: "Services",
 		label: "Live Force-Delegate Keyword",
 		description:
-			"End the composer text with this phrase to send it to the main agent after the configured silence. Empty disables it.",
+			"End the composer text or live transcript with this phrase to force a handoff after the required silence. Voice-only speech stays out. Leave blank to disable it.",
 	},
 });
 
@@ -168,7 +168,7 @@ export const cfgLiveBlockDelegateKeyword = register({
 		group: "Services",
 		label: "Live Block-Delegate Keyword",
 		description:
-			"If a finished spoken request contains this phrase, keep it with the voice agent instead of sending it to the main agent. Empty disables it.",
+			"Keep finalized speech or live composer submissions containing this phrase out of handoffs to the main agent. Leave blank to disable it. Changes apply when you restart live voice.",
 	},
 });
 
@@ -181,7 +181,7 @@ export const cfgLiveSubmitKeyword = register({
 		group: "Services",
 		label: "Live Submit Keyword",
 		description:
-			"End a request with this phrase to release it after the silence interval. The voice agent can answer or hand it off; the phrase does not force delegation. Empty disables it.",
+			"Setting a phrase holds new voice input until submission, even with Hold Mode off. End a request with it to submit after the required silence, without forcing a handoff.",
 	},
 });
 
@@ -197,7 +197,7 @@ export const cfgLiveSubmitSilenceMs = register({
 		group: "Services",
 		label: "Live Submit Silence (ms)",
 		description:
-			"How many milliseconds speech and typing must stay quiet before a trailing submit or force-delegate phrase takes effect. Speech must be finalized first.",
+			"Milliseconds of silence before a trailing submit or force-delegate phrase runs. Speech must be final, and the quiet floor still applies if it is longer.",
 		options: [
 			{ value: "0", label: "Immediately" },
 			{ value: "500", label: "500 ms" },

@@ -10,7 +10,7 @@ export const cfgGhidraInstallDir = register({
 		group: "Ghidra",
 		label: "Ghidra Install Dir",
 		description:
-			"Path to a Ghidra 12+ installation containing Ghidra/application.properties. Leave blank to check $GHIDRA_INSTALL_DIR and installed copies or download a managed one.",
+			"Choose an existing Ghidra 12+ install with PyGhidra. An invalid path fails. Leave blank to check $GHIDRA_INSTALL_DIR, find an install, or download one.",
 	},
 });
 

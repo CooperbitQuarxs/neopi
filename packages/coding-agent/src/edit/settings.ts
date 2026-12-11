@@ -78,7 +78,7 @@ export const cfgEditFuzzyMatch = register({
 		group: "Editing",
 		label: "Fuzzy Match",
 		description:
-			"Allow replacement edits to match text with small whitespace differences instead of requiring an exact match.",
+			"Allow replace and patch edits to match similar text when no exact match exists, even if more than whitespace differs. Turning this off still allows some normalization in patch.",
 	},
 });
 
@@ -98,7 +98,7 @@ export const cfgEditFuzzyThreshold = register({
 		group: "Editing",
 		label: "Fuzzy Match Threshold",
 		description:
-			"How closely text must match before a fuzzy replacement is allowed, from 0 to 1. Higher is stricter.",
+			"Similarity from 0 to 1 for fuzzy matching in replace and some patch edits. Higher is stricter, but patch can retry at 0.92.",
 		options: [
 			{ value: "0.85", label: "0.85", description: "Lenient" },
 			{ value: "0.90", label: "0.90", description: "Moderate" },
@@ -129,7 +129,7 @@ export const cfgEditRecoverInlineEdits = register({
 		group: "Editing",
 		label: "Recover Inline Edit Payloads",
 		description:
-			"Treat a valid edit written into the model’s reply as a tool request instead of leaving it as plain text.",
+			"In Sloppy mode, convert a valid Sloppy edit in a normally finished reply with no tool calls into an edit call. Normal validation and approval still apply.",
 	},
 });
 
@@ -166,7 +166,7 @@ export const cfgEditBlackboxEnabled = register({
 		group: "Editing",
 		label: "Record Parse Regressions",
 		description:
-			"If an edit introduces a syntax parse failure, save the complete before-and-after source, model and edit arguments in edit-blackbox.jsonl in your agent directory. Leave off if you do not want this source retained.",
+			"If an edit breaks syntax, log full before-and-after source and edit details to edit-blackbox.jsonl in your agent folder. Large files are skipped; turning it off keeps old logs.",
 	},
 });
 
@@ -179,6 +179,6 @@ export const cfgEditAutoRepairEnabled = register({
 		group: "Editing",
 		label: "Auto-Repair Parse Regressions",
 		description:
-			"If an edit breaks previously valid syntax, ask the smol model to repair the affected region. This can send code in an extra request; the fix must parse and not simply undo the edit.",
+			"Send code around a syntax break to smol in potentially billable requests. Skip large files; apply only repairs that parse and don’t just undo the edit.",
 	},
 });

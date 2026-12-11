@@ -78,7 +78,7 @@ export const cfgEffortPolicyMode = register({
 		group: "Thinking",
 		label: "Effort Policy",
 		description:
-			"Choose how NeoPi picks reasoning effort when no exact level is requested: per-model rules, or the older low/medium/high hints and ceiling.",
+			"Configurable Effort uses model and role rules for implicit effort. Legacy Hints uses lo/med/hi for subagents and the legacy ceiling.",
 		options: [
 			{
 				value: "replacement",

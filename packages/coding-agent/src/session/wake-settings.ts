@@ -27,7 +27,7 @@ export const cfgAgentWake = register({
 		group: "Notifications",
 		label: "Notify Agent When...",
 		description:
-			"Choose what may wake an idle main agent, separately for normal inactivity and after a manual stop. Unchecked events can still reach its context; advisor rules still apply.",
+			"Choose which events can wake the main agent, separately for idle and after a manual stop. Other events can still add context; advisor rules apply.",
 		options: wakeChoices,
 	},
 });

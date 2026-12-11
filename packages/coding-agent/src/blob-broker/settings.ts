@@ -31,7 +31,7 @@ export const cfgImagesUrlsEnabled = register({
 		group: "Vision",
 		label: "Serve Images as URLs",
 		description:
-			"Publish outgoing images to your configured services so supported providers can fetch a link. If every backend or provider fetch fails, send the image inline instead.",
+			"May upload eligible images or share links. Treat hosted links as public. If a request fails before emitting content, NeoPi may try another route or send the image inline.",
 	},
 });
 
@@ -71,7 +71,7 @@ export const cfgImagesUrlsCommand = register({
 		group: "Vision",
 		label: "Image Upload Command",
 		description:
-			"Command and arguments used to publish an image. Put {file} where the image path belongs; {mime} and {ext} are optional. NeoPi uses the last URL printed on stdout, for example pasta -b -f {file}.",
+			"Run this command to upload images, without a shell. Include {file} for the path; {mime} and {ext} are optional. NeoPi uses the last URL on stdout.",
 	},
 });
 
@@ -84,7 +84,7 @@ export const cfgImagesUrlsPublicBaseUrl = register({
 		group: "Vision",
 		label: "Image URL Public Base",
 		description:
-			"Address the provider can reach to download published images. Required for the SSH route; optional when serving directly.",
+			"Enter an address the provider can reach. SSH and named-cloudflared require it. Direct serving can infer a local URL, which may not be reachable externally.",
 	},
 });
 
@@ -97,7 +97,7 @@ export const cfgImagesUrlsTtlHours = register({
 		group: "Vision",
 		label: "Image URL Lifetime (hours)",
 		description:
-			"Keep locally hosted image links available for this many hours after they were last sent. Resuming can renew the same link; 0 sets no time limit while the image service runs. Longer lifetimes keep shared images accessible longer.",
+			"Set hours before NeoPi-hosted links expire. Reuse can renew them; 0 removes the time limit. This does not delete remote uploads or copies.",
 	},
 });
 

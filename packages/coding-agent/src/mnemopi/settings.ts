@@ -42,7 +42,7 @@ export const cfgMnemopiScoping = register({
 		group: "Mnemopi",
 		label: "Mnemopi Scoping",
 		description:
-			"Choose where memories are shared. Global uses one collection; Per project keeps folders separate; Tagged writes here but can also recall shared memories.",
+			"Global uses a shared bank. Per project uses a bank for the working folder. Per project (tagged) saves there but also searches the shared bank.",
 		options: [
 			{
 				value: "global",
@@ -197,7 +197,7 @@ export const cfgMnemopiNoEmbeddings = register({
 		group: "Mnemopi",
 		label: "Mnemopi Disable Embeddings",
 		description:
-			"Use text matching instead of creating or searching numeric representations of meaning. Choose this to skip embedding work.",
+			"Skip embedding model work without deleting stored embeddings. This does not turn off separate model requests for memory extraction.",
 		condition: "mnemopiActive",
 	},
 });
@@ -227,7 +227,7 @@ export const cfgMnemopiEmbeddingApiUrl = register({
 		group: "Mnemopi",
 		label: "Mnemopi Embedding API URL",
 		description:
-			"OpenAI-compatible endpoint that receives memory text or search queries for remote embeddings. Storing memories in local SQLite does not keep those requests local.",
+			"A custom URL outside OpenRouter can send memory text and search queries to that server for embeddings, even when your embedding model usually runs locally.",
 		condition: "mnemopiActive",
 	},
 });
@@ -242,7 +242,7 @@ export const cfgMnemopiEmbeddingApiKey = register({
 		group: "Mnemopi",
 		label: "Mnemopi Embedding API Key",
 		description:
-			"Credential for remote embedding requests. With the default OpenRouter host, an existing OpenRouter login can supply it.",
+			"Remote embeddings send a Bearer key to the endpoint. If unset, Mnemopi can use a stored OpenRouter credential or a key from your environment instead.",
 		condition: "mnemopiActive",
 	},
 });
@@ -287,7 +287,7 @@ export const cfgMnemopiLlmMode = register({
 		group: "Mnemopi",
 		label: "Mnemopi LLM Mode",
 		description:
-			"Choose what extracts memories: no language model, the tiny role (or smol if unset), or an OpenAI-compatible remote endpoint.",
+			"None skips LLM extraction. Online (tiny) uses the memory role, with tiny or smol as fallbacks. Remote sends memory text to the configured endpoint.",
 		condition: "mnemopiActive",
 		options: [
 			{ value: "none", label: "None", description: "Disable Mnemopi LLM-backed extraction" },
