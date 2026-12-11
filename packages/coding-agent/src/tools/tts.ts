@@ -4,7 +4,7 @@
 import { type } from "@oh-my-pi/omptype";
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import type { Model } from "@oh-my-pi/pi-ai";
-import { MissingApiKeyError, ProviderHttpError } from "@oh-my-pi/pi-ai/error";
+import { MissingApiKeyError, ProviderHttpError, ValidationError } from "@oh-my-pi/pi-ai/error";
 import {
 	DEFAULT_XAI_VOICE_ID,
 	isSpeechApi,
@@ -253,7 +253,12 @@ export const ttsTool: CustomTool<typeof ttsSchema, TtsToolDetails> = {
 				throw new Error(`Unsupported speech model API: ${model.api}`);
 			} catch (error) {
 				if (signal?.aborted) throw error;
-				if (error instanceof MissingApiKeyError || error instanceof ProviderHttpError) {
+				// A transport's ValidationError means this model cannot serve the request (codec, rate); try the next.
+				if (
+					error instanceof MissingApiKeyError ||
+					error instanceof ProviderHttpError ||
+					error instanceof ValidationError
+				) {
 					failures.push(`${model.provider}/${model.id}: ${error.message}`);
 					continue;
 				}
