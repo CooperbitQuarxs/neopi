@@ -41,6 +41,7 @@ const authorModel = {
 } as typeof model;
 const registry = {
 	getAvailable: () => [model, authorModel],
+	getProviderModels: () => [model, authorModel],
 	hasConcreteAuth: () => true,
 	resolver: () => async () => "test-key",
 } as unknown as ModelRegistry;

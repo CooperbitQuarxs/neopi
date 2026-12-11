@@ -141,6 +141,12 @@ export interface JudgeDeps {
 	 * with role-value syntax; a selector matching nothing is logged once and ignored.
 	 */
 	leadModel?: string;
+	/**
+	 * The only provider any candidate may use, whatever its source (pinned candidates, the
+	 * `effort` or `judge` role chain, a lead model, the session fallback). Applied before dispatch;
+	 * when nothing qualifies the judgment fails as having no model rather than leaving the provider.
+	 */
+	allowedProvider?: string;
 }
 
 /** One attempt as observed by a backend wrapper, before {@link ChainJudge} stamps its purpose. */
@@ -805,6 +811,14 @@ export class ChainJudge implements Judge {
 	}
 
 	#resolveCandidates(request?: JudgmentRequest): RoleChainCandidate[] {
+		const candidates = this.#sourceCandidates(request);
+		const provider = this.#deps.allowedProvider;
+		return provider === undefined
+			? candidates
+			: candidates.filter(candidate => candidate.model.provider === provider);
+	}
+
+	#sourceCandidates(request?: JudgmentRequest): RoleChainCandidate[] {
 		if (this.#deps.candidates) return this.#deps.candidates;
 		const { settings, registry, sessionModel } = this.#deps;
 		if (this.#role === "effort") {
@@ -949,6 +963,7 @@ export class ChainJudge implements Judge {
 							onUsage: this.#deps.onUsage,
 							onContextFallback: this.#deps.onEffortDisclosure,
 							onEffortDisclosure: this.#deps.onEffortDisclosure,
+							allowedProvider: this.#deps.allowedProvider,
 						},
 					);
 					if (result) return result;

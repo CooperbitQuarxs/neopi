@@ -9,6 +9,7 @@
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { Api, Model } from "@oh-my-pi/pi-ai";
 import type { Effort } from "@oh-my-pi/pi-catalog/effort";
+import { getSupportedThinkingLevels } from "@oh-my-pi/pi-catalog/model-thinking";
 import type { AuthorRoute, AuthorTarget } from "@oh-my-pi/pi-tui/overlays/author-generation";
 import {
 	AUTO_THINKING,
@@ -45,7 +46,7 @@ export const AUTHOR_ROLE = "agent-author";
 export interface AuthorTargetOptions {
 	settings: Settings;
 	modelRegistry: ModelRegistry;
-	/** A structured run forces a tool call, so models without native tools are ineligible. */
+	/** Structured authoring requires native tool calls. */
 	structured: boolean;
 	/** The foreground session's provider; in offline mode, the only provider an author may use. */
 	sessionProvider?: string;
@@ -65,6 +66,21 @@ interface AuthorPlan {
 	origin: EffortOrigin;
 }
 
+function enabledChatModels(registry: Pick<ModelRegistry, "getAvailable">, settings: Settings): Model<Api>[] {
+	const available = registry.getAvailable();
+	const patterns = cfgEnabledModels.get(settings);
+	return patterns.length ? filterAvailableModelsByEnabledPatterns(available, patterns, settings) : available;
+}
+
+function eligibleAuthorModels(enabled: Model<Api>[], settings: Settings, sessionProvider?: string): Model<Api>[] {
+	const offline = cfgOffline.get(settings);
+	if (offline && !sessionProvider) return [];
+	const accepts = getRoleInfo(AUTHOR_ROLE, settings).accepts;
+	return enabled.filter(
+		model => accepts(model) && !isMixtureModel(model) && (!offline || model.provider === sessionProvider),
+	);
+}
+
 /**
  * Models eligible to author: enabled, available chat models the role accepts, never mixtures,
  * tool-capable when structured. Offline, only the session's own provider (none when unknown).
@@ -75,19 +91,8 @@ export function getAuthorModels(
 	structured: boolean,
 	sessionProvider?: string,
 ): Model<Api>[] {
-	const offline = cfgOffline.get(settings);
-	if (offline && !sessionProvider) return [];
-	const accepts = getRoleInfo(AUTHOR_ROLE, settings).accepts;
-	const available = registry.getAvailable();
-	const patterns = cfgEnabledModels.get(settings);
-	const enabled = patterns.length ? filterAvailableModelsByEnabledPatterns(available, patterns, settings) : available;
-	return enabled.filter(
-		model =>
-			accepts(model) &&
-			!isMixtureModel(model) &&
-			(!structured || model.supportsTools !== false) &&
-			(!offline || model.provider === sessionProvider),
-	);
+	const eligible = eligibleAuthorModels(enabledChatModels(registry, settings), settings, sessionProvider);
+	return structured ? eligible.filter(model => model.supportsTools !== false) : eligible;
 }
 
 function selectionFromLevel(level: ConfiguredThinkingLevel | undefined): EffortSelection | undefined {
@@ -95,7 +100,7 @@ function selectionFromLevel(level: ConfiguredThinkingLevel | undefined): EffortS
 	return level === undefined ? undefined : { mode: "fixed", level };
 }
 
-function planRole(options: AuthorTargetOptions, pool: Model<Api>[]): AuthorPlan {
+function planRole(options: AuthorTargetOptions, pool: Model<Api>[], startupModels: Model<Api>[]): AuthorPlan {
 	const { settings } = options;
 	const configured = settings.getModelRole(AUTHOR_ROLE)?.trim();
 	// A bare Default alias inherits Default whole; a suffixed alias states its own effort.
@@ -107,6 +112,7 @@ function planRole(options: AuthorTargetOptions, pool: Model<Api>[]): AuthorPlan 
 	const resolved = resolveModelRoleValue(formatModelRoleAlias(AUTHOR_ROLE), pool, {
 		settings,
 		matchPreferences: getModelMatchPreferences(settings),
+		providerCatalog: provider => options.modelRegistry.getProviderModels(provider),
 	});
 	const configuredDefault = inheritsDefault ? settings.getModelRole("default")?.trim() : undefined;
 	if (!resolved.model) {
@@ -119,8 +125,12 @@ function planRole(options: AuthorTargetOptions, pool: Model<Api>[]): AuthorPlan 
 	}
 	// An unconfigured Default role uses the same baseline as startup.
 	const model =
-		resolved.model ?? pickDefaultAvailableModel(pool, provider => options.modelRegistry.hasConcreteAuth(provider));
+		resolved.model ??
+		pickDefaultAvailableModel(startupModels, provider => options.modelRegistry.hasConcreteAuth(provider));
 	if (!model) throw new Error(t("authorGeneration.errors.noModel"));
+	if (!resolved.model && !pool.includes(model)) {
+		throw new Error(t("authorGeneration.errors.modelUnavailable", { selector: formatModelStringWithRouting(model) }));
+	}
 	const saved = settings.getRoleEffortSelection(AUTHOR_ROLE);
 	if (saved && saved.mode !== "inherit") return { model, selection: saved, origin: "role" };
 	if (inheritsDefault) {
@@ -138,6 +148,9 @@ function planRole(options: AuthorTargetOptions, pool: Model<Api>[]): AuthorPlan 
 function planOnce(pool: Model<Api>[], selector: string, effort: ConfiguredThinkingLevel): AuthorPlan {
 	const model = resolveExactModelIdentity(selector, { getAvailable: () => pool });
 	if (!model) throw new Error(t("authorGeneration.errors.modelUnavailable", { selector }));
+	if (effort === ThinkingLevel.Off && !getSupportedThinkingLevels(model).includes(ThinkingLevel.Off)) {
+		throw new Error(t("authorGeneration.errors.offUnavailable", { selector }));
+	}
 	return { model, selection: selectionFromLevel(effort), origin: "caller" };
 }
 
@@ -146,8 +159,15 @@ function decide(
 	options: AuthorTargetOptions,
 	target: AuthorTarget | undefined,
 ): AuthorPlan & { decision: EffortDecision } {
-	const pool = getAuthorModels(options.modelRegistry, options.settings, options.structured, options.sessionProvider);
-	const planned = target?.kind === "once" ? planOnce(pool, target.selector, target.effort) : planRole(options, pool);
+	const enabled = enabledChatModels(options.modelRegistry, options.settings);
+	const pool = eligibleAuthorModels(enabled, options.settings, options.sessionProvider);
+	const planned =
+		target?.kind === "once" ? planOnce(pool, target.selector, target.effort) : planRole(options, pool, enabled);
+	if (options.structured && planned.model.supportsTools === false) {
+		throw new Error(
+			t("authorGeneration.errors.toolsUnavailable", { selector: formatModelStringWithRouting(planned.model) }),
+		);
+	}
 	return {
 		...planned,
 		decision: resolveImplicitEffort(options.settings, planned.model, planned.selection, planned.origin),
@@ -191,6 +211,7 @@ export async function resolveAuthorTarget(
 					model,
 					signal,
 					allowedEfforts: decision.candidates,
+					allowedProvider: cfgOffline.get(options.settings) ? options.sessionProvider : undefined,
 				},
 			);
 			level = classified && decision.candidates.includes(classified) ? classified : decision.candidates[0];

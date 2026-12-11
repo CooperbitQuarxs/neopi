@@ -163,7 +163,11 @@ export function createDefinitionGenerator<T extends object>(
 					signal: request.signal,
 					reasoning: author.reasoning,
 					disableReasoning: author.disableReasoning,
-					toolChoice: { type: "tool", name: "submit_definition" },
+					// Forcing a tool drops or lowers the selected reasoning on several wires (Anthropic, Bedrock,
+					// some OpenAI-compatible hosts), so a reasoning run leaves the choice open; the prompt and the
+					// single-call check below still require exactly one submission.
+					toolChoice:
+						model.reasoning && !author.disableReasoning ? undefined : { type: "tool", name: "submit_definition" },
 					maxTokens: Math.min(16_384, model.maxTokens ?? 16_384),
 					cacheRetention: "long",
 				},

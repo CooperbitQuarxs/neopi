@@ -7,9 +7,10 @@ import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { cfgOffline } from "../src/config/auxiliary-model-policy";
 import { getAuthorModels, previewAuthorTarget, resolveAuthorTarget } from "../src/config/author-target";
-import type { ModelRegistry } from "../src/config/model-registry";
+import { ModelRegistry } from "../src/config/model-registry";
 import { cfgEnabledModels } from "../src/config/model-settings";
 import { Settings, resetSettingsForTest } from "../src/config/settings";
+import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 
 function reasoningModel(id: string, provider = "test"): Model {
 	return {
@@ -39,8 +40,13 @@ describe("author target resolution", () => {
 	let dir: string;
 	let settings: Settings;
 	let models: Model[];
+	let catalog: Model[];
 	const registry = (): ModelRegistry =>
-		({ getAvailable: () => models, hasConcreteAuth: () => true }) as unknown as ModelRegistry;
+		({
+			getAvailable: () => models,
+			getProviderModels: (provider: string) => catalog.filter(model => model.provider === provider),
+			hasConcreteAuth: () => true,
+		}) as unknown as ModelRegistry;
 	const options = (structured = true, sessionProvider?: string) => ({
 		settings,
 		modelRegistry: registry(),
@@ -55,6 +61,7 @@ describe("author target resolution", () => {
 		resetSettingsForTest();
 		settings = await Settings.init({ inMemory: true, cwd: dir, agentDir: dir });
 		models = [primary, author, toolless, elsewhere];
+		catalog = models;
 	});
 	afterEach(async () => {
 		vi.restoreAllMocks();
@@ -117,6 +124,71 @@ describe("author target resolution", () => {
 		settings.setModelRole("agent-author", "test/missing");
 		expect(previewAuthorTarget(options())).toBeUndefined();
 		await expect(resolveAuthorTarget(options(), undefined, "brief")).rejects.toThrow();
+	});
+
+	test("a qualified assignment cannot be shadowed by another provider after credential loss", async () => {
+		const storage = createInMemoryAuthStorage();
+		try {
+			const registry = new ModelRegistry(storage, path.join(dir, "models.yml"), { settings });
+			const id = "author-bound/first";
+			for (const [provider, modelId] of [
+				["author-bound", "first"],
+				["author-mirror", id],
+			] as const) {
+				const definition = {
+					id: modelId,
+					name: modelId,
+					contextWindow: 32_768,
+					maxTokens: 8192,
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+				};
+				registry.registerProvider(provider, {
+					api: "openai-completions",
+					baseUrl: "https://example.test/v1",
+					apiKey: "fixture-config-key",
+					models: [{ ...definition, input: ["text"] }],
+				});
+			}
+			const scoped = { ...options(), modelRegistry: registry };
+			settings.setModelRole("agent-author", `${id}:high`);
+			expect(await resolveAuthorTarget(scoped, undefined, "brief")).toMatchObject({
+				model: { provider: "author-bound", id: "first" },
+			});
+
+			storage.keys.removeConfig("author-bound");
+			expect(registry.getAvailable().some(model => model.provider === "author-bound")).toBe(false);
+			expect(registry.getAvailable().some(model => model.provider === "author-mirror" && model.id === id)).toBe(
+				true,
+			);
+			expect(previewAuthorTarget(scoped)).toBeUndefined();
+			await expect(resolveAuthorTarget(scoped, undefined, "brief")).rejects.toThrow("Agent author role");
+			settings.setModelRole("agent-author", "@default");
+			settings.setModelRole("default", id);
+			await expect(resolveAuthorTarget(scoped, undefined, "brief")).rejects.toThrow("Default role");
+			settings.setModelRole("agent-author", `author-mirror/${id}`);
+			expect(await resolveAuthorTarget(scoped, undefined, "brief")).toMatchObject({
+				model: { provider: "author-mirror", id },
+			});
+		} finally {
+			storage.close();
+		}
+	});
+
+	test("a structured run does not replace a tool-less startup baseline", async () => {
+		models = [{ ...toolless, isProviderDefault: true }, primary];
+		catalog = models;
+		expect(await resolveAuthorTarget(options(false), undefined, "brief")).toMatchObject({ model: models[0] });
+		expect(previewAuthorTarget(options(true))).toBeUndefined();
+		await expect(resolveAuthorTarget(options(true), undefined, "brief")).rejects.toThrow("cannot call tools");
+	});
+
+	test("a one-run Off override cannot be dispatched to a mandatory-reasoning model", async () => {
+		const mandatory = { ...author, thinking: { ...author.thinking!, requiresEffort: true } };
+		models = [mandatory];
+		catalog = models;
+		const target = { kind: "once", selector: "test/author", effort: "off" } as const;
+		expect(previewAuthorTarget(options(), target)).toBeUndefined();
+		await expect(resolveAuthorTarget(options(), target, "brief")).rejects.toThrow("does not support Off");
 	});
 
 	test("a one-off pair uses its exact model and rejects an effort the model no longer supports", async () => {

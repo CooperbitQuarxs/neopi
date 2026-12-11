@@ -1574,10 +1574,38 @@ export interface ResolvedModelRoleValue {
 	warning: string | undefined;
 }
 
+/** Bind a concrete qualified pattern to its catalog identity before consulting a restricted pool. */
+function matchCatalogQualifiedRolePattern(
+	pattern: string,
+	available: Model<Api>[],
+	preferences: ModelMatchPreferences | undefined,
+	providerCatalog: (provider: string) => Model<Api>[],
+): ParsedModelResult | undefined {
+	const slash = pattern.indexOf("/");
+	if (slash <= 0 || isRegexSelectorPattern(pattern) || isGlobSelectorPattern(pattern)) return undefined;
+	const provider = pattern.slice(0, slash).toLowerCase();
+	const catalog = providerCatalog(provider);
+	const intended = parseModelPattern(pattern, catalog, preferences).model;
+	if (!intended) return undefined;
+	// Reparse within that provider to retain supported wire aliases and gateway routes, but
+	// never let the restricted pool reinterpret this reference as another provider's raw id.
+	const sameProvider = available.filter(model => model.provider.toLowerCase() === provider);
+	const resolved = parseModelPattern(pattern, sameProvider, preferences);
+	if (resolved.model && formatModelStringWithRouting(resolved.model) === formatModelStringWithRouting(intended))
+		return resolved;
+	return { model: undefined, thinkingLevel: undefined, explicitThinkingLevel: false, warning: undefined };
+}
+
 export function resolveModelRoleValue(
 	roleValue: string | undefined,
 	availableModels: Model<Api>[],
-	options?: { settings?: Settings; roleLookup?: ModelRoleLookup; matchPreferences?: ModelMatchPreferences },
+	options?: {
+		settings?: Settings;
+		roleLookup?: ModelRoleLookup;
+		matchPreferences?: ModelMatchPreferences;
+		/** Unfiltered per-provider catalog, when qualified references must bind before eligibility. */
+		providerCatalog?: (provider: string) => Model<Api>[];
+	},
 ): ResolvedModelRoleValue {
 	if (!roleValue) {
 		return { model: undefined, thinkingLevel: undefined, explicitThinkingLevel: false, warning: undefined };
@@ -1600,7 +1628,15 @@ export function resolveModelRoleValue(
 	// rebuilding it per pattern inside parseModelPattern.
 	const preferenceContext = buildPreferenceContext(availableModels, matchPreferences);
 	for (const [patternIndex, effectivePattern] of effectivePatterns.entries()) {
-		const resolved = matchPatternWithContext(effectivePattern, availableModels, preferenceContext);
+		const qualified = options?.providerCatalog
+			? matchCatalogQualifiedRolePattern(
+					effectivePattern,
+					availableModels,
+					matchPreferences,
+					options.providerCatalog,
+				)
+			: undefined;
+		const resolved = qualified ?? matchPatternWithContext(effectivePattern, availableModels, preferenceContext);
 		if (resolved.model) {
 			return {
 				model: resolved.model,

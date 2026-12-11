@@ -73,6 +73,7 @@ describe("advisor generation", () => {
 			modelRegistry: {
 				refresh: async () => {},
 				getAvailable: () => [roleModel, onceModel],
+				getProviderModels: () => [roleModel, onceModel],
 				hasConcreteAuth: () => true,
 				resolver: () => async () => "test-key",
 			} as unknown as ModelRegistry,

@@ -83,6 +83,7 @@ describe("agent field generation harness context", () => {
 			modelRegistry: {
 				refresh: async () => {},
 				getAvailable: () => [model],
+				getProviderModels: () => [model],
 				hasConcreteAuth: () => true,
 				resolver: () => async () => "test-key",
 			} as unknown as ModelRegistry,

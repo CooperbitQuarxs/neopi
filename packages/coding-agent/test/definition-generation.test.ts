@@ -3,14 +3,18 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import * as ai from "@oh-my-pi/pi-ai";
+import { requestBodyText } from "@oh-my-pi/pi-ai/utils/request-body";
+import { __resetProxyCache } from "@oh-my-pi/pi-ai/utils/proxy";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import * as classifier from "../src/auto-thinking/classifier";
 import type { ModelRegistry } from "../src/config/model-registry";
 import { formatModelStringWithRouting } from "../src/config/model-resolver";
 import { Settings, resetSettingsForTest } from "../src/config/settings";
 import { createDefinitionGenerator, type DefinitionGenerator } from "../src/task/definition-generation";
 import { cfgDefinitionGenerationConversationTtlMs } from "../src/task/settings";
+import { asGlobalFetch } from "./helpers/fetch-mock";
 
 const model = buildModel({
 	id: "generator",
@@ -44,6 +48,58 @@ const schema = {
 	},
 	required: ["name", "description"],
 };
+/** A registry double that serves `available` as both the routable pool and each provider's catalog. */
+function registry(available: ai.Model[], key = "test-key"): ModelRegistry {
+	return {
+		refresh: async () => {},
+		getAvailable: () => available,
+		getProviderModels: (provider: string) => available.filter(candidate => candidate.provider === provider),
+		hasConcreteAuth: () => true,
+		resolver: () => async () => key,
+	} as unknown as ModelRegistry;
+}
+/** One Messages API answer streamed as server-sent events: adaptive thinking, then one submission per argument. */
+function anthropicSubmission(...submissions: Record<string, unknown>[]): Response {
+	const events = [
+		{
+			type: "message_start",
+			message: {
+				id: "msg_definition",
+				type: "message",
+				role: "assistant",
+				content: [],
+				model: "claude-opus-4-7",
+				stop_reason: null,
+				stop_sequence: null,
+				usage: { input_tokens: 10, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
+			},
+		},
+		{ type: "content_block_start", index: 0, content_block: { type: "thinking", thinking: "", signature: "" } },
+		{ type: "content_block_delta", index: 0, delta: { type: "thinking_delta", thinking: "plan" } },
+		{ type: "content_block_delta", index: 0, delta: { type: "signature_delta", signature: "sig" } },
+		{ type: "content_block_stop", index: 0 },
+		...submissions.flatMap((fields, offset) => {
+			const index = offset + 1;
+			return [
+				{
+					type: "content_block_start",
+					index,
+					content_block: { type: "tool_use", id: `toolu_${index}`, name: "submit_definition", input: {} },
+				},
+				{
+					type: "content_block_delta",
+					index,
+					delta: { type: "input_json_delta", partial_json: JSON.stringify(fields) },
+				},
+				{ type: "content_block_stop", index },
+			];
+		}),
+		{ type: "message_delta", delta: { stop_reason: "tool_use", stop_sequence: null }, usage: { output_tokens: 5 } },
+		{ type: "message_stop" },
+	];
+	const body = events.map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join("");
+	return new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } });
+}
 function response(fields: Record<string, unknown>): ai.AssistantMessage {
 	return {
 		role: "assistant",
@@ -77,12 +133,7 @@ describe("structured definition generation", () => {
 		generator = createDefinitionGenerator<Definition>({
 			settings,
 			cwd: dir,
-			modelRegistry: {
-				refresh: async () => {},
-				getAvailable: () => [model, authorModel, reasoningAuthor],
-				hasConcreteAuth: () => true,
-				resolver: () => async () => "test-key",
-			} as unknown as ModelRegistry,
+			modelRegistry: registry([model, authorModel, reasoningAuthor]),
 			schema: () => schema,
 			// These stand in for the caller's prompt templates; no provider receives them in tests.
 			systemPrompt: () => "Fixture definition schema",
@@ -237,6 +288,8 @@ describe("structured definition generation", () => {
 		});
 		expect(completion.mock.calls[0][0]).toBe(reasoningAuthor);
 		expect(completion.mock.calls[0][2]).toMatchObject({ reasoning: Effort.High, disableReasoning: false });
+		// Forcing the tool would make reasoning transports drop the selected effort.
+		expect(completion.mock.calls[0][2]?.toolChoice).toBeUndefined();
 		await generator.generate({ definition: {}, target: "description" });
 		expect(completion.mock.calls[1][0]).toBe(authorModel);
 	});
@@ -306,12 +359,7 @@ describe("structured definition generation", () => {
 		const routed = createDefinitionGenerator<Definition>({
 			settings,
 			cwd: dir,
-			modelRegistry: {
-				refresh: async () => {},
-				getAvailable: () => [router],
-				hasConcreteAuth: () => true,
-				resolver: () => async () => "test-key",
-			} as unknown as ModelRegistry,
+			modelRegistry: registry([router]),
 			schema: () => schema,
 			systemPrompt: () => "Fixture definition schema",
 			requestPrompt: request => JSON.stringify(request),
@@ -333,6 +381,61 @@ describe("structured definition generation", () => {
 			expect(second.conversationId).not.toBe(first.conversationId);
 		} finally {
 			routed.dispose();
+		}
+	});
+
+	test("an Anthropic author at High sends High on the wire and still takes exactly one submission", async () => {
+		const opus = getBundledModel("anthropic", "claude-opus-4-7");
+		if (!opus) throw new Error("Expected bundled claude-opus-4-7");
+		const previousProxy = Bun.env.PI_PROXY_ANTHROPIC;
+		// A provider proxy moves first-party requests onto `globalThis.fetch`, where the spy answers them.
+		Bun.env.PI_PROXY_ANTHROPIC = "http://proxy.example.test:8080";
+		__resetProxyCache();
+		const bodies: Record<string, unknown>[] = [];
+		let reply = () => anthropicSubmission({ description: "Generated" });
+		vi.spyOn(globalThis, "fetch").mockImplementation(
+			asGlobalFetch(async (input, init) => {
+				if (!String(input).startsWith("https://api.anthropic.com/v1/messages"))
+					throw new Error(`Unexpected request to ${String(input)}`);
+				bodies.push(JSON.parse(requestBodyText(init) ?? "{}"));
+				return reply();
+			}),
+		);
+		const anthropic = createDefinitionGenerator<Definition>({
+			settings,
+			cwd: dir,
+			modelRegistry: registry([opus], "sk-ant-test"),
+			schema: () => schema,
+			systemPrompt: () => "Fixture definition schema",
+			requestPrompt: request => JSON.stringify(request),
+		});
+		try {
+			settings.setModelRole("agent-author", "anthropic/claude-opus-4-7");
+			settings.setRoleEffortSelection("agent-author", { mode: "fixed", level: Effort.High });
+			const result = await anthropic.generate({ definition: {}, target: "description" });
+			expect(result.fields).toEqual({ description: "Generated" });
+			expect(bodies).toHaveLength(1);
+			const body = bodies[0] as {
+				thinking?: { type?: string };
+				output_config?: { effort?: string };
+				tool_choice?: { type?: string };
+				tools?: { name?: string }[];
+			};
+			expect(body.thinking?.type).toBe("adaptive");
+			expect(body.output_config?.effort).toBe("high");
+			expect(body.tool_choice?.type ?? "auto").toBe("auto");
+			expect(body.tools?.map(tool => tool.name)).toContain("submit_definition");
+
+			// Unforced selection still accepts only one submission.
+			reply = () => anthropicSubmission({ description: "First" }, { description: "Second" });
+			await expect(anthropic.generate({ definition: {}, target: "description" })).rejects.toThrow(
+				"structured definition",
+			);
+		} finally {
+			anthropic.dispose();
+			if (previousProxy === undefined) delete Bun.env.PI_PROXY_ANTHROPIC;
+			else Bun.env.PI_PROXY_ANTHROPIC = previousProxy;
+			__resetProxyCache();
 		}
 	});
 

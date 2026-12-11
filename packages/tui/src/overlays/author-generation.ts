@@ -1,6 +1,6 @@
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { Model } from "@oh-my-pi/pi-ai";
-import { getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
+import { getSupportedThinkingLevels } from "@oh-my-pi/pi-catalog/model-thinking";
 import { t } from "@oh-my-pi/pi-utils/i18n";
 import { editorKey, interruptKey } from "../chrome/keybinding-hints";
 import { Checklist } from "../components/checklist";
@@ -295,11 +295,12 @@ export class AuthorGeneration<T> implements Component {
 
 	#showEfforts(model: Model, selector: string, seeded?: ConfiguredThinkingLevel): void {
 		this.#overrideSelector = selector;
-		const supported = getSupportedEfforts(model);
+		const supported = getSupportedThinkingLevels(model);
 		const levels = [
 			ThinkingLevel.Inherit,
-			...(supported.length ? ([AUTO_THINKING, ThinkingLevel.Off, ...supported] as const) : []),
-		];
+			...(supported.some(level => level !== ThinkingLevel.Off) ? [AUTO_THINKING] : []),
+			...supported,
+		] as const;
 		const list = this.#list(
 			levels.map(level => ({
 				value: `effort:${level}`,

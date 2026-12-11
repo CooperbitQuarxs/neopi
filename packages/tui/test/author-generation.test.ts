@@ -44,7 +44,7 @@ beforeEach(() => {
 });
 afterEach(() => setKeybindings(previousBindings));
 
-function fixture() {
+function fixture(overrideModel = alternate) {
 	let current = true;
 	const memory = new AuthorOverrideMemory();
 	const deps: AuthorGenerationDeps = {
@@ -60,10 +60,10 @@ function fixture() {
 			defaultRoleChain: () => [],
 			resolveRoleValue: () => ({ model: undefined, explicitThinkingLevel: false }),
 		},
-		models: () => [roleModel, alternate],
+		models: () => [roleModel, overrideModel],
 		preview: target =>
 			target.kind === "once"
-				? { ...target, model: alternate }
+				? { ...target, model: overrideModel }
 				: { selector: "example/role-model", model: roleModel, effort: ThinkingLevel.Low },
 		memory,
 		isCurrent: () => current,
@@ -162,6 +162,19 @@ describe("shared authoring panel", () => {
 		other.select("override");
 		other.press(ENTER, ENTER);
 		expect(other.frame()).toContain("This run only · example/role-model · low");
+	});
+
+	it("does not offer Off for a model that requires reasoning", () => {
+		const mandatory = { ...alternate, thinking: { ...alternate.thinking!, requiresEffort: true } };
+		const terminal = fixture(mandatory).create("persona");
+		terminal.select("override");
+		terminal.select("example/alternate");
+		expect(terminal.frame()).toContain("Choose the effort for example/alternate");
+		expect(terminal.frame()).not.toMatch(/\boff\b/i);
+		terminal.select("effort:off");
+		expect(terminal.frame()).toContain("Choose the effort for example/alternate");
+		terminal.select("effort:high");
+		expect(terminal.frame()).toContain("This run only · example/alternate · high");
 	});
 
 	it("cancels and consumes a staged override without remembering it or applying a late draft", async () => {

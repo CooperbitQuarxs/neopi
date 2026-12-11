@@ -1683,6 +1683,8 @@
 "authorGeneration.errors.defaultRoleUnavailable" = "The Default role ({selector}) has no available model. Assign one in /roles, or choose a model for this run."
 "authorGeneration.errors.noModel" = "No available model can write this. Assign the Agent author role in /roles."
 "authorGeneration.errors.modelUnavailable" = "{selector} can’t be used for authoring right now. Choose another model or use the role."
+"authorGeneration.errors.toolsUnavailable" = "{selector} cannot call tools. Choose a tool-capable model for this run or assign one to Agent author in /roles."
+"authorGeneration.errors.offUnavailable" = "{selector} does not support Off. Choose an available effort for this run."
 "overlaysModel.personaConfig.destinationPersona" = "Personas file shared by every session (neopi-persona.json)"
 "overlaysModel.personaConfig.destinationLive" = "Live personas file shared by every scope (neopi-live-personas.json)"
 "overlaysModel.personaConfig.destinationPersonality" = "{scope} settings"
