@@ -1,5 +1,5 @@
 import { getMenuSearchVimMode, setMenuSearchVimMode } from "@oh-my-pi/pi-tui/components/menu-navigation";
-import { beforeAll, describe, expect, it, beforeEach, afterEach } from "bun:test";
+import { beforeAll, afterAll, describe, expect, it, beforeEach, afterEach } from "bun:test";
 import {
 	SelectorController,
 	type MenuHost,
@@ -8,6 +8,10 @@ import {
 import { SettingsList, type SettingsListTheme } from "@oh-my-pi/pi-tui/components/settings-list";
 import type { Component, OverlayHandle, OverlayOptions, TUI } from "@oh-my-pi/pi-tui";
 import { ModelHubComponent, type ModelHubSource } from "@oh-my-pi/pi-tui/overlays/model-hub";
+import { PersonaConfigOverlayComponent } from "@oh-my-pi/pi-tui/overlays/persona-config";
+import { SettingsSelectorComponent } from "@oh-my-pi/pi-tui/overlays/settings-selector";
+import { executeBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
+import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { initTheme } from "@oh-my-pi/pi-tui/theme";
 import { createInteractiveModeContext, type SessionOverrides } from "./helpers/interactive-mode-context";
 
@@ -24,11 +28,19 @@ function harness(session?: SessionOverrides) {
 	let focused: Component | null = null;
 	const status: string[] = [];
 	const shown: Component[] = [];
+	let onMount: ((component: Component) => void) | undefined;
+	const nextMount = () => {
+		const mounted = Promise.withResolvers<Component>();
+		onMount = mounted.resolve;
+		return mounted.promise;
+	};
 	const showOverlay = (component: Component, options?: OverlayOptions): OverlayHandle => {
 		const entry = { component, options, preFocus: focused, hidden: false, released: false };
 		overlayStack.push(entry);
 		shown.push(component);
 		focused = component;
+		onMount?.(component);
+		onMount = undefined;
 		return {
 			hide: () => {
 				const at = overlayStack.indexOf(entry);
@@ -43,6 +55,7 @@ function harness(session?: SessionOverrides) {
 	};
 	const ctx = createInteractiveModeContext({
 		session,
+		statusLine: { updateSettings: () => {} },
 		ui: {
 			overlayStack,
 			showOverlay,
@@ -99,11 +112,28 @@ function harness(session?: SessionOverrides) {
 			return handle;
 		});
 	};
-	return { controller, ctx, open, menus, closes, shown, status, overlayStack, showOverlay, focused: () => focused };
+	return {
+		controller,
+		ctx,
+		open,
+		menus,
+		closes,
+		shown,
+		status,
+		overlayStack,
+		showOverlay,
+		focused: () => focused,
+		nextMount,
+	};
 }
 
 beforeAll(async () => {
+	await Settings.init({ inMemory: true });
 	await initTheme(false);
+});
+
+afterAll(() => {
+	resetSettingsForTest();
 });
 
 it("Ctrl-O/Ctrl-I revisit a saved preset's name field without applying presets", () => {
@@ -451,6 +481,57 @@ describe("controller menu timeline", () => {
 		expect(h.overlayStack).toHaveLength(2);
 		expect(h.status).toEqual(["Close this view first (Esc)"]);
 	});
+
+	it.each([
+		["model", "personality", "/personality"],
+		["providers", "live.persona", "/live configure"],
+	])(
+		"keeps %s persona editor under the Settings history owner, while %s can open standalone",
+		async (tab, row, command) => {
+			const h = harness({ getAvailableThinkingLevels: () => [], getAvailableModels: () => [] });
+			h.ctx.showPersonalityManager = () => h.controller.showPersonalityManager();
+			h.ctx.showPersonaConfigure = variant => h.controller.showPersonaConfigure(variant);
+			const settingsMount = h.nextMount();
+			h.controller.showSettingsSelector("project");
+			const settings = await settingsMount;
+			if (!(settings instanceof SettingsSelectorComponent)) throw new Error("Settings did not mount");
+			const action = (act: string, value: string) =>
+				settings.handleNativeEvent({ type: "action", key: "", act, value, mods: [] });
+			action("page", tab);
+			const ready = Promise.withResolvers<void>();
+			const cx = { cols: 110, dark: true, reduceMotion: true, supports: () => true, feature: () => false };
+			h.ctx.ui.requestRender = () => {
+				if (settings.describe(cx).c?.some(child => child instanceof PersonaConfigOverlayComponent)) ready.resolve();
+			};
+			action("edit", row);
+			await ready.promise;
+			expect(h.controller.navigateMenuHistory(-1)).toBe(true);
+			expect(h.status).toEqual(["Finish or cancel the prompt first"]);
+			expect(h.focused()).toBe(settings);
+			expect(h.overlayStack.map(entry => entry.component)).toEqual([settings]);
+			settings.handleInput("\x1b");
+			expect(h.focused()).toBe(settings);
+			expect(h.controller.navigateMenuHistory(-1)).toBe(true);
+			expect(h.overlayStack).toHaveLength(0);
+			expect(h.focused()).toBe(h.ctx.editor);
+			const restore = h.nextMount();
+			expect(h.controller.navigateMenuHistory(1)).toBe(true);
+			const restored = await restore;
+			if (!(restored instanceof SettingsSelectorComponent)) throw new Error("History did not restore Settings");
+			const prefs = restored.describe(cx);
+			expect(prefs.k === "prefs" && prefs.p?.page).toBe(tab);
+			restored.handleInput("\x1b");
+			expect(h.overlayStack).toHaveLength(0);
+
+			const standalone = h.nextMount();
+			await executeBuiltinSlashCommand(command, { ctx: h.ctx });
+			const editor = await standalone;
+			expect(editor).toBeInstanceOf(PersonaConfigOverlayComponent);
+			editor.handleInput?.("\x1b");
+			expect(h.overlayStack).toHaveLength(0);
+			expect(h.focused()).toBe(h.ctx.editor);
+		},
+	);
 
 	it("keeps an unregistered blocking overlay mounted without changing history", () => {
 		const h = harness();

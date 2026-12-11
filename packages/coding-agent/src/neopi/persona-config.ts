@@ -70,22 +70,6 @@ export async function personaNameItems(sessionId: string | undefined): Promise<P
 	}));
 }
 
-/** Live personas for the `/settings` Live Persona picker, built-ins first. */
-export async function livePersonaOptions(
-	settings: Settings,
-): Promise<Array<{ value: string; label: string; description: string }>> {
-	const data = await createLivePersonaFeature(undefined, settings).data();
-	return data.items.map(item => ({
-		value: item.name,
-		label: item.name,
-		description: item.editableBuiltin
-			? "Optional built-in persona with its own model and voice"
-			: item.builtin
-				? "Built-in live voice instructions"
-				: firstLine(item.instructions),
-	}));
-}
-
 export interface ParsedPersonaCommand {
 	verb: string;
 	args: string[];

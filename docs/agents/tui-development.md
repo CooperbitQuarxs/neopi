@@ -22,6 +22,8 @@ Text input is the exception. Focused fields keep printable keys and editing bind
 
 Before binding a single printable key on a menu surface, check the table: a surface action that collides with a navigation key moves to another key rather than shadowing navigation. Leave a key unbound where its meaning would be nonsensical for that surface instead of forcing parity, and record the decision in the issue's menu inventory. Opening a single-instance menu goes through `SelectorController`'s menu registry so the menu history can return to it with its state.
 
+Settings' Personality and Live Persona rows are links, not value editors. A linked editor takes over the existing Settings overlay, including keyboard and pointer input, with scope pinned. Its own field and discard guards run before Esc returns to the unchanged Settings navigation state. Only the slash-command entry points own independent menu-history visits.
+
 ## TUI Sanitization
 
 All text displayed in tool renderers must be sanitized. Raw content (file contents, error messages, tool output) breaks terminal rendering: tabs → visual holes, long lines → overflow, paths → leak home directory.

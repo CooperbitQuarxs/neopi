@@ -9,6 +9,11 @@ import { SelectorController } from "@oh-my-pi/pi-coding-agent/modes/controllers/
 import type { Component, OverlayHandle, OverlayOptions, TUI } from "@oh-my-pi/pi-tui";
 import { AgentsHubComponent } from "@oh-my-pi/pi-tui/overlays/agents-hub";
 import type { ModelPickerRegistry } from "@oh-my-pi/pi-tui/overlays/model-picker";
+import type { DescribeContext } from "@oh-my-pi/pi-tui/native/node";
+import type { PersonaConfigDoc } from "@oh-my-pi/pi-tui/overlays/persona-config";
+import { cfgLivePersona } from "@oh-my-pi/pi-coding-agent/live/settings";
+import * as personaConfig from "@oh-my-pi/pi-coding-agent/neopi/persona-config";
+import { cfgPersonality } from "@oh-my-pi/pi-coding-agent/session/settings";
 import * as activityClient from "@oh-my-pi/pi-coding-agent/stats/activity-client";
 import * as settingsReload from "@oh-my-pi/pi-coding-agent/control/settings-reload";
 import { SessionEnvironment } from "@oh-my-pi/pi-coding-agent/session/environment";
@@ -39,6 +44,47 @@ const ESC = "\x1b";
 
 function press(component: Component, ...keys: string[]): void {
 	for (const key of keys) component.handleInput?.(key);
+}
+
+const prefsContext: DescribeContext = {
+	cols: 110,
+	dark: true,
+	reduceMotion: true,
+	supports: kind => kind === "prefs",
+	feature: feature => feature === "aside",
+};
+
+async function openSettingsChildFixture(settings = Settings.isolated()) {
+	const overlays = overlayUi();
+	let onRender: (() => void) | undefined;
+	const ctx = createInteractiveModeContext({
+		settings,
+		session: { getAvailableThinkingLevels: () => [], getAvailableModels: () => [] },
+		statusLine: { updateSettings: () => {} },
+		refreshSlashCommandState: async () => {},
+		ui: { ...overlays.ui, requestRender: () => onRender?.() },
+	});
+	const controller = new SelectorController(ctx);
+	controller.showSettingsSelector("project");
+	const component = await overlays.mounted;
+	if (!(component instanceof settingsSelector.SettingsSelectorComponent)) throw new Error("Settings did not open");
+	const frame = () => Bun.stripANSI(component.render(110).join("\n"));
+	const waitForFrame = (text: string) => {
+		const ready = Promise.withResolvers<string>();
+		onRender = () => {
+			const current = frame();
+			if (!current.includes(text)) return;
+			onRender = undefined;
+			ready.resolve(current);
+		};
+		onRender();
+		return ready.promise;
+	};
+	const action = (act: string, value?: string) =>
+		component.handleNativeEvent({ type: "action", key: "", act, value, mods: [] });
+	const change = (item: string, value: string | null) =>
+		component.handleNativeEvent({ type: "change", key: "", item, value });
+	return { ...overlays, component, ctx, action, change, frame, waitForFrame };
 }
 
 function startupStatusLine(leftSegments: StatusLineSegmentId[], rightSegments: StatusLineSegmentId[]) {
@@ -495,6 +541,99 @@ describe("single-instance menus", () => {
 		await executeBuiltinSlashCommand(command, { ctx });
 		await mounted;
 		expect(opened).toHaveBeenCalledWith(scope);
+	});
+
+	it("opens Personality from the Model tab as a link and applies only in the pinned scope", async () => {
+		const isolated = Settings.isolated();
+		isolated.writeScopeValue(cfgPersonality, "friendly", "project");
+		isolated.writeScopeValue(cfgPersonality, "pragmatic", "session");
+		const { component, action, change, overlayStack, ui, ctx, frame, waitForFrame } =
+			await openSettingsChildFixture(isolated);
+		action("page", "model");
+		component.handleNativeEvent({ type: "select", key: "", item: "personality" });
+		const prefs = component.describe(prefsContext);
+		expect(prefs.k).toBe("prefs");
+		if (prefs.k !== "prefs") throw new Error("Expected native Settings");
+		const link = prefs.p?.sections.flatMap(section => section.rows).find(row => row.id === "personality");
+		expect(link?.control).toEqual({
+			k: "action",
+			act: "edit",
+			label: "friendly · In effect: pragmatic (session) →",
+		});
+		change("personality", "none");
+		change("personality", null);
+		press(component, "\x7f");
+		expect(isolated.readScopeValue(cfgPersonality, "project")).toBe("friendly");
+		frame();
+		const parent = component.navigationSnapshot();
+		action("edit", "personality");
+		expect(await waitForFrame("Esc back to Settings")).toContain("Personalities · project");
+		expect(component.nativeSheet(prefsContext)).toBe(false);
+		press(component, "\x13", "\x1b[115;6u", "a");
+		await waitForFrame("remains active from a higher scope");
+		expect(isolated.readScopeValue(cfgPersonality, "project")).toBe("default");
+		expect(isolated.readScopeValue(cfgPersonality, "session")).toBe("pragmatic");
+		press(component, ESC);
+		expect(component.navigationSnapshot()).toEqual(parent);
+		expect(frame()).toContain("default · In effect: pragmatic (session)");
+		expect(ui.getFocused()).toBe(component);
+		press(component, ESC);
+		expect(overlayStack).toHaveLength(0);
+		expect(ui.getFocused()).toBe(ctx.editor);
+	});
+
+	it("keeps Live Persona field Escape and discard local and restores the Providers search viewport", async () => {
+		const { component, action, change, overlayStack, ui, frame, waitForFrame } = await openSettingsChildFixture();
+		action("page", "providers");
+		press(component, "/", ..."live persona", "\r");
+		const before = frame();
+		const parent = component.navigationSnapshot();
+		expect(before).toContain("default (default) →");
+		press(component, "\r");
+		await waitForFrame("Save & apply");
+		expect(overlayStack).toHaveLength(1);
+		press(component, DOWN, "\r", DOWN, DOWN, "\r");
+		expect(frame()).toContain("Blank restores the Codex default");
+		press(component, "\x13", "\x1b[115;6u", ESC);
+		expect(frame()).toContain("Requested model");
+		action("page", "appearance");
+		action("scope", "session");
+		action("close");
+		change("live.persona", "Codex");
+		press(component, "\x1b[<0;80;2M", ESC, " ", ESC);
+		expect(frame()).toContain("Unsaved changes");
+		expect(overlayStack).toHaveLength(1);
+		press(component, ESC);
+		expect(ui.getFocused()).toBe(component);
+		expect(component.navigationSnapshot()).toEqual(parent);
+		expect(frame()).toBe(before);
+		press(component, ESC, ESC);
+		expect(overlayStack).toHaveLength(0);
+	});
+
+	it("keeps a failed Live Persona load in Settings without accepting stale inline writes", async () => {
+		const isolated = Settings.isolated();
+		isolated.writeScopeValue(cfgLivePersona, "Codex", "session");
+		const pending = Promise.withResolvers<PersonaConfigDoc>();
+		const load = spyOn(personaConfig, "loadPersonaConfigDoc").mockReturnValue(pending.promise);
+		const { component, action, change, overlayStack, ui, frame, waitForFrame } =
+			await openSettingsChildFixture(isolated);
+		action("page", "providers");
+		component.handleNativeEvent({ type: "select", key: "", item: "live.persona" });
+		frame();
+		const parent = component.navigationSnapshot();
+		change("live.persona", "Codex");
+		expect(load).not.toHaveBeenCalled();
+		action("edit", "live.persona");
+		expect(load).toHaveBeenCalledWith("live", expect.any(String), { settings: isolated, scope: "project" });
+		press(component, "\x13");
+		pending.reject(new Error("unreadable persona store"));
+		expect(await waitForFrame("Could not open persona editor")).toContain("[PROJECT]");
+		expect(component.navigationSnapshot()).toEqual(parent);
+		expect(overlayStack).toHaveLength(1);
+		expect(ui.getFocused()).toBe(component);
+		expect(isolated.readScopeValue(cfgLivePersona, "project")).toBeUndefined();
+		expect(isolated.readScopeValue(cfgLivePersona, "session")).toBe("Codex");
 	});
 
 	it("flushes and reloads the session settings sidecar with Ctrl+G after switching scope with Ctrl+S", async () => {

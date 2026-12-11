@@ -121,6 +121,8 @@ export interface PersonaConfigCallbacks {
 	scopeLabel?: () => string;
 	editingScope?: () => string;
 	cycleScope?: () => Promise<PersonaConfigDoc>;
+	/** This child closes back to Settings instead of to the composer. */
+	returnToSettings?: boolean;
 	/**
 	 * Persist the doc and apply the active selection. Resolves to a confirmation
 	 * shown in the footer; throw to report a failure there instead.
@@ -322,9 +324,13 @@ export class PersonaConfigOverlayComponent implements Component {
 			active instanceof Input ||
 			active instanceof HookEditorComponent ||
 			("filterFocused" in active && active.filterFocused === true);
+		const scopeHint =
+			this.#cb.cycleScope && this.#screen === "list" && !textFocused && !this.#dirty && this.#pendingDelete === null
+				? t("overlaysModel.personaConfig.scopeHint")
+				: "";
 		const footerLines = menuHintLines(
 			this.#footerNote?.text ??
-				`${this.#footerHint}${textFocused ? "" : t("overlaysModel.personaConfig.helpSuffix")}`,
+				`${this.#footerHint}${scopeHint}${textFocused ? "" : t("overlaysModel.personaConfig.helpSuffix")}`,
 			Math.max(1, width - 4),
 			textFocused ? "" : undefined,
 		);
@@ -355,7 +361,7 @@ export class PersonaConfigOverlayComponent implements Component {
 		const isSplit = geometry.mode === "split";
 		const leftWidth = geometry.left?.width ?? 0;
 		this.#frameTop.setLines([
-			isSplit && this.#deps.variant !== "personality"
+			isSplit && this.#deps.variant !== "personality" && !this.#cb.returnToSettings
 				? topBorderSplit(width, title, leftWidth)
 				: topBorder(width, title),
 		]);
@@ -386,7 +392,14 @@ export class PersonaConfigOverlayComponent implements Component {
 			return;
 		}
 		if (this.#saving) return;
-		if (matchesKey(data, "ctrl+s") && this.#cb.cycleScope) {
+		if (
+			this.#cb.cycleScope &&
+			this.#screen === "list" &&
+			!this.#help.open &&
+			this.#pendingDelete === null &&
+			!(this.#active instanceof SelectList && this.#active.filterFocused) &&
+			matchesKey(data, "ctrl+s")
+		) {
 			if (this.#dirty) {
 				this.#flash(t("overlaysModel.personaConfig.saveBeforeScope"));
 				return;
@@ -475,18 +488,18 @@ export class PersonaConfigOverlayComponent implements Component {
 			if (matchesKey(data, "a") && this.#cb.apply) {
 				if (entry) this.#doc.active = entry.name;
 				this.#saving = true;
-				void this.#cb
-					.apply(this.#doc)
-					.then(message => {
+				void this.#cb.apply(this.#doc).then(
+					message => {
+						this.#saving = false;
 						this.#dirty = false;
 						this.#showList(active instanceof SelectList ? active.getSelectedItem()?.value : undefined);
 						this.#flash(message, "success");
-					})
-					.catch(error => this.#flash(String(error)))
-					.finally(() => {
+					},
+					error => {
 						this.#saving = false;
-						this.#cb.requestRender();
-					});
+						this.#flash(String(error));
+					},
+				);
 				return;
 			}
 			if (entry && matchesKey(data, "y")) {
@@ -991,14 +1004,19 @@ export class PersonaConfigOverlayComponent implements Component {
 		};
 		list.onSelect = item => this.#onListSelect(item.value);
 		list.onCancel = () => this.#requestClose();
+		const cancel = t(
+			this.#cb.returnToSettings
+				? "overlaysModel.personaConfig.backToSettings"
+				: "overlaysModel.personaConfig.closeHint",
+		);
 		this.#setScreen(
 			"list",
 			list,
 			this.#pendingDelete !== null
 				? t("overlaysModel.personaConfig.confirmDeleteHint")
 				: this.#deps.variant === "personality"
-					? t("overlaysModel.personaConfig.personalityListHint")
-					: t("overlaysModel.personaConfig.listHint"),
+					? t("overlaysModel.personaConfig.personalityListHint", { cancel })
+					: t("overlaysModel.personaConfig.listHint", { cancel }),
 		);
 	}
 
