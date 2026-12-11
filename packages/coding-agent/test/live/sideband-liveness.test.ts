@@ -8,7 +8,7 @@ import { afterEach, describe, expect, test, vi } from "bun:test";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { AuthStorage } from "@oh-my-pi/pi-ai";
+import type { AuthStorage, OAuthAccess } from "@oh-my-pi/pi-ai";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { LiveSessionController, type LiveTranscript } from "@oh-my-pi/pi-coding-agent/live/controller";
 import {
@@ -16,7 +16,12 @@ import {
 	type LiveClientMessage,
 	type LiveServerEvent,
 } from "@oh-my-pi/pi-coding-agent/live/protocol";
-import { type LiveDeliveryNotice, LiveTransport } from "@oh-my-pi/pi-coding-agent/live/transport";
+import * as neoproxy from "@oh-my-pi/pi-coding-agent/live/neoproxy";
+import {
+	type LiveDeliveryNotice,
+	LiveTransport,
+	type LiveTransportOptions,
+} from "@oh-my-pi/pi-coding-agent/live/transport";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import * as natives from "@oh-my-pi/pi-natives";
 import { logger } from "@oh-my-pi/pi-utils";
@@ -189,13 +194,34 @@ async function speak(peer: FakePeer, ms: number, during?: (elapsed: number) => v
 	}
 }
 
-async function connectedTransport(options: { sdpOffer?: string } = {}) {
+/** Which server the call reaches; the sideband's heartbeat policy depends on it. */
+type Route = "codex" | "neoproxy" | "custom";
+
+/** Transport options that route a call: a Codex login, a scoped NeoProxy key, or `live.endpoint`. */
+function routeOptions(route: Route): Pick<LiveTransportOptions, "authStorage" | "endpoint" | "modelRegistry"> {
+	if (route === "custom") return { authStorage: {} as AuthStorage, endpoint: { baseUrl: ENDPOINT } };
+	if (route === "codex") {
+		const access = { accessToken: "codex-token" } as OAuthAccess;
+		return { authStorage: { oauth: { access: async () => access } } as unknown as AuthStorage, endpoint: undefined };
+	}
+	vi.spyOn(neoproxy, "resolveNeoProxyLiveEndpoint").mockResolvedValue({
+		baseUrl: ENDPOINT,
+		apiKey: "proxy-key",
+		fetch: (input, init) => globalThis.fetch(input, init),
+	});
+	return {
+		authStorage: { oauth: { access: async () => undefined } } as unknown as AuthStorage,
+		endpoint: undefined,
+		modelRegistry: { getConfigFile: () => "models.yml" },
+	};
+}
+
+async function connectedTransport(options: { sdpOffer?: string; route?: Route } = {}) {
 	installFakes();
 	const events: LiveServerEvent[] = [];
 	const notices: LiveDeliveryNotice[] = [];
 	const transport = new LiveTransport({
-		authStorage: {} as AuthStorage,
-		endpoint: { baseUrl: ENDPOINT },
+		...routeOptions(options.route ?? "codex"),
 		sessionId: "live-sideband-test",
 		instructions: "Be brief.",
 		voice: "marin",
@@ -212,7 +238,7 @@ async function connectedTransport(options: { sdpOffer?: string } = {}) {
 	return { transport, events, notices, peer: FakePeer.instances[0], sideband: FakeSideband.instances[0]! };
 }
 
-function liveHarness(options: { sdpOffer?: string } = {}) {
+function liveHarness(options: { sdpOffer?: string; route?: Route } = {}) {
 	const transcripts: Array<LiveTranscript | undefined> = [];
 	const speech: string[] = [];
 	const deliveries: string[] = [];
@@ -251,7 +277,8 @@ function liveHarness(options: { sdpOffer?: string } = {}) {
 			onDeliveryNotice: notice => notices.push(notice),
 		},
 		extractAssistantText: () => "",
-		createTransport: transportOptions => new LiveTransport({ ...transportOptions, endpoint: { baseUrl: ENDPOINT } }),
+		createTransport: transportOptions =>
+			new LiveTransport({ ...transportOptions, ...routeOptions(options.route ?? "codex") }),
 		createRecorder: () => ({ stop() {} }),
 		sdpOffer: options.sdpOffer,
 	});
@@ -358,6 +385,34 @@ describe("live calls whose sideband goes half-open", () => {
 	});
 });
 
+describe("events in flight when a direct Codex call switches channels", () => {
+	test("delayed data copies crossing the switch are delivered again, but a delegation dispatches once", async () => {
+		vi.useFakeTimers();
+		installFakes();
+		const h = liveHarness();
+		try {
+			await h.controller.start();
+			await settle();
+			const sideband = FakeSideband.instances[0]!;
+			for (const event of [userDelta, userDone, delegation]) sideband.emit(event);
+			await settle();
+			expect(h.deliveries).toHaveLength(1);
+			FakeSideband.refuse = true;
+			sideband.close(1006);
+			await elapse(2_000);
+			// The data channel's copies were still in flight; with no cut point, they arrive after the switch.
+			const peer = FakePeer.instances[0]!;
+			for (const event of [userDelta, userDone, delegation]) peer.emit(event);
+			await settle();
+			// The delegation carries an id, so it is never dispatched twice. Turns carry none (documented risk).
+			expect(h.deliveries).toHaveLength(1);
+			expect(h.notices.map(notice => notice.kind)).toEqual(["gap", "failed", "restored"]);
+		} finally {
+			await h.controller.stop();
+		}
+	});
+});
+
 describe("live sideband heartbeat", () => {
 	test("a heartbeat-answering sideband stays the receiver whatever the data channel carries", async () => {
 		vi.useFakeTimers();
@@ -385,24 +440,23 @@ describe("live sideband heartbeat", () => {
 		await call.transport.close();
 	});
 
-	test("a native call leaves a sideband that never answers its heartbeat, for receiving and sending", async () => {
+	test("direct Codex keeps a sideband that has never answered a heartbeat", async () => {
 		vi.useFakeTimers();
 		FakeSideband.ignoresPings = true;
+		const info = vi.spyOn(logger, "info");
 		const call = await connectedTransport();
-		const peer = call.peer!;
-		// Nothing is replayed across the switch: this data-channel event predates it.
-		peer.emit(said("before"));
-		await elapse(10_000);
-		expect(call.sideband.terminated).toBe(true);
-		expect(call.notices.map(notice => notice.kind)).toEqual(["gap"]);
-
-		peer.emit(userDelta);
-		call.sideband.emit(said("stale"));
+		await elapse(60_000, 5_000);
+		call.peer!.emit(said("data"));
+		call.sideband.emit(userDelta);
 		const reply = buildSessionContextAppend("ok");
 		await call.transport.send(reply);
+		expect(call.sideband.terminated).toBe(false);
 		expect(call.events).toEqual([userDelta] as LiveServerEvent[]);
-		expect(peer.sent).toEqual([reply]);
-		expect(FakeSideband.instances).toHaveLength(1);
+		expect(call.sideband.sent).toEqual([reply]);
+		expect(call.notices).toEqual([]);
+		expect(info.mock.calls.filter(([message]) => message.includes("liveness unavailable"))).toEqual([
+			["Live sideband heartbeat unanswered; liveness unavailable on this route", { route: "codex" }],
+		]);
 		await call.transport.close();
 	});
 
@@ -442,40 +496,95 @@ describe("canary logs", () => {
 		const call = await connectedTransport();
 		await elapse(45_000);
 		const heartbeats = info.mock.calls.filter(([message]) => message.startsWith("Live sideband heartbeat"));
-		expect(heartbeats).toEqual([["Live sideband heartbeat answered", { route: "custom", rttMs: 0 }]]);
+		expect(heartbeats).toEqual([["Live sideband heartbeat answered", { route: "codex", rttMs: 0 }]]);
 		await call.transport.close();
 	});
 
-	test("logs an unanswered first heartbeat and the switch to the data channel, with the reason", async () => {
+	test("marks a NeoProxy heartbeat as covering one hop", async () => {
 		vi.useFakeTimers();
-		FakeSideband.ignoresPings = true;
 		const info = vi.spyOn(logger, "info");
-		const call = await connectedTransport();
-		await elapse(10_000);
-		expect(info.mock.calls.map(([message]) => message)).toEqual(
-			expect.arrayContaining([
-				"Live sideband heartbeat unanswered; using data channel",
-				"Live events and sends now use the data channel",
-			]),
-		);
-		expect(info).toHaveBeenCalledWith("Live events and sends now use the data channel", {
-			route: "custom",
-			reason: "the sideband never answered a heartbeat",
+		const call = await connectedTransport({ route: "neoproxy" });
+		expect(info).toHaveBeenCalledWith("Live sideband heartbeat answered", {
+			route: "neoproxy",
+			rttMs: 0,
+			scope: "one hop: NeoPi to NeoProxy, not NeoProxy to Codex",
 		});
 		await call.transport.close();
 	});
 
-	test("logs a reconnect with its reason", async () => {
+	test("logs a reconnect and a failover with their reasons", async () => {
 		vi.useFakeTimers();
 		const info = vi.spyOn(logger, "info");
 		const call = await connectedTransport();
 		call.sideband.close(1006);
 		await settle();
 		expect(info).toHaveBeenCalledWith("Live sideband lost; reconnecting", {
-			route: "custom",
+			route: "codex",
 			reason: "closed (1006)",
 		});
-		expect(info).toHaveBeenCalledWith("Live sideband reconnected", { route: "custom", reason: "closed (1006)" });
+		expect(info).toHaveBeenCalledWith("Live sideband reconnected", { route: "codex", reason: "closed (1006)" });
+		FakeSideband.refuse = true;
+		FakeSideband.instances[1]!.close(1011);
+		await elapse(2_000);
+		expect(info).toHaveBeenCalledWith(
+			"Live events and sends now use the data channel",
+			expect.objectContaining({ route: "codex", reason: expect.stringContaining("could not reconnect") }),
+		);
+		await call.transport.close();
+	});
+});
+
+describe("routes without a verified fallback", () => {
+	test("an idle custom endpoint that never answers pings keeps its sideband-only events flowing", async () => {
+		vi.useFakeTimers();
+		FakeSideband.ignoresPings = true;
+		const call = await connectedTransport({ route: "custom" });
+		await elapse(60_000, 5_000);
+		for (const event of [userDelta, userDone, delegation]) call.sideband.emit(event);
+		const reply = buildSessionContextAppend("ok");
+		await call.transport.send(reply);
+		expect(call.sideband.terminated).toBe(false);
+		expect(call.events).toEqual([userDelta, userDone, delegation] as LiveServerEvent[]);
+		expect(call.sideband.sent.at(-1)).toEqual(reply);
+		expect(call.peer!.sent).toEqual([]);
+		await call.transport.close();
+	});
+
+	test("a custom endpoint's missed heartbeat is logged, not acted on", async () => {
+		vi.useFakeTimers();
+		const info = vi.spyOn(logger, "info");
+		const call = await connectedTransport({ route: "custom" });
+		call.sideband.stall();
+		await elapse(60_000, 5_000);
+		expect(call.sideband.terminated).toBe(false);
+		expect(FakeSideband.instances).toHaveLength(1);
+		expect(info).toHaveBeenCalledWith("Live sideband missed a heartbeat; not acted on for this route", {
+			route: "custom",
+		});
+		await call.transport.close();
+	});
+
+	test("a proxied call never terminates its sideband on a missed ping", async () => {
+		vi.useFakeTimers();
+		const call = await connectedTransport({ route: "neoproxy" });
+		call.sideband.stall();
+		await elapse(60_000, 5_000);
+		call.peer!.emit(userDelta);
+		expect(call.sideband.terminated).toBe(false);
+		expect(FakeSideband.instances).toHaveLength(1);
+		expect(call.notices).toEqual([]);
+		expect(call.events).toEqual([]);
+		await call.transport.close();
+	});
+
+	test("a proxied call whose sideband closes ends as before, without reconnecting", async () => {
+		vi.useFakeTimers();
+		const call = await connectedTransport({ route: "neoproxy" });
+		call.sideband.close(1006);
+		await settle();
+		expect(FakeSideband.instances).toHaveLength(1);
+		const failure = call.events.at(-1);
+		expect(failure?.type === "error" && failure.message).toContain("sideband closed (1006)");
 		await call.transport.close();
 	});
 });

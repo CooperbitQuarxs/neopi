@@ -241,14 +241,23 @@ function abortReason(signal: AbortSignal | undefined): Error {
  * caller-owned media peer.
  *
  * Server events arrive on two channels, the sideband WebSocket and the native peer's `oai-events`
- * data channel, which share no event identity. One channel receives, chosen by protocol evidence
- * alone: the sideband, while it answers its WebSocket ping heartbeat (every 15 s, and early when
- * the voice model is audible while the sideband is quiet). It is dead when it closes, errors, or
- * misses a heartbeat it answered before; it is then reconnected within a bound. If that fails, or
- * if a native call's sideband never answers a heartbeat at all, the native data channel receives
- * and sends for the rest of the call. Nothing is replayed across a switch: the gap is reported
- * instead. A caller-owned peer's data channel is invisible here, so a dead sideband that cannot be
- * reconnected ends such a call, and a sideband that never answers pings stays in use there.
+ * data channel, which share no event identity. The sideband receives and carries sends. It is
+ * pinged as a heartbeat every 15 s, and early when the voice model is audible while the sideband is
+ * quiet. What happens next depends on the route:
+ *
+ * - Direct Codex: once the route has answered a heartbeat this call, a sideband that closes, errors
+ *   or misses one is dead. It is reconnected within a bound; if that fails, a native call moves
+ *   receiving and sending to the data channel for the rest of the call, and a caller-owned call
+ *   ends. Until the route answers, heartbeats only log: liveness is unavailable.
+ * - NeoProxy: heartbeats are informational. The relay answers pings itself, so a pong covers only
+ *   the NeoPi-to-NeoProxy hop, and closing the sideband tears down the relay's media session, the
+ *   data channel included. A sideband close or error ends the call, as before.
+ * - Custom endpoints: likewise informational, with no client-side termination or failover, since
+ *   no bidirectional data-channel contract is verified for them.
+ *
+ * Nothing is replayed across a switch; the gap is reported instead. Copies of events already
+ * delivered by the sideband may still be in flight on the data channel at the switch and are then
+ * delivered again: delegations are deduplicated by id downstream, but turns carry no identity.
  */
 export class LiveTransport {
 	readonly #options: LiveTransportOptions;
@@ -266,8 +275,10 @@ export class LiveTransport {
 	#sidebandLastFrameAt = 0;
 	#heartbeat: NodeJS.Timeout | undefined;
 	#heartbeatTimeout: NodeJS.Timeout | undefined;
-	/** The current sideband has answered a heartbeat, so a missed one proves it dead. */
-	#sidebandAnswersHeartbeat = false;
+	/** This call's route has answered a heartbeat, so on direct Codex a missed one proves a sideband dead. */
+	#routeAnswersHeartbeat = false;
+	/** A missed heartbeat on a route where it is informational is logged once per outage. */
+	#missedHeartbeatLogged = false;
 	/** Bounded reconnection of a dead sideband; {@link stopRecovery} and close cancel it. */
 	#recovery: { promise: Promise<void>; abort: AbortController } | undefined;
 	/** A `failed` notice stands until transcripts or delegations arrive again. */
@@ -624,19 +635,20 @@ export class LiveTransport {
 			cleanup();
 			this.#sideband = socket;
 			this.#sidebandLastFrameAt = Date.now();
-			this.#sidebandAnswersHeartbeat = false;
 			// Learn at once whether this server answers the heartbeat, so a later silence can be judged.
 			this.#sendHeartbeat();
 			resolve();
 		};
 		socket.addEventListener("pong", () => {
 			if (this.#sideband !== socket) return;
-			this.#sidebandAnswersHeartbeat = true;
+			this.#routeAnswersHeartbeat = true;
+			this.#missedHeartbeatLogged = false;
 			if (!this.#firstHeartbeatLogged) {
 				this.#firstHeartbeatLogged = true;
 				logger.info("Live sideband heartbeat answered", {
 					route: this.#route,
 					rttMs: Date.now() - this.#heartbeatSentAt,
+					...this.#heartbeatScope(),
 				});
 			}
 			this.#noteSidebandFrame();
@@ -658,7 +670,7 @@ export class LiveTransport {
 				return;
 			}
 			if (this.#sideband !== socket) return;
-			if (this.#state === "connected") {
+			if (this.#state === "connected" && this.#route === "codex") {
 				this.#sidebandLost(`error${detail}`);
 				return;
 			}
@@ -671,12 +683,12 @@ export class LiveTransport {
 			}
 			if (this.#sideband !== socket) return;
 			const detail = event.reason ? `: ${event.reason}` : "";
-			if (this.#state === "connected") {
+			if (this.#state === "connected" && this.#route === "codex") {
 				this.#sidebandLost(`closed (${event.code})${detail}`);
 				return;
 			}
 			this.#sideband = undefined;
-			if (this.#state === "connecting") {
+			if (this.#state === "connecting" || this.#state === "connected") {
 				this.#reportFailure(`${this.#label} sideband closed (${event.code})${detail}`);
 			}
 		};
@@ -745,27 +757,39 @@ export class LiveTransport {
 		this.#heartbeatTimeout = setTimeout(() => {
 			this.#heartbeatTimeout = undefined;
 			if (this.#sideband !== socket || this.#state !== "connected") return;
-			if (this.#sidebandAnswersHeartbeat) {
+			if (this.#route === "codex" && this.#routeAnswersHeartbeat) {
 				this.#sidebandLost("missed heartbeat");
 				return;
 			}
-			if (!this.#firstHeartbeatLogged) {
+			if (!this.#routeAnswersHeartbeat) {
+				if (this.#firstHeartbeatLogged) return;
 				this.#firstHeartbeatLogged = true;
-				logger.info(
-					this.#peer
-						? "Live sideband heartbeat unanswered; using data channel"
-						: "Live sideband heartbeat unanswered; no data channel, keeping the sideband",
-					{ route: this.#route },
-				);
+				logger.info("Live sideband heartbeat unanswered; liveness unavailable on this route", {
+					route: this.#route,
+				});
+				return;
 			}
-			this.#failOver("the sideband never answered a heartbeat", this.#sidebandLastFrameAt);
+			if (this.#missedHeartbeatLogged) return;
+			this.#missedHeartbeatLogged = true;
+			logger.info("Live sideband missed a heartbeat; not acted on for this route", {
+				route: this.#route,
+				...this.#heartbeatScope(),
+			});
 		}, SIDEBAND_HEARTBEAT_TIMEOUT_MS);
 		this.#heartbeatTimeout.unref?.();
 		this.#heartbeatSentAt = Date.now();
 		socket.ping();
 	}
 
-	/** The sideband closed, failed, or missed a heartbeat it answered before: reconnect it, within a bound. */
+	/** What a heartbeat answer proves on this route; NeoProxy answers pings itself. */
+	#heartbeatScope(): { scope?: string } {
+		return this.#route === "neoproxy" ? { scope: "one hop: NeoPi to NeoProxy, not NeoProxy to Codex" } : {};
+	}
+
+	/**
+	 * A direct Codex sideband closed, failed, or missed a heartbeat after the route answered one:
+	 * reconnect it, within a bound.
+	 */
 	#sidebandLost(reason: string): void {
 		if (this.#state !== "connected" || this.#receiver !== "sideband") return;
 		const since = this.#sidebandLastFrameAt;
@@ -777,7 +801,6 @@ export class LiveTransport {
 	#dropSideband(): void {
 		const stale = this.#sideband;
 		this.#sideband = undefined;
-		this.#sidebandAnswersHeartbeat = false;
 		clearTimeout(this.#heartbeatTimeout);
 		this.#heartbeatTimeout = undefined;
 		if (stale?.readyState === WebSocket.OPEN || stale?.readyState === WebSocket.CONNECTING) stale.terminate();
