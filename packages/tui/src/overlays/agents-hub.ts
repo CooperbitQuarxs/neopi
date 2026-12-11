@@ -174,7 +174,10 @@ export interface AgentsHubDeps {
 	setAgentDisabled: (name: string, options: { disabled: boolean }) => void;
 	/** Persist one agent's override for `property`; `undefined` clears it. Other agents are untouched. */
 	setAgentOverride: (property: PropertyKind, name: string, value: string | undefined) => void;
-	editor: Omit<AgentEditorDeps, "existing" | "save" | "remove" | "createMissing" | "inspect" | "browserSource">;
+	editor: Omit<
+		AgentEditorDeps,
+		"existing" | "save" | "remove" | "createMissing" | "inspect" | "browserSource" | "definitionPath"
+	>;
 	saveDefinition: (
 		scope: "project" | "user",
 		definition: AgentDefinitionDraft,
@@ -861,6 +864,7 @@ export class AgentsHubComponent implements Component {
 				openDefinitionFile: this.#canOpenDefinitionFile(agent) ? () => this.#openConfigFile(agent) : undefined,
 				existing: this.#allAgents,
 				saveScopeEditable: !agent?.filePath || agent.source === "bundled",
+				definitionPath: agent?.filePath && agent.source !== "bundled" ? agent.filePath : undefined,
 				save: async (definition, scope, options) => {
 					const filePath = await this.#deps.saveDefinition(scope, definition, options?.asCopy ? undefined : agent);
 					this.#notice = t("overlays.agents_hub.agent_saved", {
@@ -2306,7 +2310,9 @@ export class AgentsHubComponent implements Component {
 	}
 
 	get blocksMenuHistory(): boolean {
-		return this.#definitionEditor?.busy === true || this.#pendingOperations > 0;
+		const editor = this.#definitionEditor;
+		// An unsaved generated patch must not be dropped by restoring an older snapshot.
+		return editor?.busy === true || (editor?.reviewing === true && editor.dirty) || this.#pendingOperations > 0;
 	}
 
 	leaveMenu(): void {

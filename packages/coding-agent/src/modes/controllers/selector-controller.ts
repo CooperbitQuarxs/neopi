@@ -39,6 +39,7 @@ import { createAdvisorGenerator } from "../../advisor/generate";
 import { createAdvisorActivationSetSource } from "../../advisor/activation-config";
 import { reset as resetCapabilities } from "../../capability";
 import type { AdvisorConfigScope } from "@oh-my-pi/pi-tui/overlays/advisor-config";
+import { type AuthorGenerationDeps, AuthorOverrideMemory } from "@oh-my-pi/pi-tui/overlays/author-generation";
 import { type ChainConfigDeps, ChainConfigOverlayComponent } from "@oh-my-pi/pi-tui/overlays/chain-config";
 import type { ChainConfigScope } from "@oh-my-pi/pi-tui/overlays/chain-types";
 import {
@@ -66,7 +67,12 @@ import {
 	modelPresetSavedMessage,
 	saveModelPreset,
 } from "../../config/model-presets";
-import { resolveAdvisorRoleSelection, resolveModelRoleValue } from "../../config/model-resolver";
+import {
+	formatModelStringWithRouting,
+	resolveAdvisorRoleSelection,
+	resolveModelRoleValue,
+} from "../../config/model-resolver";
+import { getAuthorModels, previewAuthorTarget } from "../../config/author-target";
 import { formatModelSelectorValue } from "@oh-my-pi/pi-tui/overlays/model-selector";
 import { getRoleInfo, setRoleDescription } from "../../config/model-roles";
 import { settings, type SettingsScope } from "../../config/settings";
@@ -368,8 +374,39 @@ export class SelectorController {
 	#pendingRestore: { kind: MenuKind; location: MenuLocation; snapshot: unknown } | undefined;
 	#ircComponent: { owner: OperatorIrcClient; component: IrcClientComponent } | undefined;
 	#hubRequest = 0;
+	#authorMemory?: { sessionId: string; overrides: AuthorOverrideMemory };
 
 	constructor(private ctx: InteractiveModeContext) {}
+
+	#authorGenerationDeps(structured: boolean): AuthorGenerationDeps {
+		const session = this.ctx.session;
+		const settings = this.ctx.settings;
+		const sessionId = this.ctx.sessionManager.getSessionId();
+		if (this.#authorMemory?.sessionId !== sessionId) {
+			this.#authorMemory = { sessionId, overrides: new AuthorOverrideMemory() };
+		}
+		const assertTarget = this.#capturePersonaTarget();
+		const { modelRegistry } = session;
+		return {
+			browserSource: createModelBrowserSource(settings, model => session.effectiveServiceTier(model)),
+			models: () => getAuthorModels(modelRegistry, settings, structured, session.model?.provider),
+			preview: target =>
+				previewAuthorTarget(
+					{ settings, modelRegistry, structured, sessionProvider: session.model?.provider },
+					target,
+				),
+			formatSelector: formatModelStringWithRouting,
+			memory: this.#authorMemory.overrides,
+			isCurrent: () => {
+				try {
+					assertTarget();
+					return true;
+				} catch {
+					return false;
+				}
+			},
+		};
+	}
 
 	openMenu(kind: MenuKind, reopen: () => void): MenuHost | undefined {
 		if (this.#focusOpenMenu(kind)) return undefined;
@@ -896,7 +933,7 @@ export class SelectorController {
 			});
 	}
 
-	/** Refuse to redirect a Settings child's writes after a project or session change. */
+	/** Refuse to redirect configuration writes after a project or session change. */
 	#capturePersonaTarget(): () => void {
 		const settings = this.ctx.settings;
 		const manager = this.ctx.sessionManager;
@@ -955,6 +992,7 @@ export class SelectorController {
 		assertTarget?: () => void,
 	): Promise<PersonaConfigOverlayComponent> {
 		let scope = initialScope;
+		const validateTarget = assertTarget ?? this.#capturePersonaTarget();
 		const cwd = this.ctx.sessionManager.getCwd();
 		const confirm = async (title: string, message: string): Promise<boolean> => {
 			const yes = t("overlaysModel.controller.menu.yes");
@@ -999,7 +1037,7 @@ export class SelectorController {
 			],
 		});
 		const save = async (doc: PersonaConfigDoc): Promise<string> => {
-			assertTarget?.();
+			validateTarget();
 			const active = currentPersonalityName(this.ctx.settings);
 			const next = doc.entries.find(entry => entry.name === active);
 			const effective = listCustomPersonalities(this.ctx.settings).find(entry => entry.name === active);
@@ -1019,7 +1057,7 @@ export class SelectorController {
 					throw new Error(t("overlaysModel.controller.personality.save_cancelled"));
 				}
 			}
-			assertTarget?.();
+			validateTarget();
 			savePersonalityDefinitions(
 				this.ctx.settings,
 				scope,
@@ -1034,7 +1072,7 @@ export class SelectorController {
 			return t("overlaysModel.controller.personality.saved", { scope: selectorScopeLabel(scope) });
 		};
 		const doc = await load(scope);
-		assertTarget?.();
+		validateTarget();
 		return new PersonaConfigOverlayComponent(
 			this.ctx.ui,
 			{
@@ -1047,18 +1085,20 @@ export class SelectorController {
 				},
 				generation: createLivePersonaGeneration({
 					registry: this.ctx.session.modelRegistry,
-					browserSource: createModelBrowserSource(this.ctx.settings),
+					settings: this.ctx.settings,
+					author: this.#authorGenerationDeps(false),
 					templates: this.ctx.session.promptTemplates,
 					sessionId: this.ctx.session.sessionId,
+					sessionProvider: () => this.ctx.session.model?.provider,
 					cwd,
-					personality: true,
+					variant: "personality",
 				}),
 			},
 			doc,
 			{
 				save,
 				inherit: async () => {
-					assertTarget?.();
+					validateTarget();
 					const settings = this.ctx.settings;
 					settings.writeScopeValue(cfgPersonality, undefined, scope);
 					await settings.flush();
@@ -1082,7 +1122,7 @@ export class SelectorController {
 					) {
 						throw new Error(t("overlaysModel.controller.personality.apply_cancelled"));
 					}
-					assertTarget?.();
+					validateTarget();
 					selectPersonality(this.ctx.settings, scope, name);
 					await this.ctx.settings.flush();
 					const effective = currentPersonalityName(this.ctx.settings);
@@ -1197,6 +1237,7 @@ export class SelectorController {
 		if (this.#focusOpenMenu("advisor-config")) return;
 		const menu = this.#claimMenu("advisor-config", () => this.showAdvisorConfigure());
 		const cwd = this.ctx.sessionManager.getCwd();
+		const assertTarget = this.#capturePersonaTarget();
 		const agentDir = getAgentDir() ?? getProjectDir();
 		void (async () => {
 			// "Project" scope edits the repo-root WATCHDOG.yml (the project-level file
@@ -1227,9 +1268,11 @@ export class SelectorController {
 				})),
 			);
 			if (this.#openMenus.get(menu.kind) !== menu) return;
+			assertTarget();
 			const generator = createAdvisorGenerator({
 				settings: this.ctx.settings,
 				modelRegistry: this.ctx.session.modelRegistry,
+				sessionProvider: () => this.ctx.session.model?.provider,
 				cwd,
 				availableToolNames: this.ctx.session.getAdvisorAvailableToolNames(),
 			});
@@ -1250,6 +1293,7 @@ export class SelectorController {
 			);
 			const defaultAdvisorModel = advisorRoleSel?.model;
 			const deps: AdvisorConfigDeps = {
+				author: this.#authorGenerationDeps(true),
 				getDefaultSystemPrompt: (advisor, doc) => {
 					const maxNotesPerUpdate = resolveAdvisorMaxNotesPerUpdate(
 						advisor.maxNotesPerUpdate,
@@ -1289,10 +1333,11 @@ export class SelectorController {
 			const overlay = new AdvisorScopeOverlayComponent(this.ctx.ui, deps, files, {
 				activationSets: createAdvisorActivationSetSource(this.ctx.settings, { cwd, agentDir, sessionDir }),
 				copyPrompt: copyToClipboard,
-				generateAdvisor: (bases, comment, signal) => generator.generate(bases, comment, signal),
+				generateAdvisor: (bases, comment, signal, target) => generator.generate(bases, comment, signal, target),
 				openFile: filePath => this.#openConfigFile({ kind: "advisor", filePath }),
 				loadFile: loadWatchdogConfigFile,
 				saveFile: async (filePath, doc, options) => {
+					assertTarget();
 					await saveWatchdogConfigFile(filePath, doc, options);
 					this.ctx.showStatus(t("overlaysModel.controller.advisor.saved", { path: shortenPath(filePath) }));
 					this.ctx.ui.requestRender();
@@ -1301,11 +1346,8 @@ export class SelectorController {
 					// Re-discover the merged roster (project + user) so the live advisors
 					// reflect cross-level precedence, not just the edited file. Only
 					// advisors whose effective configuration changed restart.
-					const discovered = await discoverAdvisorConfigs(
-						cwd,
-						agentDir,
-						this.ctx.sessionManager.getArtifactsDir() ?? undefined,
-					);
+					const discovered = await discoverAdvisorConfigs(cwd, agentDir, sessionDir);
+					assertTarget();
 					const count = this.ctx.session.applyAdvisorConfigs(
 						advisorRosterForRuntime(discovered),
 						discovered.sharedInstructions,
@@ -1703,6 +1745,7 @@ export class SelectorController {
 		close: () => void,
 		assertTarget?: () => void,
 	): Promise<PersonaConfigOverlayComponent> {
+		const validateTarget = assertTarget ?? this.#capturePersonaTarget();
 		const host = sessionPersonaHost(this.ctx.session, {
 			setStatus: (key, text) => this.ctx.setHookStatus(key, text),
 			setWidget: (key, lines) => this.ctx.setHookWidget(key, lines),
@@ -1711,12 +1754,22 @@ export class SelectorController {
 		const selection = (at: SettingsScope) =>
 			scope === "live" ? { settings: this.ctx.settings, scope: at } : undefined;
 		const doc = await loadPersonaConfigDoc(scope, host.sessionId, selection(selectionScope));
-		assertTarget?.();
+		validateTarget();
 		return new PersonaConfigOverlayComponent(
 			this.ctx.ui,
 			{
 				variant: scope,
 				newEntryContent: newPersonaContent(scope),
+				generation: createLivePersonaGeneration({
+					registry: this.ctx.session.modelRegistry,
+					settings: this.ctx.settings,
+					author: this.#authorGenerationDeps(false),
+					templates: this.ctx.session.promptTemplates,
+					sessionId: host.sessionId,
+					sessionProvider: () => this.ctx.session.model?.provider,
+					cwd: this.ctx.sessionManager.getCwd(),
+					variant: scope,
+				}),
 				...(scope === "live"
 					? {
 							protocolLinesText: resolvePromptAsset(
@@ -1724,13 +1777,6 @@ export class SelectorController {
 								bundledLiveClientProtocolTemplate,
 								{ cwd: this.ctx.sessionManager.getCwd() },
 							).text,
-							generation: createLivePersonaGeneration({
-								registry: this.ctx.session.modelRegistry,
-								browserSource: createModelBrowserSource(this.ctx.settings),
-								templates: this.ctx.session.promptTemplates,
-								sessionId: this.ctx.session.sessionId,
-								cwd: this.ctx.sessionManager.getCwd(),
-							}),
 							protocolMarker: "<client-protocol>",
 							newEntrySources: () => ({
 								fields: liveIngestSourceFields(LIVE_INGEST_DEFAULTS),
@@ -1747,15 +1793,15 @@ export class SelectorController {
 			doc,
 			{
 				save: async next => {
-					assertTarget?.();
-					return savePersonaConfigDoc(scope, next, host, selection(selectionScope), assertTarget);
+					validateTarget();
+					return savePersonaConfigDoc(scope, next, host, selection(selectionScope), validateTarget);
 				},
 				...(scope === "live"
 					? {
 							inherit: async () => {
-								assertTarget?.();
+								validateTarget();
 								const live = createLivePersonaFeature(undefined, this.ctx.settings);
-								const active = await live.inherit(selectionScope, assertTarget);
+								const active = await live.inherit(selectionScope, validateTarget);
 								return {
 									active: active === DEFAULT_LIVE_PERSONA ? undefined : active,
 									message: t("overlaysModel.personaConfig.inheritSaved", {
@@ -1897,6 +1943,7 @@ export class SelectorController {
 		const activeModel = this.ctx.session.model;
 		const activeModelPattern = activeModel ? `${activeModel.provider}/${activeModel.id}` : undefined;
 		const defaultModelPattern = this.ctx.settings.getModelRole("default");
+		const assertTarget = this.#capturePersonaTarget();
 		let closed = false;
 		const done = () => {
 			if (closed) return;
@@ -1921,6 +1968,9 @@ export class SelectorController {
 						defaultModelPattern,
 						model => this.ctx.session.effectiveServiceTier(model),
 						{
+							author: this.#authorGenerationDeps(true),
+							assertTarget,
+							sessionProvider: () => this.ctx.session.model?.provider,
 							tools: () => this.ctx.session.getAllToolInfos(),
 							skills: () => this.ctx.session.skills,
 							promptTemplates: () => this.ctx.session.promptTemplates,
