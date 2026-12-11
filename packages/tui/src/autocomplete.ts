@@ -4,6 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { fuzzyFind } from "@oh-my-pi/pi-natives";
 import { getProjectDir } from "@oh-my-pi/pi-utils";
+import { foldCommandToken } from "@oh-my-pi/pi-utils/i18n";
 
 const PATH_DELIMITERS = new Set([" ", "\t", '"', "'", "="]);
 
@@ -235,7 +236,7 @@ export interface AutocompleteItem {
 	 */
 	submitsCommand?: boolean;
 	/**
-	 * Slash command matched only through its description, not its name or an alias:
+	 * Slash command matched only through its description, not its name, aliases or tags:
 	 * a browse hit, so Enter submits the typed text instead of running it unless the
 	 * user moved the selection onto it.
 	 */
@@ -265,8 +266,10 @@ export interface SlashCommand {
 	aliases?: string[];
 	/** Accepted aliases revealed by a literal prefix once no visible command name or alias shares it. */
 	hiddenAliases?: string[];
-	/** Choose the spelling shown in autocomplete instead of the primary name and hidden aliases. */
-	getAutocompleteName?: () => string;
+	/** Invocable local spelling shown and inserted instead of the canonical name. */
+	displayName?: string;
+	/** Search-only spellings matched by prefix; never issued as values or accepted as aliases. */
+	tags?: readonly string[];
 	description?: string;
 	/** Optional type-indicator glyph shown before the command name in autocomplete */
 	icon?: string;
@@ -413,6 +416,8 @@ function nativeCommandText(
 function commandMatchesNameOrAlias(cmd: CommandEntry, commandName: string): boolean {
 	const name = getCommandName(cmd);
 	if (name === commandName) return true;
+	if ("displayName" in cmd && cmd.displayName && foldCommandToken(cmd.displayName) === foldCommandToken(commandName))
+		return true;
 	return (
 		getCommandAliases(cmd).includes(commandName) ||
 		("hiddenAliases" in cmd && cmd.hiddenAliases?.includes(commandName) === true)
@@ -441,7 +446,7 @@ export function findSlashArguments(
 }
 
 function getAutocompleteCommandName(cmd: CommandEntry): string | undefined {
-	return ("getAutocompleteName" in cmd && cmd.getAutocompleteName?.()) || getCommandName(cmd);
+	return ("displayName" in cmd && cmd.displayName) || getCommandName(cmd);
 }
 
 function getCommandProvenance(cmd: CommandEntry, name: string): EntryProvenance | undefined {
@@ -460,15 +465,33 @@ export function scoreCommandTextMatch(lowerPrefix: string, lowerTarget: string):
 	return subsequenceMatch(lowerPrefix, lowerTarget) ? subsequenceScore(lowerPrefix, lowerTarget) : 0;
 }
 
+type CommandTagIndex = ReadonlyMap<CommandEntry, readonly string[]>;
+
+function getTagPrefix(tags: CommandTagIndex | undefined, lowerPrefix: string): string {
+	return tags?.size && lowerPrefix && !lowerPrefix.includes("/") ? foldCommandToken(lowerPrefix) : "";
+}
+
+function scoreTagMatch(prefix: string, tags?: readonly string[]): number {
+	let score = 0;
+	for (const tag of tags ?? []) {
+		if (tag === prefix) return 850;
+		if (tag.startsWith(prefix)) score = 800;
+	}
+	return score;
+}
+
 function buildSlashCommandCompletions(
 	commands: CommandEntry[],
 	lowerPrefix: string,
 	commandUsage?: (name: string) => number,
+	tags?: CommandTagIndex,
 ): AutocompleteItem[] {
+	const tagPrefix = getTagPrefix(tags, lowerPrefix);
+	let exactOwner: CommandEntry | null | undefined;
 	const matches = commands.flatMap(cmd => {
 		const name = getAutocompleteCommandName(cmd);
 		if (!name) return [];
-		const usage = commandUsage?.(name) ?? 0;
+		const usage = commandUsage?.(getCommandName(cmd) ?? name) ?? 0;
 		const hint = "argumentHint" in cmd && cmd.argumentHint ? cmd.argumentHint : undefined;
 		if (
 			name.startsWith(PROMPT_NAMESPACE) &&
@@ -508,23 +531,43 @@ function buildSlashCommandCompletions(
 							scoreCommandTextMatch(lowerPrefix, name.toLowerCase()),
 							skillBareNameBreakoutTier(lowerPrefix, name.slice(SKILL_NAMESPACE.length).toLowerCase()),
 						)
-					: scoreCommandTextMatch(lowerPrefix, name.toLowerCase());
+					: scoreCommandTextMatch(
+							"displayName" in cmd && cmd.displayName ? foldCommandToken(lowerPrefix) : lowerPrefix,
+							"displayName" in cmd && cmd.displayName ? foldCommandToken(name) : name.toLowerCase(),
+						);
 		const lowerDesc = staticDesc.toLowerCase();
 		const descScore =
 			lowerDesc && subsequenceMatch(lowerPrefix, lowerDesc) ? subsequenceScore(lowerPrefix, lowerDesc) * 0.5 : 0;
-		const primaryScore = Math.max(nameScore, descScore);
+		let tagScore = tagPrefix ? scoreTagMatch(tagPrefix, tags?.get(cmd)) : 0;
+		if (tagScore > 0) {
+			if (exactOwner === undefined) {
+				exactOwner =
+					commands.find(
+						candidate =>
+							getCommandName(candidate)?.toLowerCase() === lowerPrefix ||
+							("displayName" in candidate &&
+								candidate.displayName !== undefined &&
+								foldCommandToken(candidate.displayName) === tagPrefix) ||
+							getCommandAliases(candidate).some(alias => alias.toLowerCase() === lowerPrefix) ||
+							("hiddenAliases" in candidate &&
+								candidate.hiddenAliases?.some(alias => alias.toLowerCase() === lowerPrefix)),
+					) ?? null;
+			}
+			if (exactOwner && exactOwner !== cmd) tagScore = 0;
+		}
+		const primaryScore = Math.max(nameScore, tagScore, descScore);
 		if (primaryScore > 0) {
 			const fullDesc = resolveFullDesc();
 			best = {
 				value: name,
-				label: ("name" in cmd ? name : cmd.label) + provenanceSuffix(getCommandProvenance(cmd, name)),
+				label: ("name" in cmd ? name : cmd.label) + provenanceSuffix(cmd.provenance),
 				score: primaryScore,
 				usage,
 				...(cmd.icon && { icon: cmd.icon }),
 				...(cmd.iconName && { iconName: cmd.iconName }),
 				...(fullDesc && { description: fullDesc }),
 				...nativeTextMemo,
-				...(nameScore === 0 && { descriptionMatch: true }),
+				...(nameScore === 0 && tagScore === 0 && { descriptionMatch: true }),
 			};
 		}
 
@@ -566,7 +609,7 @@ function buildSlashCommandCompletions(
 		// alias reveals only on its literal prefix, once visible prefixes run out.
 		for (const cmd of commands) {
 			const name = getCommandName(cmd);
-			if (!name || ("getAutocompleteName" in cmd && cmd.getAutocompleteName)) continue;
+			if (!name) continue;
 			for (const alias of ("hiddenAliases" in cmd ? cmd.hiddenAliases : undefined) ?? []) {
 				if (!alias.toLowerCase().startsWith(lowerPrefix)) continue;
 				matches.push({
@@ -584,12 +627,7 @@ function buildSlashCommandCompletions(
 	if (
 		lowerPrefix.length > 0 &&
 		commands.some(
-			cmd =>
-				("hiddenAliases" in cmd && cmd.hiddenAliases?.some(alias => alias.toLowerCase() === lowerPrefix)) ||
-				("getAutocompleteName" in cmd &&
-					cmd.getAutocompleteName &&
-					cmd.name.toLowerCase() === lowerPrefix &&
-					cmd.getAutocompleteName().toLowerCase() !== lowerPrefix),
+			cmd => "hiddenAliases" in cmd && cmd.hiddenAliases?.some(alias => alias.toLowerCase() === lowerPrefix),
 		)
 	) {
 		for (const match of matches) {
@@ -670,9 +708,10 @@ function skillBareNameBreakoutTier(lowerPrefix: string, lowerBareName: string): 
  * inserts `/skill:` without a trailing space so the reopened popup expands to
  * the individual skills.
  */
-function collapseSkillNamespace(commands: CommandEntry[], lowerPrefix: string): CommandEntry[] {
+function collapseSkillNamespace(commands: CommandEntry[], lowerPrefix: string, tags?: CommandTagIndex): CommandEntry[] {
 	if (lowerPrefix.startsWith(SKILL_NAMESPACE)) return commands;
 	const approachesNamespace = SKILL_NAMESPACE.startsWith(lowerPrefix);
+	const tagPrefix = approachesNamespace ? "" : getTagPrefix(tags, lowerPrefix);
 	let commandTier = 0;
 	if (!approachesNamespace) {
 		for (const cmd of commands) {
@@ -696,7 +735,10 @@ function collapseSkillNamespace(commands: CommandEntry[], lowerPrefix: string): 
 		skillIconName ??= cmd.iconName;
 		return (
 			!approachesNamespace &&
-			skillBareNameBreakoutTier(lowerPrefix, name.slice(SKILL_NAMESPACE.length).toLowerCase()) > commandTier
+			Math.max(
+				skillBareNameBreakoutTier(lowerPrefix, name.slice(SKILL_NAMESPACE.length).toLowerCase()),
+				tagPrefix ? scoreTagMatch(tagPrefix, tags?.get(cmd)) : 0,
+			) > commandTier
 		);
 	});
 	if (skillCount === 0) return commands;
@@ -776,6 +818,7 @@ function evictOldest(map: Map<string, unknown>, max: number, count: number): voi
 // Combined provider that handles both slash commands and file paths.
 export class CombinedAutocompleteProvider implements AutocompleteProvider {
 	#commands: CommandEntry[];
+	#commandTags?: Map<CommandEntry, readonly string[]>;
 	#basePath: string;
 	#commandUsage?: (name: string) => number;
 	// Intentionally separate from omp-natives cache: this cache is a local,
@@ -793,6 +836,14 @@ export class CombinedAutocompleteProvider implements AutocompleteProvider {
 		options?: CombinedAutocompleteOptions,
 	) {
 		this.#commands = commands;
+		for (const cmd of commands) {
+			if (!("tags" in cmd) || !cmd.tags?.length) continue;
+			const name = getAutocompleteCommandName(cmd);
+			const tags = new Set(cmd.tags.map(foldCommandToken));
+			tags.delete("");
+			if (name) tags.delete(foldCommandToken(name));
+			if (tags.size > 0) (this.#commandTags ??= new Map()).set(cmd, [...tags]);
+		}
 		this.#basePath = basePath;
 		this.#commandUsage = options?.commandUsage;
 	}
@@ -834,9 +885,10 @@ export class CombinedAutocompleteProvider implements AutocompleteProvider {
 				const matches = isMidPromptSkillLookup
 					? buildMidPromptInlineCompletions(this.#commands, lowerPrefix)
 					: buildSlashCommandCompletions(
-							collapseSkillNamespace(this.#commands, lowerPrefix),
+							collapseSkillNamespace(this.#commands, lowerPrefix, this.#commandTags),
 							lowerPrefix,
 							this.#commandUsage,
+							this.#commandTags,
 						);
 
 				if (matches.length > 0) {
@@ -1468,9 +1520,10 @@ export class CombinedAutocompleteProvider implements AutocompleteProvider {
 
 		const lowerPrefix = commandText.slice(1).toLowerCase();
 		const matches = buildSlashCommandCompletions(
-			collapseSkillNamespace(this.#commands, lowerPrefix),
+			collapseSkillNamespace(this.#commands, lowerPrefix, this.#commandTags),
 			lowerPrefix,
 			this.#commandUsage,
+			this.#commandTags,
 		);
 
 		if (matches.length === 0) return null;

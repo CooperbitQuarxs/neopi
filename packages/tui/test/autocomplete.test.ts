@@ -42,6 +42,30 @@ describe("CombinedAutocompleteProvider", () => {
 	});
 
 	describe("slash commands", () => {
+		it("matches normalized tag prefixes as one ranked command row, not an invocable spelling", async () => {
+			const provider = new CombinedAutocompleteProvider(
+				[
+					{ name: "browse", description: "Search Café inventory" },
+					{ name: "select", tags: ["Café"] },
+					{ name: "catalog", displayName: "Übersicht", tags: ["CAFE\u0301", "café", "cafés"] },
+					{ name: "skill:inspect", tags: ["audit"] },
+				],
+				"/tmp",
+				{ commandUsage: name => (name === "catalog" ? 10 : 0) },
+			);
+			for (const input of ["/CAF", "/CAFE\u0301"]) {
+				const result = await provider.getSuggestions([input], 0, input.length);
+				expect(result).toEqual(provider.trySyncSlashCompletion(input));
+				expect(result?.items.map(item => item.value)).toEqual(
+					input === "/CAF" ? ["Übersicht", "select", "browse"] : ["Übersicht", "select"],
+				);
+				expect(result?.items[0]).toEqual({ value: "Übersicht", label: "Übersicht" });
+			}
+			expect(provider.trySyncSlashCompletion("/cfe")?.items.some(item => item.value === "Übersicht")).toBeFalsy();
+			expect(provider.trySyncSlashCompletion("/aud")?.items[0]?.value).toBe("skill:inspect");
+			expect((await provider.getSuggestions(["Use /aud"], 0, 8))?.items).toBeUndefined();
+		});
+
 		it("reveals hidden alias prefixes only after visible name and alias prefixes run out", async () => {
 			const provider = new CombinedAutocompleteProvider([
 				{ name: "roles", hiddenAliases: ["legacy"], description: "Configure assignments" },

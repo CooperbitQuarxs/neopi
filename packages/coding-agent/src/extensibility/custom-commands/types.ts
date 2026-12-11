@@ -87,6 +87,8 @@ export interface CustomCommand {
 	name: string;
 	/** Description shown in command autocomplete */
 	description: string;
+	/** Search-only spellings for this command. */
+	tags?: readonly string[];
 	/**
 	 * Optional argument completions shown in the slash-command autocomplete UI.
 	 * @param cwd - Live session working directory (follows /move and /wt)

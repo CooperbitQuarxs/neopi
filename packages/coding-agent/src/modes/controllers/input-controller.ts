@@ -70,7 +70,7 @@ import type { DequeuedMessage, RestoredQueuedMessage } from "../../session/agent
 import { USER_INTERRUPT_LABEL } from "../../session/messages";
 import { PINNED_HUD_TOGGLE_ID } from "../../task/output-manager";
 import { pickRecentFocusableAgentId } from "./session-focus-controller";
-import { executeBuiltinSlashCommand, lookupBuiltinSlashCommand } from "../../slash-commands/builtin-registry";
+import { executeBuiltinSlashCommand, resolveTuiBuiltinName } from "../../slash-commands/builtin-registry";
 import { focusedCommandRoute, type FocusedCommandEffect } from "../../slash-commands/focused-command-effects";
 import { restoreDetachedDraft } from "../../slash-commands/helpers/draft";
 import { sendOperatorDms } from "../../slash-commands/helpers/irc";
@@ -2293,7 +2293,7 @@ export class InputController {
 		}
 		if (!isSettingsInitialized() || !cfgBareSlashCommands.get(settings)) return undefined;
 		for (const token of folded === text ? [text] : [text, folded]) {
-			if (lookupBuiltinSlashCommand(token) || this.#isKnownNonBuiltinSlashCommandToken(token)) {
+			if (resolveTuiBuiltinName(token) || this.#isKnownNonBuiltinSlashCommandToken(token)) {
 				return { command: `/${token}`, confirm: !emptySession && armed !== text };
 			}
 		}
@@ -2372,7 +2372,7 @@ export class InputController {
 	#matchesBuiltinSlashCommand(text: string): boolean {
 		const parsed = parseSlashCommand(text);
 		if (!parsed) return false;
-		const builtin = lookupBuiltinSlashCommand(parsed.name);
+		const builtin = resolveTuiBuiltinName(parsed.name);
 		return builtin !== undefined && (builtin.allowArgs === true || !parsed.args);
 	}
 
@@ -2468,7 +2468,7 @@ export class InputController {
 				}
 				return;
 			}
-			const builtin = parsed && lookupBuiltinSlashCommand(parsed.name);
+			const builtin = parsed && resolveTuiBuiltinName(parsed.name);
 			if (parsed && builtin && (builtin.allowArgs || !parsed.args)) {
 				const route = focusedCommandRoute(builtin.name, parsed.args);
 				if (route.effect) {
@@ -4231,13 +4231,18 @@ export class InputController {
 		if (!text.startsWith("/")) return;
 		const token = text.slice(1).split(/\s+/, 1)[0] ?? "";
 		if (!token) return;
-		if (this.#isKnownNonBuiltinSlashCommandToken(token)) {
+		const parsed = parseSlashCommand(text);
+		const builtin = parsed && resolveTuiBuiltinName(parsed.name);
+		if (
+			parsed &&
+			builtin &&
+			(builtin.allowArgs || !parsed.args) &&
+			(parsed.name === token || !this.#isKnownNonBuiltinSlashCommandToken(token))
+		) {
+			commandUsage.record(builtin.name);
+		} else if (this.#isKnownNonBuiltinSlashCommandToken(token)) {
 			commandUsage.record(token);
-			return;
 		}
-		const parsedName = parseSlashCommand(text)?.name;
-		const builtin = parsedName ? lookupBuiltinSlashCommand(parsedName) : undefined;
-		if (builtin) commandUsage.record(builtin.name);
 	}
 
 	createAutocompleteProvider(commands: SlashCommand[], basePath: string): AutocompleteProvider {

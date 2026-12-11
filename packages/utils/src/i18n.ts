@@ -12,6 +12,8 @@ import cliCommandsEn from "./i18n-catalogs/cli-commands.en.toml" with { type: "t
 import cliCommandsEs from "./i18n-catalogs/cli-commands.es.toml" with { type: "text" };
 import commandsEn from "./i18n-catalogs/commands.en.toml" with { type: "text" };
 import commandsEs from "./i18n-catalogs/commands.es.toml" with { type: "text" };
+import commandTokensEn from "./i18n-catalogs/command-tokens.en.toml" with { type: "text" };
+import commandTokensEs from "./i18n-catalogs/command-tokens.es.toml" with { type: "text" };
 import moaStudioEs from "./i18n-catalogs/moa-studio.es.toml" with { type: "text" };
 import overlaysModelEn from "./i18n-catalogs/overlays-model.en.toml" with { type: "text" };
 import overlaysModelEs from "./i18n-catalogs/overlays-model.es.toml" with { type: "text" };
@@ -22,6 +24,11 @@ import toolsEs from "./i18n-catalogs/tools.es.toml" with { type: "text" };
 
 export type TranslationValues = Readonly<Record<string, string | number>>;
 export type Catalog = Readonly<Record<string, string>>;
+
+interface CommandTokenCatalog {
+	readonly commandNames?: Readonly<Record<string, string>>;
+	readonly commandTags?: Readonly<Record<string, readonly string[]>>;
+}
 
 function flattenCatalog(value: unknown, prefix = "", catalog: Record<string, string> = {}): Catalog {
 	if (typeof value !== "object" || value === null || Array.isArray(value)) {
@@ -71,8 +78,20 @@ const spanish = Object.fromEntries(
 	).filter(([, value]) => value !== ""),
 );
 const localeRegistry = {
-	en: { name: "English", alternateName: "Inglés", catalog: english, overrides: english },
-	es: { name: "Español", alternateName: "Spanish", catalog: { ...english, ...spanish }, overrides: spanish },
+	en: {
+		name: "English",
+		alternateName: "Inglés",
+		catalog: english,
+		overrides: english,
+		commandTokens: Bun.TOML.parse(commandTokensEn) as CommandTokenCatalog,
+	},
+	es: {
+		name: "Español",
+		alternateName: "Spanish",
+		catalog: { ...english, ...spanish },
+		overrides: spanish,
+		commandTokens: Bun.TOML.parse(commandTokensEs) as CommandTokenCatalog,
+	},
 };
 
 export type Locale = keyof typeof localeRegistry;
@@ -80,6 +99,16 @@ export const LOCALES = Object.keys(localeRegistry) as readonly Locale[];
 
 export function getLocaleNames(locale: Locale): { readonly name: string; readonly alternateName: string } {
 	return localeRegistry[locale];
+}
+
+/** Authored slash-command tokens, without message fallback across locales. */
+export function getCommandTokenCatalog(locale: Locale): CommandTokenCatalog {
+	return localeRegistry[locale].commandTokens;
+}
+
+/** Search and resolution compare localized slash-command tokens in canonical Unicode form. */
+export function foldCommandToken(token: string): string {
+	return token.toLowerCase().normalize("NFC");
 }
 
 function isLocale(value: string): value is Locale {

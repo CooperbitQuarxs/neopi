@@ -190,13 +190,13 @@ For a builtin verb, declare `subcommands[].arguments` in usage order: use `argum
 
 ### Switch the interface language
 
-Use `/language <lang>` or `/idioma <lang>` to change the interface language without restarting. Both spellings work in either mode and Tab completes the language argument for both. The slash menu shows only `/idioma` in English and only `/language` in Spanish, so you can find the command even when you can't read the current interface.
+The slash menu shows `/language` in English and `/idioma` in Spanish. Type another spelling, such as `/idioma` in English or `/Sprache` in either locale, and accept the suggestion to insert the current spelling. `/language` remains runnable in every locale; other spellings are only runnable in their own locale.
 
-Use a code (`en`, `es`) or a name (`English`, `Inglés`, `Spanish`, `Español`). Case and accents do not matter. Run either command without an argument to see the current language and available choices.
+To switch without restarting, follow the localized command with a code (`en`, `es`) or a name (`English`, `Inglés`, `Spanish`, `Español`). Tab completes these arguments; case and accents do not matter. Run the command without an argument to see the current language and available choices.
 
 The command writes the same `language` setting as **Settings → Interaction → Language**. It saves to the global profile unless a project, config-file overlay, or session supplies the active value; in that case it saves a session override instead of editing the project or overlay.
 
-The built-in chooses a live `getAutocompleteName` instead of listing its primary name and revealing hidden aliases. This affects only command-name suggestions; dispatch and argument completion still accept both names.
+Builtin names and search tags are keyed by canonical ID in `packages/utils/src/i18n-catalogs/command-tokens.*.toml`. A search tag matches a nonempty prefix but is never shown or dispatched as an alias. Exact command names and aliases take precedence over tags. Extension and TypeScript custom commands can declare `tags`; Markdown commands, prompt templates, and skills can use a `command-tags` frontmatter list. Tools can declare `slashCommandTags` for their `/tool:` row.
 
 ### Refresh lifecycle
 
