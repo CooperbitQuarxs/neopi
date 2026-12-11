@@ -609,7 +609,7 @@ Live subagent importance and deployment authorization use the Judge role. NeoPi 
 
 Saved `@classifier` and `pi/classifier` selectors are replaced with the old effective Classifier selector at their settings layer, not redirected to Judge. This fixes the old late-bound lookup at migration time: an unset Classifier uses the Slow fallback as it was then, and an assignment only in a higher layer no longer changes lower-layer references. NeoPi saves the retired assignment and any rewritten fallback ordering in the internal `migrations.legacyClassifier` record, so a project or session file opened after a restart can still migrate against that history. The record is not a model role or a user-facing setting.
 
-The next settings save writes the Classifier migration back to the YAML file even if a TOML sibling owns ordinary edits.
+The next settings save writes the Classifier migration back to the YAML file even if a TOML sibling owns ordinary edits. Rewritten quoted TOML keys stay quoted and inert; they do not override values from nested YAML settings.
 
 Each affected list entry (such as `enabledModels` or a prewalk fallback) keeps only its first former model pattern. NeoPi binds catalog identifiers by exact match, keeps uncatalogued model identifiers verbatim, and never skips ahead to a later pattern if the first is unavailable. The notice shows each changed entry and its setting path. If there is no concrete first pattern, the entry matches nothing. If that leaves `enabledModels` with no matches, it stays restricted rather than allowing all models. The migration can narrow a list but never widens it.
 

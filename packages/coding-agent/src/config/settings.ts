@@ -15,7 +15,12 @@ import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { roleDefaultModels } from "@oh-my-pi/pi-catalog/compat/behavior";
-import { type GeneratedProvider, getBundledModel, getBundledModels } from "@oh-my-pi/pi-catalog/models";
+import {
+	bundledModelSightings,
+	type GeneratedProvider,
+	getBundledModel,
+	getBundledModels,
+} from "@oh-my-pi/pi-catalog/models";
 import { type Api, type Model, modelKind } from "@oh-my-pi/pi-catalog/types";
 import {
 	expandTilde,
@@ -886,6 +891,20 @@ function hasLegacyClassifier(value: unknown): boolean {
 	return false;
 }
 
+let literalSuffixedModelSelectors: Set<string> | undefined;
+
+function isLiteralSuffixedModelSelector(selector: string): boolean {
+	if (!literalSuffixedModelSelectors) {
+		literalSuffixedModelSelectors = new Set();
+		for (const { provider, id } of bundledModelSightings()) {
+			if (!id.includes(":")) continue;
+			literalSuffixedModelSelectors.add(id.toLowerCase());
+			literalSuffixedModelSelectors.add(`${provider}/${id}`.toLowerCase());
+		}
+	}
+	return literalSuffixedModelSelectors.has(selector.toLowerCase());
+}
+
 /** Inline a retired selector without mistaking a model-id suffix for a thinking level. */
 function inlineClassifierSelector(selector: string, patterns: readonly string[]): string {
 	if (!/(?:^|,)\s*(?:@|pi\/)classifier(?=[:\s,]|$)/.test(selector)) return selector;
@@ -895,7 +914,8 @@ function inlineClassifierSelector(selector: string, patterns: readonly string[])
 			const { base, level } = splitThinkingSuffix(part.trim(), -1, MAX_THINKING_SUFFIX_OPTIONS);
 			if (base !== "@classifier" && base !== "pi/classifier") return [part.trim()];
 			return patterns.flatMap(model => {
-				const target = splitThinkingSuffix(model, -1, MAX_THINKING_SUFFIX_OPTIONS).base;
+				const stripped = splitThinkingSuffix(model, -1, MAX_THINKING_SUFFIX_OPTIONS).base;
+				const target = stripped !== model && isLiteralSuffixedModelSelector(model) ? model : stripped;
 				if (target === "@classifier" || target === "pi/classifier") return [];
 				return [level ? `${target}:${level}` : model];
 			});
@@ -931,7 +951,6 @@ function migrateLiveClassifierSettings(
 	dropped: Set<string>,
 	inlined: Set<string>,
 	prefix = "",
-	dottedBase?: RawSettings,
 ): void {
 	const patterns = classifierPatterns(context);
 	const selector = (value: string) => inlineClassifierSelector(value, patterns);
@@ -949,12 +968,9 @@ function migrateLiveClassifierSettings(
 		}
 	};
 	const materialized = new Map<string, string>();
-	let rewrites = 0;
 	const rewriteEntry = (before: string, path?: string): string => {
 		const rewritten = path === undefined ? selector(before) : inlineClassifierSelector(before, patterns.slice(0, 1));
-		if (rewritten === before) return rewritten;
-		rewrites++;
-		if (path === undefined) return rewritten;
+		if (rewritten === before || path === undefined) return rewritten;
 		let after = materialized.get(rewritten);
 		if (after === undefined) {
 			after = materializeClassifierListEntry(rewritten, context);
@@ -1074,7 +1090,6 @@ function migrateLiveClassifierSettings(
 		const shape = setting.definition.modelSelectors;
 		if (!shape) continue;
 		edit(setting.id, (owner, key) => {
-			const before = rewrites;
 			const value = owner[key];
 			if (shape === "record" && isRecord(value)) {
 				for (const [entry, model] of Object.entries(value)) setOwn(value, entry, rewrite(model));
@@ -1090,16 +1105,6 @@ function migrateLiveClassifierSettings(
 						}
 					}
 			}
-			if (before === rewrites || owner !== raw || !key.includes(".")) return;
-			// Only activate a quoted setting we actually migrated. Materialize its
-			// nested shape now so it remains effective after the next restart.
-			const root = setting.segments[0];
-			if (getByPath(raw, setting.segments) === undefined) {
-				if (!Object.hasOwn(raw, root) && isRecord(dottedBase?.[root]))
-					raw[root] = structuredClone(dottedBase[root]);
-				setByPath(raw, setting.segments, owner[key]);
-			}
-			delete owner[key];
 		});
 	}
 	if (isRecord(raw.modelPresets)) {
@@ -6859,29 +6864,17 @@ export class Settings {
 		// YAML and TOML form one scope. Compute its selector before removing either physical key.
 		const effective = extendClassifierContext(lower, project ? projectLayerForMerge(combined) : combined);
 		if (hasLegacyClassifier(yaml)) this.#migrateLiveClassifierSettings(yaml, lower, effective);
-		if (hasLegacyClassifier(toml)) this.#migrateLiveClassifierSettings(toml, lower, effective, yaml);
+		if (hasLegacyClassifier(toml)) this.#migrateLiveClassifierSettings(toml, lower, effective);
 		return overlayClassifierSettings(yaml, toml);
 	}
 
 	#noticedClassifierModels = new Set<string>();
 	#noticedClassifierListEntries = new Set<string>();
 
-	#migrateLiveClassifierSettings(
-		raw: RawSettings,
-		lower: ClassifierContext,
-		effective?: ClassifierContext,
-		dottedBase?: RawSettings,
-	): void {
+	#migrateLiveClassifierSettings(raw: RawSettings, lower: ClassifierContext, effective?: ClassifierContext): void {
 		const dropped = new Set<string>();
 		const inlined = new Set<string>();
-		migrateLiveClassifierSettings(
-			raw,
-			effective ?? extendClassifierContext(lower, raw),
-			dropped,
-			inlined,
-			"",
-			dottedBase,
-		);
+		migrateLiveClassifierSettings(raw, effective ?? extendClassifierContext(lower, raw), dropped, inlined);
 		this.#noticeDroppedClassifier(dropped);
 		for (const entry of inlined) {
 			if (this.#noticedClassifierListEntries.has(entry)) continue;

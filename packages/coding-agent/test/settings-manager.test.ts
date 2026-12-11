@@ -2911,22 +2911,28 @@ describe("Settings", () => {
 			expect(cfgTaskAgentModelOverrides.get(settings)).toEqual(task.agentModelOverrides);
 		});
 
-		it("persists an actually migrated quoted TOML selector without masking unrelated YAML siblings", async () => {
+		it("rewrites a quoted TOML override in place without masking later YAML edits", async () => {
+			const agentModelOverrides = { scout: "migration-fixture/yaml" };
 			await writeSettings({
 				modelRoles: { classifier: "migration-fixture/old" },
-				task: { disabledAgents: ["not-in-use"] },
+				task: { disabledAgents: ["not-in-use"], agentModelOverrides },
 			});
-			await Bun.write(
-				path.join(agentDir, "settings.toml"),
-				'"task.agentModelOverrides" = { scout = "@classifier" }\n',
-			);
+			const toml = Bun.file(path.join(agentDir, "settings.toml"));
+			await Bun.write(toml, '"task.agentModelOverrides" = { scout = "@classifier" }\n');
 			const first = await Settings.loadIsolated({ cwd: projectDir, agentDir });
-			expect(cfgTaskAgentModelOverrides.get(first)).toEqual({ scout: "migration-fixture/old" });
+			expect(cfgTaskAgentModelOverrides.get(first)).toEqual(agentModelOverrides);
 			cfgSetupVersion.set(first, 42);
 			await first.flush();
+			const persisted = Bun.TOML.parse(await toml.text());
+			expect(persisted).toMatchObject({ "task.agentModelOverrides": { scout: "migration-fixture/old" } });
+			expect(persisted).not.toHaveProperty("task");
+			await writeSettings({
+				...(await readSettings()),
+				task: { disabledAgents: ["new-disabled"], agentModelOverrides },
+			});
 			const restarted = await Settings.loadIsolated({ cwd: projectDir, agentDir });
-			expect(cfgTaskAgentModelOverrides.get(restarted)).toEqual({ scout: "migration-fixture/old" });
-			expect(restarted.getGlobalSettings()).toMatchObject({ task: { disabledAgents: ["not-in-use"] } });
+			expect(cfgTaskAgentModelOverrides.get(restarted)).toEqual(agentModelOverrides);
+			expect(restarted.getGlobalSettings()).toMatchObject({ task: { disabledAgents: ["new-disabled"] } });
 		});
 
 		it("keeps explicit Judge assignments and empty fallback lists in TOML", async () => {
@@ -3182,7 +3188,11 @@ describe("Settings", () => {
 			expect(selectors.length).toBeGreaterThan(0);
 			for (const setting of selectors) {
 				const shape = setting.definition.modelSelectors;
-				raw[setting.id] =
+				let owner = raw;
+				for (const segment of setting.segments.slice(0, -1)) {
+					owner = (owner[segment] ??= {}) as Record<string, unknown>;
+				}
+				owner[setting.segments[setting.segments.length - 1]] =
 					shape === "record" ? { scout: "@classifier" } : shape === "list" ? ["@classifier"] : "@classifier";
 			}
 
@@ -3266,6 +3276,22 @@ describe("Settings", () => {
 			await Bun.write(path.join(agentDir, "settings.toml"), '[modelRoles]\nclassifier = "toml/chat"\n');
 			const settings = await Settings.loadIsolated({ cwd: projectDir, agentDir });
 			expect(cfgEnabledModels.get(settings)).toEqual(["toml/chat"]);
+		});
+
+		it("keeps a catalogued effort-shaped model ID when overriding the retired alias effort", async () => {
+			const catalog = getBundledModels("nanogpt");
+			const max = catalog.find(model => model.id === "nanogpt/coding-router:max");
+			const low = catalog.find(model => model.id === "nanogpt/coding-router:low");
+			if (!max || !low) throw new Error("Literal effort-shaped model fixtures missing");
+			const classifier = `${max.provider}/${max.id}`;
+			await writeSettings({ modelRoles: { classifier, reviewer: "@classifier:low", judge: "@classifier:low" } });
+			const settings = await Settings.loadIsolated({ cwd: projectDir, agentDir });
+			for (const role of ["reviewer", "judge"]) {
+				expect(settings.getModelRole(role)).toBe(`${classifier}:low`);
+				const resolved = resolveModelRoleValue(settings.getModelRole(role), [low, max], { settings });
+				expect(resolved.model).toBe(max);
+				expect(resolved.thinkingLevel).toBe(ThinkingLevel.Low);
+			}
 		});
 
 		it("preserves non-effort model-id suffixes and keeps the old selector across restarts", async () => {
