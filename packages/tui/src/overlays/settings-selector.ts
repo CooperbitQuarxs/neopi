@@ -1286,7 +1286,7 @@ export class SettingsSelectorComponent implements Component {
 			? [text(settingsValuesText(page.values), { wrap: "word" }), node("rule"), describeSettingsHelp(page.item)]
 			: [describeSettingsHelp(page.item)];
 		return overlayCard("omp.settings.details", page.item.label, [
-			col(content, { max: { h: 0.75 }, gap: "sm" }),
+			col(content, { gap: "sm" }),
 			hintsRow([actionHint("tui.select.cancel", t("settings.selector.close"))]),
 		]);
 	}
@@ -1300,7 +1300,7 @@ export class SettingsSelectorComponent implements Component {
 				: t("settings.selector.match_many", { count: this.#searchMatchCount });
 		const rightWidth = visibleWidth(countText) + 1; // trailing margin
 		const prefix = ` ${theme.fg("accent", icon)} `;
-		// The input pads itself to exactly this width and keeps the cursor in view.
+		// Reserve the count's columns before the editable field lays out its cursor.
 		const inputWidth = Math.max(4, width - visibleWidth(prefix) - rightWidth - 1);
 		const inputLine = this.#search.render(
 			inputWidth,
@@ -1308,7 +1308,10 @@ export class SettingsSelectorComponent implements Component {
 			{ showKeyHints: false },
 		);
 		const count = theme.fg(this.#searchMatchCount > 0 ? "dim" : "warning", countText);
-		return truncateToWidth(`${prefix}${theme.bold(inputLine)} ${count} `, width);
+		return truncateToWidth(
+			`${prefix}${theme.bold(truncateToWidth(inputLine, inputWidth, "", true))} ${count} `,
+			width,
+		);
 	}
 
 	get #hasSearchResults(): boolean {
@@ -1424,7 +1427,7 @@ export class SettingsSelectorComponent implements Component {
 	 * fills a screen surface instead.
 	 */
 	nativeSheet(cx: DescribeContext): boolean {
-		return !this.#personaPage && cx.supports("prefs") && cx.feature("aside");
+		return !this.#personaPage && !this.#detailPage && cx.supports("prefs") && cx.feature("aside");
 	}
 
 	/**
@@ -2673,8 +2676,9 @@ export class SettingsSelectorComponent implements Component {
 				// An empty field removes the persisted value so the setting inherits again.
 				if (value === "") this.#context.settings.unset(def.path);
 				else this.#setSettingValue(def.path, value);
-				this.#callbacks.onChange(def.path, this.#context.settings.get(def.path));
-				done(this.#formatTextInputValue(def.path, this.#context.settings.get(def.path)));
+				const current = this.#context.settings.get(def.path);
+				this.#callbacks.onChange(def.path, current);
+				done(this.#formatTextInputValue(def, current));
 			},
 			() => done(),
 			this.#context.requestRender,
