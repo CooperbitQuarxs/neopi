@@ -540,8 +540,8 @@ export class AdvisorScopeOverlayComponent implements Component, ScopeView {
 	}
 
 	describe(cx: DescribeContext): NativeNode {
-		if (this.#activationEditor) return this.#activationEditor.describe(cx);
-		if (this.#editor) return this.#editor.describe(cx);
+		if (this.#activationEditor) return this.#activationEditor.describe(cx, this.#historyNotice);
+		if (this.#editor) return this.#editor.describe(cx, this.#historyNotice);
 		if (this.#help.open) return this.#help.describe();
 		const preview = this.#preview().map(line => text(line, { wrap: "word" }));
 		if (cx.supports("picker")) {

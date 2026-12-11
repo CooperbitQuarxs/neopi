@@ -7,7 +7,7 @@ import { matchesKey } from "../keys";
 import { routeSgrMouseInput } from "../mouse";
 import { getSelectListTheme, theme } from "../theme";
 import { provenanceColor, uiProvenance, uiProvenanceSuffix } from "../theme/provenance";
-import { span, text } from "../native/describe";
+import { node, span, text } from "../native/describe";
 import type { DescribeContext, NativeNode, NativeUiEvent } from "../native/node";
 import { overlayCard } from "../native/overlay";
 import { picker, pickerAction, pickerEvent, routeSelectListPicker, selectListPicker } from "../native/picker";
@@ -308,7 +308,7 @@ export class AdvisorActivationSetOverlayComponent implements Component {
 	nativeSheet(cx: DescribeContext): boolean {
 		return cx.supports("picker");
 	}
-	describe(_cx: DescribeContext): NativeNode {
+	describe(cx: DescribeContext, historyNotice?: string): NativeNode {
 		return overlayCard(
 			"omp.overlay.advisor-activation-set",
 			[
@@ -320,11 +320,15 @@ export class AdvisorActivationSetOverlayComponent implements Component {
 			],
 			[
 				...this.#summary().map(line => text(line, { wrap: "word" })),
+				...(historyNotice && !cx.supports("picker")
+					? [node("text", { spans: [span(historyNotice, "warning")], wrap: "word" }, undefined, "history-notice")]
+					: []),
 				picker({
 					...selectListPicker(this.#list, {
 						title: t("overlaysModel.advisorActivationSets.roleTitle", { role: sanitizeDisplayLine(this.#role) }),
 						searchable: true,
 					}),
+					subtitle: historyNotice,
 					actions: [
 						pickerAction("toggle", t("overlaysModel.advisorActivationSets.toggle"), "space"),
 						pickerAction("create", t("overlaysModel.advisorActivationSets.createEmptyShort"), "c"),

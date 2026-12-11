@@ -10,6 +10,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/modes/controllers/selector-controller";
 import { SettingsList, type SettingsListTheme } from "@oh-my-pi/pi-tui/components/settings-list";
 import type { Component, OverlayHandle, OverlayOptions, TUI } from "@oh-my-pi/pi-tui";
+import type { DescribeContext, NativeUiEvent } from "@oh-my-pi/pi-tui/native/node";
 import { ModelHubComponent, type ModelHubSource } from "@oh-my-pi/pi-tui/overlays/model-hub";
 import { initTheme } from "@oh-my-pi/pi-tui/theme";
 import { createInteractiveModeContext, type SessionOverrides } from "./helpers/interactive-mode-context";
@@ -165,6 +166,14 @@ it("Ctrl+O / Alt+O cannot move a dirty Advisor draft to a roster or another scop
 				file.doc = structuredClone(doc);
 				saves++;
 			},
+			activationSets: {
+				getRoles: () => [{ id: "default", label: "Default" }],
+				getActiveRole: () => "default",
+				getActiveScope: () => "user",
+				load: async () => ({ ids: null, inherited: false, source: "User", globalEnabled: true, entries: [] }),
+				save: async () => [],
+				getOverrideNote: () => undefined,
+			},
 			apply: async () => {},
 			close: () => {
 				host.close();
@@ -180,13 +189,14 @@ it("Ctrl+O / Alt+O cannot move a dirty Advisor draft to a roster or another scop
 		for (const listener of h.inputListeners) if (listener(data)?.consume) return;
 		h.focused()?.handleInput?.(data);
 	};
-	const pressAndRender = async (data: string) => {
+	const pressAndRender = async (data: string | NativeUiEvent) => {
 		const next = Promise.withResolvers<void>();
 		const expectedSaves = saves + (data === "s" ? 1 : 0);
 		rendered = () => {
 			if (saves === expectedSaves) next.resolve();
 		};
-		press(data);
+		if (typeof data === "string") press(data);
+		else overlay.handleNativeEvent(data);
 		await next.promise;
 		rendered = undefined;
 	};
@@ -197,6 +207,15 @@ it("Ctrl+O / Alt+O cannot move a dirty Advisor draft to a roster or another scop
 			.replace(/\x1b\[[0-9;]*m/g, "");
 	const back = "\x0f"; // Ctrl+O.
 	const forward = "\x1bo"; // Alt+O.
+	const native: DescribeContext = {
+		cols: 120,
+		dark: true,
+		reduceMotion: false,
+		feature: () => false,
+		supports: () => true,
+	};
+	const fallback: DescribeContext = { ...native, supports: kind => kind !== "prefs" && kind !== "picker" };
+	const dirtyReason = "Save or discard advisor changes first.";
 
 	await pressAndRender("\r");
 	expect(screen()).toContain(file.path);
@@ -209,11 +228,22 @@ it("Ctrl+O / Alt+O cannot move a dirty Advisor draft to a roster or another scop
 	press(back);
 
 	press(" ");
+	expect(overlay.nativeSheet(native)).toBe(false); // No `aside`: only the fullscreen editor is visible.
+	const beforeVeto = overlay.describe(native);
+	if (beforeVeto.k !== "prefs") throw new Error("expected the fullscreen native file editor");
+	expect(beforeVeto.p?.lead).not.toBe(dirtyReason);
+	expect(overlay.describe(fallback).k).toBe("card");
 	press(back);
 	expect(screen()).toContain(file.path);
 	expect(screen()).not.toContain("Scope:");
 	expect(screen()).toContain("Save or discard");
+	expect(overlay.describe(native)).toMatchObject({ k: "prefs", p: { lead: dirtyReason } });
+	expect(overlay.describe(fallback).c).toContainEqual(
+		expect.objectContaining({ k: "text", p: expect.objectContaining({ spans: [{ t: dirtyReason, s: "warning" }] }) }),
+	);
 	await pressAndRender("s");
+	const afterSave = overlay.describe(native);
+	expect(afterSave.k === "prefs" && afterSave.p?.lead).toBe(beforeVeto.p?.lead);
 	press(back);
 	expect(screen()).toContain("[ User ]");
 	press("\x13"); // Ctrl+S: Project on the unlocked roster.
@@ -231,6 +261,20 @@ it("Ctrl+O / Alt+O cannot move a dirty Advisor draft to a roster or another scop
 	expect(screen()).toContain("Return to the roster before changing scope");
 	press("\x1b"); // Explicitly unwind the file editor to its own scope.
 	expect(screen()).toContain("[ User ]");
+
+	await pressAndRender({ type: "activate", key: "", item: "role:default" });
+	expect(overlay.nativeSheet(fallback)).toBe(false);
+	const noticesBeforeBack = h.status.length;
+	press(back);
+	expect(h.status).toHaveLength(noticesBeforeBack + 1);
+	const roleReason = h.status.at(-1)!;
+	expect(overlay.describe(fallback)).toMatchObject({ k: "card", p: { role: "omp.overlay.advisor-activation-set" } });
+	expect(overlay.describe(fallback).c).toContainEqual(
+		expect.objectContaining({ k: "text", p: expect.objectContaining({ spans: [{ t: roleReason, s: "warning" }] }) }),
+	);
+	expect(overlay.describe(native).c).toContainEqual(
+		expect.objectContaining({ k: "picker", p: expect.objectContaining({ subtitle: roleReason }) }),
+	);
 });
 
 it("Ctrl-O/Ctrl-I revisit a saved preset's name field without applying presets", () => {

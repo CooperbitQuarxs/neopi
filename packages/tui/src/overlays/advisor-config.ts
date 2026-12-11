@@ -537,6 +537,7 @@ export class AdvisorConfigOverlayComponent implements Component {
 				title: string;
 				preview: NativeNode | undefined;
 				hints: NativeNode | undefined;
+				historyNotice: string | undefined;
 				node: NativeNode;
 		  }
 		| undefined;
@@ -658,9 +659,9 @@ export class AdvisorConfigOverlayComponent implements Component {
 	 * every other screen shows its editor component alone. Key hints close the
 	 * card.
 	 */
-	describe(cx: DescribeContext): NativeNode {
-		if (cx.supports("prefs")) return this.#describePrefs();
-		return this.#describeCard();
+	describe(cx: DescribeContext, historyNotice?: string): NativeNode {
+		if (cx.supports("prefs")) return this.#describePrefs(historyNotice);
+		return this.#describeCard(historyNotice);
 	}
 
 	/** The advisor index a page shows: the detail's, else the roster's highlighted advisor, else the first. */
@@ -671,7 +672,7 @@ export class AdvisorConfigOverlayComponent implements Component {
 		return match ? Number(match[1]) : value === "shared" ? -1 : 0;
 	}
 
-	#describePrefs(): NativeNode {
+	#describePrefs(historyNotice?: string): NativeNode {
 		const doc = this.#doc;
 		const index = this.#pageIndex();
 		const shared = index < 0;
@@ -903,7 +904,9 @@ export class AdvisorConfigOverlayComponent implements Component {
 				: t("overlaysModel.advisorConfig.advisors"),
 			pages,
 			page: shared ? "shared" : `advisor:${index}`,
-			lead: shared ? t("overlaysModel.advisorConfig.sharedLead") : t("overlaysModel.advisorConfig.advisorLead"),
+			lead:
+				historyNotice ??
+				(shared ? t("overlaysModel.advisorConfig.sharedLead") : t("overlaysModel.advisorConfig.advisorLead")),
 			sections,
 			focus,
 			editing,
@@ -913,10 +916,39 @@ export class AdvisorConfigOverlayComponent implements Component {
 		if (prev && prev.signature === signature && prev.editor === editor) return prev.node;
 		let children: NativeChild[] = [];
 		if (editor?.k === "picker") {
-			this.#editorSheet.node = editor;
+			if (historyNotice) {
+				const subtitle = editor.p?.subtitle;
+				this.#editorSheet.node = {
+					...editor,
+					p: {
+						...editor.p,
+						subtitle: [
+							span(historyNotice, "warning"),
+							...(subtitle
+								? [span(" · "), ...(typeof subtitle === "string" ? [span(subtitle)] : subtitle)]
+								: []),
+						],
+					},
+				};
+			} else this.#editorSheet.node = editor;
 			children = [this.#editorSheet];
 		} else if (editor) {
-			children = [editor];
+			children = [
+				historyNotice
+					? {
+							...editor,
+							c: [
+								...(editor.c ?? []),
+								node(
+									"text",
+									{ spans: [span(historyNotice, "warning")], wrap: "word" },
+									undefined,
+									"history-notice",
+								),
+							],
+						}
+					: editor,
+			];
 		}
 		const root = node("prefs", props, children);
 		this.#nativePrefs = { signature, editor, node: root };
@@ -1197,7 +1229,7 @@ export class AdvisorConfigOverlayComponent implements Component {
 		}
 	}
 
-	#describeCard(): NativeNode {
+	#describeCard(historyNotice?: string): NativeNode {
 		const title = t("overlaysModel.advisorConfig.title", {
 			file: sanitizeDisplayLine(this.#deps.filePath ?? this.#scope),
 			state: this.#dirty ? t("overlaysModel.advisorConfig.unsavedMarker") : "",
@@ -1216,7 +1248,8 @@ export class AdvisorConfigOverlayComponent implements Component {
 			prev.active === this.#active &&
 			prev.title === title &&
 			prev.preview === preview &&
-			prev.hints === hints
+			prev.hints === hints &&
+			prev.historyNotice === historyNotice
 		) {
 			return prev.node;
 		}
@@ -1241,9 +1274,21 @@ export class AdvisorConfigOverlayComponent implements Component {
 				)
 			: node("col", { grow: 1 }, [this.#active], "body");
 		const children: NativeChild[] = [body];
+		if (historyNotice)
+			children.push(
+				node("text", { spans: [span(historyNotice, "warning")], wrap: "word" }, undefined, "history-notice"),
+			);
 		if (hints) children.push(node("rule", undefined, undefined, "divider"), hints);
 		const card = overlayCard("omp.overlay.advisor", head, children);
-		this.#nativeRoot = { screen: this.#screen, active: this.#active, title, preview, hints, node: card };
+		this.#nativeRoot = {
+			screen: this.#screen,
+			active: this.#active,
+			title,
+			preview,
+			hints,
+			historyNotice,
+			node: card,
+		};
 		return card;
 	}
 
