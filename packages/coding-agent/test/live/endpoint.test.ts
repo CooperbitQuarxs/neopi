@@ -38,7 +38,7 @@ const noCodexLogin = {
 	},
 } as unknown as AuthStorage;
 
-const callbacks = { onEvent: () => {}, onOutputLevel: () => {}, onEventDeliveryLost: () => {} };
+const callbacks = { onEvent: () => {}, onOutputLevel: () => {} };
 
 /** A local OpenAI Realtime WebRTC-shaped server recording what it receives. */
 function realtimeServer(liveApiKey?: string) {

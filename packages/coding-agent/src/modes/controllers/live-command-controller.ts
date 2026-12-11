@@ -476,6 +476,20 @@ export class LiveCommandController {
 					session.refreshTurnGate(false);
 					this.#ctx.ui.requestRender();
 				},
+				onDeliveryStall: stall => {
+					if (this.#session !== session) return;
+					if (!stall) {
+						this.#ctx.showStatus(t("overlays.live_command_controller.delivery_recovered"));
+						return;
+					}
+					this.#ctx.showWarning(
+						t(
+							stall.voiceTold
+								? "overlays.live_command_controller.delivery_stalled"
+								: "overlays.live_command_controller.delivery_stalled_untold",
+						),
+					);
+				},
 				onTerminal: error => {
 					this.#finish(session, error);
 					notifyRemote(() => remote?.onEnd?.(error));

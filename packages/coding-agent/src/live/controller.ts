@@ -57,8 +57,12 @@ const DEFAULT_SPEAKABLE_IDLE_MS = 10_000;
 const DEFAULT_THINKING_FLUSH_MS = 3_000;
 /** Voice-triggering items retained while the operator is active. Thinking and progress collapse to one slot each. */
 const HELD_CONTEXT_CAP = 8;
-/** Time the voice model gets to tell the operator that event delivery was lost before the call ends. */
-const EVENT_LOSS_GRACE_MS = 6_000;
+/** Consecutive voice responses heard with no transcript, turn or delegation before delivery is checked. */
+const SILENT_RESPONSES_BEFORE_PROBE = 2;
+/** Output bursts shorter than this are not counted as voice responses. */
+const MIN_RESPONSE_MS = 500;
+/** After the voice model is told of a stall, its spoken notice is not itself evidence of one. */
+const DELIVERY_NOTICE_GRACE_MS = 15_000;
 const ALWAYS_DELIVER = (): boolean => true;
 
 function truncateToChunk(text: string): string {
@@ -139,6 +143,13 @@ export interface LiveSessionCallbacks {
 	/** Delivered text. Turn ids retire spoken spans; editor receipt ids also retire captured typed/edited ranges.
 	 * Without either scope, the entire composer was sent. */
 	onSpeechSent?(text: string, turns?: readonly number[], composerReceipts?: readonly number[]): void;
+	/**
+	 * Non-terminal warning: voice responses keep arriving with no transcripts or delegations, and a
+	 * delivery check did not restore them. `voiceTold` says whether the voice model was told.
+	 * Called with `undefined` once delivery recovers. Native-audio calls only: a caller-owned
+	 * peer's output and data channel are invisible to the controller.
+	 */
+	onDeliveryStall?(stall: { voiceTold: boolean } | undefined): void;
 }
 
 /** Structural transport surface the controller needs (test seam). */
@@ -147,6 +158,10 @@ export type LiveTransportLike = Pick<LiveTransport, "connect" | "send" | "close"
 	readonly provider?: LiveProvider;
 	playbackQueueStats?(): { queuedMs: number; droppedMs: number };
 	setOutputSuppressed?(suppressed: boolean): void;
+	/** Check event delivery the controller suspects has stalled; resolves within a bound. */
+	probeDelivery?(): Promise<void>;
+	/** Cancel a sideband reconnection in progress. */
+	stopRecovery?(): void;
 };
 
 /** Structural recorder surface the controller needs (test seam). */
@@ -298,7 +313,15 @@ export class LiveSessionController {
 	#lastKeywordSubmission: string | undefined;
 	readonly #captureComposerExcludingTurns: ((turns: readonly number[]) => LiveComposerSubmission) | undefined;
 	#suppressedResponse = false;
-	#eventLossTimer: NodeJS.Timeout | undefined;
+	/** Start of the voice response being heard, for the delivery watchdog. */
+	#responseStartedAt: number | undefined;
+	/** A transcript, turn or delegation arrived since the last voice response ended. */
+	#deliveredSinceResponse = false;
+	#silentResponses = 0;
+	/** Bumped by every delivered transcript, turn or delegation. */
+	#deliveryEpoch = 0;
+	#deliveryStall: "probing" | "warned" | undefined;
+	#deliveryGraceUntil = 0;
 	readonly #sdpOffer: string | undefined;
 
 	readonly #createTransport: (options: ConstructorParameters<typeof LiveTransport>[0]) => LiveTransportLike;
@@ -425,6 +448,7 @@ export class LiveSessionController {
 	#lastTranscript: LiveTranscript | undefined;
 	readonly #outputActivity = new OutputActivity(() =>
 		this.#guardEvent(() => {
+			this.#noteResponseEnded();
 			if (!this.#activeDelegationId) this.#refreshAudioPhase();
 		}),
 	);
@@ -556,7 +580,6 @@ export class LiveSessionController {
 				callbacks: {
 					onEvent: event => this.#guardEvent(() => this.#handleLiveEvent(event)),
 					onOutputLevel: level => this.#guardEvent(() => this.#handleOutputLevel(level)),
-					onEventDeliveryLost: () => this.#guardEvent(() => this.#handleEventDeliveryLost()),
 				},
 			});
 			// Stop may have finished while persona/settings loaded, before it could own this transport.
@@ -672,8 +695,6 @@ export class LiveSessionController {
 		this.#voiceFloorTimer = undefined;
 		clearTimeout(this.#transcriptKeywordTimer);
 		this.#transcriptKeywordTimer = undefined;
-		clearTimeout(this.#eventLossTimer);
-		this.#eventLossTimer = undefined;
 		this.#deferredVoiceDelegation = undefined;
 		this.#completedResponse = undefined;
 		this.#coConsumedDelegationIds.length = 0;
@@ -713,6 +734,8 @@ export class LiveSessionController {
 		await this.#transcriptFlush;
 		await this.#flushHandoffTranscript(true);
 
+		// Pending sends and session.close must not wait out a sideband reconnection.
+		this.#transport?.stopRecovery?.();
 		await this.#sendChain;
 		const transport = this.#transport;
 		this.#transport = undefined;
@@ -725,7 +748,8 @@ export class LiveSessionController {
 					await transport.send(buildSessionClose());
 				}
 			} catch (cause) {
-				cleanupError ??= toError(cause);
+				// A graceful close is best-effort: with no channel left, closing the transport ends the call.
+				logger.debug("Live session.close was not sent", { error: toError(cause).message });
 			}
 			try {
 				this.#transportAbort.abort();
@@ -749,6 +773,15 @@ export class LiveSessionController {
 	}
 
 	#handleLiveEvent(event: LiveServerEvent, serverCreated = true): void {
+		if (
+			serverCreated &&
+			(event.type === "input_transcript.added" ||
+				event.type === "output_transcript.added" ||
+				event.type === "turn.done" ||
+				event.type === "delegation.created")
+		) {
+			this.#noteDelivery();
+		}
 		if (event.type === "delegation.created" && serverCreated) this.#serverDelegationIds.add(event.item.id);
 		// A handoff prompted by dictated speech carries only earlier pending turns: the voice model's
 		// paraphrase of the dictated words never rides along as a note, held or not.
@@ -810,28 +843,82 @@ export class LiveSessionController {
 		}
 	}
 
+	/** A transcript, turn or delegation reached the controller: delivery works, and any stall is over. */
+	#noteDelivery(): void {
+		this.#deliveryEpoch += 1;
+		this.#deliveredSinceResponse = true;
+		this.#silentResponses = 0;
+		this.#deliveryGraceUntil = 0;
+		const warned = this.#deliveryStall === "warned";
+		this.#deliveryStall = undefined;
+		if (!warned) return;
+		logger.info("Live event delivery recovered");
+		try {
+			this.#callbacks.onDeliveryStall?.(undefined);
+		} catch {}
+	}
+
+	/** One voice response finished playing; count it if nothing was delivered since the last one. */
+	#noteResponseEnded(): void {
+		const startedAt = this.#responseStartedAt;
+		this.#responseStartedAt = undefined;
+		const delivered = this.#deliveredSinceResponse;
+		this.#deliveredSinceResponse = false;
+		if (startedAt === undefined || this.#sdpOffer !== undefined || this.#stopped || this.#deliveryStall) return;
+		const now = Date.now();
+		if (delivered || now - startedAt < MIN_RESPONSE_MS || now < this.#deliveryGraceUntil) return;
+		this.#silentResponses += 1;
+		if (this.#silentResponses >= SILENT_RESPONSES_BEFORE_PROBE) void this.#escalateDeliveryStall();
+	}
+
 	/**
-	 * The call stopped delivering transcripts and delegations while the voice model kept talking.
-	 * Tell the voice model, so it stops answering as if the agent heard the operator, give it a
-	 * moment to say so, then end the call with a visible error.
+	 * Voice responses keep playing with no transcript, turn or delegation. Check delivery first,
+	 * within the transport's bound; if it is still stalled, warn the operator and tell the voice
+	 * model over whichever channel can carry it. The call keeps running either way.
 	 */
-	#handleEventDeliveryLost(): void {
-		if (this.#eventLossTimer) return;
+	async #escalateDeliveryStall(): Promise<void> {
+		const epoch = this.#deliveryEpoch;
+		this.#deliveryStall = "probing";
+		logger.warn("Live voice responses arrived with no transcripts; checking event delivery", {
+			silentResponses: this.#silentResponses,
+		});
+		try {
+			await this.#transport?.probeDelivery?.();
+		} catch (cause) {
+			logger.warn("Live delivery check failed", { error: toError(cause).message });
+		}
+		if (this.#stopped || epoch !== this.#deliveryEpoch) return;
 		const notice = renderPromptAsset(
 			"live/event-delivery-lost.md",
 			eventDeliveryLostTemplate,
 			{},
 			{ cwd: this.#session.sessionManager.getCwd(), kind: "notice" },
 		);
-		void this.#queueSend(buildSessionContextAppend(notice));
-		this.#eventLossTimer = setTimeout(() => {
-			this.#eventLossTimer = undefined;
-			this.#reportFailure(
-				new Error(
-					"Live call stopped delivering transcripts and delegations, so the agent could no longer hear it; the call was ended.",
-				),
+		const voiceTold = await this.#sendBestEffort(buildSessionContextAppend(notice));
+		if (this.#stopped || epoch !== this.#deliveryEpoch) return;
+		this.#deliveryStall = "warned";
+		if (voiceTold) this.#deliveryGraceUntil = Date.now() + DELIVERY_NOTICE_GRACE_MS;
+		logger.warn("Live event delivery stalled", { voiceTold });
+		try {
+			this.#callbacks.onDeliveryStall?.({ voiceTold });
+		} catch {}
+	}
+
+	/** Send in order with other sends, reporting failure instead of ending the call. */
+	#sendBestEffort(message: LiveClientMessage): Promise<boolean> {
+		const transport = this.#transport;
+		if (!transport || this.#stopped) return Promise.resolve(false);
+		const sent = this.#sendChain
+			.then(() => transport.send(message))
+			.then(
+				() => true,
+				cause => {
+					logger.warn("Live best-effort send failed", { error: toError(cause).message });
+					return false;
+				},
 			);
-		}, EVENT_LOSS_GRACE_MS);
+		this.#sendChain = sent.then(() => {});
+		return sent;
 	}
 
 	/**
@@ -1941,6 +2028,7 @@ export class LiveSessionController {
 		this.#outputSilenceDeadline = Date.now() + OUTPUT_SILENCE_MS;
 		this.#outputSilenceTimer ??= setTimeout(() => this.#expireOutputLevel(), OUTPUT_SILENCE_MS);
 		this.#outputLevel = clampLevel(level);
+		if (this.#outputLevel > OUTPUT_ACTIVE_LEVEL && !this.#outputActivity.active) this.#responseStartedAt = Date.now();
 		this.#outputActivity.observe(this.#outputLevel);
 		this.#emitLevels();
 		if (this.#outputLevel > OUTPUT_ACTIVE_LEVEL) {
@@ -2374,7 +2462,9 @@ export class LiveSessionController {
 		});
 		this.#sendChain = sent.then(
 			() => {},
-			cause => this.#reportFailure(toError(cause)),
+			cause => {
+				if (!this.#stopped) this.#reportFailure(toError(cause));
+			},
 		);
 		return sent.catch(() => false);
 	}
