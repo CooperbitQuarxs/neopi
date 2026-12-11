@@ -34,6 +34,7 @@ import {
 } from "../path-utils";
 import { searchApprovalCacheTargets } from "../search-approval-targets";
 import { cfgFindVerifyModel } from "../settings";
+import type { ToolUnavailableReason } from "../tool-availability";
 import { toolResult } from "../tool-result";
 import { type CascadeResult, runCascade } from "./cascade";
 import { rankedHeat } from "./passages";
@@ -61,13 +62,20 @@ export const FIND_TIMEOUT_MS = 20_000;
  * rather than a prompted small model or a native route that rejected the account.
  * Gates tool creation and the `find` hints in sibling tool prompts.
  */
-export function isFindEnabled(session: ToolSession): boolean {
+export function findUnavailableReason(session: ToolSession): ToolUnavailableReason | undefined {
 	const mode = cfgFindEnabled.get(session.settings);
-	if (mode !== "auto") return mode === "on";
-	return (
+	if (mode !== "auto") return mode === "on" ? undefined : "switch-off";
+	if (
 		session.modelRegistry !== undefined &&
 		hasNativeJudge(session.settings, session.modelRegistry, session.getActiveModel?.())
-	);
+	) {
+		return undefined;
+	}
+	return "no-usable-judge";
+}
+
+export function isFindEnabled(session: ToolSession): boolean {
+	return findUnavailableReason(session) === undefined;
 }
 
 /** Semantic search tool: describe a behavior, get files and line ranges that implement it. */

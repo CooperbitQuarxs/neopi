@@ -16,7 +16,7 @@ import { CustomToolAdapter } from "../extensibility/custom-tools/wrapper";
 import type { ExtensionRunner, SourceInfo, ToolInfo } from "../extensibility/extensions";
 import { type EvalPreludeDefinition, evalPreludeSummary } from "../eval/preludes";
 import { isEvalBridgeToolCallable } from "../eval/tool-bridge-policy";
-import { ExtensionToolWrapper } from "../extensibility/extensions/wrapper";
+import { ExtensionToolWrapper, registeredToolOrigin } from "../extensibility/extensions/wrapper";
 import {
 	getActiveSkills,
 	type LoadSkillsResult,
@@ -55,6 +55,8 @@ import { getApprovalGrants } from "../tools/approval-cache";
 import { wrapToolWithMetaNotice } from "../tools/output-meta";
 import { isFilesystemSourcePath } from "../tools/path-utils";
 import { supportsExternalThinking } from "../tools/think";
+import type { ToolUnavailableReason } from "../tools/tool-availability";
+import type { ToolInventoryRegistration } from "../tools/tool-catalog";
 import { ToolAbortError } from "../tools/tool-errors";
 import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
 import {
@@ -189,6 +191,7 @@ export type SystemPromptRebuilder = (
 interface SessionToolsOptions {
 	autoApprove?: boolean;
 	toolRegistry?: Map<string, AgentTool>;
+	toolUnavailableReasons?: ReadonlyMap<string, ToolUnavailableReason>;
 	createVibeTools?: () => AgentTool[];
 	/** Creates the private `think` scratchpad tool for runtime setting changes. */
 	createThinkTool?: () => Promise<AgentTool | null>;
@@ -196,6 +199,8 @@ interface SessionToolsOptions {
 	presentationPinnedToolNames?: ReadonlySet<string>;
 	/** MCP tool names whose current registry entries came from the manager snapshot. */
 	mcpManagerToolNames?: Iterable<string>;
+	pendingMcpToolNames?: ReadonlySet<string>;
+	settingsManagedTools?: ReadonlyMap<string, AgentTool>;
 	ensureWriteRegistered?: () => Promise<boolean>;
 	isDeviceOnlyWrite?: () => boolean;
 	setDeviceOnlyWrite?: (enabled: boolean) => void;
@@ -432,6 +437,7 @@ interface XdevMountNoticeProjection {
 
 /** Owns tool registration, presentation, prompt rebuilding, skills, and permissions. */
 export class SessionTools {
+	readonly toolUnavailableReasons: ReadonlyMap<string, ToolUnavailableReason>;
 	readonly #host: SessionToolsHost;
 	#autoApprove: boolean;
 	#toolRegistry: Map<string, AgentTool>;
@@ -445,6 +451,8 @@ export class SessionTools {
 	readonly #rpcHostToolOwners = new Map<string, object>();
 	#mcpManagerToolNames = new Set<string>();
 	#extensionMcpTools = new Map<string, AgentTool>();
+	readonly #inventoryRegistrations = new WeakMap<AgentTool, ToolInventoryRegistration>();
+	readonly #settingsManagedTools: SessionToolsOptions["settingsManagedTools"];
 	#xdev: XdevState | undefined;
 	#pendingToolRosterDelta: { added: Set<string>; removed: Set<string> } | undefined;
 	#pendingToolRosterDeltaAfterBase: { added: Set<string>; removed: Set<string> } | undefined;
@@ -593,6 +601,7 @@ export class SessionTools {
 		this.#host = host;
 		this.#autoApprove = options.autoApprove === true;
 		this.#toolRegistry = options.toolRegistry ?? new Map();
+		this.toolUnavailableReasons = options.toolUnavailableReasons ?? new Map();
 		this.#createVibeTools = options.createVibeTools;
 		this.#createThinkTool = options.createThinkTool;
 		this.#builtInToolNames = new Set(options.builtInToolNames ?? []);
@@ -607,6 +616,8 @@ export class SessionTools {
 				this.#extensionMcpTools.set(name, tool);
 			}
 		}
+		this.#settingsManagedTools = options.settingsManagedTools;
+		this.#snapshotInventoryRegistrations(options.pendingMcpToolNames);
 		this.#presentationPinnedToolNames = options.presentationPinnedToolNames;
 		this.#ensureWriteRegistered = options.ensureWriteRegistered;
 		this.#isDeviceOnlyWrite = options.isDeviceOnlyWrite;
@@ -917,6 +928,11 @@ export class SessionTools {
 		return [...this.#evalBoundNames];
 	}
 
+	/** Whether write is limited to device calls and session scratch. */
+	get deviceOnlyWrite(): boolean {
+		return this.#isDeviceOnlyWrite?.() === true;
+	}
+
 	/** Whether the edit tool is registered. */
 	get hasEditTool(): boolean {
 		return this.#toolRegistry.has("edit");
@@ -1042,12 +1058,50 @@ export class SessionTools {
 		}
 	}
 
+	getInventoryRegistration(tool: AgentTool): ToolInventoryRegistration | undefined {
+		return this.#inventoryRegistrations.get(tool);
+	}
+
+	#snapshotInventoryRegistrations(pendingNames?: ReadonlySet<string>): void {
+		for (const [name, tool] of this.#toolRegistry) {
+			const previous = this.#inventoryRegistrations.get(tool);
+			const settingsManaged = this.#settingsManagedTools?.get(name) === tool;
+			const builtin = this.#builtInToolNames.has(name);
+			const adopted = !builtin ? registeredToolOrigin(tool) : undefined;
+			let origin: ToolInventoryRegistration["origin"];
+			if (builtin) origin = "builtin";
+			else if (this.#mcpManagerToolNames.has(name)) origin = "mcp";
+			else if (adopted === "sdk" || settingsManaged || this.#rpcHostToolNames.has(name)) origin = "sdk";
+			else if (this.#extensionMcpTools.has(name)) origin = "mcp";
+			else origin = adopted ?? "registered";
+			// Only the known built-in alias is safe metadata. Never read registered descriptions,
+			// labels, schemas, source paths, or arbitrary wire names for the Settings UI.
+			const wireName =
+				builtin && name === "edit" && tool.customWireName === "apply_patch" ? "apply_patch" : undefined;
+			const pending = previous?.pending || pendingNames?.has(name) || undefined;
+			if (
+				previous?.origin === origin &&
+				previous.wireName === wireName &&
+				previous.pending === pending &&
+				previous.settingsManaged === settingsManaged
+			)
+				continue;
+			this.#inventoryRegistrations.set(tool, { origin, wireName, pending, settingsManaged });
+		}
+	}
+
 	/** Serializes every registry and presentation mutation for this session. */
 	runToolRegistryMutation<T>(mutation: () => Promise<T>, signal?: AbortSignal): Promise<T> {
 		if (this.#toolRegistryMutationScope.getStore()) return untilAborted(signal, mutation);
 		const serialized = this.#toolRegistryMutationTail.then(() => {
 			signal?.throwIfAborted();
-			return this.#toolRegistryMutationScope.run(true, mutation);
+			return this.#toolRegistryMutationScope.run(true, async () => {
+				try {
+					return await mutation();
+				} finally {
+					this.#snapshotInventoryRegistrations();
+				}
+			});
 		});
 		const operation = untilAborted(signal, serialized);
 		this.#toolRegistryMutationTail = serialized.then(

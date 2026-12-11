@@ -458,7 +458,7 @@ describe("session worktree helpers (ovnfs checkout)", () => {
 		await session.close();
 		const findSession = async () => {
 			const listing = await SessionManager.listForPicker(repo, sourceDir, undefined, "repo", settings);
-			return (await listing.complete).find(row => row.id === id);
+			return (await listing.complete).sessions.find(row => row.id === id);
 		};
 		expect((await findSession())?.cwd).toBe(wt.path);
 		expect(await canAutoCreateWorktree(wt.path, settings)).toBe(false);

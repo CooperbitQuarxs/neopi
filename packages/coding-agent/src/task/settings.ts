@@ -12,6 +12,7 @@ import type { Settings } from "../config/settings";
 import { type ServiceTierInheritSettingValue, validateAgentServiceTierOverrides } from "../config/service-tier";
 import { THINKING_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
 import { $which, APP_NAME, isRecord, logger, setWorktreesDir } from "@oh-my-pi/pi-utils";
+import { t } from "@oh-my-pi/pi-utils/i18n";
 import { setFeedModelBadgeEnabled } from "@oh-my-pi/pi-tui/render/render-utils";
 import { getThinkingLevelMetadata } from "@oh-my-pi/pi-tui/thinking";
 
@@ -512,9 +513,9 @@ export const cfgTaskCrossInstance = register({
 	default: false,
 	ui: {
 		tab: "tasks",
-		group: "Subagents",
-		label: "Cross-Instance Agent Messaging",
-		description: "Let other omp instances in this folder read agent outputs and send messages that can wake agents",
+		group: "Messaging",
+		label: t("en", "settings.setting.task.crossInstance.label"),
+		description: t("en", "settings.setting.task.crossInstance.description"),
 	},
 });
 

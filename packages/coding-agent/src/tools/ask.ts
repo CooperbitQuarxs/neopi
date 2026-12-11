@@ -597,7 +597,12 @@ export class AskTool implements AgentTool<typeof askSchema, AskToolDetails> {
 	constructor(private readonly session: ToolSession) {}
 
 	static createIf(session: ToolSession): AskTool | null {
-		return (session.canPromptUser ?? session.hasUI) || session.advertiseHeadlessAsk ? new AskTool(session) : null;
+		if ((session.canPromptUser ?? session.hasUI) || session.advertiseHeadlessAsk) {
+			session.toolUnavailableReasons?.delete("ask");
+			return new AskTool(session);
+		}
+		session.toolUnavailableReasons?.set("ask", "unsupported-host");
+		return null;
 	}
 
 	/** Send terminal notification when ask tool is waiting for input */
