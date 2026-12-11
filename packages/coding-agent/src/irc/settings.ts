@@ -25,7 +25,7 @@ export const cfgIrcOperatorHandle = register({
 		group: "Messaging",
 		label: "IRC Operator Handle",
 		description:
-			"Your IRC id: agents message you at it, and what you send from /irc or the IRC client comes from it. Takes effect the next time npi starts",
+			"Your name for sending and receiving IRC messages. A taken name or all prevents registration. Restart NeoPi to apply changes; blank uses Operator.",
 	},
 });
 
@@ -49,7 +49,8 @@ export const cfgIrcOperatorDirectMessages = register({
 		tab: "tasks",
 		group: "Messaging",
 		label: "Receive IRC Direct Messages",
-		description: "Allow agents to send you direct IRC messages, even if you share no room",
+		description:
+			"Allow direct IRC messages to you. Turning this off rejects delivery, but attempts can still appear in history. Room messages and broadcasts are unaffected.",
 	},
 });
 
@@ -70,7 +71,7 @@ export const cfgIrcOperatorNotifyDefault = register({
 		group: "Messaging",
 		label: "Default IRC Room Notifications",
 		description:
-			"Choose which room messages show a card and can become the next Alt+I destination unless overridden in the room",
+			"Choose Every message, Mentions only, or Never for room alerts. Override per room in IRC. Opening IRC can take you to the room with the latest pending alert.",
 		options: [
 			{ value: "all", label: "Every message" },
 			{ value: "mentions", label: "Mentions only" },
@@ -88,7 +89,7 @@ export const cfgIrcRelayToMainTranscript = register({
 		group: "Messaging",
 		label: "Announce Agent-to-Agent IRC",
 		description:
-			"Let live voice, event sounds and connected clients hear messages between other agents. Those messages never show in the main transcript and remain in IRC Traffic either way",
+			"Relay messages between other agents to live voice, event sounds and connected clients, not the main transcript. Off does not affect delivery, your DMs or Traffic.",
 	},
 });
 effect(cfgIrcRelayToMainTranscript, setIrcRelayToMainTranscript);
@@ -101,7 +102,8 @@ export const cfgIrcHistoryMaxEntries = register({
 		tab: "tasks",
 		group: "Messaging",
 		label: "IRC History Size",
-		description: "Maximum number of recent IRC delivery attempts per root conversation; oldest drop first",
+		description:
+			"Limit recent IRC delivery records per session, including failed sends. Zero uses 1000. Older records can remain on disk until the IRC log is compacted.",
 		options: [
 			{ value: "200", label: "200" },
 			{ value: "1000", label: "1000" },

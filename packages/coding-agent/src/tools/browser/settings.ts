@@ -33,7 +33,7 @@ export const cfgBrowserCdpUrl = register({
 		group: "Grep & Browser",
 		label: "Browser CDP URL",
 		description:
-			"Default HTTP CDP discovery endpoint (for example http://127.0.0.1:9222) to attach to instead of launching a browser. An explicit app on the tool call takes precedence.",
+			'Default HTTP CDP endpoint, including for subagents. An explicit browser wins. The relay can override this on the main session’s default open; app: "auto" skips the relay.',
 	},
 });
 
@@ -45,7 +45,7 @@ export const cfgBrowserRelay = register({
 		tab: "tools",
 		group: "Grep & Browser",
 		label: "Browser Relay",
-		description: `Drive your own Chrome tabs through the ${PRODUCT_NAME} browser relay. Install the extension once (\`${APP_NAME} browser-relay install\`); the relay server auto-starts when the browser prelude needs it. Takes precedence over Browser CDP URL; set PI_BROWSER_RELAY=0 or PI_BROWSER_RELAY=1 to override. Subagents skip it unless an open passes app: "relay".`,
+		description: `Drive Chrome tabs, even signed-in ones. Run ${APP_NAME} browser-relay install, then load the extension in Chrome. PI_BROWSER_RELAY overrides this. Subagents need app: "relay".`,
 	},
 });
 
@@ -69,7 +69,8 @@ export const cfgBrowserHeadless = register({
 		tab: "tools",
 		group: "Grep & Browser",
 		label: "Headless Browser",
-		description: `Run the browser without a window (disable to show it). ${PRODUCT_NAME}'s WebKit tabs gain or lose their windows at once where the engine ships its viewer (macOS); elsewhere a visible browser is Chromium, launched in the new mode by the next open.`,
+		description:
+			"Open managed tabs without a window by default. Reused Chromium tabs keep their mode unless the call sets headed. Relay and attached tabs are unaffected.",
 	},
 });
 
@@ -94,7 +95,7 @@ export const cfgBrowserTern = register({
 		tab: "tools",
 		group: "Grep & Browser",
 		label: "Tern Browser",
-		description: `Inside a Tern pane, open browser tabs as picture-in-pictures over ${PRODUCT_NAME}'s pane (native web view) instead of ${PRODUCT_NAME}'s own headless browser; falls back to that browser when no Tern window can host them. Subagents skip it unless an open passes app: "tern". An explicit app, the relay and Browser CDP URL take precedence; app "own" opts one open out. Set PI_BROWSER_TERN=0 or PI_BROWSER_TERN=1 to override.`,
+		description: `Open tabs beside your ${PRODUCT_NAME} pane in Tern. Only automatic selection has a fallback, not an explicit Tern choice or block. Subagents must opt in.`,
 	},
 });
 
@@ -106,7 +107,8 @@ export const cfgBrowserWebKit = register({
 		tab: "tools",
 		group: "Grep & Browser",
 		label: "WebKit Browser",
-		description: `Open browser tabs in ${PRODUCT_NAME}'s own headless WebKit engine instead of managed Chromium when the engine is installed (${PRODUCT_NAME} downloads it to ~/.o2/lib/abkit before Chrome for Testing when no browser is installed; see Browser WebKit Path). Chromium still opens a visible browser where the engine ships no viewer, and tabs the engine fails to start; an explicit app, the relay, Browser CDP URL, Tern and cmux take precedence; app "chromium" opts one open out. Set PI_BROWSER_WEBKIT=0 or PI_BROWSER_WEBKIT=1 to override.`,
+		description:
+			"Prefer WebKit for managed opens. NeoPi can install or update its managed engine. Automatic opens can fall back to Chromium if WebKit cannot host the tab.",
 	},
 });
 
@@ -118,7 +120,7 @@ export const cfgBrowserWebKitPath = register({
 		tab: "tools",
 		group: "Grep & Browser",
 		label: "Browser WebKit Path",
-		description: `${PRODUCT_NAME}'s WebKit engine: its host executable, or an ABKit engine directory (which holds it as ABHost; ABHost.exe on Windows). If unset, ${PRODUCT_NAME} runs the installed engine, ~/.o2/lib/abkit/ABHost (ABHost.exe on Windows). Supports ~. PI_BROWSER_WEBKIT_PATH overrides it.`,
+		description: `Choose an installed WebKit executable or ABKit folder for ${PRODUCT_NAME}. Blank uses the managed path; PI_BROWSER_WEBKIT_PATH takes precedence.`,
 	},
 });
 
@@ -130,7 +132,7 @@ export const cfgBrowserFreezeOnTurnEnd = register({
 		tab: "tools",
 		group: "Grep & Browser",
 		label: "Freeze Browser Tabs On Turn End",
-		description: `Freeze ${PRODUCT_NAME}-owned headless Chromium tabs when a turn settles so animated pages stop burning CPU/GPU while idle (WebKit tabs draw nothing unless asked). Tabs unfreeze automatically on next use; pass persist:true on open to opt a tab out.`,
+		description: `After a turn, pause idle Chromium tabs managed by ${PRODUCT_NAME}, including visible ones. They resume on use. Relay and persist:true tabs are excluded.`,
 	},
 });
 
@@ -142,7 +144,7 @@ export const cfgBrowserIdleCloseSec = register({
 		tab: "tools",
 		group: "Grep & Browser",
 		label: "Browser Idle Close Timeout",
-		description: `Close ${PRODUCT_NAME}-owned headless browser tabs and Tern browser picture-in-pictures idle longer than this many seconds (0 = never; session dispose still reaps). Never touches relay/CDP/spawned browsers or other sessions' tabs.`,
+		description: `After these seconds, close idle ${PRODUCT_NAME} tabs in Chromium, WebKit and Tern. Skip persist:true and leave adopted blocks open. Never only disables idle cleanup.`,
 		options: [
 			{ value: "0", label: "Never" },
 			{ value: "900", label: "15 minutes" },
@@ -162,7 +164,7 @@ export const cfgBrowserScreenshotMaxWidth = register({
 		group: "Grep & Browser",
 		label: "Browser Screenshot Width",
 		description:
-			"Optional cap in pixels on the width of browser screenshots sent to the model. Unset or 0 = no cap: screenshots follow the model-aware size (up to 2000px, by the active model's image limits) and diff captures stay at 1024px. A set value caps both.",
+			"Cap screenshot width in pixels for the model. 0 uses default sizing. Full-size saves stay intact. Diffs use this in Chromium and cmux, not Tern or WebKit.",
 	},
 });
 
@@ -176,7 +178,7 @@ export const cfgBrowserScreenshotMaxHeight = register({
 		group: "Grep & Browser",
 		label: "Browser Screenshot Height",
 		description:
-			"Optional cap in pixels on the height of browser screenshots sent to the model. Unset or 0 = no cap: screenshots follow the model-aware size (up to 2000px, by the active model's image limits) and diff captures stay at 1024px. A set value caps both.",
+			"Cap screenshot height in pixels for the model. 0 uses default sizing. Full-size saves stay intact. Diffs use this in Chromium and cmux, not Tern or WebKit.",
 	},
 });
 

@@ -2,7 +2,17 @@ import { afterEach, describe, expect, test, vi } from "bun:test";
 import * as i18n from "@oh-my-pi/pi-utils/i18n";
 import { getCatalog, getLocale, setLocale, t } from "@oh-my-pi/pi-utils/i18n";
 import { sanitizeErrorLine } from "@oh-my-pi/pi-tui/chrome/error-block";
-import { getSettingDef, type SettingsDisplayEntry } from "@oh-my-pi/pi-tui/overlays/settings-defs";
+import {
+	getAllSettingDefs,
+	getSettingDef,
+	localizeSettingOption,
+	type SettingsDisplayEntry,
+} from "@oh-my-pi/pi-tui/overlays/settings-defs";
+import { getSettingsListTheme } from "@oh-my-pi/pi-tui/theme";
+import { provenanceGlyph } from "@oh-my-pi/pi-tui/theme/provenance";
+import { visibleWidth, wrapTextWithAnsi } from "@oh-my-pi/pi-tui/utils";
+import { lookup } from "../src/config/registry";
+import { createSettingsHost } from "../src/config/settings-ui";
 import { cfgLanguage } from "../src/modes/settings";
 
 afterEach(() => {
@@ -72,6 +82,199 @@ describe("localization catalogs", () => {
 			label: "Git integration",
 			description: "Current host description",
 		});
+	});
+
+	test("explains early file reads in English and Spanish without changing the switch", () => {
+		const path = "tools.speculativeExecution.enabled";
+		const { entries } = createSettingsHost();
+		const english = getSettingDef(entries, path);
+		expect(english?.description).toContain(
+			"An auto-approved read of a local text file like notes.txt can start while the call streams",
+		);
+		expect(english?.description).toContain("Code outlines may download grammars");
+
+		setLocale("es");
+		const spanish = getSettingDef(entries, path);
+		expect(spanish?.description).toContain("Leer un texto local (p. ej. notes.txt) con aprobación automática");
+		expect(spanish?.description).toContain("Cancelar puede desperdiciar trabajo");
+		expect(spanish?.description).toContain("Un esquema puede descargar una gramática");
+		expect(spanish).toMatchObject({ path, type: "boolean", defaultValue: false });
+	});
+
+	test("translates the hard mixture budget without making it editable", () => {
+		const path = "moa.hard_budget_usd";
+		setLocale("es");
+		const { entries } = createSettingsHost();
+		expect(entries.some(entry => entry.path === path)).toBe(true);
+		expect(i18n.getCatalogOverrides()[`settings.setting.${path}.description`]).toContain("gasto");
+		expect(getSettingDef(entries, path)).toBeUndefined();
+	});
+
+	test("explains that disabling cache requests does not prevent providers from caching", () => {
+		const path = "providers.cacheRetention";
+		const { entries } = createSettingsHost();
+		const english = getSettingDef(entries, path);
+		expect(
+			english?.type === "submenu" && english.options.find(option => option.value === "none")?.description,
+		).toContain("Providers may still cache automatically");
+
+		setLocale("es");
+		const spanish = getSettingDef(entries, path);
+		expect(
+			spanish?.type === "submenu" && spanish.options.find(option => option.value === "none")?.description,
+		).toContain("Los proveedores aún pueden usar caché automáticamente");
+	});
+
+	test("fits Settings help, warning and flat-row copy at 80 columns in both locales", () => {
+		// Measured ceilings on pre-PR nightly with the same fixtures. Cross-instance help comes
+		// from the separate Tools PR merged into nightly, and is measured on that merged base.
+		const inheritedHelpRows: Record<string, number> = {
+			"en: hindsight.scoping": 4,
+			"en: providers.muse-code.storeResponses": 4,
+			"en: providers.tinyModelDtype": 5,
+			"en: task.crossInstance": 4,
+			"es: disassembler.idleCloseSec": 4,
+			"es: edit.mode": 4,
+			"es: extensionRenderers.transcriptPresenters": 4,
+			"es: hindsight.scoping": 5,
+			"es: mnemopi.embeddingInputType": 4,
+			"es: mnemopi.embeddingQueryPrefix": 4,
+			"es: mnemopi.embeddingVariant": 4,
+			"es: out.enabled": 4,
+			"es: providers.muse-code.storeResponses": 5,
+			"es: providers.tinyModelDtype": 6,
+			"es: spotlight.experiment.enabled": 4,
+			"es: stt.wake.suppressWhileSpeaking": 4,
+			"es: task.crossInstance": 4,
+			"es: task.enableLsp": 4,
+			"es: tools.intentTracing": 5,
+			"es: tui.colorfulMarkdown": 4,
+			"es: tui.maxFps": 4,
+			"es: tui.motion": 5,
+			"es: tui.spinnerInterval": 4,
+		};
+		const inheritedFlatRowCells: Record<string, number> = {
+			"es: advisor.delivery.nit": 80,
+			"es: chronicler.capture.drainMs": 84,
+			"es: chronicler.capture.readPageSize": 78,
+			"es: chronicler.capture.sleepPollMs": 76,
+			"es: chronicler.capture.streamStallMs": 88,
+			"es: chronicler.capture.unseenFlushChars": 79,
+			"es: chronicler.index.overviewHopShare": 83,
+			"es: chronicler.index.slugChars": 77,
+			"es: chronicler.index.summaryResponseMultiplier": 81,
+			"es: chronicler.recall.adjacentShare": 80,
+			"es: chronicler.recall.labelShare": 80,
+			"es: chronicler.recall.responseTokensPerCandidate": 77,
+			"es: claudeResets.autoRedeem5h": 83,
+			"es: claudeResets.autoRedeemFable": 76,
+			"es: claudeResets.autoRedeemWeekly": 87,
+			"es: codexResets.autoRedeemWeekly": 78,
+			"es: model.loopGuard.toolCallReminder": 83,
+			"es: models.catalogProviderStalenessMinutes": 82,
+			"es: models.catalogRefreshCycleMinutes": 79,
+			"es: snapcompact.shape": 80,
+			"es: speech.voice": 81,
+			"es: stt.wake.speechSensitivity": 80,
+		};
+		const overflow: string[] = [];
+		// The selector reserves four columns for its frame, the flat list one for the scrollbar,
+		// and the help renderer uses four columns of inset.
+		const rowWidth = 80 - 4 - 1;
+		const helpWidth = 80 - 4 - 4;
+		const { cursor, warningMark } = getSettingsListTheme();
+		const warningPrefix = warningMark ? `${warningMark} ` : "";
+		// Use real overrides, including fallback entries, so the host produces its localized note.
+		const envValues: Record<string, string> = {
+			HINDSIGHT_API_TOKEN: "test-token",
+			HINDSIGHT_API_URL: "http://localhost:8888",
+			HINDSIGHT_AUTO_RECALL: "true",
+			HINDSIGHT_AUTO_RETAIN: "true",
+			HINDSIGHT_BANK_ID: "test-bank",
+			HINDSIGHT_RETAIN_MODE: "full-session",
+			HINDSIGHT_SCOPING: "global",
+			MNEMOPI_EMBEDDING_INPUT_TYPE: "true",
+			MNEMOPI_EMBEDDING_MODEL: "test-model",
+			PI_AUTO_QA: "true",
+			PI_EDIT_FUZZY: "true",
+			PI_EDIT_FUZZY_THRESHOLD: "0.9",
+			PI_EDIT_VARIANT: "patch",
+			PI_INTENT_TRACING: "true",
+			PI_JS: "true",
+			PI_MAX_FPS: "30",
+			PI_MOTION: "reduced",
+			PI_MUSE_STORE_RESPONSES: "true",
+			PI_NO_THINKING_LOOP_GUARD: "1",
+			PI_PY: "true",
+			PI_SPINNER_INTERVAL: "100",
+			PI_SPOTLIGHT_EXPERIMENT: "true",
+			PI_TINY_DEVICE: "cpu",
+			PI_TINY_DTYPE: "q4",
+			SEARXNG_ENDPOINT: "http://localhost:8889",
+		};
+		const saved = Object.entries(envValues).map(([key, value]) => {
+			const original = process.env[key];
+			process.env[key] = value;
+			return { key, original };
+		});
+		try {
+			for (const locale of i18n.LOCALES) {
+				setLocale(locale);
+				const { entries } = createSettingsHost();
+				const defs = new Map(getAllSettingDefs(entries).map(def => [def.path, def]));
+				const overrides = i18n.getCatalogOverrides(locale);
+				for (const entry of entries) {
+					if (!entry.ui) continue;
+					// Hidden controls also carry help; the panel cannot project them into definitions yet.
+					const key = `settings.setting.${entry.path}.description`;
+					const def = defs.get(entry.path);
+					const warning = def?.warning ?? entry.ui.warning;
+					const note = entry.descriptionSuffix?.() ?? "";
+					const description =
+						def?.description ??
+						(locale !== "en" && overrides[key] ? t(key, entry.descriptionValues) : entry.ui.description) + note;
+					const setting = lookup(entry.path);
+					if (setting?.envName && !setting.definition.globalOnly) {
+						expect(envValues, entry.path).toHaveProperty(setting.envName);
+						expect(note, entry.path).toContain(setting.envName);
+						expect(description, entry.path).toEndWith(note);
+					}
+					const rows =
+						wrapTextWithAnsi(description, helpWidth).length +
+						(warning ? wrapTextWithAnsi(`${warningPrefix}${warning}`, helpWidth).length : 0);
+					const rowId = `${locale}: ${entry.path}`;
+					if (rows > (inheritedHelpRows[rowId] ?? 3)) overflow.push(`${rowId} (${rows} help rows)`);
+
+					// The flat Settings row shows raw boolean/enum values in English, localized values
+					// in other locales. Free text and multi-select summaries have no bounded longest value.
+					let values: readonly string[];
+					if (def?.type === "boolean") {
+						values =
+							locale === "en"
+								? ["true", "false"]
+								: [t("settings.selector.boolean.true"), t("settings.selector.boolean.false")];
+					} else if (def?.type === "enum") {
+						values = def.values.map(value => localizeSettingOption(def.path, { value, label: value }).label);
+					} else if (def?.type === "submenu") {
+						values = def.options.map(option => (locale === "en" ? option.value : option.label));
+					} else {
+						continue;
+					}
+					const mark = warning && warningMark ? ` ${warningMark}` : "";
+					const provenance = def.provenance ? ` ${provenanceGlyph(def.provenance, "unicode")}` : "";
+					const label = def.label + provenance + mark;
+					const cells = visibleWidth(cursor + label + "  ") + Math.max(0, ...values.map(visibleWidth));
+					if (cells > (inheritedFlatRowCells[rowId] ?? rowWidth))
+						overflow.push(`${rowId} (${cells} flat-row cells)`);
+				}
+			}
+		} finally {
+			for (const { key, original } of saved) {
+				if (original === undefined) delete process.env[key];
+				else process.env[key] = original;
+			}
+		}
+		expect(overflow).toEqual([]);
 	});
 
 	test("localizes the empty error fallback without translating provider error text", () => {

@@ -1,6 +1,5 @@
 import { entryProvenance } from "./entry-provenance";
 import { TERMINAL } from "@oh-my-pi/pi-tui";
-import { formatKeyHint } from "@oh-my-pi/pi-tui/app-keybindings";
 import { APP_NAME, PRODUCT_NAME } from "@oh-my-pi/pi-utils";
 import { t } from "@oh-my-pi/pi-utils/i18n";
 import { isNativeRendering } from "@oh-my-pi/pi-tui/native/state";
@@ -58,9 +57,6 @@ const CONDITIONS: Record<string, (scope: Settings) => boolean> = {
 const DESCRIPTION_VALUES = {
 	app_name: APP_NAME,
 	product_name: PRODUCT_NAME,
-	get escape_key() {
-		return formatKeyHint("escape");
-	},
 	get chat_includes() {
 		return CHAT_INCLUDES.join(", ");
 	},
