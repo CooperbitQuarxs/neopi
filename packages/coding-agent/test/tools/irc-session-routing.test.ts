@@ -4,6 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import type { IrcDeliveryReceipt, IrcMessage } from "@oh-my-pi/pi-tui/tools/irc";
+import { TempDir } from "@oh-my-pi/pi-utils";
 import { IrcBus } from "../../src/irc/bus";
 import { type SessionIrcOrigin, type SessionIrcPayload, SessionIrcTransport } from "../../src/irc/session-transport";
 import { AgentRegistry } from "../../src/registry/agent-registry";
@@ -14,16 +15,22 @@ import { IrcTool } from "../../src/tools/irc";
 
 const peer = { sessionId: "remote-session", primaryId: "Main", title: "Peer workspace" };
 
-function fixture(deliverIrcMessage?: (message: IrcMessage) => Promise<"injected" | "woken">) {
+function fixture(
+	deliverIrcMessage?: (message: IrcMessage) => Promise<"injected" | "woken">,
+	sessionManager = SessionManager.inMemory("/tmp"),
+) {
 	const registry = new AgentRegistry();
 	const bus = new IrcBus(registry);
-	const sessionManager = SessionManager.inMemory("/tmp");
 	const deliver = vi.fn(deliverIrcMessage ?? (async (_message: IrcMessage) => "woken" as const));
 	const root = registry.register({
 		id: "Main",
 		kind: "main",
 		displayName: "Main",
-		session: { sessionManager, deliverIrcMessage: deliver } as unknown as AgentSessionHandle,
+		session: {
+			sessionManager,
+			deliverIrcMessage: deliver,
+			activeToolExecutionUpdates: () => [],
+		} as unknown as AgentSessionHandle,
 	});
 	const list = vi.fn(async () => [peer]);
 	const send = vi.fn(
@@ -42,6 +49,16 @@ function fixture(deliverIrcMessage?: (message: IrcMessage) => Promise<"injected"
 		getSessionFile: () => null,
 	});
 	return { bus, deliver, list, registry, root, send, sessionManager, tool };
+}
+
+async function persistChildTranscript(root: SessionManager, directory: string): Promise<string> {
+	const child = SessionManager.create(root.getCwd(), path.join(root.getArtifactsDir()!, directory));
+	try {
+		await child.ensureOnDisk();
+		return child.getSessionFile()!;
+	} finally {
+		await child.close();
+	}
 }
 
 afterEach(() => vi.restoreAllMocks());
@@ -229,7 +246,7 @@ describe("session-addressed IRC", () => {
 				expect(reviewer).toHaveBeenLastCalledWith(
 					expect.objectContaining({ to: "Reviewer", group: "crew", groupText: "Check in" }),
 				);
-				expect((await send({ to: boundaryId, progress: true })).details?.outgoing?.to).toEqual([boundaryId]);
+				expect((await send({ to: ` ${boundaryId} `, progress: true })).details?.outgoing?.to).toEqual([boundaryId]);
 				expect(boundaryPeer).toHaveBeenCalledTimes(1);
 				await destination.bus.sendToSession(boundaryId, "source-session", "Boundary reply", {
 					target: { peer: source.root.id },
@@ -237,7 +254,9 @@ describe("session-addressed IRC", () => {
 				expect(source.deliver).toHaveBeenCalledWith(
 					expect.objectContaining({ from: boundaryId, body: "Boundary reply" }),
 				);
-				expect((await send({ to: tooLong, progress: true })).isError).toBe(true);
+				expect((await send({ to: tooLong, progress: true })).content[0]).toMatchObject({
+					text: expect.stringContaining("1–128 ASCII letters, digits, underscores, hyphens, or periods"),
+				});
 
 				// Three wake slots have been used: the literal `all` DM and two group legs.
 				for (let i = 0; i < 16; i++) {
@@ -323,6 +342,88 @@ describe("session-addressed IRC", () => {
 		expect(old).not.toHaveBeenCalled();
 		expect(current).toHaveBeenCalledTimes(1);
 		expect(deliver).toHaveBeenCalledTimes(1);
+	});
+
+	it("keeps a file-backed child eligible for direct and everyone IRC across /move", async () => {
+		using temp = TempDir.createSync("irc-session-move-");
+		const manager = SessionManager.create(temp.path(), temp.join("before"));
+		const { bus, registry, root, send, list } = fixture(undefined, manager);
+		const deliverIrcMessage = vi.fn(async (_message: IrcMessage) => "injected" as const);
+		try {
+			await manager.ensureOnDisk();
+			const sessionFile = await persistChildTranscript(manager, "nested");
+			registry.register({
+				id: "Child",
+				kind: "sub",
+				displayName: "Child",
+				parentId: root.id,
+				sessionFile,
+				session: { deliverIrcMessage } as unknown as AgentSessionHandle,
+			});
+			const origin: SessionIrcOrigin = { ...peer, actingId: peer.primaryId, role: "primary" };
+			const payload = { actingId: peer.primaryId, to: root.id, body: "Hello" };
+			const exercise = async (stage: string) => {
+				await bus.sendToSession("Child", peer.sessionId, stage, { target: { peer: peer.primaryId } });
+				expect(send).toHaveBeenLastCalledWith(
+					peer.sessionId,
+					expect.objectContaining({ actingId: "Child", body: stage }),
+					expect.any(Function),
+				);
+				deliverIrcMessage.mockClear();
+				await bus.receiveSessionMessage(root, origin, { ...payload, target: { peer: "Child" } });
+				await bus.receiveSessionMessage(root, origin, { ...payload, target: { group: "everyone" } }, () => true);
+				expect(deliverIrcMessage.mock.calls.map(([message]) => message.group)).toEqual([undefined, "everyone"]);
+			};
+			await exercise("before");
+			const sessionId = manager.getSessionId();
+			const newCwd = temp.join("project");
+			await fs.mkdir(newCwd);
+			await manager.moveTo(newCwd, temp.join("after"));
+			expect(manager.getSessionId()).toBe(sessionId);
+			expect(await Bun.file(sessionFile).exists()).toBe(false);
+			expect(
+				await Bun.file(path.join(manager.getArtifactsDir()!, "nested", path.basename(sessionFile))).exists(),
+			).toBe(true);
+			bus.setSessionTransport(root, { send, list });
+			await exercise("after");
+		} finally {
+			await manager.close();
+		}
+	});
+
+	it("rejects an old transcript registered after /new despite its current registration owner", async () => {
+		using temp = TempDir.createSync("irc-session-new-");
+		const manager = SessionManager.create(temp.path(), temp.path());
+		const { bus, registry, root, send, list } = fixture(undefined, manager);
+		try {
+			await manager.ensureOnDisk();
+			const sessionFile = await persistChildTranscript(manager, "old");
+			await manager.newSession({ drop: true });
+			await manager.ensureOnDisk();
+			bus.setSessionTransport(root, { send, list });
+			const deliverIrcMessage = vi.fn(async () => "injected" as const);
+			const stale = registry.register({
+				id: "Child",
+				kind: "sub",
+				displayName: "Child",
+				parentId: root.id,
+				sessionFile,
+				session: { deliverIrcMessage } as unknown as AgentSessionHandle,
+			});
+			expect(stale.ownerSessionId).toBe(manager.getSessionId());
+			await expect(bus.sendToSession(stale.id, peer.sessionId, "Stale")).rejects.toThrow("not authorized");
+			const origin: SessionIrcOrigin = { ...peer, actingId: peer.primaryId, role: "primary" };
+			const payload = { actingId: peer.primaryId, to: root.id, body: "Hello" };
+			expect(
+				await bus.receiveSessionMessage(root, origin, { ...payload, target: { peer: stale.id } }),
+			).toMatchObject({ outcome: "failed" });
+			expect(
+				await bus.receiveSessionMessage(root, origin, { ...payload, target: { group: "everyone" } }, () => true),
+			).toMatchObject({ outcome: "woken" });
+			expect(deliverIrcMessage).not.toHaveBeenCalled();
+		} finally {
+			await manager.close();
+		}
 	});
 
 	it("delivers an attested inbound actor to the exact receiving root, without settling a local reply wait", async () => {

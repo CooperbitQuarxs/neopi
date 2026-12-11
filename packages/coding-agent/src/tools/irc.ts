@@ -5,6 +5,7 @@ import { renderPromptAsset } from "@oh-my-pi/pi-utils/prompt-assets";
 import { IrcBus } from "../irc/bus";
 import { IRC_EVERYONE, type IrcGroupRequest } from "../irc/groups";
 import { executeSend } from "../irc/messaging";
+import { isSessionIrcSelector } from "../irc/session-transport";
 import ircDescription from "../prompts/tools/irc.md" with { type: "text" };
 import type { ToolSession } from ".";
 
@@ -107,8 +108,14 @@ export class IrcTool implements AgentTool<typeof ircSchema, IrcDetails> {
 						);
 					if (replyTo !== undefined) return result("replyTo is only supported for local direct messages.", true);
 					if (group !== undefined && progress) return result("progress is not supported for group sends.", true);
-					const target =
-						group !== undefined ? { group } : typeof to === "string" ? { peer: to.trim() } : undefined;
+					const peer = to?.trim();
+					if (peer !== undefined && !isSessionIrcSelector(peer)) {
+						return result(
+							"Remote peer IDs must use 1–128 ASCII letters, digits, underscores, hyphens, or periods.",
+							true,
+						);
+					}
+					const target = group !== undefined ? { group } : peer !== undefined ? { peer } : undefined;
 					try {
 						const { message: sent, receipt } = await IrcBus.global().sendToSession(
 							senderId,

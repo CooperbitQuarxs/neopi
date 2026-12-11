@@ -81,6 +81,8 @@ export interface AgentRef {
 	parentId?: string;
 	/** Root conversation at registration, including children without a transcript path. */
 	readonly ownerSessionId?: string;
+	/** Exact root transcript path at registration, retained if that conversation moves. */
+	readonly ownerSessionFile?: string;
 	status: AgentStatus;
 	/** Null exactly when parked/aborted. */
 	session: AgentSessionHandle | null;
@@ -259,8 +261,10 @@ export class AgentRegistry implements AgentRegistryApi {
 	register(input: RegisterInput): AgentRef {
 		const now = Date.now();
 		const parent = input.kind === "sub" && input.parentId ? this.#refs.get(input.parentId) : undefined;
-		const ownerSessionId =
-			parent?.kind === "main" ? parent.session?.sessionManager?.getSessionId() : parent?.ownerSessionId;
+		const root = parent?.kind === "main" ? parent : parent && this.rootOf(parent.id);
+		const manager = root?.session?.sessionManager;
+		const rootSessionId = manager?.getSessionId();
+		const ownerSessionId = parent === root ? rootSessionId : parent?.ownerSessionId;
 		const ref: AgentRef = {
 			id: input.id,
 			generation: ++this.#generation,
@@ -268,6 +272,7 @@ export class AgentRegistry implements AgentRegistryApi {
 			kind: input.kind,
 			parentId: input.parentId,
 			ownerSessionId,
+			ownerSessionFile: ownerSessionId === rootSessionId ? manager?.getSessionFile?.() : undefined,
 			status: input.status ?? "running",
 			session: input.session,
 			sessionFile: input.sessionFile ?? null,

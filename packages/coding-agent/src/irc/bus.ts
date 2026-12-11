@@ -370,10 +370,18 @@ export class IrcBus implements IrcBusApi {
 		if (ref.kind !== "sub" || this.#registry.rootOf(from) !== root) return false;
 		const manager = root.session?.sessionManager;
 		const rootFile = manager?.getSessionFile();
-		// Persisted children carry their original transcript path even when registered after a session switch.
-		if (rootFile && ref.sessionFile) return sessionFileBelongsToRoot(ref.sessionFile, rootFile);
 		const sessionId = manager?.getSessionId();
-		return sessionId !== undefined && ref.ownerSessionId === sessionId;
+		const sameConversation = sessionId !== undefined && ref.ownerSessionId === sessionId;
+		if (rootFile && ref.sessionFile) {
+			// /move preserves the ID but relocates artifacts without rewriting a live child's ref.
+			return (
+				sessionFileBelongsToRoot(ref.sessionFile, rootFile) ||
+				(sameConversation &&
+					ref.ownerSessionFile !== undefined &&
+					sessionFileBelongsToRoot(ref.sessionFile, ref.ownerSessionFile))
+			);
+		}
+		return sameConversation;
 	}
 
 	#sessionRouteForSender(from: string): { root: AgentRef; route: IrcSessionRoute; isCurrent: () => boolean } {
