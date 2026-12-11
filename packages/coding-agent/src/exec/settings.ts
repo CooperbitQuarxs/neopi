@@ -135,7 +135,7 @@ export const cfgBashAllowCompoundCommands = register({
 		group: "Bash",
 		label: "Allow Compound Commands",
 		description:
-			"Evaluate literal && chains per command; unmatched commands use normal bash approval policy and mode",
+			"Check each command in a literal && chain against the shell approval rules. Unmatched commands still follow the normal approval policy and mode.",
 	},
 });
 
@@ -161,7 +161,7 @@ export const cfgBashGitGuard = register({
 		group: "Bash",
 		label: "Git Guard",
 		description:
-			"Refuse git commands that discard or move shared work in a repository's main checkout: stash, reset --hard or to another commit, and checkout/switch/restore outside a merge or rebase conflict. In a linked worktree they run, saving uncommitted changes they discard first",
+			"Block git stash, destructive resets, and checkout, switch or restore outside merge or rebase conflicts in the main checkout. In a linked worktree, save uncommitted changes that would be discarded before running them.",
 	},
 });
 
@@ -176,7 +176,7 @@ export const cfgBashPatterns = register({
 		group: "Bash",
 		label: "Bash Approval Patterns",
 		description:
-			"Ordered bash command approval rules. Each item has match and approval fields; only '*' wildcards are supported.",
+			"Set ordered rules for which shell commands need approval. Each rule has match and approval fields; only * wildcards are supported. Use narrow patterns and check each rule’s approval result. A project rule cannot grant approvals beyond the operator’s policy.",
 	},
 });
 
@@ -189,7 +189,7 @@ export const cfgBashAllowedEnvVars = register({
 		group: "Bash",
 		label: "Bash Allowed Environment Variables",
 		description:
-			"Exact environment variable names allowed as leading KEY=VALUE prefixes when matching bash.patterns allow rules (no wildcards). Any value is accepted, so list only benign build/test variables; execution-altering variables (PATH, LD_PRELOAD, BASH_ENV, *_RUNNER, *_WRAPPER) allow arbitrary command execution.",
+			"List exact variable names that can precede a shell command without invalidating its matching allow rule. Any value for a listed name is accepted. Leave out names that change how a command runs or where it finds executables.",
 	},
 });
 
@@ -224,7 +224,7 @@ export const cfgBashDirenv = register({
 		group: "Bash",
 		label: "direnv Auto-Load",
 		description:
-			"Auto-load a repo's direnv/devenv `.envrc` into the bash session so devenv tools and env vars are present without manual `direnv exec`. Honors direnv's allow list: an `.envrc` you haven't `direnv allow`ed is never executed",
+			"Use this folder’s direnv environment in shell commands, so project tools are available. Only .envrc files you have already approved with direnv allow can run.",
 	},
 });
 
@@ -237,7 +237,7 @@ export const cfgBashDirenvLoadTimeoutMs = register({
 		group: "Bash",
 		label: "direnv Load Timeout (ms)",
 		description:
-			"Max wait for the first `direnv export` (a cold devenv shell can be slow); on timeout the session runs without the direnv env",
+			"Wait this many milliseconds for direnv to load the shell environment. Increase it for slow development environments. If it times out, shell work continues without values from that load.",
 	},
 });
 

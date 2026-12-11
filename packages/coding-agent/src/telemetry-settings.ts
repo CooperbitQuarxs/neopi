@@ -14,7 +14,7 @@ export const cfgTelemetryOtlpExportEnabled = register({
 		group: "Privacy",
 		label: "OTLP Telemetry Export",
 		description:
-			"Allow OMP to export traces, logs, and metrics using OTEL_* endpoints. Changes take effect on the next launch.",
+			"Allow traces, logs and metrics to be exported to destinations configured through `OTEL_*` endpoints. Changes take effect the next time NeoPi starts.",
 	},
 });
 
@@ -28,7 +28,8 @@ export const cfgTelemetryAgentContext = register({
 		tab: "providers",
 		group: "Privacy",
 		label: "Agent Context Telemetry",
-		description: "Local context usage and headroom: off, minimal totals, or full breakdown. Disabled by default.",
+		description:
+			"Choose how much local context-usage information the running agent can inspect: none, totals, or a detailed breakdown including costs and agents. Off by default.",
 	},
 });
 
@@ -42,7 +43,8 @@ export const cfgTelemetryToolResults = register({
 		tab: "providers",
 		group: "Privacy",
 		label: "Tool Result Telemetry",
-		description: "Include no tool-result telemetry, a summary, or full details independently of context telemetry.",
+		description:
+			"Choose how much tool-result telemetry to include: none, a summary or full detail. This is independent of the context-usage setting and is off by default.",
 	},
 });
 
@@ -67,7 +69,8 @@ export const cfgUsageNoticesEnabled = register({
 		tab: "providers",
 		group: "Privacy",
 		label: "Usage and Context Notices",
-		description: "Show quota and context-pressure crossings. Uses cached usage without forcing refreshes.",
+		description:
+			"Notify when quota use or conversation context crosses the configured levels. Uses cached usage data without forcing provider refreshes.",
 	},
 });
 

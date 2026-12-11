@@ -27,7 +27,7 @@ export const cfgAgentWake = register({
 		group: "Notifications",
 		label: "Notify Agent When...",
 		description:
-			"Choose which events can start a turn for the idle primary agent, and separately after Ctrl+C stops a run. Unchecked events still reach context without starting a turn. Advisor timing and severity rules still apply.",
+			"Choose what may wake an idle main agent, separately for normal inactivity and after a manual stop. Unchecked events can still reach its context; advisor rules still apply.",
 		options: wakeChoices,
 	},
 });

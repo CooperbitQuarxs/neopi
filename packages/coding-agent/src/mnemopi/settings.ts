@@ -42,7 +42,7 @@ export const cfgMnemopiScoping = register({
 		group: "Mnemopi",
 		label: "Mnemopi Scoping",
 		description:
-			"global = one shared bank; per-project = isolated bank per cwd; per-project-tagged = project-local writes plus global recall visibility",
+			"Choose where memories are shared. Global uses one collection; Per project keeps folders separate; Tagged writes here but can also recall shared memories.",
 		options: [
 			{
 				value: "global",
@@ -155,7 +155,7 @@ export const cfgMnemopiPolyphonicRecall = register({
 		group: "Mnemopi",
 		label: "Mnemopi Polyphonic Recall",
 		description:
-			"Fuse recall with graph, fact, vector and temporal voices so linked memories surface without a keyword match",
+			"Look for related memories using links, recorded facts, similar meanings and dates, not just the words you entered.",
 		condition: "mnemopiActive",
 	},
 });
@@ -196,7 +196,8 @@ export const cfgMnemopiNoEmbeddings = register({
 		tab: "memory",
 		group: "Mnemopi",
 		label: "Mnemopi Disable Embeddings",
-		description: "Force deterministic FTS-only recall instead of vector embeddings",
+		description:
+			"Use text matching instead of creating or searching numeric representations of meaning. Choose this to skip embedding work.",
 		condition: "mnemopiActive",
 	},
 });
@@ -225,7 +226,8 @@ export const cfgMnemopiEmbeddingApiUrl = register({
 		tab: "memory",
 		group: "Mnemopi",
 		label: "Mnemopi Embedding API URL",
-		description: "Optional OpenAI-compatible embedding endpoint passed to Mnemopi",
+		description:
+			"OpenAI-compatible endpoint that receives memory text or search queries for remote embeddings. Storing memories in local SQLite does not keep those requests local.",
 		condition: "mnemopiActive",
 	},
 });
@@ -239,7 +241,8 @@ export const cfgMnemopiEmbeddingApiKey = register({
 		tab: "memory",
 		group: "Mnemopi",
 		label: "Mnemopi Embedding API Key",
-		description: "Optional embedding API key passed to Mnemopi",
+		description:
+			"Credential for remote embedding requests. With the default OpenRouter host, an existing OpenRouter login can supply it.",
 		condition: "mnemopiActive",
 	},
 });
@@ -284,7 +287,7 @@ export const cfgMnemopiLlmMode = register({
 		group: "Mnemopi",
 		label: "Mnemopi LLM Mode",
 		description:
-			"Use no LLM, the online tiny model (the TINY role from /roles, else @smol), or a remote OpenAI-compatible endpoint",
+			"Choose what extracts memories: no language model, the tiny role (or smol if unset), or an OpenAI-compatible remote endpoint.",
 		condition: "mnemopiActive",
 		options: [
 			{ value: "none", label: "None", description: "Disable Mnemopi LLM-backed extraction" },

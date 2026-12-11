@@ -19,7 +19,7 @@ export const cfgWorkspaceAdditionalDirectories = register({
 		group: "General",
 		label: "Additional Workspace Dirs",
 		description:
-			"Extra workspace directories added to every session as additional roots (multi-root workspace). Managed live via /add-dir and /remove-dir. Paths resolve relative to cwd; absolute paths recommended. The agent is told these roots exist and can read/grep/glob them.",
+			"Add folders to the workspace so the agent can search and read them. Paths are relative to the working folder unless absolute. Include only folders you want in scope; /add-dir adds a folder for this session.",
 	},
 });
 
@@ -56,7 +56,7 @@ export const cfgContextFilesExtra = register({
 		label: "Extra Context Files",
 		editor: "json",
 		description:
-			'Extra instruction filenames loaded beside AGENTS.md. Use a JSON list of names, not paths, e.g. ["AGENTS.local.md"]; [] disables extras. Start a new session to load them.',
+			'Load extra instruction files alongside AGENTS.md in new sessions. Enter a JSON list of filenames, not paths, such as ["AGENTS.local.md"]; an empty list disables extras.',
 	},
 	validate: raw => {
 		if (raw === undefined) return;
@@ -82,7 +82,7 @@ export const cfgContextPromotionEnabled = register({
 		group: "General",
 		label: "Auto-Promote Context",
 		description:
-			"Promote to the model's contextPromotionTarget on context overflow instead of compacting. Retry fallback switches are controlled by Retry Model Fallback",
+			"If the current model runs out of context, try its configured larger-context model instead of shortening the conversation. This is separate from switching after provider errors.",
 	},
 });
 
@@ -111,7 +111,8 @@ export const cfgCompactionEnabled = register({
 		tab: "context",
 		group: "Compaction",
 		label: "Auto-Compact",
-		description: "Automatically compact context when it gets too large",
+		description:
+			"When the conversation approaches the model’s context limit, automatically shorten what it must keep in view. Older details may no longer be present in full.",
 	},
 });
 
@@ -136,7 +137,7 @@ export const cfgCompactionMidTurnEnabled = register({
 		group: "Compaction",
 		label: "Mid-Turn Compaction",
 		description:
-			"Check thresholds at safe mid-turn tool-loop boundaries before the next provider request; subagents always check, since their whole assignment is one turn",
+			"Check for compaction at safe points during a turn before the next model request. Subagents always check because one assignment can last their entire turn.",
 	},
 });
 
@@ -149,7 +150,7 @@ export const cfgCompactionMethodOrder = register({
 		group: "Compaction",
 		label: "Compaction Method Order",
 		description:
-			"Preferred fallback order for automatic context maintenance; unavailable or failed methods advance to the next choice",
+			"When the conversation needs shortening, try these methods in order. If one is unavailable or fails, try the next.",
 		options: COMPACTION_METHOD_CHOICES,
 		ordered: true,
 	},
@@ -163,7 +164,8 @@ export const cfgCompactionThresholdPercent = register({
 		tab: "context",
 		group: "Compaction",
 		label: "Compaction Threshold",
-		description: "Percent threshold for context maintenance; set to Default to use legacy reserve-based behavior",
+		description:
+			"Start shortening the conversation when it fills this share of the context window. Default uses the reserved free space instead.",
 		options: [
 			{ value: "default", label: "Default", description: "Legacy reserve-based threshold" },
 			{ value: "10", label: "10%", description: "Extremely early maintenance" },
@@ -271,7 +273,7 @@ export const cfgCompactionAsyncEnabled = register({
 		group: "Compaction",
 		label: "Async Compaction",
 		description:
-			"Speculatively summarize in the background as context nears the compaction threshold, then splice the ready result in when the threshold is crossed",
+			"Start preparing a summary as the conversation nears its compaction threshold. The summary can be ready sooner, but an unused summary still takes work.",
 	},
 });
 
@@ -441,7 +443,7 @@ export const cfgSnapcompactSystemPrompt = register({
 		group: "Experimental",
 		label: "Snapcompact System Prompt",
 		description:
-			"Experimental: render selected system prompt text as dense PNG image(s) and attach to the first user message (vision models only). Saves tokens; loses prompt caching for imaged text.",
+			"Experimental: for vision models, send selected system prompt instructions as images of text to save tokens. Those instructions can no longer use text prompt caching.",
 		options: [
 			{ value: "none", label: "None", description: "Keep the system prompt as text." },
 			{
@@ -467,7 +469,7 @@ export const cfgSnapcompactToolResults = register({
 		group: "Experimental",
 		label: "Snapcompact Tool Results",
 		description:
-			"Experimental: render large tool results, the newest one included, as dense PNG image(s) instead of text (vision models only). Saves tokens on accumulated search and command output; read results stay text unless the model is known to edit exactly from images.",
+			"Experimental: for eligible vision models, send large tool results as images of text to save context. Reads stay as text unless the model is known to edit accurately from images.",
 	},
 });
 
@@ -495,7 +497,7 @@ export const cfgToolsFormat = register({
 		group: "Experimental",
 		label: "Tool Calling Mode",
 		description:
-			"Controls how tools are exposed to the model. Auto uses provider-native tool calls unless the selected model is marked as not supporting them, then falls back to the GLM owned dialect. Native forces provider-native tools; the other values force the named owned dialect.",
+			"Choose how the model requests tools. Auto uses the provider’s tool protocol unless the model is marked as unsupported, then uses NeoPi’s GLM text format. Force a format only if needed.",
 		options: [
 			{
 				value: "auto",

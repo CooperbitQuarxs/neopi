@@ -26,7 +26,8 @@ export const cfgMcpStartupTimeoutMs = register({
 		tab: "tools",
 		group: "Discovery & MCP",
 		label: "MCP Startup Window",
-		description: "Wait this many milliseconds for initial MCP tool discovery; 0 waits until connections settle",
+		description:
+			"Wait this many milliseconds for initial external MCP tool discovery. A shorter wait opens NeoPi sooner; remaining tools can appear later. Set 0 to wait for all initial connection attempts to finish.",
 	},
 });
 
@@ -100,6 +101,6 @@ export const cfgMcpNotificationDebounceMs = register({
 		group: "Discovery & MCP",
 		label: "MCP Notification Debounce",
 		description:
-			"Debounce window in milliseconds for MCP resource updates before injecting them into the conversation",
+			"Wait this many milliseconds after an MCP resource change before telling the agent, when update notices are enabled. Repeated changes to the same resource restart the wait. Longer waits group more changes but delay the notice.",
 	},
 });

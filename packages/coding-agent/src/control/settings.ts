@@ -15,7 +15,8 @@ export const cfgControlEnabled = register({
 		tab: "interaction",
 		group: "Control",
 		label: "Control socket",
-		description: "Publish a local control socket so another npi session can drive this one",
+		description:
+			"Allow another local NeoPi client to control this session. NeoPi reads this when it starts; --no-control-socket can override it.",
 	},
 });
 
@@ -27,7 +28,8 @@ export const cfgControlApprovals = register({
 		tab: "interaction",
 		group: "Control",
 		label: "Control approvals",
-		description: "Let a control connection answer tool approvals. Off: the pane's human owns every approval",
+		description:
+			"Let a connected control client answer tool approval prompts or change protected approval settings. Turning this off does not change automatic tool approval rules.",
 	},
 });
 
@@ -39,7 +41,8 @@ export const cfgControlSecretInput = register({
 		tab: "interaction",
 		group: "Control",
 		label: "Control secret input",
-		description: "Let a control connection type secret login prompts and read credential settings",
+		description:
+			"Let a connected control client read credential settings and answer login prompts that ask for secrets. Leave off to deny those actions to control clients.",
 	},
 });
 

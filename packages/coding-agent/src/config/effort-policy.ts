@@ -77,7 +77,8 @@ export const cfgEffortPolicyMode = register({
 		tab: "model",
 		group: "Thinking",
 		label: "Effort Policy",
-		description: "Replacement implicit effort sets or legacy coarse subagent hints",
+		description:
+			"Choose how NeoPi picks reasoning effort when no exact level is requested: per-model rules, or the older low/medium/high hints and ceiling.",
 		options: [
 			{
 				value: "replacement",

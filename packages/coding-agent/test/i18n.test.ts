@@ -3,6 +3,7 @@ import * as i18n from "@oh-my-pi/pi-utils/i18n";
 import { getCatalog, getLocale, setLocale, t } from "@oh-my-pi/pi-utils/i18n";
 import { sanitizeErrorLine } from "@oh-my-pi/pi-tui/chrome/error-block";
 import { getSettingDef, type SettingsDisplayEntry } from "@oh-my-pi/pi-tui/overlays/settings-defs";
+import { createSettingsHost } from "../src/config/settings-ui";
 import { cfgLanguage } from "../src/modes/settings";
 
 afterEach(() => {
@@ -72,6 +73,31 @@ describe("localization catalogs", () => {
 			label: "Git integration",
 			description: "Current host description",
 		});
+	});
+
+	test("explains early file reads in English and Spanish without changing the switch", () => {
+		const path = "tools.speculativeExecution.enabled";
+		const { entries } = createSettingsHost();
+		const english = getSettingDef(entries, path);
+		expect(english?.description).toContain("local text-file reads early");
+		expect(english?.description).toContain("No early writes, network requests or subagent launches");
+
+		setLocale("es");
+		const spanish = getSettingDef(entries, path);
+		expect(spanish?.description).toContain("lecturas de archivos de texto locales");
+		expect(spanish?.description).toContain(
+			"no adelanta escrituras, solicitudes de red ni lanzamientos de subagentes",
+		);
+		expect(spanish).toMatchObject({ path, type: "boolean", defaultValue: false });
+	});
+
+	test("translates the hard mixture budget without making it editable", () => {
+		const path = "moa.hard_budget_usd";
+		setLocale("es");
+		const { entries } = createSettingsHost();
+		expect(entries.some(entry => entry.path === path)).toBe(true);
+		expect(i18n.getCatalogOverrides()[`settings.setting.${path}.description`]).toContain("gasto");
+		expect(getSettingDef(entries, path)).toBeUndefined();
 	});
 
 	test("localizes the empty error fallback without translating provider error text", () => {

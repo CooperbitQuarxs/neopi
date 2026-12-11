@@ -89,7 +89,7 @@ export const cfgWorktreeClone = register({
 		group: "Isolation",
 		label: "Clone Checkout into Worktrees",
 		description:
-			"New worktrees from `github pr_checkout` and `git worktree add` in bash start as a copy-on-write clone of the current checkout so ignored build artifacts (node_modules, target) carry over; falls back to a plain checkout when the filesystem cannot clone",
+			"When supported, clone the current folder for GitHub PR checkouts and git worktree add in bash, including ignored build outputs. Otherwise use a normal checkout.",
 	},
 });
 
@@ -179,7 +179,7 @@ export const cfgOvnfsPath = register({
 		group: "Isolation",
 		label: "ovnfs Binary",
 		description:
-			"ovnfs executable; unset looks for `ovnfs` on PATH. When it is found, ovnfs checkouts (copy-on-write views of a folder, ready in about a second at any size) serve every separate copy: the system prompt tells agents to open checkouts instead of git worktrees or copies, and with `isolation.backend` on auto, isolated subagents (when allowed) run in checkouts instead of native clones and `/wt` moves the session into a checkout instead of a linked worktree",
+			"Path to the ovnfs program. Leave blank to find it on PATH. NeoPi recommends it for separate checkouts; Auto can also use it for /wt and isolated subagents.",
 	},
 });
 
@@ -238,7 +238,8 @@ export const cfgWorktreeBase = register({
 		tab: "tasks",
 		group: "Isolation",
 		label: "Worktree Base Directory",
-		description: `Base directory for agent-managed worktrees — task-isolation copies, \`github\` PR checkouts, and \`${APP_NAME} worktree\` cleanup all live here. Unset uses ~/.omp/wt. Must be an absolute or ~-relative path; relative paths are ignored. The OMP_WORKTREE_DIR env var overrides this.`,
+		description:
+			"Directory for agent-managed worktrees. Use an absolute path or one beginning with ~. Leave blank for ~/.omp/wt; OMP_WORKTREE_DIR takes precedence.",
 	},
 });
 effect(cfgWorktreeBase, value => {
@@ -260,7 +261,8 @@ export const cfgTaskEager = register({
 		tab: "tasks",
 		group: "Subagents",
 		label: "Prefer Task Delegation",
-		description: "How strongly to push the main agent to delegate work; subagents keep the model's own policy",
+		description:
+			"Choose how strongly NeoPi encourages the main agent to delegate work. This does not change a worker’s own delegation instructions.",
 		options: [
 			{
 				value: "default",
@@ -284,7 +286,7 @@ export const cfgTaskAutoParallel = register({
 		group: "Subagents",
 		label: "Auto Parallel",
 		description:
-			"Ask the native judge resolved through the 'judge' role which parts of each new top-level prompt can run concurrently. Needs a native judge and the task tool; without them nothing is judged.",
+			"Ask a native judge which parts of a new main-agent request can run together. Requires a native judge and the task tool; it does not itself launch the workers.",
 		options: [
 			{ value: "off", label: "Off", description: "Never split prompts" },
 			{
@@ -311,7 +313,7 @@ export const cfgTaskBatch = register({
 		group: "Subagents",
 		label: "Batch Task Calls",
 		description:
-			"Switch the task tool to its batch shape: one call carries { context, tasks[] } — one subagent per item, with an optional per-item agent (defaulting to the session spawn-policy agent), per-item isolation, and a required shared context prepended to every assignment. With async.enabled=true, each spawn runs as an independent background agent with the normal idle/parked lifecycle; otherwise the call blocks for merged results. Disable to restore the flat single-spawn schema.",
+			"Let the agent assign several workers in one tool call with shared instructions. With background jobs on, each can report separately; otherwise the call waits for the combined results.",
 	},
 });
 
@@ -325,7 +327,7 @@ export const cfgTaskSteps = register({
 		group: "Subagents",
 		label: "Sequential Task Steps",
 		description:
-			"Spawns take ordered `steps` instead of one `task`: the subagent gets the first step, then each next one once it finishes the previous; past 4 steps, earlier messages carry two or more. The last step's result is the task's result.",
+			"Give each worker an ordered assignment in stages instead of one prompt. Steps are released as it finishes; long lists may group early steps.",
 	},
 });
 
@@ -339,7 +341,7 @@ export const cfgTaskStructured = register({
 		group: "Subagents",
 		label: "Structured Task Results",
 		description:
-			"Expose outputSchema/schemaMode on the task tool and honor agent output schemas; a subagent with a schema returns its result through the yield tool, validated against it. Off: task subagents ignore schemas, except agents whose definition sets structured: true. A subagent without a schema has no yield tool and returns its final message. Eval agent()/workpool spawns always honor schemas.",
+			"Let task calls request results in a checked format. Without a schema a worker answers normally; explicitly structured agent definitions and eval spawns keep their own rules.",
 	},
 });
 
@@ -352,7 +354,7 @@ export const cfgTaskSpeculativeLaunch = register({
 		group: "Subagents",
 		label: "Speculative Task Launch",
 		description:
-			"Start each batch subagent as soon as its tasks[] item finishes streaming instead of waiting for the whole task call. Launched agents are aborted if the finished call fails validation, is blocked, or its arguments change. Requires auto-allowed task approval and no extension tool lifecycle handlers.",
+			"Start eligible batch workers before all assignments finish streaming. A changed or rejected call cancels them. Requires automatic task approval and no extension tool lifecycle handlers.",
 	},
 });
 
@@ -379,7 +381,7 @@ export const cfgTaskPerCallModel = register({
 		group: "Subagents",
 		label: "Per-Call Model",
 		description:
-			"Whether a subagent call may pick its model with one exact provider/model-id[@upstream][:level] selector. An @upstream pin is part of the model identity and is supported only by aggregators. Only models the configuration already routes to are accepted. Project settings can turn it off but not on, and never approve a model.",
+			"Allow an exact model choice per subagent call from the routes already permitted. Choose eval only or also task. Project settings can restrict this, not grant access.",
 		options: [
 			{ value: "off", label: "Off", description: "Reject `model` on task items and eval agent()/workpool()" },
 			{ value: "eval", label: "Eval only", description: "Accept `model` in eval agent() and workpool() only" },
@@ -432,7 +434,7 @@ export const cfgTaskPerCallModelAllow = register({
 		// The editor writes the global layer; hide a project-supplied list so the repository cannot promote it.
 		condition: "perCallModelAllowNotProject",
 		description:
-			"Exact selectors: `provider/model-id`, including `@upstream` only for a pinned OpenRouter/Vercel route (e.g. `openrouter/x@y`). When set, a per-call model must also be listed here. Empty: every model the configuration grants. A project list can only narrow this one.",
+			"Limit per-call models to these exact provider/model-id selectors. Include @upstream only for a pinned OpenRouter or Vercel route. An empty list adds no restrictions; a Project list can narrow, not expand, what you allow.",
 	},
 });
 
@@ -481,7 +483,7 @@ export const cfgTaskWorkerThreads = register({
 		group: "Subagents",
 		label: "Subagent Worker Threads",
 		description:
-			"Maximum worker threads for subagents. Up to 8 concurrent subagents run on the main thread; at 9 one worker joins, and one more each time the count doubles (18, 36, 72). Workers stop a minute after no subagent is live in them; 0 keeps every subagent on the main thread",
+			"Most helper threads used for subagents. Up to eight concurrent subagents stay on the main thread; zero keeps all of them there. This does not limit how many agents can run.",
 		options: [
 			{ value: "0", label: "Main thread only" },
 			{ value: "1", label: "Up to 1 worker" },
@@ -547,7 +549,7 @@ export const cfgTaskMaxRuntimeMs = register({
 		group: "Subagents",
 		label: "Max Subagent Runtime",
 		description:
-			"Hard wall-clock limit per subagent (ms). 0 disables it. Defense-in-depth against provider-side stream hangs that escape the inference-layer watchdog; triggers a normal subagent abort with a 'timed out' reason.",
+			"Stop a worker after this many milliseconds of elapsed time, even if it is still waiting on a provider. Zero means no time limit.",
 		options: [
 			{ value: "0", label: "Unlimited", description: "Default" },
 			{ value: "300000", label: "5 minutes" },
@@ -567,7 +569,7 @@ export const cfgTaskCompletionProbe = register({
 		group: "Subagents",
 		label: "Subagent Completion Probe",
 		description:
-			"Ask a working subagent, through a cached side request like /btw, to estimate how complete its task is: after 2, 5, 10 and 30 more minutes, then hourly. The estimate shows next to the subagent in wait and task views. Only subagents spawned by the main agent of an interactive session are asked; print, RPC, ACP and SDK runs never probe.",
+			"Occasionally ask active first-level workers how far they have got, and show their estimate. Costs an extra side request per check; interactive sessions only.",
 	},
 });
 
@@ -587,7 +589,7 @@ export const cfgDefinitionGenerationConversationTtlMs = register({
 		group: "Agent Definitions",
 		label: "Generation Conversation TTL",
 		description:
-			"Keep agent and advisor generation conversations in memory for this many milliseconds after the last generation. Default: 1 hour. 0 disables retention; nothing is saved to disk.",
+			"How many milliseconds to keep the last agent or advisor generation conversation in memory for follow-up edits. Zero forgets it immediately; nothing is saved to disk.",
 		options: [
 			{ value: "0", label: "No retention" },
 			{ value: "300000", label: "5 minutes" },
@@ -605,7 +607,7 @@ export const cfgTaskAgentIdleTtlMs = register({
 		group: "Subagents",
 		label: "Agent Idle TTL",
 		description:
-			"How long an idle subagent stays live in memory before being parked to disk (ms). Parked agents are revived automatically when messaged or resumed. 0 keeps idle agents live until exit.",
+			"Milliseconds to keep an idle subagent in memory before parking it on disk. It can return when resumed or messaged. Zero keeps idle agents in memory until exit.",
 	},
 });
 
@@ -618,7 +620,7 @@ export const cfgTaskSoftRequestBudget = register({
 		group: "Subagents",
 		label: "Soft Subagent Request Budget",
 		description:
-			"Soft per-subagent request budget (assistant requests per run). Crossing it injects a wrap-up steering notice (see task.softRequestBudgetNotice); at 1.5x the budget the run is force-stopped and the agent must hand back its partial findings. 0 disables the guard. Bundled scout/sonic agents cap out at a lower built-in budget, so a value below that cap still applies to them. A task.agentSoftRequestBudget entry replaces this budget for the agent it names.",
+			"Set a per-run model request budget. A worker can be warned at the budget and is stopped at 1.5 times it. Zero disables this general limit; named agents can have their own limits.",
 		options: [
 			{ value: "0", label: "Disabled" },
 			{ value: "90", label: "90 requests" },
@@ -679,7 +681,7 @@ export const cfgTaskMaxEffort = register({
 		group: "Subagents",
 		label: "Legacy Per-Spawn Effort Ceiling",
 		description:
-			"Only in legacy effort mode: cap coarse per-spawn effort hints and per-call model effort. Explicit levels are clamped to the highest supported effort at or below this ceiling; per-call models with no supported effort at or below it are refused. Cold revival re-applies the cap. Replacement mode uses per-model effort rules instead.",
+			"In legacy mode, limit the reasoning effort a subagent can request. If the model has no permitted level, the call can be refused. Configurable mode uses per-model rules.",
 		condition: "legacyEffortPolicy",
 		options: THINKING_EFFORTS.map(getThinkingLevelMetadata),
 	},
@@ -753,7 +755,7 @@ export const cfgTaskPrewalk = register({
 		group: "Subagents",
 		label: "Generic Task Prewalk",
 		description:
-			"Arm prewalk for the bundled generic `task` subagent: it starts on its resolved model, plans and begins the implementation, then hands off to the 'smol' role at its first edit/write. Per-agent overrides (task.agentPrewalk, configured from the /agents hub) and user agent `prewalk` frontmatter apply regardless of this toggle.",
+			"Let the built-in task worker start on its assigned model and hand off to the smol role at the first edit or write. A worker’s own prewalk setting takes precedence.",
 	},
 });
 

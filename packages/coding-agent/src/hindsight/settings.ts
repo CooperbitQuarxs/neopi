@@ -142,7 +142,8 @@ export const cfgHindsightAutoRetain = register({
 		tab: "memory",
 		group: "Hindsight",
 		label: "Hindsight Auto Retain",
-		description: "Retain transcript every N turns and at session boundaries",
+		description:
+			"Periodically send transcript content to the selected Hindsight server, and again at session boundaries. Turn this off if those conversations should not be retained there automatically.",
 		condition: "hindsightActive",
 	},
 });
@@ -157,7 +158,8 @@ export const cfgHindsightRetainMode = register({
 		tab: "memory",
 		group: "Hindsight",
 		label: "Hindsight Retain Mode",
-		description: "full-session = upsert one document per session, last-turn = chunked",
+		description:
+			"Update one document for the entire session, or save recent turns in batches that can overlap. Last turn can include several turns, not just one message.",
 		options: [
 			{
 				value: "full-session",
@@ -264,7 +266,7 @@ export const cfgHindsightMentalModelsEnabled = register({
 		group: "Hindsight",
 		label: "Hindsight Mental Models",
 		description:
-			"Read curated reflect summaries (mental models) into developer instructions at boot. Loads existing models on the bank — does not write. Pair with hindsight.mentalModelAutoSeed to also auto-create the built-in seed set.",
+			"Include existing curated Hindsight summaries in the session’s starting instructions. This reads them; the separate Auto-Seed option creates missing ones.",
 		condition: "hindsightActive",
 	},
 });

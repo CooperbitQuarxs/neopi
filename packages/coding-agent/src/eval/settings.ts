@@ -14,7 +14,7 @@ export const cfgEvalPy = register({
 		tab: "shell",
 		group: "Eval & Runtimes",
 		label: "Python Eval Backend",
-		description: "Allow the eval tool to dispatch Python cells to the IPython kernel",
+		description: "Let the agent run Python code with eval. It uses a normal Python process, not IPython.",
 	},
 });
 
@@ -27,7 +27,8 @@ export const cfgEvalJs = register({
 		tab: "shell",
 		group: "Eval & Runtimes",
 		label: "JavaScript Eval Backend",
-		description: "Allow the eval tool to dispatch JavaScript cells to the in-process runtime",
+		description:
+			"Let the agent run JavaScript with Bun through eval. Turn it off if the agent should not use this runtime.",
 	},
 });
 
@@ -98,7 +99,8 @@ export const cfgPythonKernelMode = register({
 		tab: "shell",
 		group: "Eval & Runtimes",
 		label: "Python Kernel Mode",
-		description: "Keep the IPython kernel alive across eval calls or start fresh each time",
+		description:
+			"Keep Python variables between eval calls, or start a clean process for each call. A clean start loses previously defined variables.",
 	},
 });
 

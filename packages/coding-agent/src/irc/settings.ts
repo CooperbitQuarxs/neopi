@@ -24,7 +24,7 @@ export const cfgIrcOperatorHandle = register({
 		group: "Messaging",
 		label: "IRC Operator Handle",
 		description:
-			"Your IRC id: agents message you at it, and what you send from /irc or the IRC client comes from it. Takes effect the next time npi starts",
+			"Choose the name agents use to message you. Messages you send from /irc or the IRC client use this name. Restart NeoPi to change it; blank uses Operator.",
 	},
 });
 
@@ -48,7 +48,8 @@ export const cfgIrcOperatorDirectMessages = register({
 		tab: "tasks",
 		group: "Messaging",
 		label: "Receive IRC Direct Messages",
-		description: "Allow agents to send you direct IRC messages, even if you share no room",
+		description:
+			"Let agents send private messages directly to you. Turn it off to refuse those messages without leaving rooms or disabling room messages.",
 	},
 });
 
@@ -69,7 +70,7 @@ export const cfgIrcOperatorNotifyDefault = register({
 		group: "Messaging",
 		label: "Default IRC Room Notifications",
 		description:
-			"Choose which room messages show a card and can become the next Alt+I destination unless overridden in the room",
+			"Choose which room messages notify you: every message, mentions only, or never. Override this for a room in the IRC client. Opening IRC can jump to the newest notification.",
 		options: [
 			{ value: "all", label: "Every message" },
 			{ value: "mentions", label: "Mentions only" },
@@ -87,7 +88,7 @@ export const cfgIrcRelayToMainTranscript = register({
 		group: "Messaging",
 		label: "Announce Agent-to-Agent IRC",
 		description:
-			"Let live voice, event sounds and connected clients hear messages between other agents. Those messages never show in the main transcript and remain in IRC Traffic either way",
+			"Send messages between other agents to live voice, event sounds and connected clients. Turn it off for fewer interruptions. Those messages stay in IRC Traffic and do not appear as main transcript cards either way.",
 	},
 });
 effect(cfgIrcRelayToMainTranscript, setIrcRelayToMainTranscript);
@@ -100,7 +101,8 @@ export const cfgIrcHistoryMaxEntries = register({
 		tab: "tasks",
 		group: "Messaging",
 		label: "IRC History Size",
-		description: "Maximum number of recent IRC delivery attempts per root conversation; oldest drop first",
+		description:
+			"Keep up to this many recent IRC delivery records for each primary session, including failed sends. A larger limit keeps more history; older records drop first.",
 		options: [
 			{ value: "200", label: "200" },
 			{ value: "1000", label: "1000" },

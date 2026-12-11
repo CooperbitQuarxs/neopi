@@ -17,7 +17,7 @@ export const cfgChatMode = register({
 		group: "Prompt",
 		label: "Chat Mode",
 		description:
-			"Default mode for new sessions. Chat modes strip coding-agent context (tools, skills, rules, memory, reminders); --chat overrides, resumed sessions keep their recorded mode",
+			"Choose how new sessions start. Chat modes leave out coding tools and other coding context; --chat overrides this and resumed sessions keep their recorded mode.",
 		options: [
 			{ value: "off", label: "Off", description: "Ordinary coding-agent session" },
 			{ value: "chat", label: "Chat", description: "Conversation-first system prompt" },
@@ -35,6 +35,6 @@ export const cfgChatInclude = register({
 		tab: "model",
 		group: "Prompt",
 		label: "Chat Mode Includes",
-		description: `Context categories kept in chat mode (${CHAT_INCLUDES.join(", ")}); --chat-include overrides`,
+		description: `Choose which context chat mode keeps: ${CHAT_INCLUDES.join(", ")}. --chat-include overrides this; resumed sessions can use their recorded chat configuration.`,
 	},
 });

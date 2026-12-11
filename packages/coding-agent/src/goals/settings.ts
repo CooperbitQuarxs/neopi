@@ -34,6 +34,7 @@ export const cfgGoalContinuationModes = register({
 		tab: "tasks",
 		group: "Modes",
 		label: "Goal Continuation Modes",
-		description: 'Run modes where active goals may auto-continue between turns ("interactive", "rpc")',
+		description:
+			"Choose where NeoPi can automatically start another turn for an active goal: the interactive app, RPC, or both. Clear the list to require explicitly starting a new turn.",
 	},
 });

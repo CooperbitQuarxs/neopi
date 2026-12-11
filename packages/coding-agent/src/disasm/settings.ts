@@ -11,7 +11,7 @@ export const cfgDisassembler = register({
 		group: "Available Tools",
 		label: "Disassembler",
 		description:
-			"Backend for analysis selectors in read and eval's dsm namespace; bare executable reads show metadata only. Auto uses IDA Pro when installed, else Ghidra (downloaded on first analysis)",
+			"Choose the backend for explicit executable analysis in read selectors and eval’s dsm namespace. Bare executable reads show metadata only. Auto prefers IDA Pro with idalib; otherwise it uses Ghidra, which may download on first analysis.",
 		options: [
 			{
 				value: "auto",
@@ -44,7 +44,7 @@ export const cfgDisasmMaxOpen = register({
 		group: "Disassembler",
 		label: "Max Open Databases",
 		description:
-			"Most databases (omp.ida.* / omp.ghidra.* daemons in omp ps) open at once per project; opening another evicts an unreferenced idle one. Close retained dsm handles when done",
+			"Most analysis databases to keep open per project. Opening another can close an unreferenced idle database; close retained dsm handles when done.",
 		options: [
 			{ value: "2", label: "2" },
 			{ value: "4", label: "4" },

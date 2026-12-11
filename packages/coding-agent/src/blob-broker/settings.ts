@@ -31,7 +31,7 @@ export const cfgImagesUrlsEnabled = register({
 		group: "Vision",
 		label: "Serve Images as URLs",
 		description:
-			"Publish outgoing images through the configured backend chain and send URL-fetching providers short URLs instead of inline base64. Falls back to inline automatically when every backend or a provider fetch fails",
+			"Publish outgoing images to your configured services so supported providers can fetch a link. If every backend or provider fetch fails, send the image inline instead.",
 	},
 });
 
@@ -43,7 +43,7 @@ export const cfgImagesUrlsBackends = register({
 		tab: "model",
 		group: "Vision",
 		label: "Image URL Backends",
-		description: "Ordered destinations tried when publishing images for provider access",
+		description: "Choose which services may receive outgoing images, and the order to try them.",
 		options: BLOB_BACKEND_CHOICES,
 		ordered: true,
 	},
@@ -71,7 +71,7 @@ export const cfgImagesUrlsCommand = register({
 		group: "Vision",
 		label: "Image Upload Command",
 		description:
-			"Argv template for the command backend; {file} is the image path, {mime}/{ext} optional. The last URL printed on stdout is used (e.g. pasta -b -f {file})",
+			"Command and arguments used to publish an image. Put {file} where the image path belongs; {mime} and {ext} are optional. NeoPi uses the last URL printed on stdout, for example pasta -b -f {file}.",
 	},
 });
 
@@ -83,7 +83,8 @@ export const cfgImagesUrlsPublicBaseUrl = register({
 		tab: "model",
 		group: "Vision",
 		label: "Image URL Public Base",
-		description: "Externally reachable base URL fronting the blob server (required for ssh, optional for direct)",
+		description:
+			"Address the provider can reach to download published images. Required for the SSH route; optional when serving directly.",
 	},
 });
 
@@ -96,7 +97,7 @@ export const cfgImagesUrlsTtlHours = register({
 		group: "Vision",
 		label: "Image URL Lifetime (hours)",
 		description:
-			"Serving window for locally hosted image URLs, measured from the last time a conversation sent them; resuming a conversation re-arms the window at the same link. 0 keeps links alive while the broker runs",
+			"Keep locally hosted image links available for this many hours after they were last sent. Resuming can renew the same link; 0 sets no time limit while the image service runs. Longer lifetimes keep shared images accessible longer.",
 	},
 });
 
@@ -108,7 +109,8 @@ export const cfgImagesUrlsBindHost = register({
 		tab: "model",
 		group: "Vision",
 		label: "Image URL Bind Host",
-		description: "Host the blob server binds to; loopback for tunnels, 0.0.0.0 for direct serving",
+		description:
+			"Network address to listen on for image downloads. Use loopback for a tunnel; 0.0.0.0 listens on all interfaces and can expose the service to other machines.",
 	},
 });
 
@@ -132,7 +134,8 @@ export const cfgImagesUrlsSshRemotePort = register({
 		tab: "model",
 		group: "Vision",
 		label: "Image URL SSH Remote Port",
-		description: "Remote listen port of the ssh reverse forward that your web server proxies to",
+		description:
+			"Choose the remote listen port for forwarding NeoPi-hosted images through SSH. It must match the port your web server proxies to. This is only used for SSH forwarding.",
 	},
 });
 

@@ -12,7 +12,8 @@ export const cfgSharpshooterModel = register({
 		tab: "memory",
 		group: "Sharpshooter",
 		label: "Sharpshooter Model",
-		description: "Model selector for extraction/consolidation, empty = smol role",
+		description:
+			"Model used to extract and consolidate project decisions when Sharpshooter is selected. Leave blank to use the smol role.",
 	},
 });
 

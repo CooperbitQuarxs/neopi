@@ -37,7 +37,7 @@ function deliverySetting(severity: "nit" | "concern" | "blocker", defaultTiming:
 			group: "Advisor",
 			label: `Advisor ${severity.charAt(0).toUpperCase()}${severity.slice(1)} Delivery`,
 			description:
-				"When admitted notes reach the primary. On yield waits for the actual run end, not an intermediate step. Next tool call waits for a safe completed tool-call boundary without cancelling tools or generation. Interrupt is unsupported.",
+				"When the main agent gets notes of this severity: at the end of its run or after a completed tool call. Neither option cancels work.",
 			options: [
 				{ value: "on-yield", label: "On yield" },
 				{ value: "next-tool-call", label: "Next tool call" },
@@ -146,7 +146,7 @@ export const cfgAdvisorSyncBacklog = register({
 		group: "Advisor",
 		label: "Advisor Sync Backlog",
 		description:
-			"Pause main agent until advisor backlog falls below threshold. Numeric values cap wait at 30 seconds; strict waits for all scheduled reviews without a wall-clock cap. Off disables catch-up delays. Abort, failure, and disposal release waits.",
+			"Let advisors catch up before the main agent continues. A numeric threshold waits at most 30 seconds; Strict waits for all scheduled reviews without a time limit. Abort, failure or disposal releases the wait.",
 		condition: "advisorEnabled",
 	},
 });
@@ -161,7 +161,7 @@ export const cfgAdvisorImmuneTurns = register({
 		group: "Advisor",
 		label: "Advisor Immune Turns",
 		description:
-			"After an advisor concern or blocker interrupts, route further concerns as non-interrupting asides for this many primary turns. Blockers are exempt from the cooldown.",
+			"After an advisor concern or blocker triggers the cooldown, route further concerns as non-interrupting asides for this many main-agent turns. Blockers are exempt.",
 		options: [
 			{ value: "0", label: "0 steps", description: "No cooldown." },
 			{ value: "1", label: "1 step" },
@@ -185,7 +185,7 @@ export const cfgAdvisorContinueSeverity = register({
 		group: "Advisor",
 		label: "Advisor Continue Severity",
 		description:
-			"Minimum severity of an advisor note that wakes the agent after it finished with a final answer. Lower-severity notes stay as a card at the end of the transcript and reach the agent with your next message.",
+			"Lowest note severity allowed to wake an agent that has finished its answer. Lower-severity notes remain as transcript cards and reach the agent with your next message.",
 		options: [
 			{ value: "nit", label: "Nit", description: "Every note continues the run." },
 			{ value: "concern", label: "Concern", description: "Concerns and blockers continue the run. Default." },
@@ -206,7 +206,7 @@ export const cfgAdvisorReviewMode = register({
 		group: "Advisor",
 		label: "Advisor Review Mode",
 		description:
-			"Default advisor cadence when no WATCHDOG.yml roster is present. turn reviews every primary turn; agent-end reviews only final yields.",
+			"Without a WATCHDOG.yml advisor roster, review each eligible main-agent turn or wait until the agent gives its final answer.",
 		options: [
 			{ value: "turn", label: "Every turn", description: "Review every primary update (tool-call round)." },
 			{ value: "agent-end", label: "Agent end", description: "Review only at final yields (once per run)." },
@@ -225,7 +225,7 @@ export const cfgAdvisorReviewInterval = register({
 		group: "Advisor",
 		label: "Advisor Review Interval",
 		description:
-			"Default advisor cadence when no WATCHDOG.yml roster is present: review every Nth eligible primary update. 1 = every update. Skipped updates are sent with the next scheduled review.",
+			"Without a WATCHDOG.yml advisor roster, review every Nth eligible update. 1 reviews every update; skipped updates go into the next review.",
 		options: [
 			{ value: "1", label: "Every eligible update", description: "Default." },
 			{ value: "2", label: "Every 2nd" },
@@ -268,7 +268,7 @@ export const cfgAdvisorEvictStaleResults = register({
 		group: "Advisor",
 		label: "Advisor Evict Stale Results",
 		description:
-			"Before each review, replace the advisor's read/grep/glob output from older reviews with a short placeholder. The latest review is kept.",
+			"Before a new review, replace the advisor’s read, grep and glob results from older reviews with short placeholders. Keep the latest review intact.",
 		condition: "advisorEnabled",
 	},
 });

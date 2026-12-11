@@ -40,7 +40,8 @@ export const cfgLspShared = register({
 		tab: "files",
 		group: "LSP",
 		label: "Shared Language Servers",
-		description: `Start language servers through the per-project daemon broker. Each connection gets its own server. While another ${APP_NAME} instance in the project is running, a released server stays warm and the next connection reuses it instead of cold-starting (falls back to private servers when unavailable)`,
+		description:
+			"While another NeoPi instance in the project is running, keep a released language server ready for reuse. Each active connection has its own server; if the broker is unavailable, use a private server.",
 	},
 });
 
@@ -101,7 +102,7 @@ export const cfgLspRequestTimeout = register({
 		group: "LSP",
 		label: "Request Timeout",
 		description:
-			"Seconds to wait for a language server's diagnostics, hover and other answers when the agent sets no timeout; late post-edit diagnostics wait at least this long. Raise it for servers that are slow on a cold start. The lsp tool's timeout argument can still raise or lower it per call",
+			"Default seconds to wait for a language server to reply; late post-edit diagnostics wait at least this long. Increase it for slow startup; individual lsp calls can choose another timeout.",
 		options: [
 			{ value: "10", label: "10 seconds", description: "Default" },
 			{ value: "20", label: "20 seconds" },
