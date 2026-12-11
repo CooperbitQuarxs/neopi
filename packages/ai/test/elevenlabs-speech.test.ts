@@ -24,6 +24,7 @@ const stt = buildModel({
 	requestModelId: "scribe_v3",
 	api: "elevenlabs-stt",
 	kind: "stt",
+	headers: { "cOnTeNt-TyPe": "application/json" },
 	cost: { ...cost, speech: { audioInputPerHour: 0.2 } },
 });
 const tts = buildModel({
@@ -63,7 +64,12 @@ describe("ElevenLabs transcription", () => {
 		};
 		const result = await transcribeElevenLabs(
 			stt,
-			{ ...transcription, language: " en ", temperature: 0 },
+			{
+				...transcription,
+				audio: new Blob([transcription.audio], { type: "application/octet-stream" }),
+				language: " en-US ",
+				temperature: 0,
+			},
 			{ apiKey, fetch },
 		);
 		deletion.resolve(new Response(null, { status: 503 }));
@@ -108,6 +114,26 @@ describe("ElevenLabs transcription", () => {
 			transcribeElevenLabs(stt, transcription, { apiKey, fetch: async () => Response.json({ text: 42 }) }),
 		).rejects.toBeInstanceOf(ProviderResponseError);
 	});
+
+	it("preserves cancellation while reading the JSON response body", async () => {
+		const controller = new AbortController();
+		const reason = new DOMException("Canceled", "AbortError");
+		const fetch: FetchImpl = async () =>
+			new Response(
+				new ReadableStream(
+					{
+						pull(stream) {
+							controller.abort(reason);
+							stream.error(new Error("Body read interrupted"));
+						},
+					},
+					{ highWaterMark: 0 },
+				),
+			);
+		await expect(transcribeElevenLabs(stt, transcription, { apiKey, fetch, signal: controller.signal })).rejects.toBe(
+			reason,
+		);
+	});
 });
 
 describe("ElevenLabs speech synthesis", () => {
@@ -141,25 +167,25 @@ describe("ElevenLabs speech synthesis", () => {
 		expect(result.usage.cost.total).toBeCloseTo(0.0004, 10);
 	});
 
-	it("defaults the voice and MP3 encoding without double-discounting credit counts", async () => {
+	it("defaults a blank voice and estimates billing by Unicode code point rather than plan credits", async () => {
 		const audio = Uint8Array.of(0xff, 0xfb, 0x90, 0x64);
 		const fetch: FetchImpl = async (input, init) => {
 			const request = requestAt(input, init);
 			expect(request.url).toBe(
 				`https://speech.example/v1/text-to-speech/${DEFAULT_ELEVENLABS_VOICE}?output_format=mp3_44100_128`,
 			);
-			expect(await request.json()).toEqual({ model_id: "eleven_flash_v2_5", text: "Hello!" });
+			expect(await request.json()).toEqual({ model_id: "eleven_flash_v2_5", text: "Hi 🌍" });
 			return new Response(audio, { headers: { "character-cost": "3" } });
 		};
 		const result = await synthesizeElevenLabsSpeech(
 			tts,
-			{ text: "Hello!", format: "mp3", speed: 1, language: "auto" },
+			{ text: "Hi 🌍", voice: " ", format: "mp3", speed: 1, language: "auto" },
 			{ apiKey, fetch },
 		);
 		expect(result.audio).toEqual(audio);
 		expect(result.mimeType).toBe("audio/mpeg");
-		expect(result.usage.speech).toEqual({ inputCharacters: 6 });
-		expect(result.usage.cost.total).toBeCloseTo(0.00024, 10);
+		expect(result.usage.speech).toEqual({ inputCharacters: 4 });
+		expect(result.usage.cost.total).toBeCloseTo(0.00016, 10);
 	});
 
 	it("rejects unavailable output formats and maps rejected speech requests to SpeechApiError", async () => {

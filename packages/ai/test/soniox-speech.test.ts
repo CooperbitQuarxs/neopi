@@ -149,27 +149,53 @@ describe("Soniox speech to text", () => {
 		}
 	});
 
-	it("aborts polling without aborting best-effort deletion", async () => {
+	it("rejects a canceled poll before deleting the terminal job and then the upload", async () => {
 		const controller = new AbortController();
-		const deleted: string[] = [];
+		const reason = new DOMException("Canceled", "AbortError");
+		const complete = Promise.withResolvers<void>();
+		const deleted = Promise.withResolvers<void>();
+		const calls: string[] = [];
+		let polls = 0;
 		const fetch: FetchImpl = async (input, init) => {
 			const path = new URL(String(input)).pathname;
-			if (init?.method === "DELETE") {
-				expect(init.signal?.aborted).toBe(false);
-				deleted.push(path);
-				return new Response(null, { status: 204 });
+			const call = `${init?.method ?? "GET"} ${path}`;
+			calls.push(call);
+			expect(init?.signal?.aborted).toBe(false);
+			switch (call) {
+				case "POST /v1/files":
+					return Response.json({ id: "file-3" });
+				case "POST /v1/transcriptions":
+					return Response.json({ id: "job-3", status: "queued" });
+				case "GET /v1/transcriptions/job-3":
+					if (++polls === 1) controller.abort(reason);
+					if (polls < 3) return Response.json({ status: "processing" });
+					await complete.promise;
+					return Response.json({ status: "error" });
+				case "DELETE /v1/transcriptions/job-3":
+					return new Response(null, { status: 204 });
+				case "DELETE /v1/files/file-3":
+					deleted.resolve();
+					return new Response(null, { status: 204 });
+				default:
+					throw new Error(`Unexpected request: ${call}`);
 			}
-			if (path.endsWith("/files")) return Response.json({ id: "file-3" });
-			if (init?.method === "POST") {
-				controller.abort();
-				return Response.json({ id: "job-3", status: "queued" });
-			}
-			throw new Error("Should not poll a cancelled job");
 		};
-		await expect(
-			transcribeSoniox(stt, recording, { apiKey: key, fetch, signal: controller.signal }),
-		).rejects.toHaveProperty("name", "AbortError");
-		expect(deleted).toEqual(["/v1/transcriptions/job-3", "/v1/files/file-3"]);
+		await expect(transcribeSoniox(stt, recording, { apiKey: key, fetch, signal: controller.signal })).rejects.toBe(
+			reason,
+		);
+		expect(calls).not.toContain("DELETE /v1/transcriptions/job-3");
+		expect(calls).not.toContain("DELETE /v1/files/file-3");
+		complete.resolve();
+		await deleted.promise;
+		expect(calls).toEqual([
+			"POST /v1/files",
+			"POST /v1/transcriptions",
+			"GET /v1/transcriptions/job-3",
+			"GET /v1/transcriptions/job-3",
+			"GET /v1/transcriptions/job-3",
+			"DELETE /v1/transcriptions/job-3",
+			"DELETE /v1/files/file-3",
+		]);
 	});
 });
 
@@ -205,8 +231,8 @@ describe("Soniox text to speech", () => {
 		expect(result.usage.cost.output).toBeCloseTo(0.7 / 3600, 12);
 	});
 
-	it("counts VBR MP3 frames rather than multiplying tagged file bytes by a nominal bitrate", async () => {
-		const audio = new Uint8Array(10 + 384 + 192);
+	it("prices VBR MP3 frames with tags and trailing zero padding", async () => {
+		const audio = new Uint8Array(10 + 384 + 192 + 8);
 		audio.set([0x49, 0x44, 0x33, 4], 0); // ID3v2 header with empty tag
 		audio.set([0xff, 0xf3, 0xc4, 0], 10); // MPEG-2 Layer III, 24 kHz, 128 kbps
 		audio.set([0xff, 0xf3, 0x84, 0], 394); // MPEG-2 Layer III, 24 kHz, 64 kbps
@@ -228,6 +254,14 @@ describe("Soniox text to speech", () => {
 		expect(result.audio).toEqual(audio);
 		expect(result.usage.speech?.audioOutputSeconds).toBeCloseTo((2 * 576) / 24_000, 12);
 		expect(result.usage.cost.total).toBeCloseTo(((2 * 576) / 24_000 / 3600) * 0.7, 12);
+	});
+
+	it.each(["mp3", "pcm"] as const)("returns %s audio even when duration is unknown", async format => {
+		const audio = Uint8Array.of(1, 2, 3, 4, 5);
+		const fetch: FetchImpl = async () => new Response(audio);
+		const result = await synthesizeSonioxSpeech(tts, { text: "Hi", format }, { apiKey: key, fetch });
+		expect(result.audio).toEqual(audio);
+		expect(result.usage.speech).toEqual({});
 	});
 
 	it("surfaces HTTP errors as SpeechApiError", async () => {

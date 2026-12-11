@@ -60,7 +60,7 @@ export async function synthesizeElevenLabsSpeech(
 	if (request.instructions !== undefined)
 		throw new AIError.ValidationError("elevenlabs-tts does not support instructions");
 	const outputFormat = resolveOutputFormat(request);
-	const voice = encodeURIComponent(request.voice ?? DEFAULT_ELEVENLABS_VOICE);
+	const voice = encodeURIComponent(request.voice?.trim() || DEFAULT_ELEVENLABS_VOICE);
 	const language = request.language?.trim();
 	// Model-specific text limits and language support are enforced by ElevenLabs.
 	const payload = {
@@ -105,7 +105,7 @@ export async function synthesizeElevenLabsSpeech(
 			const reported = count ? Number(count) : NaN;
 			return {
 				audio: new Uint8Array(await response.arrayBuffer()),
-				inputCharacters: Number.isSafeInteger(reported) && reported >= 0 ? reported : request.text.length,
+				inputCharacters: Number.isSafeInteger(reported) && reported >= 0 ? reported : [...request.text].length,
 			};
 		},
 		{ signal },

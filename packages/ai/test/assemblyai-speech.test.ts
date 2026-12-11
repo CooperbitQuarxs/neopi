@@ -1,7 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import type { FetchImpl } from "@oh-my-pi/pi-catalog/types";
-import { ProviderResponseError } from "../src/error";
+import { ProviderResponseError, ValidationError } from "../src/error";
 import { DEFAULT_ASSEMBLYAI_VOICE, synthesizeAssemblyAiSpeech } from "../src/speech/assemblyai-tts";
 import { SpeechApiError } from "../src/speech/transport";
 import { encodePcm16Wav, wavDurationSeconds } from "../src/speech/wav";
@@ -59,7 +59,7 @@ describe("AssemblyAI transcription", () => {
 				expect(JSON.parse(String(init?.body))).toEqual({
 					audio_url: uploadUrl,
 					speech_models: ["wire-model"],
-					language_code: "en",
+					language_code: "en_us",
 				});
 				return Response.json({ id: "job", status: "queued" });
 			}
@@ -69,7 +69,7 @@ describe("AssemblyAI transcription", () => {
 		};
 		const result = await transcribeAssemblyAi(
 			assemblyAiModel("assemblyai-stt", "wire-model"),
-			{ ...transcriptionRequest, language: " en " },
+			{ ...transcriptionRequest, language: " en-US " },
 			{ apiKey: key, fetch: fetchImpl },
 		);
 		expect(calls).toEqual([
@@ -128,18 +128,28 @@ describe("AssemblyAI transcription", () => {
 		expect(result.text).toBe("Hello.");
 	});
 
-	it("deletes an already-created job even when the polling signal is canceled", async () => {
+	it("rejects a canceled poll before deleting the job once it becomes terminal", async () => {
 		const controller = new AbortController();
+		const reason = new DOMException("Canceled", "AbortError");
+		const complete = Promise.withResolvers<void>();
+		const deleted = Promise.withResolvers<void>();
 		const calls: string[] = [];
+		let polls = 0;
 		const fetchImpl: FetchImpl = async (input, init) => {
-			calls.push(String(init?.method));
-			if (String(input).endsWith("/upload")) return Response.json({ upload_url: uploadUrl });
-			if (init?.method === "POST") {
-				controller.abort();
-				return Response.json({ id: "job", status: "queued" });
-			}
+			const path = new URL(String(input)).pathname;
+			calls.push(`${init?.method} ${path}`);
+			if (path === "/v2/upload") return Response.json({ upload_url: uploadUrl });
+			if (path === "/v2/transcript") return Response.json({ id: "job", status: "queued" });
+			expect(path).toBe("/v2/transcript/job");
 			expect(init?.signal?.aborted).toBe(false);
-			return new Response(null, { status: 204 });
+			if (init?.method === "DELETE") {
+				deleted.resolve();
+				return new Response(null, { status: 204 });
+			}
+			if (++polls === 1) controller.abort(reason);
+			if (polls < 3) return Response.json({ status: "processing" });
+			await complete.promise;
+			return Response.json({ status: "completed" });
 		};
 		await expect(
 			transcribeAssemblyAi(assemblyAiModel("assemblyai-stt"), transcriptionRequest, {
@@ -147,8 +157,18 @@ describe("AssemblyAI transcription", () => {
 				fetch: fetchImpl,
 				signal: controller.signal,
 			}),
-		).rejects.toMatchObject({ name: "AbortError" });
-		expect(calls).toEqual(["POST", "POST", "DELETE"]);
+		).rejects.toBe(reason);
+		expect(calls).not.toContain("DELETE /v2/transcript/job");
+		complete.resolve();
+		await deleted.promise;
+		expect(calls).toEqual([
+			"POST /v2/upload",
+			"POST /v2/transcript",
+			"GET /v2/transcript/job",
+			"GET /v2/transcript/job",
+			"GET /v2/transcript/job",
+			"DELETE /v2/transcript/job",
+		]);
 	});
 
 	it("surfaces HTTP and malformed-body failures separately", async () => {
@@ -206,11 +226,11 @@ describe("AssemblyAI speech synthesis", () => {
 		expect(result.usage.cost.total).toBeCloseTo((7 * 15) / 1_000_000, 10);
 	});
 
-	it("requests native MP3 without a container and uses the default voice", async () => {
+	it("uses native MP3, defaults a blank voice and estimates billing by Unicode code point", async () => {
 		const mp3 = new Uint8Array([0xff, 0xf3, 0x84]);
 		const fetchImpl: FetchImpl = async (_input, init) => {
 			expect(JSON.parse(String(init?.body))).toEqual({
-				text: "Hello.",
+				text: "Hi 🌍",
 				voice_id: DEFAULT_ASSEMBLYAI_VOICE,
 				model_id: "assemblyai-tts-1-1",
 				encoding: "mp3",
@@ -222,7 +242,8 @@ describe("AssemblyAI speech synthesis", () => {
 		const result = await synthesizeAssemblyAiSpeech(
 			assemblyAiModel("assemblyai-tts"),
 			{
-				text: "Hello.",
+				text: "Hi 🌍",
+				voice: " ",
 				format: "mp3",
 				bitRate: 48_000,
 			},
@@ -230,7 +251,23 @@ describe("AssemblyAI speech synthesis", () => {
 		);
 		expect(result.mimeType).toBe("audio/mpeg");
 		expect(result.audio).toEqual(mp3);
-		expect(result.usage.speech).toEqual({ inputCharacters: 6 });
+		expect(result.usage.speech).toEqual({ inputCharacters: 4 });
+	});
+
+	it("rejects non-default speed without sending a request", async () => {
+		let requested = false;
+		const fetchImpl: FetchImpl = async () => {
+			requested = true;
+			return new Response();
+		};
+		await expect(
+			synthesizeAssemblyAiSpeech(
+				assemblyAiModel("assemblyai-tts"),
+				{ text: "Hello.", format: "mp3", speed: 1.1 },
+				{ apiKey: key, fetch: fetchImpl },
+			),
+		).rejects.toBeInstanceOf(ValidationError);
+		expect(requested).toBe(false);
 	});
 
 	it("surfaces non-2xx responses as speech API errors", async () => {

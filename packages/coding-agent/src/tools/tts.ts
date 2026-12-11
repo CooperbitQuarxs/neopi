@@ -6,6 +6,9 @@ import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { MissingApiKeyError, ProviderHttpError, ValidationError } from "@oh-my-pi/pi-ai/error";
 import {
+	DEFAULT_ASSEMBLYAI_VOICE,
+	DEFAULT_ELEVENLABS_VOICE,
+	DEFAULT_SONIOX_VOICE,
 	DEFAULT_XAI_VOICE_ID,
 	isSpeechApi,
 	type SpeechApi,
@@ -28,6 +31,15 @@ import { encodeWav } from "../tts/wav";
 import { formatPathRelativeToCwd, resolveToCwd } from "./path-utils";
 
 import { cfgTtsLocalSpeed, cfgTtsLocalVoice, speechPacingThreads, speechSegmentOptions } from "../tts/settings";
+
+/** Voice each cloud backend uses when the call names none; OpenAI-compatible hosts apply their own. */
+const DEFAULT_VOICE_BY_API: Record<SpeechApi, string> = {
+	"xai-tts": DEFAULT_XAI_VOICE_ID,
+	"openai-speech": "default",
+	"assemblyai-tts": DEFAULT_ASSEMBLYAI_VOICE,
+	"elevenlabs-tts": DEFAULT_ELEVENLABS_VOICE,
+	"soniox-tts": DEFAULT_SONIOX_VOICE,
+};
 
 // Built-in voices per xAI Tier-1 docs (2026-05-16). xAI also accepts custom voice IDs,
 // so the schema does NOT enum-restrict voice_id; this constant drives the description and
@@ -136,7 +148,7 @@ async function synthesizeCloud(
 	// Overwriting a live SQLite database or `-shm` destroys it (issue #15586).
 	assertNotHeldOpen(outputPath);
 	await Bun.write(outputPath, result.audio);
-	const voiceId = params.voice_id ?? (model.api === "xai-tts" ? DEFAULT_XAI_VOICE_ID : "default");
+	const voiceId = params.voice_id?.trim() || DEFAULT_VOICE_BY_API[backend];
 	const cost = result.usage.cost.total;
 	const costNote = cost > 0 ? `, cost=$${cost.toFixed(6).replace(/\.?0+$/, "")}` : "";
 	return {

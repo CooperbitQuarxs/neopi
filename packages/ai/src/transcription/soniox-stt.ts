@@ -1,4 +1,4 @@
-import { scheduler } from "node:timers/promises";
+import { scheduler, setTimeout as delay } from "node:timers/promises";
 import type { Api, Model } from "@oh-my-pi/pi-catalog/types";
 import { USER_AGENT } from "@oh-my-pi/pi-utils";
 import { withAuth } from "../auth-retry";
@@ -53,6 +53,7 @@ export async function transcribeSoniox(
 	const fileName = request.fileName?.trim() || "dictation.wav";
 	form.append("file", new File([request.audio], fileName, { type: request.mimeType }));
 
+	// A credential retry (including a retryable bare 429) uploads and transcribes again under the next key; the first job may also bill.
 	return withAuth(
 		options.apiKey,
 		async key => {
@@ -65,14 +66,18 @@ export async function transcribeSoniox(
 			const jsonHeaders = new Headers(headers);
 			jsonHeaders.set("Content-Type", "application/json");
 
-			const fetchJson = async (path: string, init?: RequestInit): Promise<Record<string, unknown>> => {
-				const response = await fetchImpl(`${baseUrl}${path}`, { headers, ...init, signal });
+			const fetchJson = async (
+				path: string,
+				init?: RequestInit,
+				requestSignal = signal,
+			): Promise<Record<string, unknown>> => {
+				const response = await fetchImpl(`${baseUrl}${path}`, { headers, ...init, signal: requestSignal });
 				if (!response.ok) throw await transcriptionResponseError(response, model);
 				let body: unknown;
 				try {
 					body = await response.json();
 				} catch (cause) {
-					if (signal.aborted) signal.throwIfAborted();
+					requestSignal.throwIfAborted();
 					throw responseError(model, "returned malformed JSON", cause);
 				}
 				if (!body || typeof body !== "object" || Array.isArray(body)) {
@@ -81,13 +86,12 @@ export async function transcribeSoniox(
 				return body as Record<string, unknown>;
 			};
 
-			const remove = async (path: string) => {
-				// Cancellation must not abort cleanup, but the provider can reject deleting a running job.
+			const remove = async (path: string, cleanupSignal = AbortSignal.timeout(5_000)) => {
 				try {
 					const response = await fetchImpl(`${baseUrl}${path}`, {
 						method: "DELETE",
 						headers,
-						signal: AbortSignal.timeout(5_000),
+						signal: cleanupSignal,
 					});
 					await response.body?.cancel();
 				} catch {
@@ -95,9 +99,26 @@ export async function transcribeSoniox(
 				}
 			};
 
+			const cleanupCanceledJob = async (jobPath: string, filePath: string) => {
+				try {
+					const cleanupSignal = AbortSignal.timeout(SONIOX_STT_TIMEOUT_MS);
+					while (true) {
+						const { status } = await fetchJson(jobPath, undefined, cleanupSignal);
+						if (status === "completed" || status === "error") break;
+						if (status !== "queued" && status !== "processing") return;
+						await delay(2_000, undefined, { signal: cleanupSignal, ref: false });
+					}
+					await remove(jobPath, cleanupSignal);
+					await remove(filePath, cleanupSignal);
+				} catch {
+					// Best effort after returning cancellation to the caller.
+				}
+			};
+
 			const upload = await fetchJson("/files", { method: "POST", body: form });
 			const filePath = `/files/${resourceId(upload, model)}`;
 			let jobPath: string | undefined;
+			let polling = false;
 			try {
 				let job = await fetchJson("/transcriptions", {
 					method: "POST",
@@ -112,10 +133,12 @@ export async function transcribeSoniox(
 				jobPath = `/transcriptions/${resourceId(job, model)}`;
 				let waitMs = 250;
 				while (job.status === "queued" || job.status === "processing") {
+					polling = true;
 					await scheduler.wait(waitMs, { signal });
 					job = await fetchJson(jobPath);
 					waitMs = Math.min(waitMs * 2, 2_000);
 				}
+				polling = false;
 				if (job.status === "error") {
 					const detail = typeof job.error_message === "string" ? `: ${job.error_message}` : "";
 					throw responseError(model, `transcription job failed${detail}`);
@@ -137,9 +160,16 @@ export async function transcribeSoniox(
 					seconds,
 					usage: speechUsage(model, { audioInputSeconds: seconds }),
 				};
+			} catch (cause) {
+				signal.throwIfAborted();
+				throw cause;
 			} finally {
-				if (jobPath) await remove(jobPath);
-				await remove(filePath);
+				if (jobPath && polling && signal.aborted) {
+					void cleanupCanceledJob(jobPath, filePath);
+				} else {
+					if (jobPath) await remove(jobPath);
+					await remove(filePath);
+				}
 			}
 		},
 		{ signal },

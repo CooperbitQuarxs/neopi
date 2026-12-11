@@ -21,6 +21,15 @@ const GATEWAY_TRANSCRIPTION_APIS: Partial<Record<string, true>> = {
 	"soniox-stt": true,
 } satisfies Partial<Record<TranscriptionApi, true>>;
 
+/**
+ * Upload-and-poll APIs: the provider keeps transcribing (and bills) once it accepts the job, so a client
+ * disconnect must not cancel the call before its usage is recorded against the client's cap.
+ */
+const JOB_TRANSCRIPTION_APIS: Partial<Record<string, true>> = {
+	"assemblyai-stt": true,
+	"soniox-stt": true,
+} satisfies Partial<Record<TranscriptionApi, true>>;
+
 /** OpenAI-compatible `POST /v1/audio/transcriptions` gateway handler. */
 export async function handleTranscriptions(
 	bootOpts: AuthGatewayRouteOptions,
@@ -55,6 +64,17 @@ export async function handleTranscriptions(
 				: `Model ${parsed.modelId} does not support audio transcription`;
 		return codedErrorResponse(400, "invalid_request_error", detail);
 	}
+	if (
+		model.api !== "openai-transcriptions" &&
+		(parsed.request.responseFormat === "verbose_json" || (parsed.request.timestampGranularities?.length ?? 0) > 0)
+	) {
+		// These transports return text only; refuse rather than bill for timing data that never arrives.
+		return codedErrorResponse(
+			400,
+			"invalid_request_error",
+			`Model ${parsed.modelId} returns plain text only; verbose_json and timestamp_granularities are unsupported`,
+		);
+	}
 
 	const client = resolveClientIdentity(req.headers);
 	const sessionId = deterministicUuid(`transcriptions\u0000${model.provider}/${model.id}`);
@@ -88,7 +108,7 @@ export async function handleTranscriptions(
 				peer,
 			),
 			fetch: bootOpts.fetch,
-			signal: controller.signal,
+			signal: JOB_TRANSCRIPTION_APIS[model.api] ? undefined : controller.signal,
 		});
 		recordGatewayUsage(bootOpts, model, client, result.usage);
 		return json(

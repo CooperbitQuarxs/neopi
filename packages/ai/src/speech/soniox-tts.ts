@@ -30,13 +30,13 @@ function mp3DurationSeconds(audio: Uint8Array): number | undefined {
 		const header = view.getUint32(offset);
 		const version = (header >>> 19) & 3;
 		const layer = (header >>> 17) & 3;
-		if (header >>> 21 !== 0x7ff || version === 1 || layer !== 1) return undefined;
+		if (header >>> 21 !== 0x7ff || version === 1 || layer !== 1) break;
 		const samples = version === 3 ? 1_152 : 576;
 		const rateIndex = (header >>> 10) & 3;
 		const sampleRate = MPEG1_SAMPLE_RATES[rateIndex] / (version === 3 ? 1 : version === 2 ? 2 : 4);
 		const bitRateIndex = (header >>> 12) & 15;
 		const kbps = (version === 3 ? MPEG1_LAYER3_KBPS : MPEG2_LAYER3_KBPS)[bitRateIndex];
-		if (!sampleRate || !kbps) return undefined;
+		if (!sampleRate || !kbps) break;
 		const frameLength = Math.floor((samples * kbps * 125) / sampleRate) + ((header >>> 9) & 1);
 		if (offset + frameLength > end) break;
 		seconds += samples / sampleRate;
@@ -74,6 +74,7 @@ export async function synthesizeSonioxSpeech(
 			model: model.requestModelId ?? model.id,
 			text: request.text,
 			voice: request.voice?.trim() || DEFAULT_SONIOX_VOICE,
+			// REST requires language: https://docs.soniox.com/api-reference/tts/generate_tts#request
 			language: language && language !== "auto" ? language : "en",
 			audio_format: format === "mp3" ? "mp3" : "pcm_s16le",
 			sample_rate: sampleRate,
@@ -90,15 +91,9 @@ export async function synthesizeSonioxSpeech(
 			: result.audio.byteLength % 2 === 0
 				? result.audio.byteLength / (sampleRate * 2)
 				: undefined;
-	if (!seconds) {
-		throw new AIError.ProviderResponseError(`${model.provider}/${model.id} returned invalid ${format} audio`, {
-			provider: model.provider,
-			kind: "envelope",
-		});
-	}
 	return {
 		...result,
 		audio: format === "wav" ? encodePcm16Wav(result.audio, sampleRate) : result.audio,
-		usage: speechUsage(model, { audioOutputSeconds: seconds }),
+		usage: speechUsage(model, seconds === undefined ? {} : { audioOutputSeconds: seconds }),
 	};
 }

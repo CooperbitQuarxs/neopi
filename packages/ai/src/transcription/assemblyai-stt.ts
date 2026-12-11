@@ -1,4 +1,4 @@
-import { scheduler } from "node:timers/promises";
+import { scheduler, setTimeout as delay } from "node:timers/promises";
 import type { Api, Model } from "@oh-my-pi/pi-catalog/types";
 import { USER_AGENT } from "@oh-my-pi/pi-utils";
 import { withAuth } from "../auth-retry";
@@ -22,10 +22,10 @@ export async function transcribeAssemblyAi(
 	const fetchImpl = options.fetch ?? fetch;
 	const baseUrl = model.baseUrl.replace(/\/+$/, "");
 	const label = `${model.provider}/${model.id}`;
-	const language = request.language?.trim();
-	const languageOption =
-		language && language.toLowerCase() !== "auto" ? { language_code: language } : { language_detection: true };
+	const language = request.language?.trim().toLowerCase().replaceAll("-", "_");
+	const languageOption = language && language !== "auto" ? { language_code: language } : { language_detection: true };
 
+	// A credential retry (including a retryable bare 429) uploads and transcribes again under the next key; the first job may also bill.
 	return withAuth(
 		options.apiKey,
 		async key => {
@@ -46,19 +46,20 @@ export async function transcribeAssemblyAi(
 				method: "GET" | "POST",
 				body?: Uint8Array | Blob | string,
 				contentType?: string,
+				requestSignal = signal,
 			) => {
 				let requestHeaders = headers;
 				if (contentType) {
 					requestHeaders = new Headers(headers);
 					requestHeaders.set("Content-Type", contentType);
 				}
-				const response = await fetchImpl(url, { method, headers: requestHeaders, body, signal });
+				const response = await fetchImpl(url, { method, headers: requestHeaders, body, signal: requestSignal });
 				if (!response.ok) throw await transcriptionResponseError(response, model);
 				let data: unknown;
 				try {
 					data = await response.json();
 				} catch (cause) {
-					signal.throwIfAborted();
+					requestSignal.throwIfAborted();
 					throw malformed("expected JSON", cause);
 				}
 				if (!data || typeof data !== "object" || Array.isArray(data)) throw malformed("expected an object");
@@ -81,6 +82,24 @@ export async function transcribeAssemblyAi(
 			);
 			if (typeof job.id !== "string" || !job.id) throw malformed("missing transcript id");
 			const jobUrl = `${baseUrl}/transcript/${encodeURIComponent(job.id)}`;
+			const cleanup = async (deferred: boolean) => {
+				// Deleting the transcript also deletes its uploaded audio.
+				try {
+					const cleanupSignal = AbortSignal.timeout(deferred ? STT_TIMEOUT_MS : DELETE_TIMEOUT_MS);
+					if (deferred) {
+						while (true) {
+							const { status } = await send(jobUrl, "GET", undefined, undefined, cleanupSignal);
+							if (status === "completed" || status === "error") break;
+							if (status !== "queued" && status !== "processing") return;
+							await delay(2_000, undefined, { signal: cleanupSignal, ref: false });
+						}
+					}
+					const response = await fetchImpl(jobUrl, { method: "DELETE", headers, signal: cleanupSignal });
+					await response.body?.cancel();
+				} catch {
+					// Best effort: do not replace the result or the original error.
+				}
+			};
 			try {
 				let pollDelayMs = 1_000;
 				while (job.status === "queued" || job.status === "processing") {
@@ -110,19 +129,12 @@ export async function transcribeAssemblyAi(
 					...(seconds !== undefined && { seconds }),
 					usage: speechUsage(model, { audioInputSeconds: seconds }),
 				};
+			} catch (cause) {
+				signal.throwIfAborted();
+				throw cause;
 			} finally {
-				// Deleting the transcript also deletes its uploaded audio. There is no
-				// separate upload delete if creation failed before returning an id.
-				try {
-					const response = await fetchImpl(jobUrl, {
-						method: "DELETE",
-						headers,
-						signal: AbortSignal.timeout(DELETE_TIMEOUT_MS),
-					});
-					await response.body?.cancel();
-				} catch {
-					// Best effort even when the transcription was canceled.
-				}
+				if (signal.aborted && (job.status === "queued" || job.status === "processing")) void cleanup(true);
+				else await cleanup(false);
 			}
 		},
 		{ signal },

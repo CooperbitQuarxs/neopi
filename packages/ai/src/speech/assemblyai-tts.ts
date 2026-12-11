@@ -52,8 +52,9 @@ export async function synthesizeAssemblyAiSpeech(
 	if (format !== "mp3" && format !== "wav" && format !== "pcm") {
 		throw new AIError.ValidationError(`assemblyai-tts does not support ${format} output; use mp3, wav, or pcm`);
 	}
-	// AssemblyAI has no rate control. `speed` only arrives as the vocalizer's speech.speed preference,
-	// which must not silence voice replies, so it is ignored rather than rejected.
+	if (request.speed !== undefined && request.speed !== 1) {
+		throw new AIError.ValidationError("assemblyai-tts does not support speed");
+	}
 	if (request.instructions !== undefined) {
 		throw new AIError.ValidationError("assemblyai-tts does not support instructions");
 	}
@@ -73,7 +74,7 @@ export async function synthesizeAssemblyAiSpeech(
 	const languageCode = language?.split(/[-_]/, 1)[0];
 	const body = JSON.stringify({
 		text,
-		voice_id: request.voice ?? DEFAULT_ASSEMBLYAI_VOICE,
+		voice_id: request.voice?.trim() || DEFAULT_ASSEMBLYAI_VOICE,
 		model_id: model.requestModelId ?? model.id,
 		language:
 			language && language !== "auto"
@@ -118,7 +119,7 @@ export async function synthesizeAssemblyAiSpeech(
 			const billedHeader = response.headers.get("X-TTS-Billed-Characters");
 			const billed = billedHeader?.trim() ? Number(billedHeader) : NaN;
 			// When a proxy drops the billing header, submitted length is an estimate.
-			const inputCharacters = Number.isSafeInteger(billed) && billed >= 0 ? billed : text.length;
+			const inputCharacters = Number.isSafeInteger(billed) && billed >= 0 ? billed : [...text].length;
 			return { audio, mimeType: SPEECH_FORMAT_MIME_TYPES[format], usage: speechUsage(model, { inputCharacters }) };
 		},
 		{ signal },
