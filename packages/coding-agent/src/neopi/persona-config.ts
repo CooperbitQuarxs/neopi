@@ -191,7 +191,7 @@ export async function savePersonaConfigDoc(
 		}
 		const live = createLivePersonaFeature(undefined, selection?.settings);
 		const saved = await live.saveAll(personas, defaultIngest, codex);
-		if (!selection) return saved;
+		if (!selection || doc.inheritSelection) return saved;
 		const next = doc.active ?? DEFAULT_LIVE_PERSONA;
 		if ((await live.data(selection.scope)).active === next) return saved;
 		return `${saved} ${await live.use(next, selection.scope, beforeSelectionWrite)}`;

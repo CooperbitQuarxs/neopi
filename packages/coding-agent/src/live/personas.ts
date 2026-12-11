@@ -347,7 +347,7 @@ export function createLivePersonaFeature(
 			return `Live persona '${name}' selected in ${scope === "global" ? "user" : scope} scope.`;
 		},
 		async inherit(scope, beforeWrite) {
-			const state = await readState();
+			const state = await store.peek();
 			const scoped = liveSettings(settings);
 			if (!scoped) throw new Error("Settings are not initialized; cannot select a live persona");
 			beforeWrite?.();

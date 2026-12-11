@@ -112,6 +112,8 @@ export interface PersonaConfigDoc {
 	entries: PersonaConfigEntry[];
 	/** Name of the active entry; undefined means none (live: the built-in default). */
 	active?: string;
+	/** The active value previews inheritance; do not write it back when saving definitions. */
+	inheritSelection?: true;
 }
 
 export interface PersonaConfigCallbacks {
@@ -488,7 +490,10 @@ export class PersonaConfigOverlayComponent implements Component {
 				return;
 			}
 			if (matchesKey(data, "a") && this.#cb.apply) {
-				if (entry) this.#doc.active = entry.name;
+				if (entry) {
+					this.#doc.active = entry.name;
+					delete this.#doc.inheritSelection;
+				}
 				this.#saving = true;
 				void this.#cb.apply(this.#doc).then(
 					message => {
@@ -864,6 +869,7 @@ export class PersonaConfigOverlayComponent implements Component {
 
 	/** Space on an entry: make it active, or deactivate it when it already is. */
 	#toggleActive(entry: PersonaConfigEntry): void {
+		delete this.#doc.inheritSelection;
 		this.#doc.active =
 			this.#deps.variant === "personality"
 				? entry.name
@@ -1085,7 +1091,8 @@ export class PersonaConfigOverlayComponent implements Component {
 			void this.#cb.inherit().then(
 				({ active, message }) => {
 					this.#saving = false;
-					this.#doc.active = active;
+					this.#doc.active = this.#doc.entries.some(entry => entry.name === active) ? active : undefined;
+					this.#doc.inheritSelection = true;
 					this.#showList(value);
 					this.#flash(message, "success");
 				},

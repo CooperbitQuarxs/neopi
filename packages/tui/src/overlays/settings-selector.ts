@@ -857,6 +857,8 @@ export interface SettingsCallbacks {
 		effective: string;
 		fallback?: "missing" | "unavailable";
 	};
+	/** Subscribe to changes in the checked persona definitions. */
+	onPersonaSelectionChange?: (refresh: () => void) => () => void;
 	/** Called when any setting value changes */
 	onChange: (path: string, newValue: unknown) => void;
 	/** Called for theme preview while browsing */
@@ -902,8 +904,8 @@ export class SettingsSelectorComponent implements Component {
 	readonly #search = new MenuSearchField();
 	#searchMatchCount = 0;
 	#searchItems: SettingItem[] = [];
-	/** Returning from a persona editor updates the rows but holds the current result set until a new query. */
-	#holdSearchMatches = false;
+	/** Returning from a persona editor holds the result set while the query, scope, and visibility stay unchanged. */
+	#heldSearchScope?: SettingsFileScope;
 	/** First matching item id per tab id, for Tab-key jumps while searching. */
 	#searchFirstMatch = new Map<string, string>();
 	/**
@@ -918,6 +920,7 @@ export class SettingsSelectorComponent implements Component {
 	#applyPending = false;
 	#applyFeedback = "";
 	#stopReload?: () => void;
+	#stopPersonaSelectionChange?: () => void;
 	#editingSetting?: { path: string; baseline: string | undefined; changedElsewhere: boolean };
 	readonly #menuKeys = new MenuKeyReader();
 	readonly #help = new MenuHelp();
@@ -958,11 +961,14 @@ export class SettingsSelectorComponent implements Component {
 		// Initialize with first tab
 		this.#switchToTab("appearance");
 		this.#stopReload = context.settings.onReload?.(() => this.#refreshReloadedSettings());
+		this.#stopPersonaSelectionChange = callbacks.onPersonaSelectionChange?.(() => this.refreshValues());
 	}
 
 	dispose(): void {
 		this.#stopReload?.();
 		this.#stopReload = undefined;
+		this.#stopPersonaSelectionChange?.();
+		this.#stopPersonaSelectionChange = undefined;
 		this.#personaPage = undefined;
 	}
 
@@ -1024,7 +1030,7 @@ export class SettingsSelectorComponent implements Component {
 			close: () => {
 				if (this.#personaPage !== page) return;
 				this.#personaPage = undefined;
-				this.#holdSearchMatches = list !== null && list === this.#searchList;
+				this.#heldSearchScope = list !== null && list === this.#searchList ? scope : undefined;
 				this.#refreshItems();
 				list?.restoreNavigation(navigation);
 				this.#tabBar.setActiveById(tab);
@@ -1541,7 +1547,7 @@ export class SettingsSelectorComponent implements Component {
 		value: boolean | number | string | readonly string[] | null,
 	): void {
 		const def = getSettingDef(this.#context.settings.entries, id);
-		if (!def || personaEditorFor(id)) return;
+		if (!def || personaEditorFor(id) || (def.condition && !def.condition())) return;
 		if (value === null) {
 			this.#unsetSetting(def, list);
 			return;
@@ -1827,7 +1833,7 @@ export class SettingsSelectorComponent implements Component {
 		this.#preSearchTabId = this.#currentTabId;
 		this.#preSearchList = this.#currentList?.navigationSnapshot();
 		this.#searchCorpora = null;
-		this.#holdSearchMatches = false;
+		this.#heldSearchScope = undefined;
 		this.#search.setValue(initialQuery);
 		this.#search.focused = true;
 		const list = new SettingsList(
@@ -1861,16 +1867,22 @@ export class SettingsSelectorComponent implements Component {
 	 */
 	#setSearchQuery(query: string): void {
 		if (!this.#searchList) return;
-		if (this.#holdSearchMatches && query === this.#searchQuery) {
-			const entries = this.#context.settings.entries;
-			this.#searchItems = this.#searchItems.map(item => {
-				const def = item.heading ? undefined : getSettingDef(entries, item.id);
-				return (def && this.#defToItem(def)) || item;
-			});
-			this.#searchList.setItems(this.#searchItems);
-			return;
+		const settings = this.#context.settings;
+		if (this.#heldSearchScope === (settings.scope ?? "global") && query === this.#searchQuery) {
+			const refreshed: SettingItem[] = [];
+			for (const item of this.#searchItems) {
+				const def = item.heading ? undefined : getSettingDef(settings.entries, item.id);
+				const next = item.heading ? item : def && this.#defToItem(def);
+				if (!next) break;
+				refreshed.push(next);
+			}
+			if (refreshed.length === this.#searchItems.length) {
+				this.#searchItems = refreshed;
+				this.#searchList.setItems(refreshed);
+				return;
+			}
 		}
-		this.#holdSearchMatches = false;
+		this.#heldSearchScope = undefined;
 		this.#searchQuery = query;
 		this.#changedCounts.clear();
 
@@ -1949,7 +1961,7 @@ export class SettingsSelectorComponent implements Component {
 		this.#search.focused = false;
 		this.#searchCorpora = null;
 		this.#searchItems = [];
-		this.#holdSearchMatches = false;
+		this.#heldSearchScope = undefined;
 		this.#searchFirstMatch.clear();
 		this.#searchMatchCount = 0;
 		this.#tabs = getSettingsTabs();

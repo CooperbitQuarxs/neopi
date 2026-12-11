@@ -153,6 +153,7 @@ import {
 	DEFAULT_LIVE_PERSONA,
 	LivePersonaStore,
 	type LivePersonaState,
+	onLivePersonaStateChanged,
 	validatedLivePersonaName,
 } from "../../live/personas";
 import { cfgLivePersona } from "../../live/settings";
@@ -741,7 +742,7 @@ export class SelectorController {
 				const liveStore = new LivePersonaStore();
 				const inspectLivePersonas = () => liveStore.peek().catch(() => undefined);
 				let liveState = await inspectLivePersonas();
-				let latestInspection: Promise<LivePersonaState | undefined> | undefined;
+
 				const scope = initialScope ?? cfgSettingsDefaultScope.get(this.ctx.settings);
 				const settingsHost = createSettingsHost(this.ctx.settings, scope);
 				// Fullscreen settings editor on the alternate screen: the overlay
@@ -776,20 +777,7 @@ export class SelectorController {
 							const assertTarget = this.#capturePersonaTarget();
 							if (variant === "personality")
 								return this.#createPersonalityEditor(childScope, close, assertTarget);
-							return this.#createPersonaEditor(
-								"live",
-								childScope,
-								() => {
-									close();
-									const inspection = (latestInspection = inspectLivePersonas());
-									void inspection.then(state => {
-										if (latestInspection !== inspection || this.#openMenus.get("settings") !== menu) return;
-										liveState = state;
-										selector.refreshValues();
-									});
-								},
-								assertTarget,
-							);
+							return this.#createPersonaEditor("live", childScope, close, assertTarget);
 						},
 						personaSelection: variant => {
 							const setting = variant === "personality" ? cfgPersonality : cfgLivePersona;
@@ -801,6 +789,21 @@ export class SelectorController {
 								effective,
 								source: t(`settings.value.${setting.provenance(this.ctx.settings)}`),
 								fallback: effective === configured ? undefined : liveState ? "missing" : "unavailable",
+							};
+						},
+						onPersonaSelectionChange: refresh => {
+							let latestInspection: Promise<LivePersonaState | undefined> | undefined;
+							const stop = onLivePersonaStateChanged(() => {
+								const inspection = (latestInspection = inspectLivePersonas());
+								void inspection.then(state => {
+									if (latestInspection !== inspection) return;
+									liveState = state;
+									refresh();
+								});
+							});
+							return () => {
+								stop();
+								latestInspection = undefined;
 							};
 						},
 						onChange: (id, value) => this.handleSettingChange(id, lookup(id)?.get(this.ctx.settings) ?? value),

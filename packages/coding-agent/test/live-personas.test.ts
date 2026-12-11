@@ -110,6 +110,21 @@ describe("live personas", () => {
 		expect((await Bun.file(statePath).json()).active).toBeUndefined();
 	});
 
+	test("Project Inherit leaves an unmigrated legacy selection and file untouched", async () => {
+		const legacyPath = path.join(dir, "omomp-live-personas.json");
+		const original = JSON.stringify({ schemaVersion: 1, personas: {}, active: "Codex" });
+		await Bun.write(legacyPath, original);
+		settings.writeScopeValue(cfgLivePersona, "Codex", "project");
+		settings.writeScopeValue(cfgLivePersona, "Codex", "session");
+
+		expect(await personas.inherit("project")).toBe("default");
+		expect(settings.readScopeValue(cfgLivePersona, "global")).toBeUndefined();
+		expect(settings.readScopeValue(cfgLivePersona, "project")).toBeUndefined();
+		expect(settings.readScopeValue(cfgLivePersona, "session")).toBe("Codex");
+		expect(await Bun.file(legacyPath).text()).toBe(original);
+		expect(await Bun.file(statePath).exists()).toBe(false);
+	});
+
 	test("adopts legacy persona state without losing the selected instructions", async () => {
 		const legacyPath = path.join(dir, "omomp-live-personas.json");
 		await Bun.write(

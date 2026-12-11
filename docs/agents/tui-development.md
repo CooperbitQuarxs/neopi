@@ -22,7 +22,7 @@ Text input is the exception. Focused fields keep printable keys and editing bind
 
 Before binding a single printable key on a menu surface, check the table: a surface action that collides with a navigation key moves to another key rather than shadowing navigation. Leave a key unbound where its meaning would be nonsensical for that surface instead of forcing parity, and record the decision in the issue's menu inventory. Opening a single-instance menu goes through `SelectorController`'s menu registry so the menu history can return to it with its state.
 
-Settings' Personality and Live Persona rows are links, not value editors. Following a link makes Settings modal immediately, including while the editor loads. The editor pins its settings target, and **Inherit** clears only that layer's selection. Its field and discard guards run before Esc returns to Settings. The original search keeps its matches and selection until the query changes, even when the linked value changes. Only the slash-command entry points own independent menu-history visits.
+Settings' Personality and Live Persona rows are links, not value editors. Following a link makes Settings modal immediately, including while the editor loads. The editor pins its settings target, and **Inherit** clears only that layer's selection. Its field and discard guards run before Esc returns to Settings. The original search keeps its matches and selection when the linked value changes, but rebuilds its matches if the scope changes or a result is no longer visible. Only the slash-command entry points own independent menu-history visits.
 
 ## Editable configuration scopes
 
