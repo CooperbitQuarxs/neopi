@@ -70,6 +70,8 @@ export interface SettingItem {
 	scopedValue?: boolean;
 	/** If provided, Enter/Space cycles through these values */
 	values?: string[];
+	/** Enter follows a link without changing the setting or opening an inline editor. */
+	openLink?: () => void;
 	/** If provided, Enter opens this submenu. Receives current value and done callback. */
 	submenu?: SettingEditor;
 	/**
@@ -77,6 +79,8 @@ export interface SettingItem {
 	 * opens it ({@link SettingsList.openSubmenuFor}); Enter/Space still cycle.
 	 */
 	menu?: SettingEditor;
+	/** Style an unavailable entry as muted without making its link unselectable. */
+	muted?: boolean;
 	/** Whether to highlight the row's value as configured. */
 	changed?: boolean;
 	/** The default, as a native settings page names it in the changed dot's title. */
@@ -114,10 +118,12 @@ export function prefsSectionId(title: string): string {
 export function settingPrefsRow(item: SettingItem, control: TspPrefsControl): TspPrefsRow | undefined {
 	if (item.heading) return undefined;
 	const symbol = item.valueSymbol ? activeThemeSymbol(item.valueSymbol) : "";
+	const description = item.description && plainLine(item.description);
+	const status = item.muted && t("settings.tools.unavailable_hint", { reason: item.currentValue });
 	const row: TspPrefsRow = {
 		id: item.id,
 		label: plainLine(symbol ? `${item.label} ${symbol}` : item.label),
-		hint: item.description ? plainLine(item.description) : undefined,
+		hint: status && description ? `${status} · ${description}` : status || description || undefined,
 		warning: item.warning ? plainLine(item.warning) : undefined,
 		changed: item.changed === true ? true : undefined,
 		defaultLabel: item.changed && item.defaultLabel ? plainLine(item.defaultLabel) : undefined,
@@ -513,6 +519,15 @@ export class SettingsList implements Component {
 		this.#onChange(item.id, value);
 	}
 
+	/** Follow a visible link without moving the current selection or viewport. */
+	openLinkFor(id: string): boolean {
+		if (this.#submenuComponent) return false;
+		const open = this.#filteredItems.find(item => item.id === id)?.openLink;
+		if (!open) return false;
+		open();
+		return true;
+	}
+
 	/**
 	 * Opens row `id`'s submenu (a cycling row's `menu`) the way Enter opens a
 	 * submenu, leaving one already open for it; returns it.
@@ -863,7 +878,7 @@ export class SettingsList implements Component {
 		const current = settingItemValueLabel(item);
 		const value = plainLine(symbol && current ? `${current} ${symbol}` : symbol || current);
 		const changed = item.changed === true;
-		const signature = `${item.heading === true}\0${item.label}\0${value}\0${changed}\0${item.warning ?? ""}\0${item.description ?? ""}`;
+		const signature = `${item.heading === true}\0${item.label}\0${value}\0${changed}\0${item.muted ?? false}\0${item.warning ?? ""}\0${item.description ?? ""}`;
 		const cached = item[kNativeItem];
 		if (cached?.signature === signature) return cached.node;
 		let described: NativeNode;
@@ -875,7 +890,7 @@ export class SettingsList implements Component {
 				item.id,
 			);
 		} else {
-			const label: TspSpan[] = [span(plainLine(item.label), changed ? "accent" : undefined)];
+			const label: TspSpan[] = [span(plainLine(item.label), changed ? "accent" : item.muted ? "muted" : undefined)];
 			if (item.warning && this.#theme.warningMark)
 				label.push(span(` ${plainText(this.#theme.warningMark)}`, "warning"));
 			const detail: TspSpan[] = [];
@@ -952,8 +967,12 @@ export class SettingsList implements Component {
 			valuePlain = truncateToWidth(current, valueMaxWidth, Ellipsis.Omit);
 		}
 		const hovered = !isSelected && this.#theme.hovered !== undefined && item.id === this.#hoveredItemId;
-		const valueText = this.#theme.value(valuePlain, isSelected && !item.scopedValue, item.changed === true);
-		if (dimmed && !isSelected) {
+		const valueText = this.#theme.value(
+			valuePlain,
+			isSelected && !item.scopedValue && !item.muted,
+			item.changed === true,
+		);
+		if ((dimmed || item.muted) && !isSelected) {
 			// Scoped values retain their presence color outside the active section.
 			const left = `  ${labelPlain}${labelPad}${separator}`;
 			const text = item.scopedValue
@@ -962,8 +981,10 @@ export class SettingsList implements Component {
 			return hovered && this.#theme.hovered ? this.#theme.hovered(text) : text;
 		}
 		const warningStyle = this.#theme.warning ?? this.#theme.description;
-		const labelText =
-			this.#theme.label(item.label, isSelected, item.changed === true) + (mark ? warningStyle(mark) : "") + labelPad;
+		const label = item.muted
+			? this.#theme.hint(item.label)
+			: this.#theme.label(item.label, isSelected, item.changed === true);
+		const labelText = label + (mark ? warningStyle(mark) : "") + labelPad;
 		const text = truncateToWidth(prefix + labelText + separator + valueText, Math.max(0, rowWidth));
 		// Pointer hover paints a band behind the whole row, distinct from the
 		// keyboard selection (cursor glyph + accent) which stays where it is.
@@ -1240,7 +1261,9 @@ export class SettingsList implements Component {
 		const item = this.#filteredItems[this.#selectedIndex];
 		if (!item || item.heading) return;
 
-		if (item.submenu && openSubmenu) {
+		if (item.openLink && openSubmenu) {
+			item.openLink();
+		} else if (item.submenu && openSubmenu) {
 			this.#openSubmenu(item, item.submenu);
 		} else if (item.values && item.values.length > 0) {
 			// Cycle through values

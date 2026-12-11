@@ -131,6 +131,8 @@ export interface MenuSearchState {
 
 export interface MenuSearchTheme {
 	muted(text: string): string;
+	/** Disable when the surrounding list already renders its diagnostic. */
+	showRegexError?: boolean;
 }
 
 let menuSearchVimMode = false;
@@ -266,7 +268,7 @@ export class MenuSearchField {
 		if (!this.focused && this.value.length === 0)
 			return theme.muted(truncateToWidth(t("tui.components.search.placeholder"), columns));
 		const prefix = t("tui.components.search.prefix");
-		const error = compileMenuRegex(this.value)?.error;
+		const error = theme.showRegexError === false ? undefined : compileMenuRegex(this.value)?.error;
 		const hint = error
 			? ` · ${t("tui.components.search.invalid_regex", { error })}`
 			: this.focused
@@ -516,6 +518,10 @@ export interface MenuHistoryParticipant {
 	onNavigationVisit?: (page: string, previousSnapshot: unknown) => void;
 	/** True only during an in-flight operation or credential prompt, not a pending second-press confirmation. */
 	readonly blocksMenuHistory?: boolean;
+	/** Why history cannot restore this snapshot, or leave the menu (no snapshot). Check before moving the cursor. */
+	menuHistoryBlockedReason?(snapshot: unknown): string | undefined;
+	/** Render the rejection in a fullscreen view whose ANSI transcript is hidden. */
+	onMenuHistoryBlocked?(reason: string): void;
 }
 
 export function isMenuHistoryParticipant(value: unknown): value is MenuHistoryParticipant {

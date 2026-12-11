@@ -112,15 +112,21 @@ export interface PersonaConfigDoc {
 	entries: PersonaConfigEntry[];
 	/** Name of the active entry; undefined means none (live: the built-in default). */
 	active?: string;
+	/** The active value previews inheritance; do not write it back when saving definitions. */
+	inheritSelection?: true;
 }
 
 export interface PersonaConfigCallbacks {
 	apply?: (doc: PersonaConfigDoc) => Promise<string>;
+	/** Clear only the scoped selection, leaving unsaved definition edits in the draft. */
+	inherit?: () => Promise<{ active?: string; message: string }>;
 	preview?: (entry: PersonaConfigEntry) => Promise<string>;
 	name?: (initial: string) => Promise<string | undefined>;
 	scopeLabel?: () => string;
 	editingScope?: () => string;
 	cycleScope?: () => Promise<PersonaConfigDoc>;
+	/** This child closes back to Settings instead of to the composer. */
+	returnToSettings?: boolean;
 	/**
 	 * Persist the doc and apply the active selection. Resolves to a confirmation
 	 * shown in the footer; throw to report a failure there instead.
@@ -322,9 +328,13 @@ export class PersonaConfigOverlayComponent implements Component {
 			active instanceof Input ||
 			active instanceof HookEditorComponent ||
 			("filterFocused" in active && active.filterFocused === true);
+		const scopeHint =
+			this.#cb.cycleScope && this.#screen === "list" && !textFocused && !this.#dirty && this.#pendingDelete === null
+				? t("overlaysModel.personaConfig.scopeHint")
+				: "";
 		const footerLines = menuHintLines(
 			this.#footerNote?.text ??
-				`${this.#footerHint}${textFocused ? "" : t("overlaysModel.personaConfig.helpSuffix")}`,
+				`${this.#footerHint}${scopeHint}${textFocused ? "" : t("overlaysModel.personaConfig.helpSuffix")}`,
 			Math.max(1, width - 4),
 			textFocused ? "" : undefined,
 		);
@@ -355,7 +365,7 @@ export class PersonaConfigOverlayComponent implements Component {
 		const isSplit = geometry.mode === "split";
 		const leftWidth = geometry.left?.width ?? 0;
 		this.#frameTop.setLines([
-			isSplit && this.#deps.variant !== "personality"
+			isSplit && this.#deps.variant !== "personality" && !this.#cb.returnToSettings
 				? topBorderSplit(width, title, leftWidth)
 				: topBorder(width, title),
 		]);
@@ -386,7 +396,14 @@ export class PersonaConfigOverlayComponent implements Component {
 			return;
 		}
 		if (this.#saving) return;
-		if (matchesKey(data, "ctrl+s") && this.#cb.cycleScope) {
+		if (
+			this.#cb.cycleScope &&
+			this.#screen === "list" &&
+			!this.#help.open &&
+			this.#pendingDelete === null &&
+			!(this.#active instanceof SelectList && this.#active.filterFocused) &&
+			matchesKey(data, "ctrl+s")
+		) {
 			if (this.#dirty) {
 				this.#flash(t("overlaysModel.personaConfig.saveBeforeScope"));
 				return;
@@ -473,20 +490,23 @@ export class PersonaConfigOverlayComponent implements Component {
 				return;
 			}
 			if (matchesKey(data, "a") && this.#cb.apply) {
-				if (entry) this.#doc.active = entry.name;
+				if (entry) {
+					this.#doc.active = entry.name;
+					delete this.#doc.inheritSelection;
+				}
 				this.#saving = true;
-				void this.#cb
-					.apply(this.#doc)
-					.then(message => {
+				void this.#cb.apply(this.#doc).then(
+					message => {
+						this.#saving = false;
 						this.#dirty = false;
 						this.#showList(active instanceof SelectList ? active.getSelectedItem()?.value : undefined);
 						this.#flash(message, "success");
-					})
-					.catch(error => this.#flash(String(error)))
-					.finally(() => {
+					},
+					error => {
 						this.#saving = false;
-						this.#cb.requestRender();
-					});
+						this.#flash(String(error));
+					},
+				);
 				return;
 			}
 			if (entry && matchesKey(data, "y")) {
@@ -710,9 +730,11 @@ export class PersonaConfigOverlayComponent implements Component {
 				? t("overlaysModel.personaConfig.addPreview", { noun: this.#getNoun() })
 				: value === "save"
 					? t("overlaysModel.personaConfig.savePreview", { noun: this.#getNoun(true) })
-					: value === "close"
-						? t("overlaysModel.personaConfig.closePreview")
-						: "";
+					: value === "inherit"
+						? t("overlaysModel.personaConfig.inheritPreview")
+						: value === "close"
+							? t("overlaysModel.personaConfig.closePreview")
+							: "";
 		return wrap(help, bodyWidth).map(line => truncateToWidth(theme.fg("muted", line), bodyWidth));
 	}
 
@@ -847,6 +869,7 @@ export class PersonaConfigOverlayComponent implements Component {
 
 	/** Space on an entry: make it active, or deactivate it when it already is. */
 	#toggleActive(entry: PersonaConfigEntry): void {
+		delete this.#doc.inheritSelection;
 		this.#doc.active =
 			this.#deps.variant === "personality"
 				? entry.name
@@ -956,6 +979,11 @@ export class PersonaConfigOverlayComponent implements Component {
 			value: "save",
 			label: this.#cb.apply ? t("overlaysModel.personaConfig.save") : t("overlaysModel.personaConfig.saveApply"),
 		});
+		if (this.#cb.inherit)
+			items.push({
+				value: "inherit",
+				label: t("overlaysModel.personaConfig.inherit") + uiProvenanceSuffix("features", "persona-inherit", true),
+			});
 		items.push({ value: "close", label: t("overlaysModel.personaConfig.close") });
 
 		const list = new SelectList(items, Math.max(1, items.length), getSelectListTheme(), { search: "always" });
@@ -991,14 +1019,19 @@ export class PersonaConfigOverlayComponent implements Component {
 		};
 		list.onSelect = item => this.#onListSelect(item.value);
 		list.onCancel = () => this.#requestClose();
+		const cancel = t(
+			this.#cb.returnToSettings
+				? "overlaysModel.personaConfig.backToSettings"
+				: "overlaysModel.personaConfig.closeHint",
+		);
 		this.#setScreen(
 			"list",
 			list,
 			this.#pendingDelete !== null
 				? t("overlaysModel.personaConfig.confirmDeleteHint")
 				: this.#deps.variant === "personality"
-					? t("overlaysModel.personaConfig.personalityListHint")
-					: t("overlaysModel.personaConfig.listHint"),
+					? t("overlaysModel.personaConfig.personalityListHint", { cancel })
+					: t("overlaysModel.personaConfig.listHint", { cancel }),
 		);
 	}
 
@@ -1051,6 +1084,23 @@ export class PersonaConfigOverlayComponent implements Component {
 		}
 		if (value === "save") {
 			this.#save(() => this.#showList(value));
+			return;
+		}
+		if (value === "inherit" && this.#cb.inherit) {
+			this.#saving = true;
+			void this.#cb.inherit().then(
+				({ active, message }) => {
+					this.#saving = false;
+					this.#doc.active = this.#doc.entries.some(entry => entry.name === active) ? active : undefined;
+					this.#doc.inheritSelection = true;
+					this.#showList(value);
+					this.#flash(message, "success");
+				},
+				error => {
+					this.#saving = false;
+					this.#flash(String(error));
+				},
+			);
 			return;
 		}
 		if (value === "close") {
@@ -1581,7 +1631,7 @@ export class PersonaConfigOverlayComponent implements Component {
 					this.#flash(t("overlaysModel.personaConfig.invalidNamedEntry", { name }));
 					return;
 				}
-				if (this.#doc.active === entry.name) this.#doc.active = name;
+				if (this.#doc.active === entry.name) this.#doc.active = this.#doc.inheritSelection ? undefined : name;
 				entry.name = name;
 				this.#dirty = true;
 			}

@@ -75,6 +75,7 @@ import { ModelFactEditorComponent } from "../components/model-fact-editor";
 import { type AnySetting, lookup } from "../../config/registry";
 import type { StatusLineSettings } from "@oh-my-pi/pi-tui/status-line/types";
 import { createSettingsHost } from "../../config/settings-ui";
+import { settingsToolEntries } from "../../config/tool-settings";
 import { cfgSettingsDefaultScope } from "../settings";
 import { broadcastSettingsReload } from "../../control/settings-reload";
 import { createPluginSettingsHost } from "../../extensibility/plugins/settings-host";
@@ -85,13 +86,14 @@ import {
 	getMarketplacesRegistryPath,
 	getPluginsCacheDir,
 	MarketplaceManager,
+	parsePluginId,
 } from "../../extensibility/plugins/marketplace";
 import { getAvailableThemes, getSymbolTheme, previewTheme, theme } from "@oh-my-pi/pi-tui/theme";
 import type { AgentHubOpenOptions, InteractiveModeContext, ResumeSessionOptions } from "../../modes/types";
 import type { AgentViewSession } from "../../session/agent-session-handle";
 import type { TreeNavigationExpected } from "../../session/tree-navigation";
 import type { SessionOAuthAccountList } from "../../session/agent-session-types";
-import type { ResetCreditAccountStatus, ResetCreditRedeemOutcome } from "../../session/auth-storage";
+import type { ResetCreditRedeemOutcome } from "../../session/auth-storage";
 import {
 	createForeignSessionStore,
 	foreignSessionInfoToSessionInfo,
@@ -140,7 +142,6 @@ import type { AdvisorConfigDeps } from "@oh-my-pi/pi-tui/overlays/advisor-config
 import { AdvisorScopeOverlayComponent } from "@oh-my-pi/pi-tui/overlays/advisor-scopes";
 import { PersonaConfigOverlayComponent, type PersonaConfigDoc } from "@oh-my-pi/pi-tui/overlays/persona-config";
 import {
-	livePersonaOptions,
 	loadPersonaConfigDoc,
 	newPersonaContent,
 	type PersonaScope,
@@ -149,6 +150,15 @@ import {
 } from "../../neopi/persona-config";
 import { LIVE_INGEST_DEFAULTS, liveIngestSourceFields } from "../../live/ingest-settings";
 import { createLivePersonaGeneration } from "../../live/persona-generation";
+import {
+	createLivePersonaFeature,
+	DEFAULT_LIVE_PERSONA,
+	LivePersonaStore,
+	type LivePersonaState,
+	onLivePersonaStateChanged,
+	validatedLivePersonaName,
+} from "../../live/personas";
+import { cfgLivePersona } from "../../live/settings";
 import { createAgentsHubDeps } from "../agents-hub-deps";
 import type { AgentLauncher, SpawnDraft } from "../../neopi/agent-launcher";
 import { SpawnScreen } from "../spawn-screen";
@@ -176,7 +186,7 @@ import { createModelBrowserSource } from "../model-browser-source";
 import { sessionModelAvailability } from "../../config/model-availability";
 import { formatSessionContinuationNotice } from "../persistence-failure";
 import { ModelPickerComponent } from "@oh-my-pi/pi-tui/overlays/model-picker";
-import { PluginSelectorComponent } from "@oh-my-pi/pi-tui/overlays/plugin-selector";
+import { type PluginItem, PluginSelectorComponent } from "@oh-my-pi/pi-tui/overlays/plugin-selector";
 import { type ResetUsageAccount, ResetUsageSelectorComponent } from "@oh-my-pi/pi-tui/overlays/reset-usage-selector";
 import { type BranchVariantPath, RewindSelectorComponent } from "@oh-my-pi/pi-tui/overlays/rewind-selector";
 import { SessionAccountSelectorComponent } from "@oh-my-pi/pi-tui/overlays/session-account-selector";
@@ -211,7 +221,12 @@ import {
 	cfgSessionModelPicker,
 } from "../../config/model-settings";
 import { cfgRoleSettings, type RoleSettings } from "../../config/role-settings";
-import { cfgDefaultThinkingLevel, cfgRetryFallbackChains, cfgSessionWorktreeScope } from "../../session/settings";
+import {
+	cfgDefaultThinkingLevel,
+	cfgPersonality,
+	cfgRetryFallbackChains,
+	cfgSessionWorktreeScope,
+} from "../../session/settings";
 import { cfgEffortRules } from "../../config/effort-policy";
 import { cfgContextRules } from "../../config/context-policy";
 import { parseCompactionPointInput } from "../../config/compaction-threshold";
@@ -535,26 +550,37 @@ export class SelectorController {
 			}
 		}
 		const focusedOverlay = this.ctx.ui.overlayStack.findLast(entry => !entry.hidden && entry.component === focused);
-		if (
-			(focusedOverlay && !focusedMenu) ||
-			(isMenuHistoryParticipant(focused) && focused.blocksMenuHistory === true)
-		) {
-			this.ctx.showStatus(t("overlaysModel.controller.menu.finish_prompt"));
+		const participant = isMenuHistoryParticipant(focused) ? focused : undefined;
+		if ((focusedOverlay && !focusedMenu) || participant?.blocksMenuHistory === true) {
+			const reason = t("overlaysModel.controller.menu.finish_prompt");
+			participant?.onMenuHistoryBlocked?.(reason);
+			this.ctx.showStatus(reason);
 			return true;
 		}
-		if (!this.#menuHistory.canGo(direction)) return false;
+		const target = this.#menuHistory.peek(direction);
+		if (!target) return false;
+		this.#snapshotOpenMenus();
+		const currentKind = this.#menuHistory.current.state?.kind;
+		const targetKind = target.state?.kind;
+		const sameMenu =
+			targetKind === currentKind && targetKind !== undefined ? this.#openMenus.get(targetKind) : undefined;
+		for (const menu of this.#openMenus.values()) {
+			if ((sameMenu && menu !== sameMenu) || !isMenuHistoryParticipant(menu.component)) continue;
+			const reason = menu.component.menuHistoryBlockedReason?.(sameMenu ? target.state?.snapshot : undefined);
+			if (reason) {
+				menu.component.onMenuHistoryBlocked?.(reason);
+				this.ctx.showStatus(reason);
+				return true;
+			}
+		}
 		this.#navigatingHistory = true;
 		try {
-			this.#snapshotOpenMenus();
 			this.#pendingRestore = undefined;
-			const currentKind = this.#menuHistory.current.state?.kind;
-			const target = direction < 0 ? this.#menuHistory.back() : this.#menuHistory.forward();
-			const targetKind = target?.state?.kind;
-			const sameMenu =
-				targetKind === currentKind && targetKind !== undefined ? this.#openMenus.get(targetKind) : undefined;
+			if (direction < 0) this.#menuHistory.back();
+			else this.#menuHistory.forward();
 			// Moving between pages of the open menu must not settle previews,
 			// dispose live sources, or reopen the same menu.
-			if (sameMenu && target && isMenuHistoryParticipant(sameMenu.component)) {
+			if (sameMenu && isMenuHistoryParticipant(sameMenu.component)) {
 				sameMenu.location = target.location;
 				sameMenu.component.restoreNavigation(target.state?.snapshot);
 				this.ctx.ui.setFocus(sameMenu.component);
@@ -572,8 +598,8 @@ export class SelectorController {
 				}
 				menu.handle?.hide();
 			}
-			const reopen = target?.state?.reopen;
-			if (!target || target.location === "conversation" || !targetKind || !reopen) {
+			const reopen = target.state?.reopen;
+			if (target.location === "conversation" || !targetKind || !reopen) {
 				this.focusActiveEditorArea();
 			} else {
 				this.#pendingRestore = { kind: targetKind, location: target.location, snapshot: target.state?.snapshot };
@@ -594,18 +620,6 @@ export class SelectorController {
 	 */
 	async #acquireDefaultRoleMutation(): Promise<() => void> {
 		return acquireModelRoleMutation();
-	}
-
-	async #refreshOAuthProviderAuthState(): Promise<void> {
-		const { getOAuthProviders } = await loadProviderAuthUi();
-		const oauthProviders = getOAuthProviders();
-		await Promise.all(
-			oauthProviders.map(provider =>
-				this.ctx.session.modelRegistry
-					.getApiKeyForProvider(provider.id, this.ctx.session.sessionId)
-					.catch(() => undefined),
-			),
-		);
 	}
 
 	/**
@@ -709,22 +723,18 @@ export class SelectorController {
 		);
 	}
 
-	showSettingsSelector(initialScope?: SettingsScope, openPersonality = false): void {
+	showSettingsSelector(initialScope?: SettingsScope): void {
 		if (this.#focusOpenMenu("settings")) return;
 		const menu = this.#claimMenu("settings", () => this.showSettingsSelector(initialScope));
 		getAvailableThemes()
 			.then(async availableThemes => {
 				await this.ctx.settings.recheckSettingsFiles();
+				const liveStore = new LivePersonaStore();
+				const inspectLivePersonas = () => liveStore.peek().catch(() => undefined);
+				let liveState = await inspectLivePersonas();
+
 				const scope = initialScope ?? cfgSettingsDefaultScope.get(this.ctx.settings);
 				const settingsHost = createSettingsHost(this.ctx.settings, scope);
-				let livePersonas: readonly { value: string; label: string; description: string }[] = [];
-				try {
-					livePersonas = await livePersonaOptions(this.ctx.settings);
-				} catch (error) {
-					logger.warn("Live persona store unreadable; settings picker shows built-ins only", {
-						error: String(error),
-					});
-				}
 				// Fullscreen settings editor on the alternate screen: the overlay
 				// enables mouse tracking (click/hover/wheel) for its lifetime and
 				// the transcript stays untouched underneath.
@@ -744,6 +754,7 @@ export class SelectorController {
 							(a, b) => a.localeCompare(b),
 						),
 						settings: settingsHost,
+						tools: () => settingsToolEntries(this.ctx.session.getToolInventory()),
 						plugins: createPluginSettingsHost(getProjectDir()),
 						model: this.ctx.session.model,
 						imageBudget: this.ctx.ui.imageBudget,
@@ -751,26 +762,40 @@ export class SelectorController {
 						composerPreviewStatus: this.ctx.statusLine,
 					},
 					{
-						personalityOptions: () => [
-							...BUILTIN_PERSONALITIES.map(name => ({
-								value: name,
-								label: name,
-								description: t("overlaysModel.controller.settings.built_in"),
-							})),
-							...listCustomPersonalities(this.ctx.settings).map(entry => ({
-								value: entry.name,
-								label: entry.name,
-								description: selectorScopeLabel(entry.scope),
-							})),
-						],
-						livePersonaOptions: livePersonas.length > 0 ? () => livePersonas : undefined,
-						createPersonalityManager: (_current, close) => {
-							queueMicrotask(() => {
-								close();
-								done();
-								this.showPersonalityManager(settingsHost.scope ?? scope);
+						openPersonaEditor: async (variant, childScope, close) => {
+							// A docked native Settings page may have yielded the keys to the composer.
+							this.ctx.ui.setFocus(selector);
+							const assertTarget = this.#capturePersonaTarget();
+							if (variant === "personality")
+								return this.#createPersonalityEditor(childScope, close, assertTarget);
+							return this.#createPersonaEditor("live", childScope, close, assertTarget);
+						},
+						personaSelection: variant => {
+							const setting = variant === "personality" ? cfgPersonality : cfgLivePersona;
+							const configured = setting.get(this.ctx.settings);
+							const effective =
+								variant === "live" ? validatedLivePersonaName(configured, liveState) : configured;
+							return {
+								configured,
+								effective,
+								source: t(`settings.value.${setting.provenance(this.ctx.settings)}`),
+								fallback: effective === configured ? undefined : liveState ? "missing" : "unavailable",
+							};
+						},
+						onPersonaSelectionChange: refresh => {
+							let latestInspection: Promise<LivePersonaState | undefined> | undefined;
+							const stop = onLivePersonaStateChanged(() => {
+								const inspection = (latestInspection = inspectLivePersonas());
+								void inspection.then(state => {
+									if (latestInspection !== inspection) return;
+									liveState = state;
+									refresh();
+								});
 							});
-							return { render: () => [] };
+							return () => {
+								stop();
+								latestInspection = undefined;
+							};
 						},
 						onChange: (id, value) => this.handleSettingChange(id, lookup(id)?.get(this.ctx.settings) ?? value),
 						onApply: async selectedScope => {
@@ -862,8 +887,6 @@ export class SelectorController {
 						},
 					},
 				);
-				if (openPersonality && !selector.openPersonalityManager())
-					this.ctx.showError(t("overlaysModel.controller.personality.unavailable"));
 				this.#mountMenu(menu, selector, () => this.#showFullscreenMenu(selector));
 			})
 			.catch((error: unknown) => {
@@ -873,9 +896,64 @@ export class SelectorController {
 			});
 	}
 
+	/** Refuse to redirect a Settings child's writes after a project or session change. */
+	#capturePersonaTarget(): () => void {
+		const settings = this.ctx.settings;
+		const manager = this.ctx.sessionManager;
+		const cwd = manager.getCwd();
+		const sessionId = manager.getSessionId();
+		const sessionFile = manager.getSessionFile();
+		const sessionSettingsFile = settings.sessionSettingsFile;
+		return () => {
+			if (
+				this.ctx.settings !== settings ||
+				this.ctx.sessionManager !== manager ||
+				manager.getCwd() !== cwd ||
+				manager.getSessionId() !== sessionId ||
+				manager.getSessionFile() !== sessionFile ||
+				settings.sessionSettingsFile !== sessionSettingsFile
+			) {
+				throw new Error(t("overlaysModel.personaConfig.targetChanged"));
+			}
+		};
+	}
+
+	#openPersonaEditorMenu(
+		kind: "personality-config" | "persona-config",
+		reopen: () => void,
+		build: (close: () => void) => Promise<PersonaConfigOverlayComponent>,
+	): void {
+		if (this.#focusOpenMenu(kind)) return;
+		const menu = this.#claimMenu(kind, reopen);
+		const close = () => {
+			if (this.#openMenus.get(kind) !== menu) return;
+			this.#releaseMenu(kind, menu);
+			menu.handle?.hide();
+			if (menu.component) this.focusActiveEditorArea();
+			this.ctx.ui.requestRender();
+		};
+		void build(close)
+			.then(editor => this.#mountMenu(menu, editor, () => this.#showFullscreenMenu(editor)))
+			.catch((error: unknown) => {
+				if (this.#openMenus.get(kind) !== menu) return;
+				close();
+				this.ctx.showError(error instanceof Error ? error.message : String(error));
+			});
+	}
+
 	showPersonalityManager(initialScope: SettingsScope = "project"): void {
-		if (this.#focusOpenMenu("personality-config")) return;
-		const menu = this.#claimMenu("personality-config", () => this.showPersonalityManager(initialScope));
+		this.#openPersonaEditorMenu(
+			"personality-config",
+			() => this.showPersonalityManager(initialScope),
+			close => this.#createPersonalityEditor(initialScope, close),
+		);
+	}
+
+	async #createPersonalityEditor(
+		initialScope: SettingsScope,
+		close: () => void,
+		assertTarget?: () => void,
+	): Promise<PersonaConfigOverlayComponent> {
 		let scope = initialScope;
 		const cwd = this.ctx.sessionManager.getCwd();
 		const confirm = async (title: string, message: string): Promise<boolean> => {
@@ -892,151 +970,162 @@ export class SelectorController {
 			);
 			return choice === yes;
 		};
-		const done = () => {
-			this.#releaseMenu(menu.kind, menu);
-			menu.handle?.hide();
-			this.focusActiveEditorArea();
-			this.ctx.ui.requestRender();
-		};
-		void (async () => {
-			const load = async (): Promise<PersonaConfigDoc> => ({
-				active: currentPersonalityName(this.ctx.settings),
-				entries: [
-					...(await Promise.all(
-						BUILTIN_PERSONALITIES.map(async name => ({
-							name,
-							content: await previewBuiltinPersonality(name, cwd),
-							builtin: true,
-							mode: "replace" as const,
-							sourceKind: "inline" as const,
-							path: "",
-							literal: "",
-							inheritToTasks: false,
-						})),
-					)),
-					...listCustomPersonalitiesForScope(this.ctx.settings, scope).map(entry => ({
-						name: entry.name,
-						originalName: entry.name,
-						definitionScope: entry.scope,
-						content: entry.prompt,
+		const load = async (at: SettingsScope): Promise<PersonaConfigDoc> => ({
+			active: currentPersonalityName(this.ctx.settings),
+			entries: [
+				...(await Promise.all(
+					BUILTIN_PERSONALITIES.map(async name => ({
+						name,
+						content: await previewBuiltinPersonality(name, cwd),
+						builtin: true,
 						mode: "replace" as const,
 						sourceKind: "inline" as const,
 						path: "",
 						literal: "",
 						inheritToTasks: false,
 					})),
-				],
-			});
-			const save = async (doc: PersonaConfigDoc): Promise<string> => {
-				const active = currentPersonalityName(this.ctx.settings);
-				const next = doc.entries.find(entry => entry.name === active);
-				const effective = listCustomPersonalities(this.ctx.settings).find(entry => entry.name === active);
-				if (effective && personalityScopeRank(scope) >= personalityScopeRank(effective.scope)) {
-					const candidate =
-						next?.content ??
-						personalityAfterDelete(this.ctx.settings, scope, active) ??
-						(await previewBuiltinPersonality("default", cwd));
-					const impact = await personalityCacheImpact(this.ctx.session, candidate);
+				)),
+				...listCustomPersonalitiesForScope(this.ctx.settings, at).map(entry => ({
+					name: entry.name,
+					originalName: entry.name,
+					definitionScope: entry.scope,
+					content: entry.prompt,
+					mode: "replace" as const,
+					sourceKind: "inline" as const,
+					path: "",
+					literal: "",
+					inheritToTasks: false,
+				})),
+			],
+		});
+		const save = async (doc: PersonaConfigDoc): Promise<string> => {
+			assertTarget?.();
+			const active = currentPersonalityName(this.ctx.settings);
+			const next = doc.entries.find(entry => entry.name === active);
+			const effective = listCustomPersonalities(this.ctx.settings).find(entry => entry.name === active);
+			if (effective && personalityScopeRank(scope) >= personalityScopeRank(effective.scope)) {
+				const candidate =
+					next?.content ??
+					personalityAfterDelete(this.ctx.settings, scope, active) ??
+					(await previewBuiltinPersonality("default", cwd));
+				const impact = await personalityCacheImpact(this.ctx.session, candidate);
+				if (
+					impact &&
+					!(await confirm(
+						t("overlaysModel.controller.personality.confirm_save"),
+						describePersonalityCacheImpact(impact),
+					))
+				) {
+					throw new Error(t("overlaysModel.controller.personality.save_cancelled"));
+				}
+			}
+			assertTarget?.();
+			savePersonalityDefinitions(
+				this.ctx.settings,
+				scope,
+				doc.entries.filter(entry => !entry.builtin).map(entry => ({ name: entry.name, prompt: entry.content })),
+			);
+			const saved = new Map(
+				listCustomPersonalitiesForScope(this.ctx.settings, scope).map(entry => [entry.name, entry.scope]),
+			);
+			for (const entry of doc.entries) if (!entry.builtin) entry.definitionScope = saved.get(entry.name);
+			await this.ctx.settings.flush();
+			await this.ctx.refreshSlashCommandState();
+			return t("overlaysModel.controller.personality.saved", { scope: selectorScopeLabel(scope) });
+		};
+		const doc = await load(scope);
+		assertTarget?.();
+		return new PersonaConfigOverlayComponent(
+			this.ctx.ui,
+			{
+				variant: "personality",
+				externalEditor: async text => {
+					const env = this.ctx.session.environment.snapshot();
+					const command = getEditorCommand(env);
+					if (!command) throw new Error(t("overlaysModel.controller.settings.no_editor"));
+					return openInEditor(command, text, { env });
+				},
+				generation: createLivePersonaGeneration({
+					registry: this.ctx.session.modelRegistry,
+					browserSource: createModelBrowserSource(this.ctx.settings),
+					templates: this.ctx.session.promptTemplates,
+					sessionId: this.ctx.session.sessionId,
+					cwd,
+					personality: true,
+				}),
+			},
+			doc,
+			{
+				save,
+				inherit: async () => {
+					assertTarget?.();
+					const settings = this.ctx.settings;
+					settings.writeScopeValue(cfgPersonality, undefined, scope);
+					await settings.flush();
+					return {
+						active: currentPersonalityName(settings),
+						message: t("overlaysModel.personaConfig.inheritSaved", { scope: selectorScopeLabel(scope) }),
+					};
+				},
+				apply: async doc => {
+					await save(doc);
+					const name = doc.active ?? "none";
+					const entry = doc.entries.find(item => item.name === name);
+					if (!entry) throw new Error(t("overlaysModel.controller.personality.select_first"));
+					const impact = await personalityCacheImpact(this.ctx.session, entry.content);
 					if (
 						impact &&
 						!(await confirm(
-							t("overlaysModel.controller.personality.confirm_save"),
+							t("overlaysModel.controller.personality.confirm_apply"),
 							describePersonalityCacheImpact(impact),
 						))
 					) {
-						throw new Error(t("overlaysModel.controller.personality.save_cancelled"));
+						throw new Error(t("overlaysModel.controller.personality.apply_cancelled"));
 					}
-				}
-				savePersonalityDefinitions(
-					this.ctx.settings,
-					scope,
-					doc.entries.filter(entry => !entry.builtin).map(entry => ({ name: entry.name, prompt: entry.content })),
-				);
-				const saved = new Map(
-					listCustomPersonalitiesForScope(this.ctx.settings, scope).map(entry => [entry.name, entry.scope]),
-				);
-				for (const entry of doc.entries) if (!entry.builtin) entry.definitionScope = saved.get(entry.name);
-				await this.ctx.settings.flush();
-				await this.ctx.refreshSlashCommandState();
-				return t("overlaysModel.controller.personality.saved", { scope: selectorScopeLabel(scope) });
-			};
-			const overlay = new PersonaConfigOverlayComponent(
-				this.ctx.ui,
-				{
-					variant: "personality",
-					externalEditor: async text => {
-						const env = this.ctx.session.environment.snapshot();
-						const command = getEditorCommand(env);
-						if (!command) throw new Error(t("overlaysModel.controller.settings.no_editor"));
-						return openInEditor(command, text, { env });
-					},
-					generation: createLivePersonaGeneration({
-						registry: this.ctx.session.modelRegistry,
-						browserSource: createModelBrowserSource(this.ctx.settings),
-						templates: this.ctx.session.promptTemplates,
-						sessionId: this.ctx.session.sessionId,
-						cwd,
-						personality: true,
-					}),
+					assertTarget?.();
+					selectPersonality(this.ctx.settings, scope, name);
+					await this.ctx.settings.flush();
+					const effective = currentPersonalityName(this.ctx.settings);
+					return effective === name
+						? t("overlaysModel.controller.personality.applied", { name, scope: selectorScopeLabel(scope) })
+						: t("overlaysModel.controller.personality.higher_scope_active", {
+								name,
+								scope: selectorScopeLabel(scope),
+								effective,
+							});
 				},
-				await load(),
-				{
-					save,
-					apply: async doc => {
-						await save(doc);
-						const name = doc.active ?? "none";
-						const entry = doc.entries.find(item => item.name === name);
-						if (!entry) throw new Error(t("overlaysModel.controller.personality.select_first"));
-						const impact = await personalityCacheImpact(this.ctx.session, entry.content);
-						if (
-							impact &&
-							!(await confirm(
-								t("overlaysModel.controller.personality.confirm_apply"),
-								describePersonalityCacheImpact(impact),
-							))
-						) {
-							throw new Error(t("overlaysModel.controller.personality.apply_cancelled"));
-						}
-						selectPersonality(this.ctx.settings, scope, name);
-						await this.ctx.settings.flush();
-						const effective = currentPersonalityName(this.ctx.settings);
-						return effective === name
-							? t("overlaysModel.controller.personality.applied", { name, scope: selectorScopeLabel(scope) })
-							: t("overlaysModel.controller.personality.higher_scope_active", {
-									name,
-									scope: selectorScopeLabel(scope),
-									effective,
-								});
-					},
-					name: initial =>
-						this.ctx.showHookCustom<string | undefined>(
-							(tui, _theme, _keys, done) =>
-								new HookInputComponent(
-									t("overlaysModel.controller.personality.new_name"),
-									initial,
-									done,
-									() => done(undefined),
-									{ tui },
-								),
-							{ overlay: true, overlayOptions: { width: 60 } },
-						),
-					preview: async entry => (await this.ctx.session.previewPersonalityPrompt(entry.content)).join("\n\n"),
-					editingScope: () => scope,
-					scopeLabel: () =>
-						["global", "project", "session"].map(item => (item === scope ? `[${item}]` : item)).join(" / "),
-					cycleScope: async () => {
-						scope = scope === "global" ? "project" : scope === "project" ? "session" : "global";
-						return load();
-					},
-					close: done,
-					requestRender: () => this.ctx.ui.requestRender(),
-				},
-			);
-			this.#mountMenu(menu, overlay, () => this.#showFullscreenMenu(overlay));
-		})().catch(error => {
-			done();
-			this.ctx.showError(String(error));
-		});
+				name: initial =>
+					this.ctx.showHookCustom<string | undefined>(
+						(tui, _theme, _keys, done) =>
+							new HookInputComponent(
+								t("overlaysModel.controller.personality.new_name"),
+								initial,
+								done,
+								() => done(undefined),
+								{ tui },
+							),
+						{ overlay: true, overlayOptions: { width: 60 } },
+					),
+				preview: async entry => (await this.ctx.session.previewPersonalityPrompt(entry.content)).join("\n\n"),
+				editingScope: () => scope,
+				scopeLabel: () =>
+					assertTarget
+						? selectorScopeLabel(scope === "global" ? "user" : scope)
+						: ["global", "project", "session"].map(item => (item === scope ? `[${item}]` : item)).join(" / "),
+				...(assertTarget
+					? { returnToSettings: true }
+					: {
+							cycleScope: async () => {
+								const next = scope === "global" ? "project" : scope === "project" ? "session" : "global";
+								const nextDoc = await load(next);
+								scope = next;
+								return nextDoc;
+							},
+						}),
+				close,
+				requestRender: () => this.ctx.ui.requestRender(),
+			},
+		);
 	}
 
 	/**
@@ -1557,9 +1646,22 @@ export class SelectorController {
 						);
 						this.ctx.ui.requestRender();
 					},
-					activate: async selectedName => {
-						if (!this.ctx.session.getRegisteredMixture(selectedName))
+					activate: async (scope, selectedName) => {
+						const registered = this.ctx.session.getRegisteredMixture(selectedName);
+						if (!registered)
 							throw new Error(t("overlaysModel.controller.mixture.not_registered", { name: selectedName }));
+						const requestedPath = path.resolve(mixturesConfigFilePath(scope, dirs));
+						if (registered.sourcePath !== requestedPath) {
+							throw new Error(
+								t("overlaysModel.controller.mixture.source_mismatch", {
+									name: sanitizeDisplaySingleLine(selectedName),
+									registered: registered.sourcePath
+										? sanitizeDisplaySingleLine(shortenPath(registered.sourcePath))
+										: t("overlaysModel.controller.mixture.unknown_source"),
+									requested: sanitizeDisplaySingleLine(shortenPath(requestedPath)),
+								}),
+							);
+						}
 						const model = registration.registry.find("mixture", selectedName);
 						if (!model)
 							throw new Error(t("overlaysModel.controller.mixture.unavailable", { name: selectedName }));
@@ -1588,92 +1690,107 @@ export class SelectorController {
 	}
 
 	showPersonaConfigure(scope: PersonaScope): void {
-		if (this.#focusOpenMenu("persona-config")) return;
-		const menu = this.#claimMenu("persona-config", () => this.showPersonaConfigure(scope));
-		void (async () => {
-			const host = sessionPersonaHost(this.ctx.session, {
-				setStatus: (key, text) => this.ctx.setHookStatus(key, text),
-				setWidget: (key, lines) => this.ctx.setHookWidget(key, lines),
-			});
-			// Live personas: the editor's active entry is `live.persona` in the chosen settings scope.
-			let selectionScope: SettingsScope = cfgSettingsDefaultScope.get(this.ctx.settings);
-			const selection = () =>
-				scope === "live" ? { settings: this.ctx.settings, scope: selectionScope } : undefined;
-			let doc: PersonaConfigDoc;
-			try {
-				doc = await loadPersonaConfigDoc(scope, host.sessionId, selection());
-			} catch (error) {
-				if (this.#openMenus.get(menu.kind) !== menu) return;
-				this.#releaseMenu(menu.kind, menu);
-				this.ctx.showError(error instanceof Error ? error.message : String(error));
-				return;
-			}
-			if (this.#openMenus.get(menu.kind) !== menu) return;
-			const done = () => {
-				this.#releaseMenu(menu.kind, menu);
-				menu.handle?.hide();
-				this.focusActiveEditorArea();
-				this.ctx.ui.requestRender();
-			};
-			const overlay = new PersonaConfigOverlayComponent(
-				this.ctx.ui,
-				{
-					variant: scope,
-					newEntryContent: newPersonaContent(scope),
-					...(scope === "live"
-						? {
-								protocolLinesText: resolvePromptAsset(
-									"live/live-client-protocol.md",
-									bundledLiveClientProtocolTemplate,
-									{ cwd: this.ctx.sessionManager.getCwd() },
-								).text,
-								generation: createLivePersonaGeneration({
-									registry: this.ctx.session.modelRegistry,
-									browserSource: createModelBrowserSource(this.ctx.settings),
-									templates: this.ctx.session.promptTemplates,
-									sessionId: this.ctx.session.sessionId,
-									cwd: this.ctx.sessionManager.getCwd(),
-								}),
-								protocolMarker: "<client-protocol>",
-								newEntrySources: () => ({
-									fields: liveIngestSourceFields(LIVE_INGEST_DEFAULTS),
-									raw: structuredClone(LIVE_INGEST_DEFAULTS),
-								}),
-							}
-						: {}),
-					externalEditor: text => {
-						const env = this.ctx.session.environment.snapshot();
-						const command = getEditorCommand(env);
-						return command ? openInEditor(command, text, { env }) : Promise.resolve(null);
-					},
+		this.#openPersonaEditorMenu(
+			"persona-config",
+			() => this.showPersonaConfigure(scope),
+			close => this.#createPersonaEditor(scope, cfgSettingsDefaultScope.get(this.ctx.settings), close),
+		);
+	}
+
+	async #createPersonaEditor(
+		scope: PersonaScope,
+		initialScope: SettingsScope,
+		close: () => void,
+		assertTarget?: () => void,
+	): Promise<PersonaConfigOverlayComponent> {
+		const host = sessionPersonaHost(this.ctx.session, {
+			setStatus: (key, text) => this.ctx.setHookStatus(key, text),
+			setWidget: (key, lines) => this.ctx.setHookWidget(key, lines),
+		});
+		let selectionScope = initialScope;
+		const selection = (at: SettingsScope) =>
+			scope === "live" ? { settings: this.ctx.settings, scope: at } : undefined;
+		const doc = await loadPersonaConfigDoc(scope, host.sessionId, selection(selectionScope));
+		assertTarget?.();
+		return new PersonaConfigOverlayComponent(
+			this.ctx.ui,
+			{
+				variant: scope,
+				newEntryContent: newPersonaContent(scope),
+				...(scope === "live"
+					? {
+							protocolLinesText: resolvePromptAsset(
+								"live/live-client-protocol.md",
+								bundledLiveClientProtocolTemplate,
+								{ cwd: this.ctx.sessionManager.getCwd() },
+							).text,
+							generation: createLivePersonaGeneration({
+								registry: this.ctx.session.modelRegistry,
+								browserSource: createModelBrowserSource(this.ctx.settings),
+								templates: this.ctx.session.promptTemplates,
+								sessionId: this.ctx.session.sessionId,
+								cwd: this.ctx.sessionManager.getCwd(),
+							}),
+							protocolMarker: "<client-protocol>",
+							newEntrySources: () => ({
+								fields: liveIngestSourceFields(LIVE_INGEST_DEFAULTS),
+								raw: structuredClone(LIVE_INGEST_DEFAULTS),
+							}),
+						}
+					: {}),
+				externalEditor: text => {
+					const env = this.ctx.session.environment.snapshot();
+					const command = getEditorCommand(env);
+					return command ? openInEditor(command, text, { env }) : Promise.resolve(null);
 				},
-				doc,
-				{
-					save: next => savePersonaConfigDoc(scope, next, host, selection()),
-					...(scope === "live"
-						? {
-								editingScope: () => selectionScope,
-								scopeLabel: () =>
-									["global", "project", "session"]
-										.map(item => (item === selectionScope ? `[${item}]` : item))
-										.join(" / "),
-								cycleScope: async () => {
-									selectionScope =
-										selectionScope === "global"
-											? "project"
-											: selectionScope === "project"
-												? "session"
-												: "global";
-									return loadPersonaConfigDoc(scope, host.sessionId, selection());
-								},
-							}
-						: {}),
-					close: done,
-					requestRender: () => this.ctx.ui.requestRender(),
+			},
+			doc,
+			{
+				save: async next => {
+					assertTarget?.();
+					return savePersonaConfigDoc(scope, next, host, selection(selectionScope), assertTarget);
 				},
-			);
-			this.#mountMenu(menu, overlay, () => this.#showFullscreenMenu(overlay));
-		})();
+				...(scope === "live"
+					? {
+							inherit: async () => {
+								assertTarget?.();
+								const live = createLivePersonaFeature(undefined, this.ctx.settings);
+								const active = await live.inherit(selectionScope, assertTarget);
+								return {
+									active: active === DEFAULT_LIVE_PERSONA ? undefined : active,
+									message: t("overlaysModel.personaConfig.inheritSaved", {
+										scope: selectorScopeLabel(selectionScope),
+									}),
+								};
+							},
+							editingScope: () => selectionScope,
+							scopeLabel: () =>
+								assertTarget
+									? selectorScopeLabel(selectionScope === "global" ? "user" : selectionScope)
+									: ["global", "project", "session"]
+											.map(item => (item === selectionScope ? `[${item}]` : item))
+											.join(" / "),
+							...(assertTarget
+								? { returnToSettings: true }
+								: {
+										cycleScope: async () => {
+											const next =
+												selectionScope === "global"
+													? "project"
+													: selectionScope === "project"
+														? "session"
+														: "global";
+											const nextDoc = await loadPersonaConfigDoc(scope, host.sessionId, selection(next));
+											selectionScope = next;
+											return nextDoc;
+										},
+									}),
+						}
+					: {}),
+				close,
+				requestRender: () => this.ctx.ui.requestRender(),
+			},
+		);
 	}
 
 	showHistorySearch(): void {
@@ -2598,92 +2715,98 @@ export class SelectorController {
 	}
 
 	async #loadPluginSelector(mode: "install" | "uninstall", menu: OpenMenu): Promise<void> {
-		const mgr = new MarketplaceManager({
-			marketplacesRegistryPath: getMarketplacesRegistryPath(),
-			installedRegistryPath: getInstalledPluginsRegistryPath(),
-			projectInstalledRegistryPath: (await resolveActiveProjectRegistryPath(getProjectDir())) ?? undefined,
-			marketplacesCacheDir: getMarketplacesCacheDir(),
-			pluginsCacheDir: getPluginsCacheDir(),
-			clearPluginRootsCache: clearPluginRootsAndCaches,
-		});
-
-		const [marketplaces, installed] = await Promise.all([mgr.listMarketplaces(), mgr.listInstalledPlugins()]);
-		if (this.#openMenus.get(menu.kind) !== menu) return;
-		const installedIds = new Set(installed.map(p => p.id));
-
-		if (mode === "uninstall") {
-			// Show only installed plugins for uninstall
-			const items = installed.map(p => {
-				const entry = p.entries[0];
-				const atIdx = p.id.lastIndexOf("@");
-				const pluginName = atIdx > 0 ? p.id.slice(0, atIdx) : p.id;
-				const mkt = atIdx > 0 ? p.id.slice(atIdx + 1) : "unknown";
-				return {
-					plugin: { name: pluginName, version: entry?.version, description: undefined as string | undefined },
-					marketplace: mkt,
-					scope: p.scope,
-				};
-			});
-			this.#showInlineSelector(done => {
-				const selector = new PluginSelectorComponent(mode, marketplaces.length, items, new Set(), {
-					onSelect: async (name, marketplace, scope) => {
-						done();
-						const pluginId = `${name}@${marketplace}`;
-						this.ctx.showStatus(t("overlaysModel.controller.plugin.uninstalling", { plugin: pluginId }));
-						this.ctx.ui.requestRender();
-						try {
-							await mgr.uninstallPlugin(pluginId, scope);
-							this.ctx.showStatus(t("overlaysModel.controller.plugin.uninstalled", { plugin: pluginId }));
-						} catch (err) {
-							this.ctx.showStatus(t("overlaysModel.controller.plugin.uninstall_failed", { error: String(err) }));
-						}
-						this.ctx.ui.requestRender();
-					},
-					onCancel: () => {
-						done();
-						this.ctx.ui.requestRender();
-					},
-				});
-				return { component: selector, focus: selector.getSelectList() };
-			}, menu);
-			return;
-		}
-
-		// Install mode: show all available plugins from all marketplaces
-		const allPlugins: Array<{
-			plugin: { name: string; version?: string; description?: string };
-			marketplace: string;
-		}> = [];
-		for (const mkt of marketplaces) {
-			const plugins = await mgr.listAvailablePlugins(mkt.name);
-			if (this.#openMenus.get(menu.kind) !== menu) return;
-			for (const plugin of plugins) {
-				allPlugins.push({ plugin, marketplace: mkt.name });
-			}
-		}
-
+		let manager: MarketplaceManager | undefined;
+		let installedIds = new Set<string>();
+		let selector: PluginSelectorComponent | undefined;
 		this.#showInlineSelector(done => {
-			const selector = new PluginSelectorComponent(mode, marketplaces.length, allPlugins, installedIds, {
-				onSelect: async (name, marketplace) => {
+			selector = new PluginSelectorComponent(mode, {
+				onSelect: async (name, marketplace, scope) => {
+					if (!manager) return;
 					done();
-					this.ctx.showStatus(t("overlaysModel.controller.plugin.installing", { name, marketplace }));
+					const pluginId = `${name}@${marketplace}`;
+					this.ctx.showStatus(
+						mode === "uninstall"
+							? t("overlaysModel.controller.plugin.uninstalling", { plugin: pluginId })
+							: t("overlaysModel.controller.plugin.installing", { name, marketplace }),
+					);
 					this.ctx.ui.requestRender();
 					try {
-						const force = installedIds.has(`${name}@${marketplace}`);
-						await mgr.installPlugin(name, marketplace, { force });
-						this.ctx.showStatus(t("overlaysModel.controller.plugin.installed", { name, marketplace }));
+						if (mode === "uninstall") {
+							await manager.uninstallPlugin(pluginId, scope);
+							this.ctx.showStatus(t("overlaysModel.controller.plugin.uninstalled", { plugin: pluginId }));
+						} else {
+							await manager.installPlugin(name, marketplace, { force: installedIds.has(pluginId) });
+							this.ctx.showStatus(t("overlaysModel.controller.plugin.installed", { name, marketplace }));
+						}
 					} catch (err) {
-						this.ctx.showStatus(t("overlaysModel.controller.plugin.install_failed", { error: String(err) }));
+						this.ctx.showStatus(
+							t(
+								mode === "uninstall"
+									? "overlaysModel.controller.plugin.uninstall_failed"
+									: "overlaysModel.controller.plugin.install_failed",
+								{ error: String(err) },
+							),
+						);
 					}
 					this.ctx.ui.requestRender();
 				},
-				onCancel: () => {
-					done();
-					this.ctx.ui.requestRender();
-				},
+				onCancel: done,
 			});
 			return { component: selector, focus: selector.getSelectList() };
 		}, menu);
+		if (!selector) return;
+
+		try {
+			const projectRegistryPath = (await resolveActiveProjectRegistryPath(getProjectDir())) ?? undefined;
+			const installedRegistryPath = getInstalledPluginsRegistryPath();
+			const readOptions = { strict: true };
+			manager = new MarketplaceManager({
+				marketplacesRegistryPath: getMarketplacesRegistryPath(),
+				installedRegistryPath,
+				projectInstalledRegistryPath: projectRegistryPath,
+				marketplacesCacheDir: getMarketplacesCacheDir(),
+				pluginsCacheDir: getPluginsCacheDir(),
+				clearPluginRootsCache: clearPluginRootsAndCaches,
+			});
+			const installed = await manager.listInstalledPlugins(readOptions);
+			if (this.#openMenus.get(menu.kind) !== menu) return;
+			if (mode === "uninstall") {
+				const items: PluginItem[] = installed.map(plugin => {
+					const identity = parsePluginId(plugin.id);
+					if (!identity) {
+						const path =
+							plugin.scope === "project"
+								? (projectRegistryPath ?? installedRegistryPath)
+								: installedRegistryPath;
+						throw new Error(t("overlaysModel.controller.plugin.invalid_installed_registry", { path }));
+					}
+					return {
+						plugin: {
+							name: identity.name,
+							version: plugin.entries[0]?.version,
+						},
+						marketplace: identity.marketplace,
+						scope: plugin.scope,
+					};
+				});
+				selector.setPlugins(0, items, installedIds, projectRegistryPath);
+			} else {
+				installedIds = new Set(installed.map(plugin => plugin.id));
+				const marketplaces = await manager.listMarketplaces(readOptions);
+				const items: PluginItem[] = [];
+				for (const marketplace of marketplaces) {
+					if (this.#openMenus.get(menu.kind) !== menu) return;
+					const plugins = await manager.listAvailablePlugins(marketplace.name, readOptions);
+					for (const plugin of plugins) items.push({ plugin, marketplace: marketplace.name });
+				}
+				if (this.#openMenus.get(menu.kind) !== menu) return;
+				selector.setPlugins(marketplaces.length, items, installedIds);
+			}
+		} catch (err) {
+			if (this.#openMenus.get(menu.kind) !== menu) return;
+			selector.setLoadError(err instanceof Error ? err.message : String(err));
+		}
+		this.ctx.ui.requestRender();
 	}
 
 	/** The rewind selector (Esc Esc), its outline on the latest turn, or on entry `startAt` (a turn's Rewind to here…). */
@@ -3067,11 +3190,6 @@ export class SelectorController {
 		const expected = target && this.#treeExpected(target);
 		let labeling: Promise<void> | undefined;
 
-		if (tree.length === 0) {
-			this.ctx.showStatus(t("overlaysModel.controller.session.no_entries"));
-			return;
-		}
-
 		this.showSelector(
 			done => {
 				const selector = new TreeSelectorComponent(
@@ -3451,12 +3569,14 @@ export class SelectorController {
 					undefined,
 					cfgSessionWorktreeScope.get(this.ctx.settings),
 					this.ctx.settings,
-				),
+				).catch((error: unknown) => ({
+					sessions: [],
+					complete: undefined,
+					readError: error instanceof Error ? error.message : String(error),
+				})),
 				loadPinnedSessionIds(),
-			]).catch(error => {
-				this.#releaseMenu(menu.kind, menu);
-				throw error;
-			});
+			]);
+			if (this.#openMenus.get(menu.kind) !== menu) return;
 			sessions = listing.sessions;
 			const historyStorage = this.ctx.historyStorage;
 			const historyMatcher = historyStorage
@@ -3518,6 +3638,7 @@ export class SelectorController {
 				},
 				historyMatcher,
 				completeSessions: listing.complete,
+				folderReadError: listing.readError,
 				loadAllSessions: () => SessionManager.listAllForPicker(),
 				pinnedIds,
 				// Live getter so detach/newSession stays accurate; tolerant of partial
@@ -4077,56 +4198,64 @@ export class SelectorController {
 			return;
 		}
 
-		const { getOAuthProviders, OAuthSelectorComponent } = await loadProviderAuthUi();
-		if (mode === "logout") {
-			await this.#refreshOAuthProviderAuthState();
-			const oauthProviders = getOAuthProviders();
-			const loggedInProviders = oauthProviders.filter(provider =>
-				this.ctx.session.modelRegistry.authStorage.credentials.has(provider.id),
-			);
-			if (loggedInProviders.length === 0) {
-				this.ctx.showStatus(t("overlaysModel.controller.account.no_credentials"));
-				return;
-			}
-		}
+		const { OAuthSelectorComponent } = await loadProviderAuthUi();
+		if (this.#focusOpenMenu("oauth-selector")) return;
+		const menu = this.#claimMenu("oauth-selector", () => void this.showOAuthSelector(mode, providerId));
+		const { authStorage } = this.ctx.session.modelRegistry;
 
-		this.showSelector(
-			done => {
-				const selector = new OAuthSelectorComponent(
-					mode,
-					this.ctx.session.modelRegistry.authStorage,
-					async (selectedProviderId: string) => {
-						selector.stopValidation();
-						done();
-						if (mode === "login") {
-							await this.#handleOAuthLogin(selectedProviderId);
-						} else {
-							await this.#showOAuthLogoutAccountSelector(selectedProviderId);
-						}
+		this.#showInlineSelector(done => {
+			const selector = new OAuthSelectorComponent(
+				mode,
+				authStorage,
+				async (selectedProviderId: string) => {
+					selector.stopValidation();
+					done();
+					if (mode === "login") {
+						await this.#handleOAuthLogin(selectedProviderId);
+					} else {
+						await this.#showOAuthLogoutAccountSelector(selectedProviderId);
+					}
+				},
+				() => {
+					selector.stopValidation();
+					done();
+					this.ctx.ui.requestRender();
+				},
+				{
+					disabledProviders: cfgDisabledProviders.get(settings),
+					validateAuth: async (selectedProviderId: string) => {
+						const apiKey = await this.ctx.session.modelRegistry.getApiKeyForProvider(
+							selectedProviderId,
+							this.ctx.session.sessionId,
+						);
+						return !!apiKey;
 					},
-					() => {
-						selector.stopValidation();
-						done();
+					requestRender: () => {
 						this.ctx.ui.requestRender();
 					},
-					{
-						disabledProviders: cfgDisabledProviders.get(settings),
-						validateAuth: async (selectedProviderId: string) => {
-							const apiKey = await this.ctx.session.modelRegistry.getApiKeyForProvider(
-								selectedProviderId,
-								this.ctx.session.sessionId,
-							);
-							return !!apiKey;
-						},
-						requestRender: () => {
-							this.ctx.ui.requestRender();
-						},
-					},
-				);
-				return { component: selector, focus: selector };
-			},
-			{ kind: "oauth-selector", reopen: () => void this.showOAuthSelector(mode, providerId) },
-		);
+					source: mode === "logout" ? { kind: "loading" } : undefined,
+				},
+			);
+			if (mode === "logout") {
+				void authStorage.credentials
+					.revalidate()
+					.then(() => {
+						if (this.#openMenus.get(menu.kind) !== menu) return;
+						selector.refreshAuth();
+						this.ctx.ui.requestRender();
+					})
+					.catch((error: unknown) => {
+						if (this.#openMenus.get(menu.kind) !== menu) return;
+						selector.setSourceError(
+							t("overlaysModel.controller.account.credentials_load_failed", {
+								error: error instanceof Error ? error.message : String(error),
+							}),
+						);
+						this.ctx.ui.requestRender();
+					});
+			}
+			return { component: selector, focus: selector };
+		}, menu);
 	}
 
 	async showSessionPinSelector(): Promise<void> {
@@ -4215,56 +4344,46 @@ export class SelectorController {
 		}, menu);
 	}
 
-	async showResetUsageSelector(): Promise<void> {
-		if (this.#focusOpenMenu("reset-usage-selector")) return;
+	showResetUsageSelector(): Promise<void> {
+		if (this.#focusOpenMenu("reset-usage-selector")) return Promise.resolve();
 		const menu = this.#claimMenu("reset-usage-selector", () => void this.showResetUsageSelector());
 		const session = this.ctx.session;
-		this.ctx.showStatus(t("overlaysModel.controller.account.checking_resets"), { dim: true });
-		let statuses: ResetCreditAccountStatus[];
-		try {
-			statuses = await session.listResetCredits();
-		} catch (error) {
-			if (this.#openMenus.get(menu.kind) !== menu) return;
-			this.#releaseMenu(menu.kind, menu);
-			this.ctx.showError(
-				sanitizeText(
-					t("overlaysModel.controller.account.load_resets_failed", {
+		const load = async (selector: ResetUsageSelectorComponent, signal: AbortSignal) => {
+			try {
+				const statuses = await session.listResetCredits(signal);
+				if (this.#openMenus.get(menu.kind) !== menu) return;
+				selector.setAccounts(toResetUsageAccounts(statuses));
+			} catch (error: unknown) {
+				if (this.#openMenus.get(menu.kind) !== menu) return;
+				selector.setAccounts([], {
+					kind: "error",
+					reason: t("overlaysModel.controller.account.load_resets_failed", {
 						error: error instanceof Error ? error.message : String(error),
-					}).replace(/[\r\n\t]+/g, " "),
-				),
-			);
-			return;
-		}
-		if (this.#openMenus.get(menu.kind) !== menu) return;
-		const accounts = toResetUsageAccounts(statuses);
-		if (accounts.length === 0) {
-			this.#releaseMenu(menu.kind, menu);
-			this.ctx.showStatus(t("overlaysModel.controller.account.none_found"));
-			return;
-		}
-		if (!accounts.some(account => account.availableCount > 0)) {
-			this.#releaseMenu(menu.kind, menu);
-			this.ctx.showStatus(
-				accounts.some(account => account.error)
-					? t("overlaysModel.controller.account.no_resets_unreachable")
-					: t("overlaysModel.controller.account.no_resets"),
-			);
-			return;
-		}
+					}),
+				});
+			}
+			this.ctx.ui.requestRender();
+		};
+		const controller = new AbortController();
+		let pending = Promise.resolve();
 		this.#showInlineSelector(done => {
 			const selector = new ResetUsageSelectorComponent(
-				accounts,
+				[],
 				account => {
 					done();
 					void this.#redeemReset(account);
 				},
 				() => {
 					done();
+					controller.abort();
 					this.ctx.ui.requestRender();
 				},
+				{ kind: "loading", message: t("overlaysModel.controller.account.checking_resets") },
 			);
+			pending = load(selector, controller.signal);
 			return { component: selector, focus: selector };
 		}, menu);
+		return pending;
 	}
 
 	async #redeemReset(account: ResetUsageAccount): Promise<void> {

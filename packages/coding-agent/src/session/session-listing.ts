@@ -3,7 +3,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { Message } from "@oh-my-pi/pi-ai";
 import { textContent } from "@oh-my-pi/pi-tui/chat/transcript-entry";
-import type { SessionListing } from "@oh-my-pi/pi-tui/overlays/session-selector";
+import type { SessionListing, SessionListingResult } from "@oh-my-pi/pi-tui/overlays/session-selector";
 import { getSessionsDir } from "@oh-my-pi/pi-utils/dirs";
 import { hasFsCode, isEacces, isEnoent, isEnotdir } from "@oh-my-pi/pi-utils/fs-error";
 import * as logger from "@oh-my-pi/pi-utils/logger";
@@ -11,9 +11,10 @@ import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import { parseJsonlLenient } from "@oh-my-pi/pi-utils/stream";
 import { toError } from "@oh-my-pi/pi-utils/type-guards";
 import { EVAL_STATE_CONTEXT_TYPE } from "../eval/state";
-import { visitEntriesFromFile } from "./session-loader";
+import { hasFileAsPathComponent, visitEntriesFromFile } from "./session-loader";
 import { computeDefaultSessionDir } from "./session-paths";
 import { FileSessionStorage, type SessionStorage, type SessionStorageStat } from "./session-storage";
+import { enotdir } from "./session-storage-errors";
 import { listSessionTitles, lookupSessionTitle, recordSessionTitle, recordSessionTitles } from "./session-index";
 
 /**
@@ -437,19 +438,22 @@ async function scanSessionFile(
 	storage: SessionStorage,
 	withStatus: boolean,
 	knownStat?: SessionStorageStat,
+	reportReadError?: (error: unknown) => void,
 ): Promise<SessionInfo | undefined> {
 	let stat: SessionStorageStat;
 	try {
 		stat = knownStat ?? storage.statSync(file);
-	} catch {
-		// Missing/unstatable file: no stat identity to cache under.
+	} catch (error) {
+		reportReadError?.(error);
 		return undefined;
 	}
-	const cache = getSessionScanCache(storage);
+	// Unlike best-effort callers, the picker must notice read failures even
+	// when a file's size and mtime are unchanged.
+	const cache = reportReadError ? undefined : getSessionScanCache(storage);
 	// `withStatus` changes what a scan reads (tail window) and returns, so the
 	// two variants are cached under distinct keys.
 	const cacheKey = withStatus ? `s\0${file}` : `h\0${file}`;
-	const cached = cache.get(cacheKey);
+	const cached = cache?.get(cacheKey);
 	if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
 		return cached.info ? { ...cached.info } : undefined;
 	}
@@ -465,7 +469,7 @@ async function scanSessionFile(
 		if (!header) {
 			// Cache the negative result too: an unparseable file stays unparseable
 			// until its stat identity changes.
-			cache.set(cacheKey, { mtimeMs: stat.mtimeMs, size: stat.size, info: undefined });
+			cache?.set(cacheKey, { mtimeMs: stat.mtimeMs, size: stat.size, info: undefined });
 			return undefined;
 		}
 
@@ -525,8 +529,10 @@ async function scanSessionFile(
 					}
 					return !needPrompt && !needTurn;
 				});
-			} catch {
-				// Backend unreadable: keep the bounded-window evidence.
+			} catch (error) {
+				// Keep usable bounded-window evidence, unless the file raced away.
+				if (reportReadError && isEnoent(error)) return undefined;
+				reportReadError?.(error);
 			}
 		}
 		firstMessage ||= extractFirstDisplayMessageFromPrefix(content) ?? "";
@@ -549,9 +555,10 @@ async function scanSessionFile(
 		};
 		// The cache keeps its own shallow copy; hits also hand out copies, so
 		// callers can never mutate the shared cached object.
-		cache.set(cacheKey, { mtimeMs: stat.mtimeMs, size: stat.size, info: { ...info } });
+		cache?.set(cacheKey, { mtimeMs: stat.mtimeMs, size: stat.size, info: { ...info } });
 		return info;
-	} catch {
+	} catch (error) {
+		reportReadError?.(error);
 		return undefined;
 	}
 }
@@ -575,9 +582,10 @@ async function collectSessionsFromFiles(
 	files: string[],
 	storage: SessionStorage,
 	withStatus: boolean,
+	reportReadError?: (error: unknown) => void,
 ): Promise<SessionInfo[]> {
 	const sessions = await mapSessionFiles(files, async file => {
-		const session = await scanSessionFile(file, storage, withStatus);
+		const session = await scanSessionFile(file, storage, withStatus, undefined, reportReadError);
 		if (!session) return undefined;
 		// Lease state is live, so it is read per listing and never cached with the scan.
 		const holder = storage.inspectSessionLease?.(session.path);
@@ -753,8 +761,8 @@ export function filterSessionsForPicker(sessions: SessionInfo[], pinnedIds: Read
  * `sessions` to show at once, `complete` with the full content scan.
  */
 export interface PickerListing extends SessionListing<SessionInfo> {
-	/** The full scan's rows; resolves to `sessions` itself when those already are the full scan. */
-	complete: Promise<SessionInfo[]>;
+	/** The authoritative rows and any read failure, including one discovered during the full scan. */
+	complete: Promise<SessionListingResult<SessionInfo>>;
 }
 
 /**
@@ -763,7 +771,8 @@ export interface PickerListing extends SessionListing<SessionInfo> {
  * title history.db indexes, built without reading a session file, so the
  * picker opens at once over thousands of sessions; `complete` settles with
  * the full scan, newest first, untitled empties dropped unless pinned. With
- * nothing indexed, `sessions` waits for the full scan.
+ * nothing indexed, `sessions` waits for the full scan. Missing directories
+ * are empty. A read failure does not erase sessions from readable files.
  */
 export async function listSessionsForPicker(
 	sessionDir: string,
@@ -771,13 +780,9 @@ export async function listSessionsForPicker(
 	pinnedIds: ReadonlySet<string>,
 	siblingDirs: readonly string[] = [],
 ): Promise<PickerListing> {
-	let files: string[];
-	try {
-		files = await listSessionDirFiles(sessionDir, storage, siblingDirs);
-	} catch {
-		return settledListing([]);
-	}
-	return pickerListing(files, storage, pinnedIds, () => collectSessionsFromFiles(files, storage, true));
+	await recoverOrphanedBackups(sessionDir, storage);
+	const { files, readError } = await scanPickerDirs([sessionDir, ...siblingDirs], storage);
+	return pickerListing(files, storage, pinnedIds, readError);
 }
 
 /** {@link listSessionsForPicker} across every project directory under `sessionsRoot`. */
@@ -786,33 +791,62 @@ export async function listAllSessionsForPicker(
 	pinnedIds: ReadonlySet<string>,
 	sessionsRoot: string = getSessionsDir(),
 ): Promise<PickerListing> {
-	let files: string[];
-	try {
-		files = await scanBucketFiles(sessionsRoot, "*.jsonl");
-	} catch {
-		return settledListing([]);
-	}
+	const entries = await readSessionDirectory(sessionsRoot, "strict");
+	// Visit real project buckets only; a directory alias could leave the sessions root.
+	const dirs = entries.filter(entry => entry.isDirectory()).map(entry => path.join(sessionsRoot, entry.name));
+	const { files, readError } = await scanPickerDirs(dirs);
 	// Realpath dedupe costs a syscall per file, so only the full scan pays it;
 	// the indexed rows keep one row per session id instead.
-	return pickerListing(files, storage, pinnedIds, async () =>
-		collectSessionsFromFiles(await dedupeRealPaths(files), storage, true),
-	);
+	return pickerListing(files, storage, pinnedIds, readError, true);
 }
 
-function settledListing(sessions: SessionInfo[]): PickerListing {
-	return { sessions, complete: Promise.resolve(sessions) };
+async function scanPickerDirs(
+	dirs: readonly string[],
+	storage?: SessionStorage,
+): Promise<{ files: string[]; readError: string | undefined }> {
+	const files: string[] = [];
+	let firstError: Error | undefined;
+	for (const dir of dirs) {
+		try {
+			if (storage && !(storage instanceof FileSessionStorage)) {
+				for (const file of storage.listFilesSync(dir, "*.jsonl")) files.push(file);
+				continue;
+			}
+			// The storage glob is best effort. Enumerate explicitly so the picker
+			// can explain inaccessible buckets without losing the neighboring ones.
+			for (const entry of await readSessionDirectory(dir, "strict")) {
+				if (!entry.name.endsWith(".jsonl") || entry.name.startsWith(".")) continue;
+				if (!entry.isFile() && !entry.isSymbolicLink()) continue;
+				const file = path.join(dir, entry.name);
+				if (entry.isSymbolicLink()) {
+					try {
+						if (!(await fs.promises.stat(file)).isFile()) continue;
+					} catch (error) {
+						if (!isEnoent(error)) firstError ??= toError(error);
+						continue;
+					}
+				}
+				files.push(file);
+			}
+		} catch (error) {
+			if (!isEnoent(error)) firstError ??= toError(error);
+		}
+	}
+	if (files.length === 0 && firstError) throw firstError;
+	return { files, readError: firstError?.message };
 }
 
 /**
- * Two-pass listing over `files`: indexed-title rows now, `scan`'s rows later.
+ * Two-pass listing over `files`: indexed-title rows now, verified rows later.
  * The full scan also syncs the index with the titles it read, so sessions
  * titled before the index existed pre-populate the next listing.
  */
 async function pickerListing(
-	files: readonly string[],
+	files: string[],
 	storage: SessionStorage,
 	pinnedIds: ReadonlySet<string>,
-	scan: () => Promise<SessionInfo[]>,
+	bucketReadError: string | undefined,
+	deduplicate = false,
 ): Promise<PickerListing> {
 	// The index is keyed by real session ids; in-memory test storages must not
 	// touch the process-wide history.db.
@@ -820,19 +854,39 @@ async function pickerListing(
 	const titles = useIndex ? listSessionTitles() : new Map<string, string>();
 	const sessions = await indexedSessions(files, titles, storage);
 	// Start the scan only now: its reads would otherwise queue ahead of the stats above.
-	const complete = scan().then(scanned => {
+	const complete = (async (): Promise<SessionListingResult<SessionInfo>> => {
+		let transcriptReadError: string | undefined;
+		const scanned = await collectSessionsFromFiles(
+			deduplicate ? await dedupeRealPaths(files) : files,
+			storage,
+			true,
+			error => {
+				if (transcriptReadError === undefined && !isEnoent(error)) {
+					transcriptReadError = toError(error).message;
+				}
+			},
+		);
 		if (useIndex) indexScannedTitles(scanned, titles);
-		return filterSessionsForPicker(scanned, pinnedIds);
-	});
-	return sessions.length > 0 ? { sessions, complete } : settledListing(await complete);
+		const readError =
+			bucketReadError !== undefined && transcriptReadError !== undefined
+				? `${bucketReadError}; ${transcriptReadError}`
+				: (bucketReadError ?? transcriptReadError);
+		return { sessions: filterSessionsForPicker(scanned, pinnedIds), readError };
+	})();
+	if (sessions.length === 0) return { ...(await complete), complete };
+	// A caller can leave before observing the full scan (e.g. switch scope
+	// while the picker awaits the listing). Keep it handled without replacing
+	// the original promise, whose rejection still reaches an active picker.
+	void complete.catch(() => {});
+	return { sessions, complete, readError: bucketReadError };
 }
 
 /**
  * Preliminary picker rows for the `files` whose session id has an indexed
  * title, from the file name, `stat`, indexed title, and live lease probe.
  * Content-only fields stay neutral: no `cwd`, first message, or status. A titled
- * session is never {@link isEmptySession} and each id gets one row, so the
- * rows are a subset of the full scan's.
+ * session is never {@link isEmptySession} and each id gets one row. Only the
+ * full scan can confirm whether a transcript is readable.
  */
 async function indexedSessions(
 	files: readonly string[],
@@ -1446,6 +1500,23 @@ async function dedupeRealPaths(files: readonly string[]): Promise<string[]> {
 	return out;
 }
 
+/** In best-effort scans a non-directory root stays equivalent to a missing one. */
+async function readSessionDirectory(dir: string, policy: "strict" | "best-effort"): Promise<fs.Dirent[]> {
+	try {
+		return await fs.promises.readdir(dir, { withFileTypes: true });
+	} catch (error) {
+		if (isEnoent(error)) {
+			// Windows can report ENOENT for a path with a regular-file component.
+			if (policy === "strict" && process.platform === "win32" && (await hasFileAsPathComponent(dir))) {
+				throw enotdir(dir);
+			}
+			return [];
+		}
+		if (policy === "best-effort" && isEnotdir(error)) return [];
+		throw error;
+	}
+}
+
 /**
  * Session files matching `pattern` (a leaf pattern such as `*.jsonl`) under
  * every project bucket of `root`.
@@ -1462,13 +1533,7 @@ async function dedupeRealPaths(files: readonly string[]): Promise<string[]> {
  * propagate so callers can distinguish a failed scan from an empty result.
  */
 async function scanBucketFiles(root: string, pattern: string): Promise<string[]> {
-	let entries: fs.Dirent[];
-	try {
-		entries = await fs.promises.readdir(root, { withFileTypes: true });
-	} catch (err) {
-		if (isEnoent(err) || isEnotdir(err)) return [];
-		throw err;
-	}
+	const entries = await readSessionDirectory(root, "best-effort");
 	const out: string[] = [];
 	for (const entry of entries) {
 		if (entry.isSymbolicLink() || !entry.isDirectory()) continue;

@@ -52,7 +52,7 @@ export interface MixtureConfigCallbacks {
 	save: (scope: MixtureConfigScope, doc: MixturesConfigDoc) => Promise<void>;
 	/** Install the saved, discovered roster in this workspace. */
 	apply: () => Promise<void>;
-	activate: (name: string) => Promise<void>;
+	activate: (scope: MixtureConfigScope, name: string) => Promise<void>;
 	close: () => void;
 	requestRender: () => void;
 	notify: (message: string) => void;
@@ -62,6 +62,12 @@ export interface MixtureConfigCallbacks {
 function preview(text: string | undefined, width: number): string {
 	const first = sanitizeDisplayLine(text?.trim().split("\n", 1)[0] ?? "");
 	return first ? truncateToWidth(first, width) : t("overlaysModel.mixtureConfig.none");
+}
+
+function savedNamesFor(doc: MixturesConfigDoc): WeakMap<MixtureDefinition, string> {
+	const names = new WeakMap<MixtureDefinition, string>();
+	for (const mixture of doc.mixtures) names.set(mixture, mixture.name);
+	return names;
 }
 
 const DECISION_PARTS = ["output", "input", "toolTrace"] as const;
@@ -103,6 +109,7 @@ interface MixtureNavigationSnapshot {
 	context: MixtureNavigationContext;
 	scope: MixtureConfigScope;
 	doc: MixturesConfigDoc;
+	savedNames: (string | undefined)[];
 	dirty: boolean;
 	pendingApply: boolean;
 	previewScroll: number;
@@ -126,6 +133,8 @@ export class MixtureConfigOverlayComponent implements Component {
 	readonly #cb: MixtureConfigCallbacks;
 	#scope: MixtureConfigScope;
 	#doc: MixturesConfigDoc;
+	// A new or renamed draft can borrow an existing registered name.
+	#savedNames: WeakMap<MixtureDefinition, string>;
 	#dirty = false;
 	#pendingApply = false;
 	#pendingDelete: number | null = null;
@@ -200,6 +209,7 @@ export class MixtureConfigOverlayComponent implements Component {
 		this.#deps = deps;
 		this.#scope = scope;
 		this.#doc = doc;
+		this.#savedNames = savedNamesFor(doc);
 		this.#navigationScope = scope;
 		this.#cb = callbacks;
 		this.#showList(
@@ -305,16 +315,12 @@ export class MixtureConfigOverlayComponent implements Component {
 			if (this.#previewFocused && action && this.#applyPreviewMotion(action)) return;
 		}
 		if (action?.kind === "toggle" && active instanceof SelectList) {
-			const value = active.getSelectedItem()?.value;
 			if (this.#screen === "list") {
-				if (value !== undefined) {
-					const match = /^mixture:(\d+)$/.exec(value);
-					void this.#onListSelect(match ? `activate:${match[1]}` : value).catch(error =>
-						this.#cb.notify(String(error)),
-					);
-				}
+				const match = /^mixture:(\d+)$/.exec(active.getSelectedItem()?.value ?? "");
+				if (match) void this.#activateMixture(Number(match[1])).catch(error => this.#cb.notify(String(error)));
 				return;
 			}
+			const value = active.getSelectedItem()?.value;
 			if (
 				(this.#screen === "discard" && value === "discard") ||
 				((this.#screen === "route" || this.#screen === "terminate") && value === "remove")
@@ -546,7 +552,7 @@ export class MixtureConfigOverlayComponent implements Component {
 			label:
 				this.#pendingDelete === index
 					? t("overlaysModel.mixtureConfig.deleteMixture", { name: mixture.name })
-					: `${active === mixture.name ? "●" : "○"} ${mixture.name}`,
+					: `${active === mixture.name && this.#savedNames.get(mixture) === mixture.name ? "●" : "○"} ${mixture.name}`,
 			description:
 				this.#pendingDelete === index
 					? t("overlaysModel.mixtureConfig.confirmDelete")
@@ -644,7 +650,9 @@ export class MixtureConfigOverlayComponent implements Component {
 	async #save(): Promise<void> {
 		this.#pendingOperations++;
 		try {
+			const savedNames = savedNamesFor(this.#doc);
 			await this.#cb.save(this.#scope, this.#doc);
+			this.#savedNames = savedNames;
 			this.#doc.warnings = undefined;
 			this.#dirty = false;
 			this.#pendingApply = true;
@@ -670,6 +678,25 @@ export class MixtureConfigOverlayComponent implements Component {
 		}
 	}
 
+	async #activateMixture(index: number): Promise<void> {
+		const mixture = this.#doc.mixtures[index];
+		if (!mixture) return;
+		if (this.#savedNames.get(mixture) !== mixture.name) {
+			this.#cb.notify(
+				t("overlaysModel.mixtureConfig.saveBeforeActivation", { name: sanitizeDisplayLine(mixture.name) }),
+			);
+			return;
+		}
+		this.#pendingOperations++;
+		try {
+			await this.#cb.activate(this.#scope, mixture.name);
+			if (this.#screen === "list") this.#showList();
+		} finally {
+			this.#pendingOperations--;
+			this.#cb.requestRender();
+		}
+	}
+
 	async #onListSelect(value: string, selected?: string): Promise<void> {
 		if (value === "new") {
 			this.#openField("new");
@@ -686,6 +713,7 @@ export class MixtureConfigOverlayComponent implements Component {
 			if (revision !== this.#loadRevision) return;
 			this.#scope = scope;
 			this.#doc = doc;
+			this.#savedNames = savedNamesFor(doc);
 			this.#pendingApply = false;
 			if (doc.warnings?.length) this.#cb.warn(`MIXTURES.toml: ${sanitizeDisplayWarnings(doc.warnings).join("; ")}`);
 			this.#showList();
@@ -703,21 +731,6 @@ export class MixtureConfigOverlayComponent implements Component {
 		}
 		if (value === "close") {
 			this.#close();
-			return;
-		}
-		const activate = /^activate:(\d+)$/.exec(value);
-		if (activate) {
-			const mixture = this.#doc.mixtures[Number(activate[1])];
-			if (!mixture) return;
-			this.#pendingOperations++;
-			try {
-				if (this.#dirty || this.#pendingApply) await this.#apply();
-				await this.#cb.activate(mixture.name);
-				this.#showList(`mixture:${activate[1]}`);
-			} finally {
-				this.#pendingOperations--;
-				this.#cb.requestRender();
-			}
 			return;
 		}
 		const match = /^mixture:(\d+)$/.exec(value);
@@ -2455,6 +2468,7 @@ export class MixtureConfigOverlayComponent implements Component {
 			context: structuredClone(this.#navigationContext),
 			scope: this.#scope,
 			doc: structuredClone(this.#doc),
+			savedNames: this.#doc.mixtures.map(mixture => this.#savedNames.get(mixture)),
 			dirty: this.#dirty,
 			pendingApply: this.#pendingApply,
 			previewScroll: list?.previewScroll ?? this.#previewScroll,
@@ -2486,6 +2500,11 @@ export class MixtureConfigOverlayComponent implements Component {
 		try {
 			this.#scope = state.scope;
 			this.#doc = structuredClone(state.doc);
+			this.#savedNames = new WeakMap();
+			for (const [index, mixture] of this.#doc.mixtures.entries()) {
+				const savedName = state.savedNames?.[index];
+				if (typeof savedName === "string") this.#savedNames.set(mixture, savedName);
+			}
 			this.#dirty = state.dirty;
 			this.#pendingApply = state.pendingApply;
 			this.#pendingDelete = null;

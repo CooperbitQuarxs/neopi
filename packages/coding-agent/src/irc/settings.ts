@@ -6,6 +6,7 @@
  * Agent authorization (who may message or overhear whom) stays addressed-only and has
  * no settings.
  */
+import { t } from "@oh-my-pi/pi-utils/i18n";
 import { effect, register } from "../config/registry";
 import type { AgentRef } from "../registry/agent-registry";
 import { isLocalAgentSession } from "../session/agent-session-handle";
@@ -36,7 +37,7 @@ export const cfgIrcViewerEnabled = register({
 		tab: "tasks",
 		group: "Messaging",
 		label: "IRC Client",
-		description: "Allow opening the IRC client for this session",
+		description: t("en", "settings.setting.irc.operator.viewerEnabled.description"),
 	},
 });
 

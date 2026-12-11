@@ -17,6 +17,7 @@
 
 ### Added
 
+- Settings → Tools now lists this session's tools and how the agent can call them, with links to their settings. Tasks → Messaging explains how to opt in to messages from other NeoPi sessions.
 - New portable installs boot the entire system into RAM, load optional tools on demand, and save whole-system snapshots to encrypted storage only on request ([#49](https://github.com/PsychedelicShayna/neopi/issues/49)).
 - Manage per-person gateway keys with `npi auth-gateway key create|list|set|revoke`: model grants, combined or separate input/output dollar caps (`--cap-usd`, `--input-cap-usd`, `--output-cap-usd`, `--period`), token shown once; `auth-gateway serve` loads them from the default clients file, keeps spend across restarts, serves the owner `/admin` page, and measures per-key account drain without enforcing it ([#735](https://github.com/PsychedelicShayna/neopi/issues/735)).
 - `npi proxy` and `/proxy` start and stop the profile's broker-backed loopback proxy, report live listener and broker status, and manage scoped keys without tying the service to a terminal session ([#735](https://github.com/PsychedelicShayna/neopi/issues/735)).
@@ -230,6 +231,9 @@
 - Eval `completion()` accepts `provider/model[:effort]` and `@role[:effort]` selectors in addition to the `smol`, `default` and `slow` tiers; bad selectors fail before any request ([#230](https://github.com/PsychedelicShayna/neopi/issues/230)).
 ### Fixed
 
+- Settings opens the full Personality and Live Persona editors at the selected scope. Use **Inherit** to clear only that layer's selection, and Esc to return to the same Settings tab, search and scroll position. The rows stay up to date with the effective selection, and renaming an inherited Live Persona does not mark the renamed persona active.
+- Pressing `/` in Model Facts no longer activates the highlighted row or saves settings.
+- The language command appears as `/language` in English and `/idioma` in Spanish. Alternate spellings find the current name in autocomplete, or suggest it with the original arguments if submitted as an unknown command.
 - Projects can no longer authorize automatic spending of saved Codex or Claude resets. Set consent in user settings or answer the spend prompt.
 - Only user settings can authorize the proxy to redeem saved Codex reset credits; overlays, projects, and session overrides cannot opt in ([#735](https://github.com/PsychedelicShayna/neopi/issues/735)).
 - In Tern, long IRC conversation names are shortened and unread counts stay in the sidebar instead of spilling into the message pane.
