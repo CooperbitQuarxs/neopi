@@ -622,6 +622,10 @@ export class LiveTransport {
 				return;
 			}
 			if (this.#sideband !== socket) return;
+			if (this.#state === "connected") {
+				this.#recoverSideband(`error${detail}`);
+				return;
+			}
 			this.#reportFailure(`${this.#label} sideband failed${detail}`);
 		};
 		socket.onclose = event => {
@@ -630,9 +634,13 @@ export class LiveTransport {
 				return;
 			}
 			if (this.#sideband !== socket) return;
+			const detail = event.reason ? `: ${event.reason}` : "";
+			if (this.#state === "connected") {
+				this.#recoverSideband(`closed (${event.code})${detail}`);
+				return;
+			}
 			this.#sideband = undefined;
-			if (this.#state === "connecting" || this.#state === "connected") {
-				const detail = event.reason ? `: ${event.reason}` : "";
+			if (this.#state === "connecting") {
 				this.#reportFailure(`${this.#label} sideband closed (${event.code})${detail}`);
 			}
 		};
@@ -691,7 +699,7 @@ export class LiveTransport {
 		if (this.#sidebandLagTimer || this.#state !== "connected") return;
 		this.#sidebandLagTimer = setTimeout(() => {
 			this.#sidebandLagTimer = undefined;
-			this.#recoverSideband("it delivered nothing while the data channel delivered events");
+			this.#recoverSideband("no frames while the data channel delivered events");
 		}, SIDEBAND_LAG_MS);
 		this.#sidebandLagTimer.unref?.();
 	}
@@ -709,7 +717,7 @@ export class LiveTransport {
 		if (!socket || this.#state !== "connected" || this.#sidebandRecovery) return;
 		if (this.#sidebandPingPending) {
 			// A server that never answers pings is not judged by them.
-			if (this.#sidebandAnswersPings) this.#recoverSideband("it stopped answering pings");
+			if (this.#sidebandAnswersPings) this.#recoverSideband("no answer to pings");
 			return;
 		}
 		if (Date.now() - this.#sidebandLastFrameAt < SIDEBAND_PING_INTERVAL_MS) return;
@@ -717,7 +725,10 @@ export class LiveTransport {
 		socket.ping();
 	}
 
-	/** Replace a sideband that reports OPEN but no longer delivers; events keep flowing over the data channel. */
+	/**
+	 * Replace a sideband that stalled, closed or failed. Events keep flowing over the data channel
+	 * meanwhile, and the call keeps running on it alone if the sideband cannot come back.
+	 */
 	#recoverSideband(reason: string): void {
 		const route = this.#sidebandRoute;
 		if (this.#state !== "connected" || this.#sidebandRecovery || !route) return;
@@ -729,8 +740,8 @@ export class LiveTransport {
 		this.#sidebandAnswersPings = false;
 		// A new connection does not replay what the stalled one missed.
 		this.#awaitedCopies.sideband.length = 0;
-		stale?.terminate();
-		logger.warn("Live sideband stalled; reconnecting", { label: this.#label, reason });
+		if (stale?.readyState === WebSocket.OPEN || stale?.readyState === WebSocket.CONNECTING) stale.terminate();
+		logger.warn("Live sideband lost; reconnecting", { label: this.#label, reason });
 		const recovery = this.#connectSideband(route).then(
 			() => {
 				if (this.#state === "connected") {
@@ -742,9 +753,16 @@ export class LiveTransport {
 				late?.close(1000, "done");
 			},
 			cause => {
-				this.#reportFailure(
-					`${this.#label} sideband stopped responding (${reason}) and could not reconnect: ${toError(cause).message}`,
-				);
+				const detail = toError(cause).message;
+				if (this.#peer) {
+					logger.warn("Live sideband could not reconnect; continuing on the data channel", {
+						label: this.#label,
+						reason,
+						error: detail,
+					});
+					return;
+				}
+				this.#reportFailure(`${this.#label} sideband was lost (${reason}) and could not reconnect: ${detail}`);
 			},
 		);
 		this.#sidebandRecovery = recovery.finally(() => {
@@ -775,7 +793,7 @@ export class LiveTransport {
 		this.#silentSpeechMs = 0;
 		if (!this.#silentSpeechReconnected) {
 			this.#silentSpeechReconnected = true;
-			this.#recoverSideband("the voice model spoke while no channel delivered events");
+			this.#recoverSideband("voice-model speech with no events on any channel");
 			return;
 		}
 		this.#eventDeliveryLostReported = true;
@@ -795,16 +813,21 @@ export class LiveTransport {
 		} catch {}
 	}
 
-	/** Serialize one Frameless Bidi control message onto the call's sideband WebSocket. */
+	/**
+	 * Serialize one Frameless Bidi control message onto the call's sideband WebSocket, or onto the
+	 * native data channel, which accepts the same client events, while the sideband is gone.
+	 */
 	send(message: LiveClientMessage): Promise<void> {
 		const operation = this.#sendTail.then(async () => {
 			if (this.#sidebandRecovery) await this.#sidebandRecovery;
 			if (this.#state !== "connected") throw new Error("Live transport is not connected");
-			const sideband = this.#sideband;
-			if (!sideband || sideband.readyState !== WebSocket.OPEN) {
-				throw new Error(`${this.#label} sideband is not connected`);
+			const payload = JSON.stringify(message);
+			if (this.#sideband?.readyState === WebSocket.OPEN) {
+				this.#sideband.send(payload);
+				return;
 			}
-			sideband.send(JSON.stringify(message));
+			if (!this.#peer) throw new Error(`${this.#label} sideband is not connected`);
+			await this.#peer.sendEvent(payload);
 		});
 		this.#sendTail = operation.catch(() => {});
 		return operation;

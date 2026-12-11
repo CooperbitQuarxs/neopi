@@ -55,6 +55,12 @@ class FakePeer {
 	setOutputSuppressed(): void {}
 	async close(): Promise<void> {}
 
+	/** Client events sent over the data channel. */
+	readonly sent: LiveClientMessage[] = [];
+	async sendEvent(payload: string): Promise<void> {
+		this.sent.push(JSON.parse(payload));
+	}
+
 	/** One `oai-events` data-channel payload. */
 	emit(event: object): void {
 		this.#onEvent(null, JSON.stringify(event));
@@ -346,14 +352,37 @@ describe("live server events with a stalled sideband", () => {
 		await call.transport.close();
 	});
 
-	test("reports an error when a stalled sideband cannot reconnect", async () => {
+	test("keeps the call on a healthy data channel when the sideband cannot reconnect", async () => {
 		vi.useFakeTimers();
 		const call = await connectedTransport();
+		const peer = call.peer!;
 		vi.spyOn(Bun, "sleep").mockResolvedValue(undefined);
 		call.sideband.stall();
 		FakeSideband.refuse = true;
-		call.peer!.emit(userDelta);
+		peer.emit(userDelta);
 		vi.advanceTimersByTime(5_000);
+
+		// Client events go over `oai-events` once every reconnection attempt is refused.
+		const reply = buildSessionContextAppend("The suites passed.");
+		await call.transport.send(reply);
+		expect(FakeSideband.instances.length).toBeGreaterThan(1);
+		expect(peer.sent).toEqual([reply]);
+
+		// Server events still arrive, and nothing ends the call.
+		peer.emit(userDone);
+		peer.emit(delegation);
+		expect(call.events).toEqual([userDelta, userDone, delegation] as LiveServerEvent[]);
+		await call.transport.send(reply);
+		expect(peer.sent).toEqual([reply, reply]);
+		await call.transport.close();
+	});
+
+	test("reports an error when the sideband is lost and no data channel can carry the call", async () => {
+		// A caller-owned peer: NeoPi has no data channel of its own to fall back on.
+		const call = await connectedTransport({ sdpOffer: "v=0 offer" });
+		vi.spyOn(Bun, "sleep").mockResolvedValue(undefined);
+		FakeSideband.refuse = true;
+		call.sideband.close(1006);
 		await expect(call.transport.send(buildSessionContextAppend("unheard"))).rejects.toThrow(/not connected/);
 		const failure = call.events.at(-1);
 		expect(failure?.type).toBe("error");
