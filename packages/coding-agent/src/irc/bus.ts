@@ -13,6 +13,7 @@ import { type IrcDeliveryReceipt, type IrcLogEntry, type IrcMessage } from "@oh-
 import { logger, Snowflake } from "@oh-my-pi/pi-utils";
 import { renderPromptAsset } from "@oh-my-pi/pi-utils/prompt-assets";
 import groupAddedTemplate from "../prompts/system/irc-group-added.md" with { type: "text" };
+import groupMessageTemplate from "../prompts/system/irc-group-message.md" with { type: "text" };
 import { type AgentLifecycleApi, AgentLifecycleManager } from "../registry/agent-lifecycle";
 import { type AgentRef, AgentRegistry, type AgentRegistryApi, MAIN_AGENT_ID } from "../registry/agent-registry";
 import { isCurrentSessionRosterRef, registerPersistedSubagents } from "../registry/persisted-agents";
@@ -33,7 +34,13 @@ import { agentMesh } from "./mesh";
 import { parsePeerAddress } from "./mesh-protocol";
 import { ircOperatorStatePath } from "./operator-storage";
 import { ircHistoryMaxEntries, ircRelayToMainTranscript } from "./policy";
-import type { SessionIrcOrigin, SessionIrcPayload, SessionIrcPeer, SessionIrcTransport } from "./session-transport";
+import type {
+	SessionIrcOrigin,
+	SessionIrcPayload,
+	SessionIrcPeer,
+	SessionIrcTarget,
+	SessionIrcTransport,
+} from "./session-transport";
 import { ircOperatorDirectMessagesEnabled } from "./settings";
 
 interface IrcWaiter {
@@ -158,18 +165,23 @@ export interface IrcSessionSendResult {
 	receipt: IrcDeliveryReceipt;
 }
 
+export interface IrcSessionSendOptions {
+	target?: SessionIrcTarget;
+	progress?: boolean;
+}
+
 /** Public surface of the process-global IRC bus, implemented locally on main and by a proxy in workers. */
 export interface IrcBusApi {
 	/** Fire-and-forget delivery; the receipt reports how the message reached the recipient. */
 	send(msg: IrcSend, opts?: IrcSendOptions): Promise<IrcDeliveryReceipt>;
 	/** Discover the authorized local sessions for this sender's root. */
 	listSessions(from: string): Promise<SessionIrcPeer[]>;
-	/** Deliver only to the primary of one exact authorized session, or throw on failure. */
+	/** Deliver inside one exact authorized session, or throw on failure. */
 	sendToSession(
 		from: string,
 		sessionId: string,
 		body: string,
-		options?: { progress?: boolean },
+		options?: IrcSessionSendOptions,
 	): Promise<IrcSessionSendResult>;
 	/** Execute a namespace operation on the IRC host. */
 	group(sender: string, request: IrcGroupRequest): Promise<IrcGroupResult>;
@@ -382,7 +394,7 @@ export class IrcBus implements IrcBusApi {
 		from: string,
 		sessionId: string,
 		body: string,
-		options?: { progress?: boolean },
+		options?: IrcSessionSendOptions,
 	): Promise<IrcSessionSendResult> {
 		if (!body.trim()) throw new Error("A non-empty message is required.");
 		const { root, route, isCurrent } = this.#sessionRouteForSender(from);
@@ -390,14 +402,23 @@ export class IrcBus implements IrcBusApi {
 		if (!isCurrent()) throw new Error("The sending session changed before delivery.");
 		if (!peer) throw new Error(`No authorized live IRC session with exact ID ${JSON.stringify(sessionId)}.`);
 		const progress = options?.progress;
+		const target = options?.target;
+		const group = target && "group" in target ? target.group : undefined;
+		const to = group ?? (target && "peer" in target ? target.peer : peer.primaryId);
 		const message: IrcMessage = {
 			id: Snowflake.next(),
 			ts: Date.now(),
 			from,
-			to: peer.primaryId,
+			to,
 			body,
 			progress,
-			remote: { ...peer, actingId: peer.primaryId, role: "primary", direction: "outbound" },
+			...(group ? { group, groupText: body } : {}),
+			remote: {
+				...peer,
+				actingId: to,
+				role: group ? "group" : to === peer.primaryId ? "primary" : "agent",
+				direction: "outbound",
+			},
 		};
 		const receipt = await this.#send(
 			message,
@@ -408,7 +429,7 @@ export class IrcBus implements IrcBusApi {
 					try {
 						const receipt = await route.transport.send(
 							sessionId,
-							{ actingId: from, to: peer.primaryId, body, progress },
+							{ actingId: from, to: peer.primaryId, body, progress, ...(target ? { target } : {}) },
 							isCurrent,
 						);
 						return { ...receipt, to: sessionId };
@@ -433,35 +454,75 @@ export class IrcBus implements IrcBusApi {
 		root: AgentRef,
 		origin: SessionIrcOrigin,
 		payload: SessionIrcPayload,
+		reserveWakes?: (count: number) => boolean,
 	): Promise<IrcDeliveryReceipt> {
 		const route = this.#sessionRoutes.get(root);
-		const failed = {
-			to: root.id,
-			outcome: "failed",
-			error: "The receiving IRC session is no longer available.",
-		} as const;
-		if (!route || !this.#isCurrentSessionRoute(root, route) || payload.to !== root.id) return failed;
+		const fail = (error: string): IrcDeliveryReceipt => ({ to: root.id, outcome: "failed", error });
+		const unavailable = "The receiving IRC session is no longer available.";
+		if (!route || !this.#isCurrentSessionRoute(root, route) || payload.to !== root.id) return fail(unavailable);
+		const live = (id: string) => {
+			const ref = this.#registry.get(id);
+			return ref && ref.status !== "parked" && this.canSendFromSession(root, id) ? ref : undefined;
+		};
+		const group = payload.target && "group" in payload.target ? payload.target.group : undefined;
+		let recipients: AgentRef[];
+		if (group !== undefined) {
+			const scope = this.#groupScope(root);
+			if (scope?.ready && !(await scope.ready)) return fail("Could not restore IRC groups for this session.");
+			if (!this.#isCurrentSessionRoute(root, route) || (scope && !scope.isCurrent())) return fail(unavailable);
+			const ids = (scope?.groups ?? this.#fallbackGroups.get(root))?.sessionRecipients(group);
+			if (!ids) return fail(`Unknown IRC group ${JSON.stringify(group)} in the receiving session.`);
+			recipients = ids.flatMap(id => live(id) ?? []);
+			if (!recipients.length) return fail(`No live recipients in IRC group ${JSON.stringify(group)}.`);
+			if (!reserveWakes?.(recipients.length)) return fail("Peer session wake limit reached.");
+		} else {
+			const id = payload.target && "peer" in payload.target ? payload.target.peer : root.id;
+			const recipient = live(id);
+			if (!recipient) return fail(`Unknown live IRC peer ${JSON.stringify(id)} in the receiving session.`);
+			recipients = [recipient];
+		}
 		const { sessionId, title, primaryId, actingId } = origin;
-		return this.#send(
-			{
-				id: Snowflake.next(),
-				ts: Date.now(),
-				from: actingId,
-				to: root.id,
-				body: payload.body,
-				progress: payload.progress,
-				...(payload.progress ? { noWake: true } : {}),
-				remote: { sessionId, title, primaryId, actingId, role: origin.role, direction: "inbound" },
-			},
-			{ suppressRelay: true, localOnly: true },
-			{
-				root,
-				deliver: message =>
-					this.#deliver(message, { suppressRelay: true, localOnly: true }, undefined, () =>
-						this.#isCurrentSessionRoute(root, route),
-					),
-			},
+		const fanoutId = group === undefined ? undefined : Snowflake.next();
+		const body =
+			group === undefined
+				? payload.body
+				: `${renderPromptAsset("system/irc-group-message.md", groupMessageTemplate, { sender: actingId, group }).trimEnd()}\n\n${payload.body}`;
+		const opts = { suppressRelay: true, localOnly: true, broadcast: group !== undefined };
+		const receipts = await Promise.all(
+			recipients.map(ref => {
+				const session = ref.session;
+				return this.#send(
+					{
+						id: Snowflake.next(),
+						ts: Date.now(),
+						from: actingId,
+						to: ref.id,
+						body,
+						progress: payload.progress,
+						...(payload.progress ? { noWake: true } : {}),
+						...(group === undefined ? {} : { group, groupText: payload.body, fanoutId, broadcast: true }),
+						remote: { sessionId, title, primaryId, actingId, role: origin.role, direction: "inbound" },
+					},
+					opts,
+					{
+						root,
+						deliver: message =>
+							this.#deliver(
+								message,
+								opts,
+								undefined,
+								() =>
+									this.#isCurrentSessionRoute(root, route) && live(ref.id) === ref && ref.session === session,
+							),
+					},
+				);
+			}),
 		);
+		if (group === undefined) return { ...receipts[0], to: root.id };
+		const delivered = receipts.find(receipt => receipt.outcome !== "failed");
+		return delivered
+			? { to: root.id, outcome: delivered.outcome }
+			: fail("No IRC group recipients received the message.");
 	}
 
 	async group(sender: string, request: IrcGroupRequest): Promise<IrcGroupResult> {
@@ -880,6 +941,9 @@ export class IrcBus implements IrcBusApi {
 		relay?: () => void,
 		isCurrent?: () => boolean,
 	): Promise<IrcDeliveryReceipt> {
+		if (isCurrent && !isCurrent()) {
+			return { to: message.to, outcome: "failed", error: "The receiving IRC session changed during delivery." };
+		}
 		const ref = this.#registry.get(message.to);
 		const mesh = ref || opts.localOnly || message.noWake ? undefined : agentMesh();
 		const peer = mesh && parsePeerAddress(message.to);
@@ -943,7 +1007,7 @@ export class IrcBus implements IrcBusApi {
 		// peers skip the gate, and pending waiters still win without a session.
 		const lifecycle = this.#lifecycle();
 		const lifecycleOwnsRegistry = lifecycle.manages(this.#registry);
-		if (message.noWake) {
+		if (message.noWake && !message.remote) {
 			// A pre-detach park settles its decision in a microtask. Let it do so
 			// without canceling it or reviving the session.
 			if (ref.status !== "parked" && lifecycleOwnsRegistry && lifecycle.isParking(message.to, ref)) {
@@ -964,7 +1028,7 @@ export class IrcBus implements IrcBusApi {
 
 		const priorSession = ref.session;
 		let revived = false;
-		if (!message.noWake && needsLifecycleGate) {
+		if (!message.noWake && !message.remote && needsLifecycleGate) {
 			try {
 				const liveSession = await lifecycle.ensureLive(message.to);
 				// Revival = we did not keep the same live instance (parked start, or
@@ -1013,7 +1077,7 @@ export class IrcBus implements IrcBusApi {
 		} catch (error) {
 			if (message.noWake) {
 				const current = this.#registry.get(message.to);
-				if (current === ref && current.status === "parked") {
+				if (!message.remote && current === ref && current.status === "parked") {
 					this.#deferDelivery(ref, message);
 					return { to: message.to, outcome: "queued" };
 				}

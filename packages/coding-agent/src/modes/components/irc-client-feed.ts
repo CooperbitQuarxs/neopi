@@ -33,7 +33,8 @@ function grouping(
 		previous.from === message.from &&
 		previous.remote?.direction === message.remote?.direction &&
 		previous.remote?.sessionId === message.remote?.sessionId &&
-		previous.remote?.primaryId === message.remote?.primaryId &&
+		previous.remote?.actingId === message.remote?.actingId &&
+		previous.remote?.role === message.remote?.role &&
 		message.ts - previous.ts < GROUP_WINDOW_MS &&
 		(!traffic || (previous.group === message.group && previous.to === message.to));
 	return { day, joined };

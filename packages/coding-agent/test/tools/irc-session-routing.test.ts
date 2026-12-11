@@ -1,8 +1,11 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import type { IrcDeliveryReceipt, IrcMessage } from "@oh-my-pi/pi-tui/tools/irc";
 import { IrcBus } from "../../src/irc/bus";
-import type { SessionIrcOrigin, SessionIrcPayload } from "../../src/irc/session-transport";
+import { type SessionIrcOrigin, type SessionIrcPayload, SessionIrcTransport } from "../../src/irc/session-transport";
 import { AgentRegistry } from "../../src/registry/agent-registry";
 import type { AgentSessionHandle } from "../../src/session/agent-session-handle";
 import { IrcBridge } from "../../src/session/irc-bridge";
@@ -44,6 +47,36 @@ function fixture(deliverIrcMessage?: (message: IrcMessage) => Promise<"injected"
 afterEach(() => vi.restoreAllMocks());
 
 describe("session-addressed IRC", () => {
+	it.each(["", " \t\n "])("ignores blank session %j for every operation", async session => {
+		const { registry, root, send, tool } = fixture();
+		registry.register({
+			id: "Child",
+			kind: "sub",
+			parentId: root.id,
+			displayName: "Child",
+			session: root.session,
+		});
+		const failures: Record<string, unknown> = {};
+		const run = async (params: Parameters<IrcTool["execute"]>[1]) => {
+			const result = await tool.execute("blank-session", { session, ...params });
+			if (result.isError) failures[params.op] = result.content;
+		};
+		await run({ op: "send", to: "Child", group: " ", message: "local DM" });
+		await run({ op: "sessions" });
+		await run({ op: "broadcast", message: "local broadcast" });
+		await run({ op: "create", group: "crew", members: [root.id] });
+		await run({ op: "keep", group: "crew", reason: "still working" });
+		await run({ op: "add", group: "crew", members: ["Child"] });
+		await run({ op: "send", to: " ", group: "crew", message: "local group" });
+		await run({ op: "members", group: "crew" });
+		await run({ op: "groups" });
+		await run({ op: "my_groups" });
+		await run({ op: "remove", group: "crew", members: ["Child"] });
+		await run({ op: "leave", group: "crew" });
+		expect(failures).toEqual({});
+		expect(send).not.toHaveBeenCalled();
+	});
+
 	it("discovers exact live IDs and sends to a remote primary despite a same-named local primary", async () => {
 		const { bus, deliver, root, send, tool } = fixture();
 		const discovery = await tool.execute("discover", { op: "sessions" });
@@ -69,11 +102,21 @@ describe("session-addressed IRC", () => {
 		expect(bus.unansweredSends(root.id, 0)).toEqual([]);
 	});
 
-	it("rejects mixed destinations and exact-ID misses without calling any local or remote recipient", async () => {
+	it("rejects conflicting destinations and exact-ID misses without delivering", async () => {
 		const { deliver, send, tool } = fixture();
+		for (const [args, given] of [
+			[{}, "none"],
+			[{ to: "Main", group: "everyone" }, "to, group"],
+			[{ session: peer.sessionId, to: "Main", group: "everyone" }, "session, to, group"],
+		] as const) {
+			const result = await tool.execute("send", { op: "send", message: "should not arrive", ...args });
+			expect(result.isError).toBe(true);
+			expect(result.content[0]).toMatchObject({ text: expect.stringContaining(`given: ${given}`) });
+		}
 		for (const args of [
-			{ session: peer.sessionId, to: "Main" },
-			{ session: peer.sessionId, group: "everyone" },
+			{ session: peer.sessionId, to: ["Main", "Scout"] },
+			{ session: peer.sessionId, to: "Scout", replyTo: "unrelated-message" },
+			{ session: peer.sessionId, group: "everyone", progress: true },
 			{ session: peer.sessionId, replyTo: "unrelated-message" },
 			{ session: peer.primaryId },
 			{ session: peer.title },
@@ -86,6 +129,110 @@ describe("session-addressed IRC", () => {
 		expect(send).not.toHaveBeenCalled();
 		expect(deliver).not.toHaveBeenCalled();
 	});
+
+	it.skipIf(process.platform !== "linux")(
+		"routes exact peers and groups only inside the selected session",
+		async () => {
+			const source = fixture();
+			const destination = fixture();
+			const child = (registry: AgentRegistry, id: string, parentId: string) => {
+				const deliverIrcMessage = vi.fn(async (_message: IrcMessage) => "injected" as const);
+				registry.register({
+					id,
+					kind: "sub",
+					displayName: id,
+					parentId,
+					session: { deliverIrcMessage } as unknown as AgentSessionHandle,
+				});
+				return deliverIrcMessage;
+			};
+			const localScout = child(source.registry, "Scout", source.root.id);
+			const remoteScout = child(destination.registry, "Scout", destination.root.id);
+			const reviewer = child(destination.registry, "Reviewer", destination.root.id);
+			const muted = child(destination.registry, "Muted", destination.root.id);
+			destination.registry.register({
+				id: "OtherRoot",
+				kind: "main",
+				displayName: "OtherRoot",
+				session: destination.root.session,
+			});
+			const unrelated = child(destination.registry, "Unrelated", "OtherRoot");
+			expect(
+				(
+					await destination.bus.group(destination.root.id, {
+						op: "create",
+						group: "crew",
+						members: ["Scout", "Reviewer", "Muted"],
+					})
+				).isError,
+			).toBeFalsy();
+			await destination.bus.group(destination.root.id, { op: "mute", group: "crew", member: "Muted" });
+			remoteScout.mockClear();
+			reviewer.mockClear();
+			muted.mockClear();
+
+			const dir = await fs.mkdtemp(path.join(os.tmpdir(), "npi-irc-targets-"));
+			const transports: SessionIrcTransport[] = [];
+			try {
+				for (const [side, sessionId] of [
+					[source, "source-session"],
+					[destination, peer.sessionId],
+				] as const) {
+					const transport = await SessionIrcTransport.open({
+						dir,
+						identity: { sessionId, primaryId: side.root.id },
+						scope: "/project",
+						canSendFrom: id => side.bus.canSendFromSession(side.root, id),
+						receive: (origin, payload, reserveWakes) =>
+							side.bus.receiveSessionMessage(side.root, origin, payload, reserveWakes),
+					});
+					transports.push(transport);
+					side.bus.setSessionTransport(side.root, transport);
+				}
+				vi.spyOn(IrcBus, "global").mockReturnValue(source.bus);
+				const send = (target: { to: string; progress?: boolean } | { group: string }) =>
+					source.tool.execute("route", { op: "send", session: peer.sessionId, message: "Check in", ...target });
+
+				const dm = await send({ to: "Scout", progress: true });
+				expect(dm.details?.outgoing?.to).toEqual(["Scout"]);
+				expect(remoteScout).toHaveBeenCalledWith(
+					expect.objectContaining({
+						to: "Scout",
+						body: "Check in",
+						progress: true,
+						noWake: true,
+						remote: expect.objectContaining({ sessionId: "source-session", actingId: "Main" }),
+					}),
+				);
+				const group = await send({ group: "crew" });
+				expect(group.details?.outgoing?.to).toEqual(["crew"]);
+				expect(remoteScout).toHaveBeenCalledTimes(2);
+				expect(remoteScout).toHaveBeenLastCalledWith(
+					expect.objectContaining({ to: "Scout", group: "crew", groupText: "Check in" }),
+				);
+				expect(reviewer).toHaveBeenCalledTimes(1);
+				expect(reviewer).toHaveBeenLastCalledWith(
+					expect.objectContaining({ to: "Reviewer", group: "crew", groupText: "Check in" }),
+				);
+				for (const [target, error] of [
+					[{ to: "Missing" }, 'Unknown live IRC peer "Missing"'],
+					[{ to: "Unrelated" }, 'Unknown live IRC peer "Unrelated"'],
+					[{ group: "missing" }, 'Unknown IRC group "missing"'],
+				] as const) {
+					const result = await send(target);
+					expect(result.isError).toBe(true);
+					expect(result.content[0]).toMatchObject({ text: expect.stringContaining(error) });
+				}
+				expect(localScout).not.toHaveBeenCalled();
+				expect(muted).not.toHaveBeenCalled();
+				expect(unrelated).not.toHaveBeenCalled();
+				expect(destination.deliver).not.toHaveBeenCalled();
+			} finally {
+				await Promise.all(transports.map(transport => transport.close()));
+				await fs.rm(dir, { force: true, recursive: true });
+			}
+		},
+	);
 
 	it("delivers an attested inbound actor to the exact receiving root, without settling a local reply wait", async () => {
 		const { bus, deliver, root, registry } = fixture();

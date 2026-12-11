@@ -37,9 +37,13 @@ export interface SessionIrcOrigin extends SessionIrcPeer {
 	role: "primary" | "agent";
 }
 
+export type SessionIrcTarget = { peer: string } | { group: string };
+
 export interface SessionIrcPayload {
 	actingId: string;
 	to: string;
+	/** The published primary binds the envelope; only the receiver resolves an explicit target. */
+	target?: SessionIrcTarget;
 	body: string;
 	progress?: boolean;
 }
@@ -52,7 +56,11 @@ interface SessionIrcOptions {
 	canSendFrom: (actingId: string) => boolean;
 	/** Reject while a session is switching, even before its old publication has been removed. */
 	isCurrent?: () => boolean;
-	receive: (origin: SessionIrcOrigin, payload: SessionIrcPayload) => Promise<IrcDeliveryReceipt>;
+	receive: (
+		origin: SessionIrcOrigin,
+		payload: SessionIrcPayload,
+		reserveWakes: (count: number) => boolean,
+	) => Promise<IrcDeliveryReceipt>;
 	dir?: string;
 }
 
@@ -113,12 +121,25 @@ function parsePublication(value: unknown): Publication | undefined {
 
 function parsePayload(value: unknown): SessionIrcPayload | undefined {
 	if (!isRecord(value)) return;
-	const { actingId, to, body, progress } = value;
+	const { actingId, to, body, progress, target } = value;
 	if (!validSelector(actingId) || !validSelector(to) || typeof body !== "string" || !body.trim()) return;
 	if (Buffer.byteLength(body) > MAX_MESSAGE_BYTES || (progress !== undefined && typeof progress !== "boolean")) return;
-	if (Object.keys(value).some(key => key !== "actingId" && key !== "to" && key !== "body" && key !== "progress"))
-		return;
-	return { actingId, to, body, ...(progress ? { progress } : {}) };
+	if (Object.keys(value).some(key => !["actingId", "to", "body", "progress", "target"].includes(key))) return;
+	if (target === undefined) return { actingId, to, body, ...(progress ? { progress } : {}) };
+	if (!isRecord(target) || Object.keys(target).length !== 1) return;
+	const { peer, group } = target;
+	if (typeof peer === "string" && peer.trim() === peer && peer && Buffer.byteLength(peer) <= MAX_LABEL) {
+		return { actingId, to, body, ...(progress ? { progress } : {}), target: { peer } };
+	}
+	if (
+		!progress &&
+		typeof group === "string" &&
+		group.trim() === group &&
+		group &&
+		Buffer.byteLength(group) <= MAX_LABEL
+	) {
+		return { actingId, to, body, target: { group } };
+	}
 }
 
 function parseRequest(value: unknown): Request | undefined {
@@ -490,11 +511,17 @@ export class SessionIrcTransport {
 		const { message } = request;
 		if (message.to !== this.#entry.peer.primaryId)
 			return fail(message.to, "Recipient is not this session's published primary.");
-		if (!message.progress && !this.#spendWake(sender.peer.sessionId))
+		const reserveWakes = (count: number) =>
+			this.#current() && !socket.destroyed && this.#spendWakes(sender.peer.sessionId, count);
+		if (!message.progress && !(message.target && "group" in message.target) && !reserveWakes(1))
 			return fail(message.to, "Peer session wake limit reached.");
 		const role = message.actingId === sender.peer.primaryId ? "primary" : "agent";
 		try {
-			const receipt = await this.#options.receive({ ...sender.peer, actingId: message.actingId, role }, message);
+			const receipt = await this.#options.receive(
+				{ ...sender.peer, actingId: message.actingId, role },
+				message,
+				reserveWakes,
+			);
 			return (
 				parseReceipt(receipt, message.to) ?? fail(message.to, "Recipient returned an invalid delivery receipt.")
 			);
@@ -504,16 +531,17 @@ export class SessionIrcTransport {
 		}
 	}
 
-	#spendWake(sessionId: string): boolean {
+	#spendWakes(sessionId: string, count: number): boolean {
 		const now = Date.now();
 		for (const [id, budget] of this.#wakes) if (now - budget.since >= WAKE_WINDOW_MS) this.#wakes.delete(id);
+		if (count > MAX_WAKE_MESSAGES) return false;
 		const budget = this.#wakes.get(sessionId);
 		if (!budget) {
-			this.#wakes.set(sessionId, { since: now, count: 1 });
+			this.#wakes.set(sessionId, { since: now, count });
 			return true;
 		}
-		if (budget.count >= MAX_WAKE_MESSAGES) return false;
-		budget.count++;
+		if (budget.count + count > MAX_WAKE_MESSAGES) return false;
+		budget.count += count;
 		return true;
 	}
 }
