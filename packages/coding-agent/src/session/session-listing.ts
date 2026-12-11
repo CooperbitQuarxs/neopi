@@ -764,8 +764,8 @@ export interface PickerListing extends SessionListing<SessionInfo> {
  * title history.db indexes, built without reading a session file, so the
  * picker opens at once over thousands of sessions; `complete` settles with
  * the full scan, newest first, untitled empties dropped unless pinned. With
- * nothing indexed, `sessions` waits for the full scan. A missing directory
- * is empty; an unexpected enumeration failure rejects the listing.
+ * nothing indexed, `sessions` waits for the full scan. Missing directories
+ * are empty. A failed bucket does not erase sessions from readable buckets.
  */
 export async function listSessionsForPicker(
 	sessionDir: string,
@@ -774,11 +774,43 @@ export async function listSessionsForPicker(
 	siblingDirs: readonly string[] = [],
 ): Promise<PickerListing> {
 	await recoverOrphanedBackups(sessionDir, storage);
+	const { files, readError } = await scanPickerDirs([sessionDir, ...siblingDirs], storage);
+	const listing = await pickerListing(files, storage, pinnedIds, () => collectSessionsFromFiles(files, storage, true));
+	return readError === undefined ? listing : { ...listing, readError };
+}
+
+/** {@link listSessionsForPicker} across every project directory under `sessionsRoot`. */
+export async function listAllSessionsForPicker(
+	storage: SessionStorage,
+	pinnedIds: ReadonlySet<string>,
+	sessionsRoot: string = getSessionsDir(),
+): Promise<PickerListing> {
+	const entries = await readSessionDirectory(sessionsRoot, "strict");
+	// Visit real project buckets only; a directory alias could leave the sessions root.
+	const dirs = entries.filter(entry => entry.isDirectory()).map(entry => path.join(sessionsRoot, entry.name));
+	const { files, readError } = await scanPickerDirs(dirs);
+	// Realpath dedupe costs a syscall per file, so only the full scan pays it;
+	// the indexed rows keep one row per session id instead.
+	const listing = await pickerListing(files, storage, pinnedIds, async () =>
+		collectSessionsFromFiles(await dedupeRealPaths(files), storage, true),
+	);
+	return readError === undefined ? listing : { ...listing, readError };
+}
+
+async function scanPickerDirs(
+	dirs: readonly string[],
+	storage?: SessionStorage,
+): Promise<{ files: string[]; readError: string | undefined }> {
 	const files: string[] = [];
-	for (const dir of [sessionDir, ...siblingDirs]) {
-		if (storage instanceof FileSessionStorage) {
-			// Unlike the best-effort storage glob, a picker scan must report
-			// failures opening or enumerating the directory.
+	let firstError: Error | undefined;
+	for (const dir of dirs) {
+		try {
+			if (storage && !(storage instanceof FileSessionStorage)) {
+				for (const file of storage.listFilesSync(dir, "*.jsonl")) files.push(file);
+				continue;
+			}
+			// The storage glob is best effort. Enumerate explicitly so the picker
+			// can explain inaccessible buckets without losing the neighboring ones.
 			for (const entry of await readSessionDirectory(dir, "strict")) {
 				if (!entry.name.endsWith(".jsonl") || entry.name.startsWith(".")) continue;
 				if (!entry.isFile() && !entry.isSymbolicLink()) continue;
@@ -789,29 +821,12 @@ export async function listSessionsForPicker(
 				}
 				files.push(file);
 			}
-		} else {
-			try {
-				for (const file of storage.listFilesSync(dir, "*.jsonl")) files.push(file);
-			} catch (error) {
-				if (!isEnoent(error)) throw error;
-			}
+		} catch (error) {
+			if (!isEnoent(error)) firstError ??= toError(error);
 		}
 	}
-	return pickerListing(files, storage, pinnedIds, () => collectSessionsFromFiles(files, storage, true));
-}
-
-/** {@link listSessionsForPicker} across every project directory under `sessionsRoot`. */
-export async function listAllSessionsForPicker(
-	storage: SessionStorage,
-	pinnedIds: ReadonlySet<string>,
-	sessionsRoot: string = getSessionsDir(),
-): Promise<PickerListing> {
-	const files = await scanBucketFiles(sessionsRoot, "*.jsonl", "strict");
-	// Realpath dedupe costs a syscall per file, so only the full scan pays it;
-	// the indexed rows keep one row per session id instead.
-	return pickerListing(files, storage, pinnedIds, async () =>
-		collectSessionsFromFiles(await dedupeRealPaths(files), storage, true),
-	);
+	if (files.length === 0 && firstError) throw firstError;
+	return { files, readError: firstError?.message };
 }
 
 function settledListing(sessions: SessionInfo[]): PickerListing {
@@ -1498,12 +1513,8 @@ async function readSessionDirectory(dir: string, policy: "strict" | "best-effort
  * Unavailable buckets are skipped individually. Unexpected enumeration errors
  * propagate so callers can distinguish a failed scan from an empty result.
  */
-async function scanBucketFiles(
-	root: string,
-	pattern: string,
-	rootPolicy: "strict" | "best-effort" = "best-effort",
-): Promise<string[]> {
-	const entries = await readSessionDirectory(root, rootPolicy);
+async function scanBucketFiles(root: string, pattern: string): Promise<string[]> {
+	const entries = await readSessionDirectory(root, "best-effort");
 	const out: string[] = [];
 	for (const entry of entries) {
 		if (entry.isSymbolicLink() || !entry.isDirectory()) continue;

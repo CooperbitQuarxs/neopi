@@ -3430,11 +3430,15 @@ export class SelectorController {
 					undefined,
 					cfgSessionWorktreeScope.get(this.ctx.settings),
 					this.ctx.settings,
-				).catch((error: unknown) => ({ error })),
+				).catch((error: unknown) => ({
+					sessions: [],
+					complete: undefined,
+					readError: error instanceof Error ? error.message : String(error),
+				})),
 				loadPinnedSessionIds(),
 			]);
 			if (this.#openMenus.get(menu.kind) !== menu) return;
-			sessions = "error" in listing ? [] : listing.sessions;
+			sessions = listing.sessions;
 			const historyStorage = this.ctx.historyStorage;
 			const historyMatcher = historyStorage
 				? (query: string) => historyStorage.matchingSessionIds(query)
@@ -3494,9 +3498,8 @@ export class SelectorController {
 					this.ctx.applySessionPin(session.id, pinned);
 				},
 				historyMatcher,
-				// Use the picker's folder failure state even if no preliminary rows
-				// could be loaded. The all-projects scope can still be opened.
-				completeSessions: "error" in listing ? Promise.reject(listing.error) : listing.complete,
+				completeSessions: listing.complete,
+				folderReadError: listing.readError,
 				loadAllSessions: () => SessionManager.listAllForPicker(),
 				pinnedIds,
 				// Live getter so detach/newSession stays accurate; tolerant of partial

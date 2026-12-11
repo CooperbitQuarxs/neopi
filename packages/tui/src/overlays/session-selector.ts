@@ -72,6 +72,8 @@ export interface SessionSelectorEntry {
 export interface SessionListing<T extends SessionSelectorEntry = SessionSelectorEntry> {
 	sessions: T[];
 	complete?: Promise<T[]>;
+	/** A directory read failed; any rows from other directories are still valid. */
+	readError?: string;
 }
 import { shortenPath } from "../render/render-utils";
 import { formTheme } from "../chrome/form-theme";
@@ -1162,7 +1164,7 @@ class SessionList<T extends SessionSelectorEntry> implements Component {
 			source:
 				visibleCount > 0
 					? undefined
-					: (source ??
+					: ((sourceCount > 0 && source?.kind === "error" ? undefined : source) ??
 						(!filterError && sourceCount > 0 && (this.#scanTimer || this.#historyMergeTimer)
 							? { kind: "loading", message: t("overlays.session_selector.searching_sessions") }
 							: undefined)),
@@ -1679,6 +1681,7 @@ export interface SessionSelectorOptions<T extends SessionSelectorEntry = Session
 	 * preliminary subset; replaces them once it settles (see {@link SessionListing}).
 	 */
 	completeSessions?: Promise<T[]>;
+	folderReadError?: string;
 	/** Loads sessions across all projects for the all-projects scope toggle (Tab). */
 	loadAllSessions?: () => Promise<SessionListing<T>>;
 	/** Preloaded all-projects listing; cached so the first Tab toggle is instant. */
@@ -1893,7 +1896,11 @@ export class SessionSelectorComponent<T extends SessionSelectorEntry = SessionSe
 		this.#contentSlot = new Container();
 		this.#contentSlot.addChild(this.#sessionList);
 		this.addChild(this.#contentSlot);
-		this.#awaitComplete("folder", { sessions, complete: options.completeSessions });
+		this.#awaitComplete("folder", {
+			sessions,
+			complete: options.completeSessions,
+			readError: options.folderReadError,
+		});
 		if (options.allSessions) this.#awaitComplete("all", options.allSessions);
 	}
 
@@ -1912,7 +1919,7 @@ export class SessionSelectorComponent<T extends SessionSelectorEntry = SessionSe
 	/** An incomplete scan may fail without invalidating the real rows it returned. */
 	#partialError(state: ListState | undefined): string | undefined {
 		const source = this.#scopeSources[this.#scope];
-		return !state && source?.kind === "error" ? source.reason : undefined;
+		return (!state || state.kind === "noMatches") && source?.kind === "error" ? source.reason : undefined;
 	}
 
 	#scopeError(scope: SessionScope, error: unknown): ListSourceState {
@@ -1946,7 +1953,20 @@ export class SessionSelectorComponent<T extends SessionSelectorEntry = SessionSe
 	 */
 	#awaitComplete(scope: SessionScope, listing: SessionListing<T>): void {
 		const complete = listing.complete;
-		if (!complete) return;
+		const updateReadStatus = (sessions: readonly T[]) => {
+			if (listing.readError === undefined) delete this.#scopeSources[scope];
+			else if (sessions.length === 0) this.#scopeSources[scope] = this.#scopeError(scope, listing.readError);
+			else {
+				this.#scopeSources[scope] = {
+					kind: "error",
+					reason: t("overlays.session_selector.partial_list_warning", { reason: plainText(listing.readError) }),
+				};
+			}
+		};
+		if (!complete) {
+			updateReadStatus(listing.sessions);
+			return;
+		}
 		this.#scopeSources[scope] = {
 			kind: "loading",
 			message:
@@ -1961,7 +1981,7 @@ export class SessionSelectorComponent<T extends SessionSelectorEntry = SessionSe
 		};
 		void complete.then(
 			sessions => {
-				delete this.#scopeSources[scope];
+				updateReadStatus(sessions);
 				if (sessions === listing.sessions) {
 					redraw();
 					return;
@@ -2505,7 +2525,7 @@ export class SessionSelectorComponent<T extends SessionSelectorEntry = SessionSe
 		if (tabs) children.push(node("tabs", { items: SCOPE_TABS, active: this.#scope }, undefined, "scope"));
 		const message = this.#message;
 		const warning = message?.text ?? partialError;
-		if (!state && warning) {
+		if (warning && (!state || warning === partialError)) {
 			children.push(node("text", { spans: [span(warning, "error")] }, undefined, "message"));
 		}
 		if (dialog) {

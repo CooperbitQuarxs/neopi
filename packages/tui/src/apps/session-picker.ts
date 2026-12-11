@@ -22,6 +22,7 @@ export interface SessionPickerHost<T extends SessionSelectorEntry = SessionSelec
 export interface SessionPickerOptions<T extends SessionSelectorEntry = SessionSelectorEntry> {
 	/** Complete listing replacing the preliminary `sessions` once it settles. */
 	completeSessions?: Promise<T[]>;
+	folderReadError?: string;
 	allSessions?: SessionListing<T>;
 	title?: string;
 	scopeLabel?: string | false;
@@ -71,6 +72,7 @@ export async function selectSession<T extends SessionSelectorEntry>(
 					onSetPinned: host.setSessionPinned,
 					historyMatcher,
 					completeSessions: options.completeSessions,
+					folderReadError: options.folderReadError,
 					loadAllSessions: options.allowGlobalScope === false ? undefined : host.loadAllSessions,
 					allSessions: options.allSessions,
 					getTerminalRows: () => ui.terminal.rows,

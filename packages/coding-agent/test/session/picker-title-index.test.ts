@@ -3,6 +3,8 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { closeSessionIndex } from "@oh-my-pi/pi-coding-agent/session/session-index";
+import { listSessionsForPicker } from "@oh-my-pi/pi-coding-agent/session/session-listing";
+import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { getConfigRootDir, removeSyncWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
 import { getSessionsDir } from "@oh-my-pi/pi-utils/dirs";
@@ -58,6 +60,18 @@ describe("resume picker title index", () => {
 			code: "ENOTDIR",
 		});
 		expect(await SessionManager.list(cwd, folderDir)).toEqual([]);
+	});
+
+	it("keeps sessions from a readable folder when the sibling worktree cannot be read", async () => {
+		const saved = await createSession("Readable worktree session");
+		const badSibling = path.join(testAgentDir, "broken-sibling");
+		await Bun.write(badSibling, "not a directory");
+		const result = await listSessionsForPicker(path.dirname(saved), new FileSessionStorage(), new Set(), [
+			badSibling,
+		]);
+		expect(result.sessions.map(session => session.path)).toEqual([saved]);
+		expect(result.readError).toContain("broken-sibling");
+		expect((await result.complete).map(session => session.path)).toEqual([saved]);
 	});
 
 	it("distinguishes a missing sessions root from a failed all-projects picker scan", async () => {

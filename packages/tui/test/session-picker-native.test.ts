@@ -403,6 +403,28 @@ describe("session list states", () => {
 		expect(JSON.stringify(selector.describe(withoutPicker))).toContain("scan failed");
 	});
 
+	it("keeps healthy folder results and reports read failures alongside a filter miss", () => {
+		const selector = new SessionSelectorComponent(
+			[old],
+			() => {},
+			() => {},
+			{ folderReadError: "unreadable sibling" },
+		);
+		const warning = "Some session folders could not be read: unreadable sibling";
+		expect(props(selector.describe(withPicker))).toMatchObject({ selected: old.path, subtitle: warning });
+		selector.handleInput("/");
+		selector.handleInput("re:^none$");
+		selector.handleInput("\r");
+		expect(props(selector.describe(withPicker))).toMatchObject({
+			state: "ready",
+			empty: expect.stringContaining("No matching sessions"),
+			subtitle: warning,
+			selected: null,
+		});
+		expect(JSON.stringify(selector.describe(withoutPicker))).toContain(warning);
+		expect(Bun.stripANSI(selector.render(120).join("\n"))).toContain(warning);
+	});
+
 	it("withdraws delete consent when the complete scan drops its preliminary target", async () => {
 		const complete = Promise.withResolvers<SessionSelectorEntry[]>();
 		const removed: SessionSelectorEntry[] = [];
