@@ -579,6 +579,36 @@ describe("AgentsHub peer panes", () => {
 		hub.dispose();
 	});
 
+	test("a confirmed definition filter keeps its matched action visible and clickable in preferences", async () => {
+		const writes: string[] = [];
+		const { hub, type } = await createHub(new TestSettings(), {
+			saveDefinition: async (_scope, definition) => {
+				writes.push(definition.name);
+				return "/project/.omp/agents/dev.md";
+			},
+		});
+		hub.handleInput(tab);
+		expect(prefsProps(hub).focus).toBe("name");
+		hub.handleInput("/");
+		type("Save definition");
+		const picker = hub.describe(prefsCx);
+		if (picker.k !== "picker") throw new Error(`expected a picker during filtering, got ${picker.k}`);
+		const keep = picker.p?.actions?.find(action => action.id === "confirm");
+		expect(keep?.label).toBe("Keep filter");
+		hub.handleNativeEvent(prefsAction(keep!.id));
+		expect(writes).toEqual([]);
+
+		const prefs = prefsProps(hub);
+		expect(prefs.focus).toBe("save");
+		const section = prefs.sections.find(section => section.id === "actions");
+		const save = section?.rows.find(row => row.id === "save");
+		expect(save).toMatchObject({ label: "Save definition", control: { k: "action", act: "edit" } });
+		hub.handleNativeEvent(prefsAction("edit", save!.id));
+		await timers.setImmediate();
+		expect(writes).toEqual(["dev"]);
+		hub.dispose();
+	});
+
 	test("n types literally in search but creates directly from the roster or a clean definition", async () => {
 		const { hub } = await createHub(new TestSettings());
 		hub.handleInput("/");

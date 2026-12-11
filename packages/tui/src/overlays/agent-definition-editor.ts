@@ -370,7 +370,11 @@ export class AgentDefinitionEditor implements Component {
 		const sections: { id: string; title: string; rows: TspPrefsRow[] }[] = [];
 		const selected = this.selectedDetailItem;
 		let section: (typeof sections)[number] | undefined;
-		for (const item of this.#active.pickerView().items) {
+		const items = this.#active.items;
+		const matches = this.#active.pickerView().items;
+		const visible = items === matches ? undefined : new Set(matches);
+		// Section markers structure the preferences view even when they don't match the query.
+		for (const item of items) {
 			if (item.value.startsWith("group:")) {
 				const group = item.value.slice("group:".length);
 				section = {
@@ -378,15 +382,16 @@ export class AgentDefinitionEditor implements Component {
 					title: group === "actions" ? t("overlays.agent_definition_editor.author_file_section") : group,
 					rows: [],
 				};
-				sections.push(section);
 				continue;
 			}
+			if (!section || (visible && !visible.has(item))) continue;
+			if (section.rows.length === 0) sections.push(section);
 			const field = FIELD_BY_KEY.get(item.value as AgentDefinitionField);
 			const value = item.description || t("overlays.agent_definition_editor.open");
 			// A prefs `action` button draws its label whole; a long value (a prompt, a tool list) would run past the sheet.
 			const label = truncateToWidth(value, PREFS_VALUE_WIDTH);
 			const focused = item.value === selected;
-			section?.rows.push({
+			section.rows.push({
 				id: item.value,
 				label: item.label.trim(),
 				hint: focused
