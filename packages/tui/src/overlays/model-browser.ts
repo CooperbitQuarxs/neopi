@@ -24,7 +24,7 @@ import { compileMenuRegex } from "../menu-search";
 import { ScrollView } from "../components/scroll-view";
 import { type ListSourceState, type ListState, pickerListState, resolveListState } from "../components/list-state";
 import type { SgrMouseEvent } from "../mouse";
-import { replaceTabs, truncateToWidth, visibleWidth } from "../utils";
+import { replaceTabs, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "../utils";
 import { formatNumber, sanitizeText } from "@oh-my-pi/pi-utils";
 import {
 	AUTO_THINKING,
@@ -1566,7 +1566,7 @@ export class ModelBrowser implements Component {
 		const visibleCount = this.#menu.visibleItems.length;
 		if (visibleCount > 0 && !filterError) return undefined;
 		const filtered = !!this.query.trim();
-		const source = sourceCount === 0 ? this.#listSource?.() : undefined;
+		const source = sourceCount === 0 && !filterError ? this.#listSource?.() : undefined;
 		return resolveListState({
 			sourceCount,
 			visibleCount,
@@ -2075,8 +2075,15 @@ export class ModelBrowser implements Component {
 		const endIndex = startIndex + this.#windowCount;
 
 		if (state) {
-			lines.push(truncateToWidth(theme.fg(state.kind === "error" ? "error" : "muted", `  ${state.text}`), width));
-			for (let i = 1; i < this.#maxVisible; i++) lines.push("");
+			const indent = width > 2 ? "  " : "";
+			const rows = width > 0 ? wrapTextWithAnsi(state.text, width - indent.length) : [];
+			const count = Math.min(rows.length, this.#maxVisible);
+			const color = state.kind === "error" ? "error" : "muted";
+			for (let i = 0; i < count; i++) {
+				const suffix = i === count - 1 && count < rows.length ? "…" : "";
+				lines.push(theme.fg(color, truncateToWidth(`${indent}${rows[i]}${suffix}`, width)));
+			}
+			for (let i = count; i < this.#maxVisible; i++) lines.push("");
 		} else {
 			// Per-window column widths keep the metadata block aligned without
 			// scanning the entire catalog on every render.

@@ -25,12 +25,17 @@ export interface PluginItem {
 	scope?: "user" | "project";
 }
 
+interface PluginNavigationState extends SelectListNavigationState {
+	projectRegistryPath?: string;
+}
+
 export class PluginSelectorComponent extends OverlayPanel {
 	#selectList: SelectList;
 	#sheet: SelectListSheet;
 	readonly #badgesByValue = new Map<string, NonNullable<TspPickerItem["badges"]>>();
 	#loading = true;
-	#restoredSelection: string | undefined;
+	#projectRegistryPath: string | undefined;
+	#restoredSelection: Pick<PluginNavigationState, "selectedValue" | "projectRegistryPath"> | undefined;
 
 	constructor(
 		private readonly mode: "install" | "uninstall",
@@ -76,9 +81,15 @@ export class PluginSelectorComponent extends OverlayPanel {
 		});
 	}
 
-	setPlugins(marketplaceCount: number, plugins: readonly PluginItem[], installedIds: ReadonlySet<string>): void {
+	setPlugins(
+		marketplaceCount: number,
+		plugins: readonly PluginItem[],
+		installedIds: ReadonlySet<string>,
+		projectRegistryPath?: string,
+	): void {
 		const state = this.navigationSnapshot();
 		this.#loading = false;
+		this.#projectRegistryPath = projectRegistryPath;
 		this.#restoredSelection = undefined;
 		this.#badgesByValue.clear();
 		const items: SelectItem[] = plugins.map(({ plugin, marketplace, scope }) => {
@@ -130,25 +141,33 @@ export class PluginSelectorComponent extends OverlayPanel {
 		return this.#selectList;
 	}
 
-	navigationSnapshot(): SelectListNavigationState {
+	navigationSnapshot(): PluginNavigationState {
 		const state = this.#selectList.navigationState();
-		return state.selectedValue === undefined && this.#restoredSelection !== undefined
-			? { ...state, selectedValue: this.#restoredSelection }
+		if (state.selectedValue === undefined && this.#restoredSelection) return { ...state, ...this.#restoredSelection };
+		return state.selectedValue?.endsWith("#project")
+			? { ...state, projectRegistryPath: this.#projectRegistryPath }
 			: state;
 	}
 
 	restoreNavigation(snapshot: unknown): void {
 		this.#selectList.restoreNavigation(snapshot);
-		const key =
-			typeof snapshot === "object" && snapshot !== null && "selectedValue" in snapshot
-				? snapshot.selectedValue
-				: undefined;
 		this.#restoredSelection = undefined;
+		if (typeof snapshot !== "object" || snapshot === null || !("selectedValue" in snapshot)) return;
+		const key = snapshot.selectedValue;
 		if (typeof key !== "string") return;
-		if (this.#loading) this.#restoredSelection = key;
-		else if (this.mode === "uninstall" && this.#selectList.navigationState().selectedValue !== key) {
-			this.#restoredSelection = key;
-			this.#selectList.clearSelection();
+		const projectRegistryPath =
+			"projectRegistryPath" in snapshot && typeof snapshot.projectRegistryPath === "string"
+				? snapshot.projectRegistryPath
+				: undefined;
+		const projectMismatch =
+			key.endsWith("#project") && (!projectRegistryPath || projectRegistryPath !== this.#projectRegistryPath);
+		if (
+			this.#loading ||
+			(this.mode === "uninstall" && (projectMismatch || this.#selectList.navigationState().selectedValue !== key))
+		) {
+			// Keep the original identity across subsequent history visits, even when no row is selected.
+			this.#restoredSelection = { selectedValue: key, projectRegistryPath };
+			if (!this.#loading) this.#selectList.clearSelection();
 		}
 	}
 

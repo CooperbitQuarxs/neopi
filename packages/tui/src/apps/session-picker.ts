@@ -21,7 +21,7 @@ export interface SessionPickerHost<T extends SessionSelectorEntry = SessionSelec
 /** Presentation and capability controls for the standalone session picker. */
 export interface SessionPickerOptions<T extends SessionSelectorEntry = SessionSelectorEntry> {
 	/** Complete listing replacing the preliminary `sessions` once it settles. */
-	completeSessions?: Promise<T[]>;
+	completeSessions?: SessionListing<T>["complete"];
 	folderReadError?: string;
 	allSessions?: SessionListing<T>;
 	title?: string;

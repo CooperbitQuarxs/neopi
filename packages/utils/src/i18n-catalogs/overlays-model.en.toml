@@ -90,6 +90,8 @@
 "overlaysModel.controller.plugin.install_failed" = "Install failed: {error}"
 "overlaysModel.controller.plugin.installed" = "Installed {name} from {marketplace}"
 "overlaysModel.controller.plugin.installing" = "Installing {name} from {marketplace}..."
+"overlaysModel.controller.plugin.invalid_installed_registry" = "Invalid installed plugins registry: {path}"
+"overlaysModel.controller.plugin.invalid_marketplaces_registry" = "Invalid marketplaces registry: {path}"
 "overlaysModel.controller.plugin.uninstall_failed" = "Uninstall failed: {error}"
 "overlaysModel.controller.plugin.uninstalled" = "Uninstalled {plugin}"
 "overlaysModel.controller.plugin.uninstalling" = "Uninstalling {plugin}..."

@@ -1,6 +1,16 @@
 import { getMenuSearchVimMode, setMenuSearchVimMode } from "@oh-my-pi/pi-tui/components/menu-navigation";
-import { beforeAll, afterAll, describe, expect, it, beforeEach, afterEach } from "bun:test";
+import { beforeAll, afterAll, describe, expect, it, beforeEach, afterEach, vi } from "bun:test";
+import * as fs from "node:fs/promises";
+import * as path from "node:path";
+import {
+	getInstalledPluginsRegistryPath,
+	MarketplaceManager,
+	readInstalledPluginsRegistry,
+	writeInstalledPluginsRegistry,
+} from "@oh-my-pi/pi-coding-agent/extensibility/plugins/marketplace";
+import { CommandController } from "@oh-my-pi/pi-coding-agent/modes/controllers/command-controller";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
+import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { createModelBrowserSource } from "@oh-my-pi/pi-coding-agent/modes/model-browser-source";
 import { AdvisorScopeOverlayComponent, type AdvisorConfigFile } from "@oh-my-pi/pi-tui/overlays/advisor-scopes";
 import {
@@ -13,10 +23,12 @@ import type { Component, OverlayHandle, OverlayOptions, TUI } from "@oh-my-pi/pi
 import type { DescribeContext, NativeUiEvent } from "@oh-my-pi/pi-tui/native/node";
 import { ModelHubComponent, type ModelHubSource } from "@oh-my-pi/pi-tui/overlays/model-hub";
 import { PersonaConfigOverlayComponent } from "@oh-my-pi/pi-tui/overlays/persona-config";
+import { PluginSelectorComponent } from "@oh-my-pi/pi-tui/overlays/plugin-selector";
 import { SettingsSelectorComponent } from "@oh-my-pi/pi-tui/overlays/settings-selector";
 import { executeBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { initTheme } from "@oh-my-pi/pi-tui/theme";
+import * as piUtils from "@oh-my-pi/pi-utils";
 import { createInteractiveModeContext, type SessionOverrides } from "./helpers/interactive-mode-context";
 
 const theme: SettingsListTheme = {
@@ -708,6 +720,201 @@ describe("controller menu timeline", () => {
 		expect(h.focused()).toBe(prompt);
 		expect(h.overlayStack).toHaveLength(2);
 		expect(h.status).toEqual(["Finish or cancel the prompt first"]);
+	});
+});
+
+describe("plugin picker controller", () => {
+	let temp: piUtils.TempDir;
+	let originalProject: string;
+	let projectA: string;
+	let projectB: string;
+	let marketplacesPath: string;
+	const id = "shared@shop";
+	const projectRegistry = (cwd: string) =>
+		path.join(cwd, piUtils.getConfigDirName(), "plugins", "installed_plugins.json");
+
+	beforeEach(async () => {
+		originalProject = piUtils.getProjectDir();
+		temp = piUtils.TempDir.createSync("@pi-plugin-picker-");
+		projectA = temp.join("project-a");
+		projectB = temp.join("project-b");
+		marketplacesPath = temp.join("marketplaces.json");
+		vi.spyOn(piUtils, "getPluginsDir").mockReturnValue(temp.join("user-plugins"));
+		vi.spyOn(piUtils, "getMarketplacesRegistryPath").mockReturnValue(marketplacesPath);
+		await fs.mkdir(path.dirname(projectRegistry(projectA)), { recursive: true });
+		await fs.mkdir(path.dirname(projectRegistry(projectB)), { recursive: true });
+		piUtils.setProjectDir(projectA);
+	});
+
+	afterEach(() => {
+		vi.restoreAllMocks();
+		piUtils.setProjectDir(originalProject);
+		temp.removeSync();
+	});
+
+	function pluginPicker(ctx: InteractiveModeContext): PluginSelectorComponent {
+		const picker = ctx.editorContainer.children[0];
+		if (!(picker instanceof PluginSelectorComponent)) throw new Error("Expected mounted plugin picker");
+		return picker;
+	}
+
+	it.each(["project", "user"] as const)("restores a %s uninstall target safely after /move", async scope => {
+		const userRegistry = getInstalledPluginsRegistryPath();
+		const install = (registry: string, scope: "user" | "project", version: string) =>
+			writeInstalledPluginsRegistry(registry, {
+				version: 2,
+				plugins: {
+					[id]: [
+						{
+							scope,
+							version,
+							installPath: temp.join(`install-${version}`),
+							installedAt: "2026-01-01T00:00:00Z",
+							lastUpdated: "2026-01-01T00:00:00Z",
+						},
+					],
+				},
+			});
+		await install(projectRegistry(projectA), "project", "1.0.0");
+		await install(projectRegistry(projectB), "project", "2.0.0");
+		await install(userRegistry, "user", "3.0.0");
+
+		const h = harness();
+		const { ctx } = h;
+		Object.assign(ctx.editor, {
+			addToHistory: () => {},
+			setActionKeys: () => {},
+			clearCustomKeyHandlers: () => {},
+			setCustomKeyHandler: () => {},
+			spaceHold: {},
+		});
+		ctx.dictationSpaceHold = () => ({ enabled: () => false, onStart: () => {}, onEnd: () => {} });
+		ctx.navigateMenuHistory = direction => h.controller.navigateMenuHistory(direction);
+		new InputController(ctx).setupKeyHandlers();
+		const press = (data: string) => {
+			for (const listener of h.inputListeners) if (listener(data)?.consume) return;
+			h.focused()?.handleInput?.(data);
+		};
+
+		// Exercise the real /move dispatch and relocation; isolate its session and workspace effects.
+		ctx.sessionManager.setCwdWithoutRelocation(projectA);
+		ctx.session.moveSession = async cwd => ctx.sessionManager.setCwdWithoutRelocation(cwd);
+		ctx.applyCwdChange = async cwd => {
+			piUtils.setProjectDir(cwd);
+			return true;
+		};
+		ctx.withBtwSessionMove = operation => operation();
+		const commands = new CommandController(ctx);
+		ctx.handleMoveCommand = target => commands.handleMoveCommand(target);
+
+		const open = vi.spyOn(h.controller, "showPluginSelector");
+		const uninstall = vi.spyOn(MarketplaceManager.prototype, "uninstallPlugin");
+		await h.controller.showPluginSelector("uninstall");
+		const initial = pluginPicker(ctx).getSelectList();
+		initial.setSelectedValue(`${id}#${scope}`);
+		press("\x1b");
+		await Promise.resolve();
+		expect(ctx.editorContainer.children).toHaveLength(0);
+		expect(await executeBuiltinSlashCommand(`/move "${projectB}"`, { ctx })).toBe(true);
+		expect(piUtils.getProjectDir()).toBe(projectB);
+
+		const revisit = async () => {
+			const previousCount = open.mock.calls.length;
+			press("\x0f"); // Ctrl+O
+			expect(open).toHaveBeenCalledTimes(previousCount + 1);
+			await open.mock.results.at(-1)?.value;
+			const list = pluginPicker(ctx).getSelectList();
+			expect(list.items.map(item => item.label)).toEqual(["shared@2.0.0 [project]", "shared@3.0.0 [user]"]);
+			return list;
+		};
+
+		let restored = await revisit();
+		if (scope === "project") {
+			for (let visit = 0; visit < 2; visit++) {
+				press("\r");
+				await uninstall.mock.results.at(-1)?.value;
+				expect(uninstall).not.toHaveBeenCalled();
+				expect(restored.getSelectedItem()).toBeNull();
+				if (visit === 0) {
+					press("\x1b");
+					await Promise.resolve();
+					restored = await revisit();
+				}
+			}
+			expect((await readInstalledPluginsRegistry(projectRegistry(projectB))).plugins[id]?.[0]?.version).toBe(
+				"2.0.0",
+			);
+			press("\x1b[B"); // Explicitly select B's project row.
+			expect(restored.getSelectedItem()?.label).toBe("shared@2.0.0 [project]");
+		} else {
+			expect(restored.getSelectedItem()?.label).toBe("shared@3.0.0 [user]");
+		}
+
+		press("\r");
+		expect(uninstall).toHaveBeenCalledTimes(1);
+		await uninstall.mock.results.at(-1)?.value;
+		expect((await readInstalledPluginsRegistry(projectRegistry(projectA))).plugins[id]?.[0]?.version).toBe("1.0.0");
+		const projectInstall = (await readInstalledPluginsRegistry(projectRegistry(projectB))).plugins[id]?.[0];
+		const userInstall = (await readInstalledPluginsRegistry(userRegistry)).plugins[id]?.[0];
+		if (scope === "project") {
+			expect(projectInstall).toBeUndefined();
+			expect(userInstall?.version).toBe("3.0.0");
+		} else {
+			expect(projectInstall?.version).toBe("2.0.0");
+			expect(userInstall).toBeUndefined();
+		}
+	});
+
+	it.each([
+		["user install registry JSON", "uninstall", "user", "{broken", "Invalid installed plugins registry"],
+		[
+			"project install registry entries",
+			"uninstall",
+			"project",
+			'{"version":2,"plugins":{"shared@shop":[null]}}',
+			"Invalid installed plugins registry",
+		],
+		[
+			"marketplace registry schema",
+			"install",
+			"marketplaces",
+			'{"version":1,"marketplaces":{}}',
+			"Invalid marketplaces registry",
+		],
+	] as const)("shows a loader error for malformed %s", async (_label, mode, source, content, reason) => {
+		const registry =
+			source === "user"
+				? getInstalledPluginsRegistryPath()
+				: source === "project"
+					? projectRegistry(projectA)
+					: marketplacesPath;
+		await Bun.write(registry, content);
+		const h = harness();
+		await h.controller.showPluginSelector(mode);
+		const picker = pluginPicker(h.ctx);
+		const screen = Bun.stripANSI(picker.render(200).join("\n"));
+		expect(screen).toContain(`Error: ${reason}`);
+		expect(screen).not.toContain("No plugins installed yet");
+		expect(screen).not.toContain("Add a marketplace first");
+		const native = picker.describe({
+			cols: 100,
+			dark: true,
+			reduceMotion: false,
+			supports: () => true,
+			feature: () => true,
+		});
+		expect(native?.c?.[0]).toMatchObject({ p: { state: "error", message: expect.stringContaining(reason) } });
+	});
+
+	it.each([
+		["uninstall", "No plugins installed yet"],
+		["install", "Add a marketplace first"],
+	] as const)("shows first-use guidance in %s mode when the registries do not exist", async (mode, guidance) => {
+		const h = harness();
+		await h.controller.showPluginSelector(mode);
+		const screen = Bun.stripANSI(pluginPicker(h.ctx).render(200).join("\n"));
+		expect(screen).toContain(guidance);
+		expect(screen).not.toContain("Error:");
 	});
 });
 

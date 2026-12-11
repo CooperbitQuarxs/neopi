@@ -90,6 +90,8 @@
 "overlaysModel.controller.plugin.install_failed" = "No se pudo instalar: {error}"
 "overlaysModel.controller.plugin.installed" = "Se instaló {name} desde {marketplace}"
 "overlaysModel.controller.plugin.installing" = "Instalando {name} desde {marketplace}..."
+"overlaysModel.controller.plugin.invalid_installed_registry" = "Registro de complementos instalados no válido: {path}"
+"overlaysModel.controller.plugin.invalid_marketplaces_registry" = "Registro de mercados no válido: {path}"
 "overlaysModel.controller.plugin.uninstall_failed" = "No se pudo desinstalar: {error}"
 "overlaysModel.controller.plugin.uninstalled" = "Se desinstaló {plugin}"
 "overlaysModel.controller.plugin.uninstalling" = "Desinstalando {plugin}..."

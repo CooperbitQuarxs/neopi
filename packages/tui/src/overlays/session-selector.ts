@@ -63,17 +63,20 @@ export interface SessionSelectorEntry {
 	parentSessionPath?: string;
 }
 
+export interface SessionListingResult<T extends SessionSelectorEntry = SessionSelectorEntry> {
+	sessions: T[];
+	/** A read failed; the rows that were successfully read are still valid. */
+	readError?: string;
+}
+
 /**
  * One picker scope's rows, possibly in two passes: `sessions` show at once
  * (e.g. rows built from a title index), and `complete` settles with the full
  * listing that replaces them, keeping the query, the selected session, and
  * deletes/renames made meanwhile.
  */
-export interface SessionListing<T extends SessionSelectorEntry = SessionSelectorEntry> {
-	sessions: T[];
-	complete?: Promise<T[]>;
-	/** A directory read failed; any rows from other directories are still valid. */
-	readError?: string;
+export interface SessionListing<T extends SessionSelectorEntry = SessionSelectorEntry> extends SessionListingResult<T> {
+	complete?: Promise<SessionListingResult<T>>;
 }
 import { shortenPath } from "../render/render-utils";
 import { formTheme } from "../chrome/form-theme";
@@ -1680,7 +1683,7 @@ export interface SessionSelectorOptions<T extends SessionSelectorEntry = Session
 	 * Complete folder listing when the constructor's `sessions` are a
 	 * preliminary subset; replaces them once it settles (see {@link SessionListing}).
 	 */
-	completeSessions?: Promise<T[]>;
+	completeSessions?: SessionListing<T>["complete"];
 	folderReadError?: string;
 	/** Loads sessions across all projects for the all-projects scope toggle (Tab). */
 	loadAllSessions?: () => Promise<SessionListing<T>>;
@@ -1949,22 +1952,23 @@ export class SessionSelectorComponent<T extends SessionSelectorEntry = SessionSe
 
 	/**
 	 * Replace `scope`'s preliminary rows with `listing.complete` once it
-	 * settles. A failed scan keeps the preliminary rows and reports the error.
+	 * settles. A rejected scan keeps the preliminary rows; a completed scan
+	 * replaces them even if it could not read some or all of the transcripts.
 	 */
 	#awaitComplete(scope: SessionScope, listing: SessionListing<T>): void {
 		const complete = listing.complete;
-		const updateReadStatus = (sessions: readonly T[]) => {
-			if (listing.readError === undefined) delete this.#scopeSources[scope];
-			else if (sessions.length === 0) this.#scopeSources[scope] = this.#scopeError(scope, listing.readError);
+		const updateReadStatus = ({ sessions, readError }: SessionListingResult<T>) => {
+			if (readError === undefined) delete this.#scopeSources[scope];
+			else if (sessions.length === 0) this.#scopeSources[scope] = this.#scopeError(scope, readError);
 			else {
 				this.#scopeSources[scope] = {
 					kind: "error",
-					reason: t("overlays.session_selector.partial_list_warning", { reason: plainText(listing.readError) }),
+					reason: t("overlays.session_selector.partial_list_warning", { reason: plainText(readError) }),
 				};
 			}
 		};
 		if (!complete) {
-			updateReadStatus(listing.sessions);
+			updateReadStatus(listing);
 			return;
 		}
 		this.#scopeSources[scope] = {
@@ -1980,8 +1984,9 @@ export class SessionSelectorComponent<T extends SessionSelectorEntry = SessionSe
 			if (!this.#closed && scope === this.#scope) this.#onRequestRender?.();
 		};
 		void complete.then(
-			sessions => {
-				updateReadStatus(sessions);
+			result => {
+				const { sessions } = result;
+				updateReadStatus(result);
 				if (sessions === listing.sessions) {
 					redraw();
 					return;

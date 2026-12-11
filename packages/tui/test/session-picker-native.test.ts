@@ -6,7 +6,11 @@ import { OverlayPanel } from "../src/chrome/overlay-box";
 import { TextFormField } from "../src/components/form";
 import type { DescribeContext, NativeNode } from "../src/native/node";
 import { type HistorySearchEntry, HistorySearchComponent } from "../src/overlays/history-search";
-import { type SessionSelectorEntry, SessionSelectorComponent } from "../src/overlays/session-selector";
+import {
+	type SessionListingResult,
+	type SessionSelectorEntry,
+	SessionSelectorComponent,
+} from "../src/overlays/session-selector";
 import { initTheme } from "../src/theme";
 
 const withPicker: DescribeContext = {
@@ -364,7 +368,7 @@ describe("session list states", () => {
 
 	it("settles a loading preliminary folder list even when it completes with the same empty array", async () => {
 		const sessions: SessionSelectorEntry[] = [];
-		const complete = Promise.withResolvers<SessionSelectorEntry[]>();
+		const complete = Promise.withResolvers<SessionListingResult>();
 		const selector = new SessionSelectorComponent(
 			sessions,
 			() => {},
@@ -372,13 +376,13 @@ describe("session list states", () => {
 			{ completeSessions: complete.promise },
 		);
 		expectState(selector, "Loading sessions in the current folder…", "loading");
-		complete.resolve(sessions);
+		complete.resolve({ sessions });
 		await complete.promise;
 		expectState(selector, "No sessions in current folder. Send a message to save a session here.");
 	});
 
 	it("keeps preliminary rows usable and reports a partial failure only in its own scope", async () => {
-		const complete = Promise.withResolvers<SessionSelectorEntry[]>();
+		const complete = Promise.withResolvers<SessionListingResult>();
 		const ready = [old];
 		const selector = new SessionSelectorComponent(
 			ready,
@@ -410,7 +414,7 @@ describe("session list states", () => {
 			() => {},
 			{ folderReadError: "unreadable sibling" },
 		);
-		const warning = "Some session folders could not be read: unreadable sibling";
+		const warning = "Some sessions could not be read: unreadable sibling";
 		expect(props(selector.describe(withPicker))).toMatchObject({ selected: old.path, subtitle: warning });
 		selector.handleInput("/");
 		selector.handleInput("re:^none$");
@@ -426,7 +430,7 @@ describe("session list states", () => {
 	});
 
 	it("withdraws delete consent when the complete scan drops its preliminary target", async () => {
-		const complete = Promise.withResolvers<SessionSelectorEntry[]>();
+		const complete = Promise.withResolvers<SessionListingResult>();
 		const removed: SessionSelectorEntry[] = [];
 		const selector = new SessionSelectorComponent(
 			[old],
@@ -442,9 +446,9 @@ describe("session list states", () => {
 		);
 		selector.handleNativeEvent({ type: "action", key: "", act: "delete", mods: [] });
 		expect(props(selector.describe(withPicker)).confirm?.act).toBe("delete-confirm");
-		complete.resolve([]);
+		complete.resolve({ sessions: [], readError: "transcript inaccessible" });
 		await complete.promise;
-		expectState(selector, "No sessions in current folder. Send a message to save a session here.");
+		expectState(selector, "Error: Could not list sessions in the current folder: transcript inaccessible", "error");
 		selector.handleNativeEvent({ type: "action", key: "", act: "delete-confirm", mods: [] });
 		expect(removed).toEqual([]);
 	});

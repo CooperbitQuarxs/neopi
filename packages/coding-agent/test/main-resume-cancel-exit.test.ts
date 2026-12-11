@@ -83,7 +83,7 @@ describe("runRootCommand — startup --resume picker cancellation", () => {
 				vi.spyOn(SessionManager, "listForPicker").mockRejectedValueOnce(new Error("folder is unreadable"));
 				vi.spyOn(SessionManager, "listAllForPicker").mockResolvedValueOnce({
 					sessions: [],
-					complete: Promise.resolve([]),
+					complete: Promise.resolve({ sessions: [] }),
 				});
 			}
 

@@ -3133,7 +3133,7 @@ describe("ModelHub", () => {
 			expect(rendered).toContain("custom-provider/glm-5.2");
 		});
 
-		test("keeps the provider scope when the query has no matches anywhere", () => {
+		test("keeps the provider scope and its recovery hint visible at 80 columns", () => {
 			const openrouterGlm = makeModel("openrouter", "z-ai/glm-5.2");
 			const customGlm = makeModel("custom-provider", "glm-5.2");
 			const { hub } = createHub({ models: [openrouterGlm, customGlm] });
@@ -3149,7 +3149,9 @@ describe("ModelHub", () => {
 			for (const ch of "does-not-exist") hub.handleInput(ch);
 			hub.handleInput("\n");
 
-			const rendered = normalize(hub.render(220));
+			const rows = hub.render(80);
+			expect(rows.every(line => Bun.stringWidth(line) <= 80)).toBe(true);
+			const rendered = normalize(rows.map(line => stripVTControlCharacters(line).split("│")[2] ?? ""));
 			expect(rendered).toContain("No matching models in openrouter");
 			expect(rendered).toContain("switch to All models");
 		});

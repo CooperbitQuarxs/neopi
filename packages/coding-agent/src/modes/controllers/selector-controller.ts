@@ -2754,15 +2754,17 @@ export class SelectorController {
 		if (!selector) return;
 
 		try {
+			const projectRegistryPath = (await resolveActiveProjectRegistryPath(getProjectDir())) ?? undefined;
+			const readOptions = { strict: true };
 			manager = new MarketplaceManager({
 				marketplacesRegistryPath: getMarketplacesRegistryPath(),
 				installedRegistryPath: getInstalledPluginsRegistryPath(),
-				projectInstalledRegistryPath: (await resolveActiveProjectRegistryPath(getProjectDir())) ?? undefined,
+				projectInstalledRegistryPath: projectRegistryPath,
 				marketplacesCacheDir: getMarketplacesCacheDir(),
 				pluginsCacheDir: getPluginsCacheDir(),
 				clearPluginRootsCache: clearPluginRootsAndCaches,
 			});
-			const installed = await manager.listInstalledPlugins();
+			const installed = await manager.listInstalledPlugins(readOptions);
 			if (this.#openMenus.get(menu.kind) !== menu) return;
 			if (mode === "uninstall") {
 				const items: PluginItem[] = installed.map(plugin => {
@@ -2776,14 +2778,14 @@ export class SelectorController {
 						scope: plugin.scope,
 					};
 				});
-				selector.setPlugins(0, items, installedIds);
+				selector.setPlugins(0, items, installedIds, projectRegistryPath);
 			} else {
 				installedIds = new Set(installed.map(plugin => plugin.id));
-				const marketplaces = await manager.listMarketplaces();
+				const marketplaces = await manager.listMarketplaces(readOptions);
 				const items: PluginItem[] = [];
 				for (const marketplace of marketplaces) {
 					if (this.#openMenus.get(menu.kind) !== menu) return;
-					const plugins = await manager.listAvailablePlugins(marketplace.name);
+					const plugins = await manager.listAvailablePlugins(marketplace.name, readOptions);
 					for (const plugin of plugins) items.push({ plugin, marketplace: marketplace.name });
 				}
 				if (this.#openMenus.get(menu.kind) !== menu) return;

@@ -118,13 +118,14 @@ describe("plugin picker activation policy", () => {
 		const plugin = { name: "shared" };
 		const user = { plugin, marketplace: "shop", scope: "user" } as const;
 		const project = { plugin, marketplace: "shop", scope: "project" } as const;
+		const projectRegistry = "/project/.omp/plugins/installed_plugins.json";
 		const uninstalled: Array<string | undefined> = [];
 		const callbacks = {
 			onSelect: (_name: string, _marketplace: string, scope?: string) => uninstalled.push(scope),
 			onCancel: () => {},
 		};
 		const original = new PluginSelectorComponent("uninstall", callbacks);
-		original.setPlugins(1, [user, project], new Set());
+		original.setPlugins(1, [user, project], new Set(), projectRegistry);
 		original.getSelectList().setFilter("shop");
 		original.getSelectList().setSelectedValue("shared@shop#project");
 
@@ -135,7 +136,7 @@ describe("plugin picker activation policy", () => {
 
 		const restored = new PluginSelectorComponent("uninstall", callbacks);
 		restored.restoreNavigation(pending.navigationSnapshot());
-		restored.setPlugins(1, [user, project], new Set());
+		restored.setPlugins(1, [user, project], new Set(), projectRegistry);
 		expect(restored.getSelectList().getFilter()).toBe("shop");
 		restored.getSelectList().handleInput("\r");
 		expect(uninstalled).toEqual(["project"]);
@@ -151,7 +152,7 @@ describe("plugin picker activation policy", () => {
 			onCancel: () => {},
 		};
 		const original = new PluginSelectorComponent("uninstall", callbacks);
-		original.setPlugins(1, [project, user], new Set());
+		original.setPlugins(1, [project, user], new Set(), "/project/.omp/plugins/installed_plugins.json");
 		const restored = new PluginSelectorComponent("uninstall", callbacks);
 		restored.restoreNavigation(original.navigationSnapshot());
 		restored.setPlugins(1, [user], new Set());

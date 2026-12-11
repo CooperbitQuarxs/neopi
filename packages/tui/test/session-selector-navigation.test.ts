@@ -6,6 +6,7 @@ import {
 	SessionSelectorComponent,
 	type SessionSelectorEntry,
 	type SessionListing,
+	type SessionListingResult,
 } from "../src/overlays/session-selector";
 import type { DescribeContext } from "../src/native/node";
 import { initTheme } from "../src/theme";
@@ -210,7 +211,7 @@ describe("session selector Vim navigation and safe history", () => {
 	});
 
 	it("keeps completed rows across hidden-menu and fresh-instance history returns without repainting the old menu", async () => {
-		const complete = Promise.withResolvers<SessionSelectorEntry[]>();
+		const complete = Promise.withResolvers<SessionListingResult>();
 		const repaint = vi.fn();
 		const selector = new SessionSelectorComponent(
 			sessions.slice(0, 2),
@@ -230,7 +231,7 @@ describe("session selector Vim navigation and safe history", () => {
 			const saved = selector.navigationSnapshot();
 			selector.leaveMenu();
 			const rendersBeforeCompletion = repaint.mock.calls.length;
-			complete.resolve(sessions.slice());
+			complete.resolve({ sessions: sessions.slice() });
 			await complete.promise;
 			expect(repaint).toHaveBeenCalledTimes(rendersBeforeCompletion);
 			for (const current of [selector, reopened]) {
@@ -261,7 +262,7 @@ describe("session selector Vim navigation and safe history", () => {
 		history.title = "Buried prompt";
 		const fuzzy = rows.at(-1)!;
 		fuzzy.title = "a b c";
-		const complete = Promise.withResolvers<SessionSelectorEntry[]>();
+		const complete = Promise.withResolvers<SessionListingResult>();
 		const repaint = vi.fn();
 		const selector = new SessionSelectorComponent(
 			rows.slice(0, 2),
@@ -286,7 +287,7 @@ describe("session selector Vim navigation and safe history", () => {
 			const saved = selector.navigationSnapshot();
 			selector.leaveMenu();
 			const rendersBeforeCompletion = repaint.mock.calls.length;
-			complete.resolve(rows);
+			complete.resolve({ sessions: rows });
 			await complete.promise;
 			expect(repaint).toHaveBeenCalledTimes(rendersBeforeCompletion);
 
