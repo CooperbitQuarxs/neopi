@@ -1655,15 +1655,14 @@ export class PersonaConfigOverlayComponent implements Component {
 
 	/**
 	 * A pending generated draft may move only between pages showing that same draft; never leave or rewind it.
-	 * A snapshot of a draft that was since saved or discarded is never restorable.
+	 * History can cross saved or discarded drafts without restoring their data.
 	 */
 	menuHistoryBlockedReason(snapshot: unknown): string | undefined {
 		const state =
 			typeof snapshot === "object" && snapshot !== null ? (snapshot as PersonaNavigationSnapshot) : undefined;
+		if (this.#generatedDraft === undefined && state?.generatedDraft !== undefined) return undefined;
 		const otherScope = state && this.#otherScopeReason(state);
 		if (otherScope) return otherScope;
-		if (state?.generatedDraft !== undefined && state.generatedDraft !== this.#generatedDraft)
-			return t("overlaysModel.personaConfig.historyRetiredDraft");
 		if (this.#generatedDraft === undefined) return undefined;
 		if (
 			state?.generatedDraft === this.#generatedDraft &&
@@ -1721,13 +1720,18 @@ export class PersonaConfigOverlayComponent implements Component {
 		this.#restoringNavigation = true;
 		this.#keys.reset();
 		try {
+			this.#pendingDelete = null;
+			this.#closeArmed = false;
+			if (state.generatedDraft !== undefined && state.generatedDraft !== this.#generatedDraft) {
+				// Move through the retired history entry using the current document, never its old fields or indexes.
+				this.#showList();
+				return;
+			}
 			this.#doc = structuredClone(state.doc);
 			this.#generatedDraft = state.generatedDraft;
 			this.#listStates.clear();
 			for (const [key, value] of state.lists ?? []) this.#listStates.set(key, structuredClone(value));
 			this.#dirty = state.dirty;
-			this.#pendingDelete = null;
-			this.#closeArmed = false;
 			this.#entryIndex = state.context.entryIndex;
 			this.#creation = state.context.creation;
 			const index = state.context.entryIndex;

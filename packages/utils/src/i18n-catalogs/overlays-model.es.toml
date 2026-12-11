@@ -1569,7 +1569,6 @@
 "overlaysModel.personaConfig.historyGeneratedDraft" = "Guarda o descarta el borrador generado antes de salir."
 "overlaysModel.personaConfig.historyOtherEditor" = "Esta entrada del historial pertenece a otro editor."
 "overlaysModel.personaConfig.historyOtherScope" = "Esta entrada del historial pertenece a la configuración {scope}. Vuelve a abrir el editor en ese ámbito."
-"overlaysModel.personaConfig.historyRetiredDraft" = "Esta entrada del historial muestra un borrador generado que ya se guardó o descartó."
 "overlaysModel.personaConfig.inheritToTasks" = "Heredar en tareas"
 "overlaysModel.personaConfig.inheritValue" = "Heredar en tareas: {state}"
 "overlaysModel.personaConfig.inline" = "en línea"

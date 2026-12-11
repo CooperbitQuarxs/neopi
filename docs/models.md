@@ -1068,10 +1068,10 @@ An empty description hides the text without restoring the default.
 
 The `agent-author` role supplies the model and reasoning effort when you generate a persona, live persona,
 personality, agent definition, or advisor. When unassigned, it inherits the Default role.
-A provider-qualified assignment does not switch providers if that route is unavailable. Agent and advisor drafts
-need a model that can call tools; if the role's model cannot, choose a different author model rather than
-expecting an automatic fallback. In offline mode, both the author and any Auto effort classifier stay on the
-current session's provider.
+A provider-qualified assignment does not switch providers if that route is unavailable, even if the
+provider's catalog no longer lists the model. Agent and advisor drafts need a model that can call tools.
+If the role's model cannot, choose a different author model. In offline mode, both the author and any
+Auto effort classifier stay on the current session's provider.
 **Change model & effort for this run** remembers the last successful override for each kind of draft in the
 current session, but the next run starts with Agent author again. Generating a draft does not save it or make it active.
 

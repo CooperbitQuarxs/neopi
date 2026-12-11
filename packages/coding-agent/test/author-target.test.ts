@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import * as ai from "@oh-my-pi/pi-ai";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
@@ -10,6 +11,7 @@ import { getAuthorModels, previewAuthorTarget, resolveAuthorTarget } from "../sr
 import { ModelRegistry } from "../src/config/model-registry";
 import { cfgEnabledModels } from "../src/config/model-settings";
 import { Settings, resetSettingsForTest } from "../src/config/settings";
+import { createDefinitionGenerator } from "../src/task/definition-generation";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 
 function reasoningModel(id: string, provider = "test"): Model {
@@ -126,7 +128,7 @@ describe("author target resolution", () => {
 		await expect(resolveAuthorTarget(options(), undefined, "brief")).rejects.toThrow();
 	});
 
-	test("a qualified assignment cannot be shadowed by another provider after credential loss", async () => {
+	test("a qualified assignment cannot be shadowed after credential loss or removal from the catalog", async () => {
 		const storage = createInMemoryAuthStorage();
 		try {
 			const registry = new ModelRegistry(storage, path.join(dir, "models.yml"), { settings });
@@ -165,6 +167,42 @@ describe("author target resolution", () => {
 			settings.setModelRole("agent-author", "@default");
 			settings.setModelRole("default", id);
 			await expect(resolveAuthorTarget(scoped, undefined, "brief")).rejects.toThrow("Default role");
+
+			// A cold discovery cache keeps the qualified provider namespace but no longer has the saved row.
+			registry.unregisterProvider("author-bound");
+			registry.registerProvider("author-bound", {
+				api: "openai-completions",
+				baseUrl: "https://example.test/v1",
+				apiKey: "fixture-config-key",
+				fetchDynamicModels: async () => [],
+			});
+			expect(registry.hasProvider("author-bound")).toBe(true);
+			expect(registry.getProviderModels("author-bound")).toEqual([]);
+			expect(registry.getAvailable().some(model => model.provider === "author-mirror" && model.id === id)).toBe(
+				true,
+			);
+			settings.setModelRole("agent-author", id);
+			vi.spyOn(registry, "refresh").mockResolvedValue(undefined);
+			const dispatch = vi.spyOn(ai, "completeSimple").mockRejectedValue(new Error("Unintended author dispatch"));
+			const generator = createDefinitionGenerator<{ description: string }>({
+				settings,
+				modelRegistry: registry,
+				cwd: dir,
+				schema: () => ({ type: "object", properties: { description: { type: "string" } } }),
+				systemPrompt: () => "Return one definition.",
+				requestPrompt: request => request.comment ?? "",
+			});
+			try {
+				const result = await generator
+					.generate({ definition: {}, target: "description", comment: "Private brief" })
+					.catch((error: unknown) => error);
+				expect(dispatch).not.toHaveBeenCalled();
+				expect(result).toBeInstanceOf(Error);
+				expect(result).toMatchObject({ message: expect.stringContaining("has no available model") });
+			} finally {
+				generator.dispose();
+			}
+
 			settings.setModelRole("agent-author", `author-mirror/${id}`);
 			expect(await resolveAuthorTarget(scoped, undefined, "brief")).toMatchObject({
 				model: { provider: "author-mirror", id },

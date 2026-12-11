@@ -776,11 +776,11 @@ describe("persona generation through the author panel", () => {
 		h.press("s");
 		await Bun.sleep(0);
 		expect(h.saved.at(-1)?.entries.map(item => item.content)).toContain("Generated personality.");
-		const retired = t("overlaysModel.personaConfig.historyRetiredDraft");
 		expect(h.overlay.menuHistoryBlockedReason(undefined)).toBeUndefined();
-		expect(h.overlay.menuHistoryBlockedReason(draft)).toBe(retired);
+		expect(h.overlay.menuHistoryBlockedReason(draft)).toBeUndefined();
 		h.overlay.restoreNavigation(draft);
 		const after = h.overlay.navigationSnapshot();
+		expect(after.context.screen).toBe("list");
 		expect(after.generatedDraft).toBeUndefined();
 		expect(after.dirty).toBe(false);
 	});
@@ -803,7 +803,7 @@ describe("persona generation through the author panel", () => {
 		const state = fresh.overlay.navigationSnapshot();
 		expect(state.doc.entries.map(item => item.name)).toEqual(["work"]);
 		expect(state.dirty).toBe(false);
-		expect(fresh.frame()).toContain(t("overlaysModel.personaConfig.historyRetiredDraft"));
+		expect(state.context.screen).toBe("list");
 	});
 
 	it("rejects restoring a snapshot into another scope or editor variant", () => {

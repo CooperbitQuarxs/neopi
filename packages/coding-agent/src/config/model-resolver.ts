@@ -1574,7 +1574,7 @@ export interface ResolvedModelRoleValue {
 	warning: string | undefined;
 }
 
-/** Bind a concrete qualified pattern to its catalog identity before consulting a restricted pool. */
+/** Reserve known provider namespaces and bind qualified patterns before consulting a restricted pool. */
 function matchCatalogQualifiedRolePattern(
 	pattern: string,
 	available: Model<Api>[],
@@ -1585,14 +1585,18 @@ function matchCatalogQualifiedRolePattern(
 	if (slash <= 0 || isRegexSelectorPattern(pattern) || isGlobSelectorPattern(pattern)) return undefined;
 	const provider = pattern.slice(0, slash).toLowerCase();
 	const catalog = providerCatalog(provider);
-	const intended = parseModelPattern(pattern, catalog, preferences).model;
-	if (!intended) return undefined;
-	// Reparse within that provider to retain supported wire aliases and gateway routes, but
-	// never let the restricted pool reinterpret this reference as another provider's raw id.
-	const sameProvider = available.filter(model => model.provider.toLowerCase() === provider);
-	const resolved = parseModelPattern(pattern, sameProvider, preferences);
-	if (resolved.model && formatModelStringWithRouting(resolved.model) === formatModelStringWithRouting(intended))
-		return resolved;
+	// An empty discovery catalog still owns its namespace. Only an unknown prefix may be a raw id.
+	if (catalog.length === 0 && !providerEntry(provider) && !preferences?.isKnownProvider?.(provider)) return undefined;
+	if (catalog.length > 0) {
+		const intended = parseModelPattern(pattern, catalog, preferences).model;
+		if (intended) {
+			// Reparse within the provider to retain its wire aliases and gateway routes.
+			const sameProvider = available.filter(model => model.provider.toLowerCase() === provider);
+			const resolved = parseModelPattern(pattern, sameProvider, preferences);
+			if (resolved.model && formatModelStringWithRouting(resolved.model) === formatModelStringWithRouting(intended))
+				return resolved;
+		}
+	}
 	return { model: undefined, thinkingLevel: undefined, explicitThinkingLevel: false, warning: undefined };
 }
 

@@ -24,9 +24,9 @@ import { cfgOffline } from "./auxiliary-model-policy";
 import { type EffortDecision, type EffortOrigin, type EffortSelection, resolveImplicitEffort } from "./effort-policy";
 import type { ModelRegistry } from "./model-registry";
 import {
+	disabledProviderIds,
 	filterAvailableModelsByEnabledPatterns,
 	formatModelStringWithRouting,
-	getModelMatchPreferences,
 	pickDefaultAvailableModel,
 	resolveExactModelIdentity,
 	resolveModelRoleValue,
@@ -109,9 +109,12 @@ function planRole(options: AuthorTargetOptions, pool: Model<Api>[], startupModel
 		[DEFAULT_MODEL_ROLE_ALIAS, formatModelRoleAlias("default"), `${LEGACY_MODEL_ROLE_ALIAS_PREFIX}default`].includes(
 			configured,
 		);
+	const disabled = disabledProviderIds(settings);
 	const resolved = resolveModelRoleValue(formatModelRoleAlias(AUTHOR_ROLE), pool, {
 		settings,
-		matchPreferences: getModelMatchPreferences(settings),
+		matchPreferences: {
+			isKnownProvider: provider => disabled.has(provider) || options.modelRegistry.hasProvider(provider),
+		},
 		providerCatalog: provider => options.modelRegistry.getProviderModels(provider),
 	});
 	const configuredDefault = inheritsDefault ? settings.getModelRole("default")?.trim() : undefined;

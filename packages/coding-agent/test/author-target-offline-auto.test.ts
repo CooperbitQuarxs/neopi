@@ -33,7 +33,11 @@ function registry(): ModelRegistry {
 	storage.keys.setRuntime("local", "local-key");
 	storage.keys.setRuntime("foreign", "foreign-key");
 	const result = new ModelRegistry(storage, "/nonexistent/author-offline-models.yml");
-	vi.spyOn(result, "getAvailable").mockReturnValue([author, foreign]);
+	const models = [author, foreign];
+	vi.spyOn(result, "getAvailable").mockReturnValue(models);
+	vi.spyOn(result, "getProviderModels").mockImplementation(provider =>
+		models.filter(model => model.provider === provider),
+	);
 	return result;
 }
 

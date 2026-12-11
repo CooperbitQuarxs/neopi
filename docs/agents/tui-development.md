@@ -39,6 +39,7 @@ Use `ScopeSection` for menus that edit **User → Project → Session** configur
 ## Prompt generation
 
 Use `AuthorGeneration` for attended prompt authorship. The host pins the definition destination and supplies reference and generation adapters; the panel owns the brief, selections, optional one-run author target, and cancellation. Keep the destination locked until the editable draft is explicitly saved or discarded. The author target is separate from the definition's runtime settings, and generation never writes or activates a definition.
+Persona history may cross entries for saved or discarded generated drafts, but it rebuilds their roster from the current document instead of restoring draft data.
 
 ## TUI Sanitization
 
