@@ -295,6 +295,11 @@ class NumericSettingsField extends Container {
 	}
 }
 
+function subtreeFormField(component: Component | undefined): FormField | undefined {
+	while (component instanceof Container && component.children.length === 1) component = component.children[0];
+	return component instanceof FormField ? component : undefined;
+}
+
 /** An enum setting's values as choices, each labelled by its value. */
 function enumOptions(def: SettingDef & { type: "enum" }): SelectItem[] {
 	return def.values.map(value => localizeSettingOption(def.path, { value, label: value }));
@@ -1361,18 +1366,22 @@ export class SettingsSelectorComponent implements Component {
 		const tabLines = this.#tabBar.render(innerWidth);
 		const searching = this.#hasSearchResults;
 		const showSearch = searching || this.#search.focused;
-		const showPreview = !searching && this.#currentTabId === "appearance" && height >= 23;
+		const fixedRows =
+			4 + scopeLines.length + valuesLines.length + tabLines.length + (showSearch ? 1 : 0) + hints.length;
+		const availableRows = Math.max(1, height - fixedRows);
+		const helpWidth = Math.max(1, innerWidth - 4);
+		// Give narrow prose more lines, but never let the hovered item resize
+		// the list. A different row or a tall description only changes the
+		// text in this band. F2 retains access to the complete help.
+		const helpAllowance = list && !editing ? Math.max(5, Math.ceil(360 / helpWidth)) : 0;
+		const showPreview =
+			!searching && !editing && this.#currentTabId === "appearance" && availableRows >= helpAllowance + 7;
 		const previewLines = showPreview
 			? ["", theme.fg("muted", t("settings.selector.preview")), this.#getStatusPreviewString()]
 			: [];
-
-		const fixedRows =
-			4 + scopeLines.length + valuesLines.length + tabLines.length + (showSearch ? 1 : 0) + hints.length;
-		const bodyRows = Math.max(1, height - fixedRows - previewLines.length);
-		const help = inspected && !editing ? settingsHelpRows(inspected, Math.max(1, innerWidth - 4)) : [];
-		// Keep at least three list rows when there is room. F2 opens the complete
-		// scrollable detail when the live help band cannot fit in the frame.
-		const helpRows = Math.min(help.length, Math.max(0, bodyRows - 4));
+		const bodyRows = availableRows - previewLines.length;
+		const helpRows = Math.min(helpAllowance, Math.max(0, bodyRows - 4));
+		const help = inspected && helpRows > 0 ? settingsHelpRows(inspected, helpWidth) : [];
 		const contentRows = bodyRows - (helpRows > 0 ? helpRows + 1 : 0);
 		this.#contentRowStart = 1 + scopeLines.length + valuesLines.length + tabLines.length + 1 + (showSearch ? 1 : 0);
 		this.#contentRowCount = contentRows;
@@ -1382,11 +1391,13 @@ export class SettingsSelectorComponent implements Component {
 		if (list) {
 			list.setMaxVisible(contentRows);
 			const submenu = list.openSubmenu?.component;
-			if (submenu && "setAvailableRows" in submenu && typeof submenu.setAvailableRows === "function")
+			const field = subtreeFormField(submenu);
+			if (field) field.setAvailableRows(contentRows);
+			else if (submenu && "setAvailableRows" in submenu && typeof submenu.setAvailableRows === "function")
 				submenu.setAvailableRows(contentRows);
 			contentLines = list.render(innerWidth);
 			if (submenu && contentLines.length > contentRows) {
-				return this.#renderTightEditor(width, height, list, submenu, feedback);
+				return this.#renderTightEditor(width, height, list, submenu, field, feedback);
 			}
 			const pointer = this.#hoverPoint;
 			if (hovered && pointer && list.hoverTest(pointer.row - this.#contentRowStart, pointer.col) !== hovered.id) {
@@ -1417,7 +1428,7 @@ export class SettingsSelectorComponent implements Component {
 		}
 		if (helpRows) {
 			out.push(row("", width));
-			for (const line of help.slice(0, helpRows)) out.push(row(`  ${line}`, width));
+			for (let i = 0; i < helpRows; i++) out.push(row(`  ${help[i] ?? ""}`, width));
 		}
 		for (const line of previewLines) {
 			out.push(row(line, width));
@@ -1434,6 +1445,7 @@ export class SettingsSelectorComponent implements Component {
 		height: number,
 		list: SettingsList,
 		editor: Component,
+		field: FormField | undefined,
 		feedback: string | undefined,
 	): string[] {
 		const innerWidth = Math.max(1, width - 4);
@@ -1443,14 +1455,20 @@ export class SettingsSelectorComponent implements Component {
 		if (this.#showScope) out.push(row(this.#scopeSection.render(innerWidth, false), width), divider(width));
 		const rows = Math.max(1, height - out.length - hints.length - 1);
 		list.setMaxVisible(rows);
-		if ("setAvailableRows" in editor && typeof editor.setAvailableRows === "function") editor.setAvailableRows(rows);
+		if (field) field.setAvailableRows(rows);
+		else if ("setAvailableRows" in editor && typeof editor.setAvailableRows === "function")
+			editor.setAvailableRows(rows);
 		const lines = list.render(innerWidth);
-		let field = editor;
-		while (field instanceof Container && field.children.length === 1) field = field.children[0]!;
-		// Long form help is above its input. Keep the input, following
-		// spacer and validation message in view before showing that prose.
-		const inputRow = field instanceof TextFormField ? lines.findIndex((_, i) => field.controlLineAt(i) === 0) : -1;
-		const start = Math.max(0, inputRow + (field instanceof TextFormField && field.hasError ? 3 : 1) - rows);
+		// If the form chrome alone is too tall, favor the control and its
+		// current option (or a text input's validation message) over that prose.
+		let controlEnd = 0;
+		if (field) {
+			for (let i = 0; i < lines.length; i++) {
+				if (field.controlLineAt(i) !== undefined) controlEnd = i + 1;
+			}
+			if (controlEnd && field instanceof TextFormField && field.hasError) controlEnd += 2;
+		}
+		const start = Math.max(0, controlEnd - rows);
 		this.#contentRowStart = out.length;
 		this.#contentRowCount = rows;
 		this.#contentLineOffset = start;
@@ -1488,14 +1506,12 @@ export class SettingsSelectorComponent implements Component {
 		return cx.supports("prefs") ? this.#describePrefs() : this.#describeCard();
 	}
 
-	#nativeChrome(includeValues: boolean): SettingsNativeMemo["chrome"] {
+	#nativeChrome(values: SettingsValueDetails | undefined): SettingsNativeMemo["chrome"] {
 		if (!this.#showScope) return undefined;
-		const values = includeValues ? this.#inspectedValues(this.#inspectedItem()) : undefined;
 		const valuesText = values ? settingsValuesText(values, 42) : undefined;
 		const signature = JSON.stringify([this.#locale, this.#context.settings.scope, this.#scopeLocked, valuesText]);
 		if (this.#native.chrome?.signature === signature) return this.#native.chrome;
-		const scope = [this.#scopeSection.describe(), keyed(node("rule"), "after-scope")];
-		const children = [...scope];
+		const children = [this.#scopeSection.describe(), keyed(node("rule"), "after-scope")];
 		if (valuesText) {
 			children.push(
 				keyed(text([span(valuesText, "muted")], { wrap: "word", role: "omp.settings.values" }), "values"),
@@ -1505,7 +1521,7 @@ export class SettingsSelectorComponent implements Component {
 		return (this.#native.chrome = {
 			signature,
 			children,
-			prefs: node("col", { slot: `section:${PREFS_CHROME}`, gap: "xs" }, scope, PREFS_CHROME),
+			prefs: node("col", { slot: `section:${PREFS_CHROME}`, gap: "xs" }, children, PREFS_CHROME),
 		});
 	}
 
@@ -1564,6 +1580,7 @@ export class SettingsSelectorComponent implements Component {
 		const plugins = this.#currentTabId === "plugins" ? this.#pluginComponent : null;
 		const pluginPage = plugins?.prefsPage();
 		const tab = this.#currentTabId === "plugins" ? undefined : this.#currentTabId;
+		const values = this.#inspectedValues(this.#inspectedItem());
 
 		const pages: TspPrefsProps["pages"][number][] = SETTING_TABS.map(id => {
 			const changed = this.#changedCount(id);
@@ -1613,18 +1630,19 @@ export class SettingsSelectorComponent implements Component {
 			const group = toolSection || (focused ? getSettingDef(entries, focused.id)?.group : undefined) || "General";
 			const id = prefsSectionId(group);
 			focus = at.row ?? (at.section ? (page ? `${page}/${id}` : id) : null);
-			const values = this.#inspectedValues(focused);
 			if (this.#showScope && at.row) {
 				const scope = t("settings.inspector.write_scope", {
 					scope: scopeLabel(this.#context.settings.scope ?? "global"),
 				});
-				const inspection = values ? `${scope} · ${settingsValuesText(values, 20)}` : scope;
-				// Tern scrolls section slots with the document. Its row hint
-				// keeps the inspector next to keyboard focus even at the end.
+				const provenance = values
+					? `${scope} · ${t("settings.inspector.effective_source", { source: values.winner })}`
+					: scope;
+				// Tern scrolls the divided inspector with the document. Keep
+				// just the write target and source beside keyboard focus.
 				for (const section of sections) {
 					const row = section.rows.find(row => row.id === at.row);
 					if (!row) continue;
-					row.hint = row.hint ? `${inspection} — ${row.hint}` : inspection;
+					row.hint = row.hint ? `${provenance} — ${row.hint}` : provenance;
 					break;
 				}
 			}
@@ -1658,7 +1676,7 @@ export class SettingsSelectorComponent implements Component {
 			}
 			children.push(memo.prefsPreview.node);
 		}
-		const chrome = this.#nativeChrome(false);
+		const chrome = this.#nativeChrome(values);
 		if (chrome) {
 			// Preferences places a section-slot child even when its section has
 			// no rows. Reserve the first section for shared Settings chrome.
@@ -2022,8 +2040,9 @@ export class SettingsSelectorComponent implements Component {
 			memo.preview = undefined;
 		}
 		const searching = this.#hasSearchResults;
+		const inspected = this.#inspectedItem();
 		const children: NativeChild[] = [];
-		children.push(...(this.#nativeChrome(true)?.children ?? []));
+		children.push(...(this.#nativeChrome(this.#inspectedValues(inspected))?.children ?? []));
 
 		const active = this.#tabBar.getActiveTab()?.id;
 		if (memo.tabs?.tabs !== this.#tabs || memo.tabs.active !== active) {
@@ -2062,7 +2081,6 @@ export class SettingsSelectorComponent implements Component {
 
 		const content = this.#displayList ?? this.#pluginComponent;
 		if (content) children.push(content);
-		const inspected = this.#inspectedItem();
 		const editing = this.#displayList?.hasOpenSubmenu();
 		if (inspected && !editing && (inspected.warning || inspected.description)) {
 			if (memo.help?.item !== inspected) {

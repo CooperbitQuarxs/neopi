@@ -195,6 +195,7 @@ export class SelectList implements Component, MouseRoutable {
 		{ sourceLabel: string; sourceDescription: string | undefined; label: string; description: string | undefined }
 	>();
 	#maxVisible: number;
+	#preferredRows: number;
 	#selection: MenuSelection<SelectItem>;
 	#sourceState: ListSourceState | undefined;
 	#hoveredIndex: number | null = null;
@@ -220,6 +221,7 @@ export class SelectList implements Component, MouseRoutable {
 		private readonly layout: SelectListLayoutOptions = {},
 	) {
 		this.#maxVisible = Math.max(1, Math.trunc(maxVisible));
+		this.#preferredRows = this.#maxVisible;
 		this.#sourceState = layout.sourceState;
 		this.#selection = new MenuSelection(items, {
 			getKey: item => item.value,
@@ -299,6 +301,13 @@ export class SelectList implements Component, MouseRoutable {
 	/** Refit the visible row budget (hosts clamp the list to available height). */
 	setMaxVisible(rows: number): void {
 		this.#maxVisible = Math.max(1, Math.trunc(rows));
+		this.#preferredRows = this.#maxVisible;
+	}
+
+	/** Fit both the choices and their search/status row into a form's remaining space. */
+	fitRows(rows: number): void {
+		this.#maxVisible = Math.max(1, Math.min(this.#preferredRows, rows));
+		if (this.#shouldRenderSearchStatus()) this.#maxVisible = Math.max(1, Math.min(this.#preferredRows, rows - 1));
 	}
 
 	/** Report a blocked source without replacing the rows that will return when it is ready. */

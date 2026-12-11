@@ -28,7 +28,7 @@ Settings' Personality and Live Persona rows are links, not value editors. Follow
 
 Settings shows the write scope in a separate strip under the title; its root search doesn't lock the scope. The values band shows the three file layers and the effective source for the hovered row (ANSI) or the selected row. Hover only previews; Enter, Space and Backspace act on keyboard selection. F2 opens the full, scrollable help and values when the frame is too small. A short ANSI frame gives an active editor priority over the parent tabs and inspector. Pending Apply and external edits block Close and menu history, even if the composer has focus.
 
-Tern's native list and Preferences don't send setting-row hover events, so both follow selection. Preferences has no fixed header/footer slots: its scope tabs and key hints scroll with the document. The selected row's hint repeats the write scope and shows the layer values so they remain available after the scope tabs scroll out of view. Revisit this placement if Tern adds sticky slots or row hover.
+Tern's native list and Preferences don't send setting-row hover events, so both follow selection. Preferences has no fixed header/footer slots: the scope tabs, dedicated values band and key hints scroll with the document. The selected row's hint repeats only the write target and effective source, separated from the description. Scroll to the top or use F2 to see all three layer values. Revisit this placement if Tern adds sticky slots or row hover.
 
 ## Editable configuration scopes
 

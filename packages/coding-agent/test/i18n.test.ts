@@ -8,11 +8,14 @@ import {
 	localizeSettingOption,
 	type SettingsDisplayEntry,
 } from "@oh-my-pi/pi-tui/overlays/settings-defs";
-import { getSettingsListTheme } from "@oh-my-pi/pi-tui/theme";
+import { getSettingsListTheme, initTheme } from "@oh-my-pi/pi-tui/theme";
 import { provenanceGlyph } from "@oh-my-pi/pi-tui/theme/provenance";
+import { SettingsSelectorComponent } from "@oh-my-pi/pi-tui/overlays/settings-selector";
 import { visibleWidth, wrapTextWithAnsi } from "@oh-my-pi/pi-tui/utils";
 import { lookup } from "../src/config/registry";
 import { createSettingsHost } from "../src/config/settings-ui";
+import { Settings } from "../src/config/settings";
+import { createPluginSettingsHost } from "../src/extensibility/plugins/settings-host";
 import { cfgLanguage } from "../src/modes/settings";
 
 afterEach(() => {
@@ -125,34 +128,10 @@ describe("localization catalogs", () => {
 		).toContain("Los proveedores aún pueden usar caché automáticamente");
 	});
 
-	test("fits Settings help, warning and flat-row copy at 80 columns in both locales", () => {
-		// Measured ceilings on pre-PR nightly with the same fixtures. Cross-instance help comes
-		// from the separate Tools PR merged into nightly, and is measured on that merged base.
-		const inheritedHelpRows: Record<string, number> = {
-			"en: hindsight.scoping": 4,
-			"en: providers.muse-code.storeResponses": 4,
-			"en: providers.tinyModelDtype": 5,
-			"en: task.crossInstance": 4,
-			"es: disassembler.idleCloseSec": 4,
-			"es: edit.mode": 4,
-			"es: extensionRenderers.transcriptPresenters": 4,
-			"es: hindsight.scoping": 5,
-			"es: mnemopi.embeddingInputType": 4,
-			"es: mnemopi.embeddingQueryPrefix": 4,
-			"es: mnemopi.embeddingVariant": 4,
-			"es: out.enabled": 4,
-			"es: providers.muse-code.storeResponses": 5,
-			"es: providers.tinyModelDtype": 6,
-			"es: spotlight.experiment.enabled": 4,
-			"es: stt.wake.suppressWhileSpeaking": 4,
-			"es: task.crossInstance": 4,
-			"es: task.enableLsp": 4,
-			"es: tools.intentTracing": 5,
-			"es: tui.colorfulMarkdown": 4,
-			"es: tui.maxFps": 4,
-			"es: tui.motion": 5,
-			"es: tui.spinnerInterval": 4,
-		};
+	test("fits visible Settings help and warnings at 80×24 and guards flat-row copy in both locales", async () => {
+		await initTheme(false);
+		// Flat row geometry didn't change with the help panel; these measured
+		// Spanish label/value exceptions must not grow at 80 columns.
 		const inheritedFlatRowCells: Record<string, number> = {
 			"es: advisor.delivery.nit": 80,
 			"es: chronicler.capture.drainMs": 84,
@@ -217,58 +196,86 @@ describe("localization catalogs", () => {
 			process.env[key] = value;
 			return { key, original };
 		});
+		const terminalRows = Object.getOwnPropertyDescriptor(process.stdout, "rows");
+		Object.defineProperty(process.stdout, "rows", { configurable: true, value: 24 });
 		try {
 			for (const locale of i18n.LOCALES) {
 				setLocale(locale);
-				const { entries } = createSettingsHost();
+				const host = createSettingsHost(Settings.isolated());
+				const { entries } = host;
+				const selector = new SettingsSelectorComponent(
+					{
+						settings: host,
+						plugins: createPluginSettingsHost(process.cwd()),
+						availableThinkingLevels: [],
+						thinkingLevel: undefined,
+						availableThemes: ["dark", "light"],
+						providers: [],
+					},
+					{ onChange: () => {}, onCancel: () => {} },
+				);
 				const defs = new Map(getAllSettingDefs(entries).map(def => [def.path, def]));
 				const overrides = i18n.getCatalogOverrides(locale);
-				for (const entry of entries) {
-					if (!entry.ui) continue;
-					// Hidden controls also carry help; the panel cannot project them into definitions yet.
-					const key = `settings.setting.${entry.path}.description`;
-					const def = defs.get(entry.path);
-					const warning = def?.warning ?? entry.ui.warning;
-					const note = entry.descriptionSuffix?.() ?? "";
-					const description =
-						def?.description ??
-						(locale !== "en" && overrides[key] ? t(key, entry.descriptionValues) : entry.ui.description) + note;
-					const setting = lookup(entry.path);
-					if (setting?.envName && !setting.definition.globalOnly) {
-						expect(envValues, entry.path).toHaveProperty(setting.envName);
-						expect(note, entry.path).toContain(setting.envName);
-						expect(description, entry.path).toEndWith(note);
-					}
-					const rows =
-						wrapTextWithAnsi(description, helpWidth).length +
-						(warning ? wrapTextWithAnsi(`${warningPrefix}${warning}`, helpWidth).length : 0);
-					const rowId = `${locale}: ${entry.path}`;
-					if (rows > (inheritedHelpRows[rowId] ?? 3)) overflow.push(`${rowId} (${rows} help rows)`);
+				try {
+					for (const entry of entries) {
+						if (!entry.ui) continue;
+						// Hidden controls also carry help; the panel cannot project them into definitions yet.
+						const key = `settings.setting.${entry.path}.description`;
+						const def = defs.get(entry.path);
+						const warning = def?.warning ?? entry.ui.warning;
+						const note = entry.descriptionSuffix?.() ?? "";
+						const description =
+							def?.description ??
+							(locale !== "en" && overrides[key] ? t(key, entry.descriptionValues) : entry.ui.description) +
+								note;
+						const setting = lookup(entry.path);
+						if (setting?.envName && !setting.definition.globalOnly) {
+							expect(envValues, entry.path).toHaveProperty(setting.envName);
+							expect(note, entry.path).toContain(setting.envName);
+							expect(description, entry.path).toEndWith(note);
+						}
+						const help = [
+							...(warning ? wrapTextWithAnsi(`${warningPrefix}${warning}`, helpWidth) : []),
+							...wrapTextWithAnsi(description, helpWidth),
+						];
+						const rowId = `${locale}: ${entry.path}`;
+						if (def && def.condition?.() !== false && help.some(line => line.trim())) {
+							selector.handleNativeEvent({ type: "action", key: "", act: "page", value: def.tab, mods: [] });
+							selector.handleNativeEvent({ type: "select", key: "", item: def.path });
+							const screen = Bun.stripANSI(selector.render(80).join("\n"));
+							if (help.some(line => !screen.includes(line.trim())))
+								overflow.push(`${rowId} (${help.length} help rows)`);
+						}
 
-					// The flat Settings row shows raw boolean/enum values in English, localized values
-					// in other locales. Free text and multi-select summaries have no bounded longest value.
-					let values: readonly string[];
-					if (def?.type === "boolean") {
-						values =
-							locale === "en"
-								? ["true", "false"]
-								: [t("settings.selector.boolean.true"), t("settings.selector.boolean.false")];
-					} else if (def?.type === "enum") {
-						values = def.values.map(value => localizeSettingOption(def.path, { value, label: value }).label);
-					} else if (def?.type === "submenu") {
-						values = def.options.map(option => (locale === "en" ? option.value : option.label));
-					} else {
-						continue;
+						// The flat Settings row shows raw boolean/enum values in English, localized values
+						// in other locales. Free text and multi-select summaries have no bounded longest value.
+						let values: readonly string[];
+						if (def?.type === "boolean") {
+							values =
+								locale === "en"
+									? ["true", "false"]
+									: [t("settings.selector.boolean.true"), t("settings.selector.boolean.false")];
+						} else if (def?.type === "enum") {
+							values = def.values.map(value => localizeSettingOption(def.path, { value, label: value }).label);
+						} else if (def?.type === "submenu") {
+							values = def.options.map(option => (locale === "en" ? option.value : option.label));
+						} else {
+							continue;
+						}
+						const mark = warning && warningMark ? ` ${warningMark}` : "";
+						const provenance = def.provenance ? ` ${provenanceGlyph(def.provenance, "unicode")}` : "";
+						const label = def.label + provenance + mark;
+						const cells = visibleWidth(cursor + label + "  ") + Math.max(0, ...values.map(visibleWidth));
+						if (cells > (inheritedFlatRowCells[rowId] ?? rowWidth))
+							overflow.push(`${rowId} (${cells} flat-row cells)`);
 					}
-					const mark = warning && warningMark ? ` ${warningMark}` : "";
-					const provenance = def.provenance ? ` ${provenanceGlyph(def.provenance, "unicode")}` : "";
-					const label = def.label + provenance + mark;
-					const cells = visibleWidth(cursor + label + "  ") + Math.max(0, ...values.map(visibleWidth));
-					if (cells > (inheritedFlatRowCells[rowId] ?? rowWidth))
-						overflow.push(`${rowId} (${cells} flat-row cells)`);
+				} finally {
+					selector.dispose();
 				}
 			}
 		} finally {
+			if (terminalRows) Object.defineProperty(process.stdout, "rows", terminalRows);
+			else Reflect.deleteProperty(process.stdout, "rows");
 			for (const { key, original } of saved) {
 				if (original === undefined) delete process.env[key];
 				else process.env[key] = original;

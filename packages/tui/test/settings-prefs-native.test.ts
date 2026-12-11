@@ -453,9 +453,11 @@ describe("settings as a native prefs page", () => {
 		selector.handleInput(DOWN);
 		const selected = prefs(selector);
 		expect(selected.props.focus).toBe(COLOR_BLIND);
-		expect(row(selected.props, COLOR_BLIND).hint).toBe(
-			"Write scope: Session · Global: true · Project: inherit · Session: inherit · Effective: true (global) — Blue additions",
-		);
+		expect(row(selected.props, COLOR_BLIND).hint).toBe("Writes: Session · Source: global — Blue additions");
+		const chrome = JSON.stringify(selected.node.c?.[0]);
+		expect(chrome).toContain("omp.settings.values");
+		expect(chrome).toContain("Global: true · Project: inherit · Session: inherit · Effective: true (global)");
+		expect(chrome).not.toContain("Blue additions");
 		expect(row(selected.props, "theme.dark").hint).toBe("Theme on dark");
 		const describeCard = () => selector.describe({ ...PREFS, supports: kind => kind !== "prefs" });
 		expect(describeCard()).toMatchObject({ k: "card", p: { head: "Settings" } });
@@ -464,7 +466,7 @@ describe("settings as a native prefs page", () => {
 		expect(selector.navigationSnapshot()).toMatchObject({ scope: "global" });
 	});
 
-	it("keeps the native inspector beside a keyboard selection near the end of a long page", () => {
+	it("keeps provenance by a late native selection without putting layer values in its help", () => {
 		const entries = Array.from({ length: 80 }, (_, index): SettingsDisplayEntry => ({
 			path: `test.appearance${index}`,
 			type: "boolean",
@@ -474,12 +476,14 @@ describe("settings as a native prefs page", () => {
 		const last = entries[79]!.path;
 		const { selector } = scopedSettings({}, { [last]: true }, "project", { entries });
 		for (let i = 0; i < 79; i++) selector.handleInput(DOWN);
-		const selected = prefs(selector).props;
-		expect(selected.focus).toBe(last);
-		expect(row(selected, last).hint).toContain(
-			"Write scope: Project · Global: inherit · Project: true · Session: inherit · Effective: true (project)",
-		);
-		expect(row(selected, entries[0]!.path).hint).toBe("Help 0");
+		const { props, node } = prefs(selector);
+		expect(props.focus).toBe(last);
+		expect(row(props, last).hint).toBe("Writes: Project · Source: project — Help 79");
+		expect(row(props, entries[0]!.path).hint).toBe("Help 0");
+		const chrome = JSON.stringify(node.c?.[0]);
+		expect(chrome).toContain("omp.settings.values");
+		expect(chrome).toContain("Global: inherit · Project: true · Session: inherit · Effective: true (project)");
+		expect(chrome).not.toContain("Help 79");
 	});
 
 	it("rejects keyboard, ANSI pointer, native scope and old history targets while an editor owns a draft", () => {
@@ -548,6 +552,46 @@ describe("settings as a native prefs page", () => {
 		expect(hovered.join("\n")).toContain("Project: true");
 		expect(prefs(selector).props.focus).toBe("__tool:test-tool");
 		expect(writes).toEqual([]);
+	});
+
+	it("does not scroll the list when a hovered row has longer help than the last selected row", () => {
+		const longHelp = "Hover-only explanation. " + "The complete explanation has several paragraphs. ".repeat(30);
+		const entries = Array.from({ length: 32 }, (_, index): SettingsDisplayEntry => ({
+			path: `test.long${index}`,
+			type: "boolean",
+			defaultValue: false,
+			ui: {
+				tab: "context",
+				group: "Long Page",
+				label: `Fixture ${index}`,
+				description: index === 31 ? "Last row's brief help." : longHelp,
+			},
+		}));
+		const { selector, writes } = scopedSettings({}, {}, "project", { entries });
+		const original = Object.getOwnPropertyDescriptor(process.stdout, "rows");
+		Object.defineProperty(process.stdout, "rows", { configurable: true, value: 24 });
+		try {
+			send(selector, { type: "action", key: "", act: "page", value: "context", mods: [] });
+			for (let i = 0; i < 31; i++) selector.handleInput(DOWN);
+			const before = selector.render(80).map(Bun.stripANSI);
+			const earlierRow = before.findIndex(line => line.includes("Fixture "));
+			expect(earlierRow).toBeGreaterThan(0);
+			expect(before[earlierRow]).not.toContain("Fixture 0 ");
+			expect(before[earlierRow]).not.toContain("Fixture 31 ");
+			const selectedRow = before.findIndex(line => line.includes("Fixture 31"));
+			expect(selectedRow).toBeGreaterThan(earlierRow);
+			expect(before.join("\n")).toContain("Last row's brief help.");
+			selector.handleInput(`\x1b[<35;20;${earlierRow + 1}M`);
+			const after = selector.render(80).map(Bun.stripANSI);
+			expect(after[earlierRow]?.match(/Fixture \d+/)?.[0]).toBe(before[earlierRow]?.match(/Fixture \d+/)?.[0]);
+			expect(after[selectedRow]).toContain("Fixture 31");
+			expect(after.join("\n")).toContain("Hover-only explanation.");
+			expect(prefs(selector).props.focus).toBe("test.long31");
+			expect(writes).toEqual([]);
+		} finally {
+			if (original) Object.defineProperty(process.stdout, "rows", original);
+			else Reflect.deleteProperty(process.stdout, "rows");
+		}
 	});
 
 	it("keeps a short-terminal provider limit's invalid input and error visible together", () => {

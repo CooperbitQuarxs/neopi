@@ -6,9 +6,10 @@ import { getSettingsForTab, SETTING_TABS, TAB_GROUPS } from "@oh-my-pi/pi-tui/ov
 import { createSettingsHost } from "@oh-my-pi/pi-coding-agent/config/settings-ui";
 import { createPluginSettingsHost } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/settings-host";
 import { SettingsSelectorComponent } from "@oh-my-pi/pi-tui/overlays/settings-selector";
-import { initTheme, setTheme } from "@oh-my-pi/pi-tui/theme";
+import { getSelectListTheme, initTheme, setTheme } from "@oh-my-pi/pi-tui/theme";
 import { plainText } from "@oh-my-pi/pi-tui/native/spans";
 import { cfgRetryUsageAwareFallback } from "@oh-my-pi/pi-coding-agent/session/settings";
+import { cfgToolsFormat } from "@oh-my-pi/pi-coding-agent/session/context-settings";
 import { cfgAdvisorEnabled } from "@oh-my-pi/pi-coding-agent/advisor/settings";
 import { getLocale, setLocale } from "@oh-my-pi/pi-utils/i18n";
 import { wrapTextWithAnsi } from "@oh-my-pi/pi-tui";
@@ -169,6 +170,41 @@ describe("settings layout", () => {
 			}
 		} finally {
 			setLocale(previous);
+		}
+	});
+
+	it("shows the current Tool Calling Mode choice before committing in an 80×14 frame", () => {
+		const settings = Settings.isolated();
+		const selector = new SettingsSelectorComponent(
+			{
+				settings: createSettingsHost(settings, "session"),
+				plugins: createPluginSettingsHost(process.cwd()),
+				availableThinkingLevels: [],
+				thinkingLevel: undefined,
+				availableThemes: [],
+				providers: [],
+			},
+			{ onChange: () => {}, onCancel: () => {} },
+		);
+		const original = Object.getOwnPropertyDescriptor(process.stdout, "rows");
+		Object.defineProperty(process.stdout, "rows", { configurable: true, value: 14 });
+		try {
+			selector.handleNativeEvent({ type: "action", key: "", act: "page", value: "context", mods: [] });
+			selector.handleNativeEvent({ type: "activate", key: "", item: cfgToolsFormat.id });
+			const cursor = getSelectListTheme().symbols?.cursor ?? "❯";
+			for (const option of ["Auto", "Native", "GLM", "Hermes", "Kimi", "XML"]) {
+				const screen = selector.render(80).map(Bun.stripANSI);
+				expect(screen.length).toBeLessThanOrEqual(14);
+				expect(screen.some(line => line.includes(`${cursor} ${option}`))).toBe(true);
+				if (option !== "XML") selector.handleInput("\x1b[B");
+			}
+			expect(cfgToolsFormat.get(settings)).toBe("auto");
+			selector.handleInput("\r");
+			expect(cfgToolsFormat.get(settings)).toBe("xml");
+		} finally {
+			selector.dispose();
+			if (original) Object.defineProperty(process.stdout, "rows", original);
+			else Reflect.deleteProperty(process.stdout, "rows");
 		}
 	});
 
