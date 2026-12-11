@@ -7,7 +7,7 @@ import { transcribeSoniox } from "./soniox-stt";
 import { transcribeXai } from "./xai-stt";
 import type { TranscriptionRequest, TranscriptionResult } from "./types";
 
-export { TranscriptionApiError } from "./errors";
+export { BilledTranscriptionError, TranscriptionApiError } from "./errors";
 export * from "./assemblyai-stt";
 export * from "./elevenlabs-stt";
 export * from "./openai-transcriptions";

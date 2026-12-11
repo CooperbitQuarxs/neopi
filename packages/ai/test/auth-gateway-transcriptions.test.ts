@@ -335,4 +335,58 @@ describe("auth-gateway transcription through an upload-and-poll provider", () =>
 		expect(observed[0]?.costUsd).toBeCloseTo(0.15, 10);
 		expect(requests.at(-1)).toBe("DELETE /transcript/job-1");
 	});
+
+	it("charges a completed job once when its transcript cannot be retrieved", async () => {
+		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "gw-transcriptions-billed-"));
+		const storage = await AuthStorage.create(path.join(dir, "auth.db"));
+		storage.keys.setRuntime("soniox", "soniox-secret");
+		const model = buildModel({
+			id: "stt-async-v6",
+			name: "Soniox STT v6 Async",
+			api: "soniox-stt",
+			provider: "soniox",
+			baseUrl: "https://api.soniox.example/v1",
+			reasoning: false,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, speech: { audioInputPerHour: 0.1 } },
+			contextWindow: null,
+			maxTokens: null,
+			kind: "stt",
+		} satisfies ModelSpec<Api>);
+		const requests: string[] = [];
+		const fetchImpl: FetchImpl = async (input, init) => {
+			const route = `${init?.method ?? "GET"} ${String(input).replace(model.baseUrl, "")}`;
+			requests.push(route);
+			if (route === "POST /files") return Response.json({ id: "file-1" });
+			if (route === "POST /transcriptions") return Response.json({ id: "job-1", status: "queued" });
+			if (route === "GET /transcriptions/job-1") {
+				return Response.json({ id: "job-1", status: "completed", audio_duration_ms: 3_600_000 });
+			}
+			if (route === "GET /transcriptions/job-1/transcript") return new Response("upstream broke", { status: 500 });
+			return new Response(null, { status: 204 });
+		};
+		const handle = startAuthGateway({
+			bind: "127.0.0.1:0",
+			bearerTokens: ["gw-token"],
+			storage,
+			resolveModel: id => (id === "soniox/stt-async-v6" ? model : undefined),
+			version: "test",
+			fetch: fetchImpl,
+		});
+		harness = { url: handle.url, storage, upstream: [], handle, dir };
+		const observed: Array<{ costUsd?: number }> = [];
+		vi.spyOn(storage.usage, "observe").mockImplementation(entry => observed.push(entry));
+		const body = new FormData();
+		body.append("model", "soniox/stt-async-v6");
+		body.append("file", new File([AUDIO], "speech.wav", { type: "audio/wav" }));
+		const response = await fetch(`${handle.url}/v1/audio/transcriptions`, {
+			method: "POST",
+			headers: gatewayHeaders(),
+			body,
+		});
+		expect(response.ok).toBe(false);
+		expect(observed).toHaveLength(1);
+		expect(observed[0]?.costUsd).toBeCloseTo(0.1, 10);
+		expect(requests.filter(route => route === "POST /transcriptions")).toHaveLength(1);
+	});
 });

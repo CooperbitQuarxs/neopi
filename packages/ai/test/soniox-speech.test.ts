@@ -6,7 +6,7 @@ import { USER_AGENT } from "@oh-my-pi/pi-utils";
 import { DEFAULT_SONIOX_VOICE, synthesizeSonioxSpeech } from "../src/speech/soniox-tts";
 import { SpeechApiError } from "../src/speech/transport";
 import { encodePcm16Wav, wavDurationSeconds } from "../src/speech/wav";
-import { TranscriptionApiError } from "../src/transcription/errors";
+import { BilledTranscriptionError, TranscriptionApiError } from "../src/transcription/errors";
 import { transcribeSoniox } from "../src/transcription/soniox-stt";
 
 const baseModel = {
@@ -149,6 +149,56 @@ describe("Soniox speech to text", () => {
 		}
 	});
 
+	it.each([500, 429])("reports known usage and cleans up without replay after a transcript GET %i", async status => {
+		const calls: string[] = [];
+		const fetch: FetchImpl = async (input, init) => {
+			checkHeaders(init);
+			const path = new URL(String(input)).pathname;
+			const call = `${init?.method ?? "GET"} ${path}`;
+			calls.push(call);
+			switch (call) {
+				case "POST /v1/files":
+					return Response.json({ id: "upload" });
+				case "POST /v1/transcriptions":
+					return Response.json({ id: "job", status: "queued" });
+				case "GET /v1/transcriptions/job":
+					return Response.json({ status: "completed", audio_duration_ms: 2_500 });
+				case "GET /v1/transcriptions/job/transcript":
+					return new Response("Unavailable", { status });
+				case "DELETE /v1/transcriptions/job":
+				case "DELETE /v1/files/upload":
+					return new Response(null, { status: 204 });
+				default:
+					throw new Error(`Unexpected request: ${call}`);
+			}
+		};
+		let rotated = false;
+		const error = await transcribeSoniox(stt, recording, {
+			apiKey: ({ error }) => {
+				if (error) {
+					rotated = true;
+					return "next-key";
+				}
+				return key;
+			},
+			fetch,
+		}).catch((cause: unknown) => cause);
+		expect(rotated).toBe(false);
+		expect(error).toBeInstanceOf(BilledTranscriptionError);
+		if (!(error instanceof BilledTranscriptionError)) throw error;
+		expect(error.cause).toBeInstanceOf(TranscriptionApiError);
+		expect(error.usage.speech).toEqual({ audioInputSeconds: 2.5 });
+		expect(error.usage.cost.total).toBeCloseTo((2.5 * 0.1) / 3_600, 12);
+		expect(calls).toEqual([
+			"POST /v1/files",
+			"POST /v1/transcriptions",
+			"GET /v1/transcriptions/job",
+			"GET /v1/transcriptions/job/transcript",
+			"DELETE /v1/transcriptions/job",
+			"DELETE /v1/files/upload",
+		]);
+	});
+
 	it("rejects a canceled poll before deleting the terminal job and then the upload", async () => {
 		const controller = new AbortController();
 		const reason = new DOMException("Canceled", "AbortError");
@@ -256,12 +306,23 @@ describe("Soniox text to speech", () => {
 		expect(result.usage.cost.total).toBeCloseTo(((2 * 576) / 24_000 / 3600) * 0.7, 12);
 	});
 
-	it.each(["mp3", "pcm"] as const)("returns %s audio even when duration is unknown", async format => {
+	it("returns non-empty MP3 audio even when duration is unknown", async () => {
 		const audio = Uint8Array.of(1, 2, 3, 4, 5);
 		const fetch: FetchImpl = async () => new Response(audio);
-		const result = await synthesizeSonioxSpeech(tts, { text: "Hi", format }, { apiKey: key, fetch });
+		const result = await synthesizeSonioxSpeech(tts, { text: "Hi", format: "mp3" }, { apiKey: key, fetch });
 		expect(result.audio).toEqual(audio);
 		expect(result.usage.speech).toEqual({});
+	});
+
+	it.each([
+		["mp3", 0],
+		["wav", 5],
+		["pcm", 5],
+	] as const)("rejects invalid %s audio of %i bytes", async (format, size) => {
+		const fetch: FetchImpl = async () => new Response(new Uint8Array(size));
+		await expect(synthesizeSonioxSpeech(tts, { text: "Hi", format }, { apiKey: key, fetch })).rejects.toBeInstanceOf(
+			ProviderResponseError,
+		);
 	});
 
 	it("surfaces HTTP errors as SpeechApiError", async () => {

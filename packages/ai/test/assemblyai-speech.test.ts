@@ -1,12 +1,13 @@
 import { describe, expect, it } from "bun:test";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import type { FetchImpl } from "@oh-my-pi/pi-catalog/types";
+import { providerCredentialBinding, providerCredentialBindingScope } from "../src/auth-retry";
 import { ProviderResponseError, ValidationError } from "../src/error";
 import { DEFAULT_ASSEMBLYAI_VOICE, synthesizeAssemblyAiSpeech } from "../src/speech/assemblyai-tts";
 import { SpeechApiError } from "../src/speech/transport";
 import { encodePcm16Wav, wavDurationSeconds } from "../src/speech/wav";
 import { transcribeAssemblyAi } from "../src/transcription/assemblyai-stt";
-import { TranscriptionApiError } from "../src/transcription/errors";
+import { BilledTranscriptionError, TranscriptionApiError } from "../src/transcription/errors";
 
 const speechUrl = "https://tts.example/v1";
 const transcriptionUrl = "https://stt.example/v2";
@@ -169,6 +170,71 @@ describe("AssemblyAI transcription", () => {
 			"GET /v2/transcript/job",
 			"DELETE /v2/transcript/job",
 		]);
+	});
+
+	it("does not rotate credentials after a poll 429 but cleans up the processing job", async () => {
+		const complete = Promise.withResolvers<void>();
+		const deleted = Promise.withResolvers<void>();
+		const binding = {};
+		const calls: string[] = [];
+		let polls = 0;
+		const fetchImpl: FetchImpl = async (input, init) => {
+			const path = new URL(String(input)).pathname;
+			calls.push(`${init?.method} ${path}`);
+			expect(new Headers(init?.headers).get("authorization")).toBe(key);
+			expect(providerCredentialBindingScope.getStore()).toBe(binding);
+			if (path === "/v2/upload") return Response.json({ upload_url: uploadUrl });
+			if (path === "/v2/transcript") return Response.json({ id: "job", status: "processing" });
+			expect(path).toBe("/v2/transcript/job");
+			if (init?.method === "DELETE") {
+				deleted.resolve();
+				return new Response(null, { status: 204 });
+			}
+			if (++polls === 1) return new Response("rate limited", { status: 429 });
+			await complete.promise;
+			return Response.json({ status: "completed" });
+		};
+		let rotated = false;
+		await expect(
+			transcribeAssemblyAi(assemblyAiModel("assemblyai-stt"), transcriptionRequest, {
+				apiKey: ({ error }) => {
+					if (error) {
+						rotated = true;
+						return "next-key";
+					}
+					return { apiKey: key, [providerCredentialBinding]: binding };
+				},
+				fetch: fetchImpl,
+			}),
+		).rejects.toBeInstanceOf(TranscriptionApiError);
+		expect(rotated).toBe(false);
+		expect(calls).not.toContain("DELETE /v2/transcript/job");
+		complete.resolve();
+		await deleted.promise;
+		expect(calls).toEqual([
+			"POST /v2/upload",
+			"POST /v2/transcript",
+			"GET /v2/transcript/job",
+			"GET /v2/transcript/job",
+			"DELETE /v2/transcript/job",
+		]);
+	});
+
+	it("reports known usage when a completed response is missing the transcript text", async () => {
+		const fetchImpl: FetchImpl = async (input, init) => {
+			if (String(input).endsWith("/upload")) return Response.json({ upload_url: uploadUrl });
+			if (init?.method === "DELETE") return new Response(null, { status: 204 });
+			return Response.json({ id: "job", status: "completed", audio_duration: 2 });
+		};
+		const error = await transcribeAssemblyAi(assemblyAiModel("assemblyai-stt"), transcriptionRequest, {
+			apiKey: key,
+			fetch: fetchImpl,
+		}).catch((cause: unknown) => cause);
+		expect(error).toBeInstanceOf(BilledTranscriptionError);
+		if (!(error instanceof BilledTranscriptionError)) throw error;
+		expect(error.cause).toBeInstanceOf(ProviderResponseError);
+		expect(error.usage.speech).toEqual({ audioInputSeconds: 2 });
+		expect(error.usage.cost.total).toBeCloseTo((2 * 0.21) / 3_600, 12);
 	});
 
 	it("surfaces HTTP and malformed-body failures separately", async () => {

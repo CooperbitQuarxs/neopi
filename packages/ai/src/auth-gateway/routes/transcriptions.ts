@@ -1,7 +1,7 @@
 import { logger } from "@oh-my-pi/pi-utils";
 import { classifyGatewayError } from "../../error/gateway";
 import * as transcriptions from "../../providers/transcriptions-server";
-import { transcribeAudio, type TranscriptionApi } from "../../transcription";
+import { BilledTranscriptionError, transcribeAudio, type TranscriptionApi } from "../../transcription";
 import { deterministicUuid } from "../../utils/deterministic-id";
 import {
 	type AuthGatewayRouteOptions,
@@ -116,8 +116,11 @@ export async function handleTranscriptions(
 			transcriptions.encodeResponse(result),
 			gatewayResponseHeaders(model, { requestId, costUsd: result.usage.cost.total, startedAt }),
 		);
-	} catch (error) {
+	} catch (thrown) {
+		// The provider finished and billed the job but its result was lost: charge the client, then report the cause.
+		if (thrown instanceof BilledTranscriptionError) recordGatewayUsage(bootOpts, model, client, thrown.usage);
 		if (controller.signal.aborted) return aborted();
+		const error = thrown instanceof BilledTranscriptionError ? thrown.cause : thrown;
 		const classified = classifyGatewayError(error);
 		logger.warn("auth-gateway transcription failed", {
 			format: "transcriptions",

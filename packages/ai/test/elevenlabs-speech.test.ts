@@ -154,7 +154,7 @@ describe("ElevenLabs speech synthesis", () => {
 		};
 		const result = await synthesizeElevenLabsSpeech(
 			tts,
-			{ text: "Hello!", voice: "voice/id", language: " en ", format: "wav", sampleRate: 22_050, speed: 9 },
+			{ text: "Hello!", voice: "voice/id", language: " en-US ", format: "wav", sampleRate: 22_050, speed: 9 },
 			{ apiKey, fetch },
 		);
 		const header = new DataView(result.audio.buffer, result.audio.byteOffset, result.audio.byteLength);

@@ -61,12 +61,12 @@ export async function synthesizeElevenLabsSpeech(
 		throw new AIError.ValidationError("elevenlabs-tts does not support instructions");
 	const outputFormat = resolveOutputFormat(request);
 	const voice = encodeURIComponent(request.voice?.trim() || DEFAULT_ELEVENLABS_VOICE);
-	const language = request.language?.trim();
+	const language = request.language?.trim().toLowerCase().split(/[-_]/, 1)[0];
 	// Model-specific text limits and language support are enforced by ElevenLabs.
 	const payload = {
 		model_id: model.requestModelId ?? model.id,
 		text: request.text,
-		language_code: language && language.toLowerCase() !== "auto" ? language : undefined,
+		language_code: language && language !== "auto" ? language : undefined,
 		// 1 is a no-op, including on models that do not support speed changes.
 		voice_settings:
 			request.speed !== undefined && request.speed !== 1

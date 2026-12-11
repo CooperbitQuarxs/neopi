@@ -84,13 +84,15 @@ export async function synthesizeSonioxSpeech(
 		format,
 		options,
 	);
+	const byteLength = result.audio.byteLength;
+	if (byteLength === 0 || (format !== "mp3" && byteLength % 2 !== 0)) {
+		throw new AIError.ProviderResponseError(`${model.provider}/${model.id} returned invalid ${format} audio`, {
+			provider: model.provider,
+			kind: "envelope",
+		});
+	}
 	// The REST response has no usage metadata: use delivered PCM samples or MP3 frame duration.
-	const seconds =
-		format === "mp3"
-			? mp3DurationSeconds(result.audio)
-			: result.audio.byteLength % 2 === 0
-				? result.audio.byteLength / (sampleRate * 2)
-				: undefined;
+	const seconds = format === "mp3" ? mp3DurationSeconds(result.audio) : byteLength / (sampleRate * 2);
 	return {
 		...result,
 		audio: format === "wav" ? encodePcm16Wav(result.audio, sampleRate) : result.audio,
