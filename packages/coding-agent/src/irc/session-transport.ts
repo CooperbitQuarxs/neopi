@@ -22,7 +22,7 @@ const MAX_FRAME_BYTES = 6 * MAX_MESSAGE_BYTES + 4096; // worst-case JSON string 
 const PROBE_MS = 1500;
 const DELIVERY_MS = 40_000;
 const MAX_CONNECTIONS = 32;
-const MAX_WAKE_MESSAGES = 20;
+export const SESSION_IRC_WAKE_LIMIT = 20;
 const WAKE_WINDOW_MS = 10 * 60_000;
 
 export interface SessionIrcPeer {
@@ -128,7 +128,7 @@ function parsePayload(value: unknown): SessionIrcPayload | undefined {
 	if (target === undefined) return { actingId, to, body, ...(progress ? { progress } : {}) };
 	if (!isRecord(target) || Object.keys(target).length !== 1) return;
 	const { peer, group } = target;
-	if (typeof peer === "string" && peer.trim() === peer && peer && Buffer.byteLength(peer) <= MAX_LABEL) {
+	if (validSelector(peer)) {
 		return { actingId, to, body, ...(progress ? { progress } : {}), target: { peer } };
 	}
 	if (
@@ -534,13 +534,13 @@ export class SessionIrcTransport {
 	#spendWakes(sessionId: string, count: number): boolean {
 		const now = Date.now();
 		for (const [id, budget] of this.#wakes) if (now - budget.since >= WAKE_WINDOW_MS) this.#wakes.delete(id);
-		if (count > MAX_WAKE_MESSAGES) return false;
+		if (count > SESSION_IRC_WAKE_LIMIT) return false;
 		const budget = this.#wakes.get(sessionId);
 		if (!budget) {
 			this.#wakes.set(sessionId, { since: now, count });
 			return true;
 		}
-		if (budget.count + count > MAX_WAKE_MESSAGES) return false;
+		if (budget.count + count > SESSION_IRC_WAKE_LIMIT) return false;
 		budget.count += count;
 		return true;
 	}

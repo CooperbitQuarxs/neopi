@@ -16,7 +16,11 @@ import groupAddedTemplate from "../prompts/system/irc-group-added.md" with { typ
 import groupMessageTemplate from "../prompts/system/irc-group-message.md" with { type: "text" };
 import { type AgentLifecycleApi, AgentLifecycleManager } from "../registry/agent-lifecycle";
 import { type AgentRef, AgentRegistry, type AgentRegistryApi, MAIN_AGENT_ID } from "../registry/agent-registry";
-import { isCurrentSessionRosterRef, registerPersistedSubagents } from "../registry/persisted-agents";
+import {
+	isCurrentSessionRosterRef,
+	registerPersistedSubagents,
+	sessionFileBelongsToRoot,
+} from "../registry/persisted-agents";
 import { type AgentSessionHandle, isAgentViewSession } from "../session/agent-session-handle";
 import type { CustomMessage } from "../session/messages";
 import {
@@ -34,12 +38,13 @@ import { agentMesh } from "./mesh";
 import { parsePeerAddress } from "./mesh-protocol";
 import { ircOperatorStatePath } from "./operator-storage";
 import { ircHistoryMaxEntries, ircRelayToMainTranscript } from "./policy";
-import type {
-	SessionIrcOrigin,
-	SessionIrcPayload,
-	SessionIrcPeer,
-	SessionIrcTarget,
-	SessionIrcTransport,
+import {
+	SESSION_IRC_WAKE_LIMIT,
+	type SessionIrcOrigin,
+	type SessionIrcPayload,
+	type SessionIrcPeer,
+	type SessionIrcTarget,
+	type SessionIrcTransport,
 } from "./session-transport";
 import { ircOperatorDirectMessagesEnabled } from "./settings";
 
@@ -357,15 +362,18 @@ export class IrcBus implements IrcBusApi {
 		);
 	}
 
-	/** Only the exact primary or a live subagent in its tree may act for this session. */
+	/** Only the exact primary or a live subagent in its current conversation may act for this session. */
 	canSendFromSession(root: AgentRef, from: string): boolean {
 		const ref = this.#registry.get(from);
-		return (
-			!!ref?.session &&
-			ref.status !== "aborted" &&
-			!ref.history?.readOnly &&
-			(ref === root || (ref.kind === "sub" && this.#registry.rootOf(from) === root))
-		);
+		if (!ref?.session || ref.status === "aborted" || ref.status === "parked" || ref.history?.readOnly) return false;
+		if (ref === root) return true;
+		if (ref.kind !== "sub" || this.#registry.rootOf(from) !== root) return false;
+		const manager = root.session?.sessionManager;
+		const rootFile = manager?.getSessionFile();
+		// Persisted children carry their original transcript path even when registered after a session switch.
+		if (rootFile && ref.sessionFile) return sessionFileBelongsToRoot(ref.sessionFile, rootFile);
+		const sessionId = manager?.getSessionId();
+		return sessionId !== undefined && ref.ownerSessionId === sessionId;
 	}
 
 	#sessionRouteForSender(from: string): { root: AgentRef; route: IrcSessionRoute; isCurrent: () => boolean } {
@@ -462,7 +470,7 @@ export class IrcBus implements IrcBusApi {
 		if (!route || !this.#isCurrentSessionRoute(root, route) || payload.to !== root.id) return fail(unavailable);
 		const live = (id: string) => {
 			const ref = this.#registry.get(id);
-			return ref && ref.status !== "parked" && this.canSendFromSession(root, id) ? ref : undefined;
+			return this.canSendFromSession(root, id) ? ref : undefined;
 		};
 		const group = payload.target && "group" in payload.target ? payload.target.group : undefined;
 		let recipients: AgentRef[];
@@ -474,6 +482,11 @@ export class IrcBus implements IrcBusApi {
 			if (!ids) return fail(`Unknown IRC group ${JSON.stringify(group)} in the receiving session.`);
 			recipients = ids.flatMap(id => live(id) ?? []);
 			if (!recipients.length) return fail(`No live recipients in IRC group ${JSON.stringify(group)}.`);
+			if (recipients.length > SESSION_IRC_WAKE_LIMIT) {
+				return fail(
+					`IRC group ${JSON.stringify(group)} exceeds the per-send limit of ${SESSION_IRC_WAKE_LIMIT} live recipients.`,
+				);
+			}
 			if (!reserveWakes?.(recipients.length)) return fail("Peer session wake limit reached.");
 		} else {
 			const id = payload.target && "peer" in payload.target ? payload.target.peer : root.id;

@@ -151,6 +151,18 @@ describe("session-addressed IRC", () => {
 			const reviewer = child(destination.registry, "Reviewer", destination.root.id);
 			const literalAll = child(destination.registry, "all", destination.root.id);
 			const muted = child(destination.registry, "Muted", destination.root.id);
+			const boundaryId = "p".repeat(128);
+			const boundaryPeer = child(destination.registry, boundaryId, destination.root.id);
+			const tooLong = "p".repeat(129);
+			child(destination.registry, tooLong, destination.root.id);
+			destination.registry.register({
+				id: "Parked",
+				kind: "sub",
+				displayName: "Parked",
+				parentId: destination.root.id,
+				status: "parked",
+				session: null,
+			});
 			destination.registry.register({
 				id: "OtherRoot",
 				kind: "main",
@@ -163,7 +175,7 @@ describe("session-addressed IRC", () => {
 					await destination.bus.group(destination.root.id, {
 						op: "create",
 						group: "crew",
-						members: ["Scout", "Reviewer", "Muted"],
+						members: ["Scout", "Reviewer", "Muted", "Parked"],
 					})
 				).isError,
 			).toBeFalsy();
@@ -217,12 +229,45 @@ describe("session-addressed IRC", () => {
 				expect(reviewer).toHaveBeenLastCalledWith(
 					expect.objectContaining({ to: "Reviewer", group: "crew", groupText: "Check in" }),
 				);
+				expect((await send({ to: boundaryId, progress: true })).details?.outgoing?.to).toEqual([boundaryId]);
+				expect(boundaryPeer).toHaveBeenCalledTimes(1);
+				await destination.bus.sendToSession(boundaryId, "source-session", "Boundary reply", {
+					target: { peer: source.root.id },
+				});
+				expect(source.deliver).toHaveBeenCalledWith(
+					expect.objectContaining({ from: boundaryId, body: "Boundary reply" }),
+				);
+				expect((await send({ to: tooLong, progress: true })).isError).toBe(true);
+
+				// Three wake slots have been used: the literal `all` DM and two group legs.
+				for (let i = 0; i < 16; i++) {
+					expect((await send({ to: "all" })).isError).not.toBe(true);
+				}
+				expect((await send({ group: "crew" })).content[0]).toMatchObject({
+					text: "Peer session wake limit reached.",
+				});
+				expect(remoteScout).toHaveBeenCalledTimes(2);
+				expect(reviewer).toHaveBeenCalledTimes(1);
+				for (let i = 0; i < 21; i++) child(destination.registry, `Extra-${i}`, destination.root.id);
+				expect((await send({ group: "everyone" })).content[0]).toMatchObject({
+					text: 'IRC group "everyone" exceeds the per-send limit of 20 live recipients.',
+				});
+				expect((await send({ to: "Parked", progress: true })).content[0]).toMatchObject({
+					text: expect.stringContaining('Unknown live IRC peer "Parked"'),
+				});
+				expect(
+					destination.bus
+						.historyForRoot(destination.root)
+						.some(entry => entry.message.to === "Parked" && entry.message.remote),
+				).toBe(false);
+				// A rejected group did not spend the last available wake.
+				expect((await send({ to: "all" })).isError).not.toBe(true);
 				for (const [target, error] of [
 					[{ to: "Missing" }, 'Unknown live IRC peer "Missing"'],
 					[{ to: "Unrelated" }, 'Unknown live IRC peer "Unrelated"'],
 					[{ group: "missing" }, 'Unknown IRC group "missing"'],
 				] as const) {
-					const result = await send(target);
+					const result = await send("to" in target ? { ...target, progress: true } : target);
 					expect(result.isError).toBe(true);
 					expect(result.content[0]).toMatchObject({ text: expect.stringContaining(error) });
 				}
@@ -236,6 +281,49 @@ describe("session-addressed IRC", () => {
 			}
 		},
 	);
+
+	it("excludes previous-conversation children from direct and everyone delivery after /new", async () => {
+		const { bus, deliver, registry, root, send, list, sessionManager } = fixture();
+		const old = vi.fn(async () => "injected" as const);
+		registry.register({
+			id: "OldChild",
+			kind: "sub",
+			displayName: "OldChild",
+			parentId: root.id,
+			status: "idle",
+			session: { deliverIrcMessage: old } as unknown as AgentSessionHandle,
+		});
+		const origin: SessionIrcOrigin = { ...peer, actingId: peer.primaryId, role: "primary" };
+		const payload = { actingId: peer.primaryId, to: root.id, body: "hello" };
+		expect(
+			(await bus.receiveSessionMessage(root, origin, { ...payload, target: { peer: "OldChild" } })).outcome,
+		).toBe("injected");
+		old.mockClear();
+		await sessionManager.newSession({ drop: true });
+		bus.setSessionTransport(root, { send, list });
+		const current = vi.fn(async () => "injected" as const);
+		registry.register({
+			id: "NewChild",
+			kind: "sub",
+			displayName: "NewChild",
+			parentId: root.id,
+			session: { deliverIrcMessage: current } as unknown as AgentSessionHandle,
+		});
+		const direct = await bus.receiveSessionMessage(root, origin, { ...payload, target: { peer: "OldChild" } });
+		expect((await bus.group(root.id, { op: "groups" })).isError).toBeFalsy();
+		const everyone = await bus.receiveSessionMessage(
+			root,
+			origin,
+			{ ...payload, target: { group: "everyone" } },
+			() => true,
+		);
+		expect(direct.outcome).toBe("failed");
+		expect(everyone.outcome).not.toBe("failed");
+		await expect(bus.sendToSession("OldChild", peer.sessionId, "Stale sender")).rejects.toThrow("not authorized");
+		expect(old).not.toHaveBeenCalled();
+		expect(current).toHaveBeenCalledTimes(1);
+		expect(deliver).toHaveBeenCalledTimes(1);
+	});
 
 	it("delivers an attested inbound actor to the exact receiving root, without settling a local reply wait", async () => {
 		const { bus, deliver, root, registry } = fixture();

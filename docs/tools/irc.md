@@ -38,6 +38,8 @@ On Linux, two running interactive NeoPi sessions in the same canonical project d
 
 Intersession messages arrive as agent-authored IRC. They do not grant `ctl` access or a tracked wait, and stopping the turn does not send an automatic reply. `replyTo` refers to local messages only. `progress: true` can send a passive note to a remote primary or specific peer, but not to a group. Named group delivery respects the receiving session's membership, mutes and receive permissions, does not revive parked agents, and uses the same wake budget as direct sends. Group management and operator `/irc` stay local.
 
+`session` + `group: "everyone"` addresses every live, eligible agent in that conversation, within the peer session's wake budget. A group send to more than 20 eligible recipients fails without delivery; if fewer wakes remain than recipients, it also delivers to no one. Remote peer IDs use 1–128 ASCII letters, digits, underscores, hyphens, or periods in both directions.
+
 The same setting separately opts the instance into the project daemon's agent mesh. When the daemon provides that mesh, `agent://peers` lists participating instances and `agent://<pid>/<id>` addresses an agent or reads its output. That mesh is not required for `irc` sends addressed by exact session ID.
 
 The IRC Client setting controls whether you can open the operator's viewer. It does not grant the agent `irc` or change which sessions can send or receive messages. To check whether `irc` is available to this agent, see **Settings → Tools**.

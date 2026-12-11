@@ -11,7 +11,7 @@ Message IRC peers or coordinate a named group. Send only when the recipient need
   |`session` + `group`|Live agents allowed to receive in that session's named group.|None.|
 
   Group and intersession sends create no tracked reply waits. To answer an intersession message, use its originating session ID and add the sender's peer ID as `to` to reach them directly.
-  For intersession sends, `progress:true` does not wake idle recipients. Remote peer IDs and group names are limited to 256 UTF-8 bytes.
+  `session` + `group: "everyone"` reaches every live, eligible agent in that conversation within the wake budget (at most 20 recipients per send). Intersession `progress:true` does not wake idle recipients. Remote peer IDs use 1–128 ASCII letters, digits, underscores, hyphens, or periods; group names are limited to 256 UTF-8 bytes.
 - `sessions`: list live authorized local sessions with exact IDs, primary agent IDs, and titles when set. Titles and agent IDs never select a session. `session` is valid only for `send`.
 - `broadcast`: nonblank `message` only. `{"op":"broadcast","message":"Shared update."}` addresses `everyone`; removed peers are still directly reachable.
 - `create`, `add`, `remove`: `group` and one or more existing peer IDs in `members`. `{"op":"create","group":"council","members":["A","B","C"]}`. Include your own ID to receive group messages. Spawn peers before adding them.
