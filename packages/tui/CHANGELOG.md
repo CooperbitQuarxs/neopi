@@ -82,7 +82,7 @@
 ### Fixed
 
 - Sign Out requires activation or confirmation for the selected account; a stale button cannot sign out a different account. A search miss is distinct from having no stored accounts.
-- Plan Review rejects decisions, including extension answers and Save, while an annotation or its chooser is open.
+- Plan Review rejects decisions, including extension answers, remote cancellation, and Save, while an annotation or its chooser is open.
 - Process monitor Kill confirmations expire when their process or its generation changes, rather than acting on the new selection.
 - Agent Delete names the saved agent it will remove, even when the draft has an unsaved rename.
 - Activating a saved mixture leaves unrelated edits unsaved and cannot select a same-named mixture from another scope.

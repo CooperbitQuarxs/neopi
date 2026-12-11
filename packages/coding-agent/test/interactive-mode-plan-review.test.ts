@@ -10,6 +10,8 @@ import { KeybindingsManager } from "@oh-my-pi/pi-tui/app-keybindings";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { DialogRegistry, dialogRegistry, setDialogRegistry } from "@oh-my-pi/pi-coding-agent/control/dialogs";
+import { ControlHost } from "@oh-my-pi/pi-coding-agent/control/host";
+import { attachTuiPresenter } from "@oh-my-pi/pi-coding-agent/control/tui-presenter";
 import { ExtensionRuntime } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import { resolveLocalUrlToPath } from "@oh-my-pi/pi-coding-agent/internal-urls";
@@ -543,6 +545,51 @@ describe("InteractiveMode plan review rendering", () => {
 			setDialogRegistry(previous);
 		}
 	});
+
+	it.each(["draft", "chooser"] as const)(
+		"refuses tracked dialog cancellation during an annotation %s",
+		async child => {
+			const previous = dialogRegistry();
+			const host = new ControlHost({ session, role: "tui", dir: tempDir.path(), tmuxPane: null });
+			try {
+				attachTuiPresenter(host, {
+					session,
+					editor: mode.editor,
+					ui: mode.ui,
+					runAction: () => false,
+					rewind: async () => ({ status: "unchanged" }),
+					notify: () => {},
+					dictationBusy: () => false,
+					viewTarget: () => undefined,
+				});
+				const registry = dialogRegistry()!;
+				const choice = mode.showPlanReview(ANNOTATION_PLAN, "Review plan", [
+					{ id: "execute", label: "Approve and execute" },
+				]);
+				const dialog = registry.list().find(item => item.family === "plan_review")!;
+				const overlay = openPlanAnnotationChild(mode, child);
+
+				expect(registry.answer(dialog.dialogId, null)).toEqual({
+					settled: false,
+					error: "dialog rejected that answer",
+				});
+				expect(mode.ui.getFocused()).toBe(overlay);
+				expect(stripVTControlCharacters(overlay.render(80).join("\n"))).toContain(
+					child === "chooser" ? "Edit annotation" : "first note",
+				);
+				expect(registry.list()).toEqual([dialog]); // No generic app entry can bypass the guard.
+
+				overlay.handleInput("\x1b");
+				expect(registry.answer(dialog.dialogId, null)).toEqual({ settled: true });
+				expect(await choice).toBeUndefined();
+				expect(registry.list()).toEqual([]);
+				expect(mode.ui.hasOverlay()).toBe(false);
+			} finally {
+				await host.close();
+				setDialogRegistry(previous);
+			}
+		},
+	);
 
 	it("executes a remote approval on the extension's selected tier and reports the tiers", async () => {
 		const slow = session.modelRegistry.find("anthropic", "claude-opus-4-5");

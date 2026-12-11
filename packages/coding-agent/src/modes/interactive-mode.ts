@@ -7358,10 +7358,9 @@ export class InteractiveMode implements InteractiveModeContext {
 			kind: "plan_review",
 			title,
 			schema: { options: options.map(option => option.id) },
+			canSettle: () => overlay.canDecide,
 			answer: value => {
-				if (!overlay.canDecide || typeof value !== "string" || !options.some(option => option.id === value)) {
-					return false;
-				}
+				if (typeof value !== "string" || !options.some(option => option.id === value)) return false;
 				finish(value);
 				this.#hidePlanReview();
 				return true;
