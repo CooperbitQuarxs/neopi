@@ -13,6 +13,7 @@ import { getLocale, t } from "@oh-my-pi/pi-utils/i18n";
 import { addKeyAliases, canonicalKeyId } from "../keybindings";
 import { type KeyId, matchesKey, parseKey } from "../keys";
 import { MenuKeyReader } from "../components/menu-navigation";
+import { type ListSourceState, pickerListState } from "../components/list-state";
 import type { Component, TUI } from "../tui";
 import { type ThemeColor, theme } from "../theme/theme";
 import {
@@ -35,6 +36,7 @@ import type { DescribeContext, NativeNode, NativeUiEvent } from "../native/node"
 import { CLOSE_ACTION, picker, pickerAction, pickerEvent } from "../native/picker";
 import type { TspPickerLevel, TspPickerScope } from "@oh-my-pi/pi-wire";
 import { actionHint, hintsRow, type NativeHint } from "../native/overlay";
+import { plainLine } from "../native/spans";
 
 /** Configured role resolved to a concrete model. */
 export interface ResolvedRoleModel {
@@ -205,10 +207,12 @@ export class ModelPickerComponent implements Component {
 	#unsubscribeCatalogChanges?: () => void;
 	#browser: ModelBrowser;
 	#configError: string | undefined;
+	#hasChatCatalog = false;
 	#currentSelector: string | undefined;
 	#currentQuickRoleSelector: string | undefined;
 	#modelItems: ModelBrowserItem[] = [];
 	#quickRoleItems: ModelBrowserItem[] = [];
+	#hasConfiguredQuickRoles: boolean;
 	#quickRoles = new Map<string, ResolvedRoleModel>();
 	#roleMode = false;
 	#taskMode = false;
@@ -224,7 +228,7 @@ export class ModelPickerComponent implements Component {
 	/** Active scope: {@link ALL_SCOPE} or `provider:<id>`. */
 	#scope = ALL_SCOPE;
 	#scopeItems: { source: ModelBrowserItem[]; scope: string; items: ModelBrowserItem[] } | undefined;
-	#scopes: { source: ModelBrowserItem[]; value: TspPickerScope[] } | undefined;
+	#scopes: { source: ModelBrowserItem[]; missingScope?: string; value: TspPickerScope[] } | undefined;
 	#level: { key: string; value: TspPickerLevel } | undefined;
 	#nativeRoot: { memo: string; node: NativeNode } | undefined;
 	#pickerRoot:
@@ -259,6 +263,7 @@ export class ModelPickerComponent implements Component {
 			this.#taskModeKey = options.taskModeKeys?.[0];
 			for (const key of options.taskModeKeys ?? []) addKeyAliases(this.#taskMatchKeys, key);
 		}
+		this.#hasConfiguredQuickRoles = (options.quickRoleOrder?.length ?? 0) > 0;
 		this.#quickRoleItems = this.#buildQuickRoleItems(
 			options.quickRoles ?? [],
 			options.quickRoleOrder ?? options.quickRoles?.map(entry => entry.role) ?? [],
@@ -269,10 +274,12 @@ export class ModelPickerComponent implements Component {
 			markOverContext: true,
 			emptyText: () =>
 				this.#roleMode
-					? `  ${t("overlaysModel.modelPicker.empty.roles", {
+					? t("overlaysModel.modelPicker.empty.roles", {
 							key: editorKey("app.model.cycleForward") || formatKeyHint("ctrl+p"),
-						})}`
-					: undefined,
+						})
+					: t("overlaysModel.modelPicker.empty.models"),
+			listSource: () => this.#listSource(),
+			noMatchesText: () => (this.#roleMode ? t("overlaysModel.modelPicker.empty.rolesNoMatch") : undefined),
 		});
 		// The rail's logos name each row's provider: the rows show the model id alone.
 		this.#browser.setPickerProvider(false);
@@ -350,11 +357,40 @@ export class ModelPickerComponent implements Component {
 			this.#scopedModels.map(s => s.model),
 		);
 		this.#configError = scope.error;
+		this.#hasChatCatalog = scope.hasChatCatalog;
 		this.#modelItems = scope.items;
 		this.#browser.setRoles(scope.roles);
 		this.#browser.setMruOrder(scope.mruOrder);
 		this.#browser.setPerfStats(this.#settings.modelPerf);
 		this.#syncItemsForQuery(this.#browser.query, true);
+	}
+
+	#listSource(): ListSourceState | undefined {
+		if (this.#roleMode) {
+			return this.#hasConfiguredQuickRoles
+				? { kind: "unavailable", reason: t("overlaysModel.modelPicker.empty.rolesUnavailable") }
+				: undefined;
+		}
+		if (this.#configError && this.#modelItems.length === 0) {
+			return { kind: "error", reason: t("overlaysModel.browser.error.catalog", { error: this.#configError }) };
+		}
+		if (this.#scope !== ALL_SCOPE) {
+			return {
+				kind: "unavailable",
+				reason: t("overlaysModel.modelPicker.empty.provider", {
+					provider: this.#scope.slice(PROVIDER_SCOPE.length),
+					key: formatKeyHint("tab"),
+				}),
+			};
+		}
+		if (this.#hasChatCatalog)
+			return { kind: "unavailable", reason: t("overlaysModel.modelPicker.empty.unavailable") };
+	}
+
+	#statusError(): string | undefined {
+		return !this.#roleMode && this.#modelItems.length > 0 && this.#configError
+			? plainLine(this.#configError)
+			: undefined;
 	}
 
 	/** Build virtual `@role` rows, colored by their ctrl+p segment position. */
@@ -405,7 +441,7 @@ export class ModelPickerComponent implements Component {
 		return this.#taskMode ? "task" : this.#roleMode ? "role" : "session";
 	}
 
-	/** The model rows of the active scope; a provider scope that lost its models falls back to All. */
+	/** Keep a provider scope selected when its last usable model disappears. */
 	#scopedModelItems(): ModelBrowserItem[] {
 		const source = this.#modelItems;
 		if (this.#scope === ALL_SCOPE) return source;
@@ -413,20 +449,18 @@ export class ModelPickerComponent implements Component {
 		if (memo?.source === source && memo.scope === this.#scope) return memo.items;
 		const provider = this.#scope.slice(PROVIDER_SCOPE.length);
 		const items = source.filter(item => item.provider === provider);
-		if (items.length === 0) {
-			this.#scope = ALL_SCOPE;
-			return source;
-		}
 		this.#scopeItems = { source, scope: this.#scope, items };
 		return items;
 	}
 
-	/** One scope per provider with models, alphabetical; none active lists them all. */
+	/** One scope per provider with models, plus the selected provider if it has lost its models. */
 	#pickerScopes(): TspPickerScope[] {
 		const source = this.#modelItems;
-		if (this.#scopes?.source === source) return this.#scopes.value;
+		const missingScope = this.#scope !== ALL_SCOPE && this.#scopedModelItems().length === 0 ? this.#scope : undefined;
+		if (this.#scopes?.source === source && this.#scopes.missingScope === missingScope) return this.#scopes.value;
 		const counts = new Map<string, number>();
 		for (const item of source) counts.set(item.provider, (counts.get(item.provider) ?? 0) + 1);
+		if (missingScope) counts.set(missingScope.slice(PROVIDER_SCOPE.length), 0);
 		const value: TspPickerScope[] = [...counts.keys()]
 			.sort((a, b) => a.localeCompare(b))
 			.map(provider => ({
@@ -435,7 +469,7 @@ export class ModelPickerComponent implements Component {
 				mark: providerMark(provider),
 				count: counts.get(provider),
 			}));
-		this.#scopes = { source, value };
+		this.#scopes = { source, missingScope, value };
 		return value;
 	}
 
@@ -567,11 +601,10 @@ export class ModelPickerComponent implements Component {
 		this.#browser.setMaxVisible(Math.max(MIN_VISIBLE, listBudget));
 
 		const inner = Math.max(1, width - 4);
-		let status = this.#configError
-			? theme.fg("error", ` ${this.#configError}`)
-			: this.#taskMode
-				? theme.fg("error", ` ${statusHint("task")}`)
-				: theme.fg("muted", ` ${statusHint(this.#mode())}`);
+		const failure = this.#statusError();
+		let status = failure
+			? theme.fg("error", ` ${failure}`)
+			: theme.fg(this.#taskMode ? "error" : "muted", ` ${statusHint(this.#mode())}`);
 		const slider = this.#slider();
 		if (slider) {
 			status += slider.disabled
@@ -580,8 +613,16 @@ export class ModelPickerComponent implements Component {
 		}
 
 		const borderColor: ThemeColor | undefined = this.#taskMode ? "error" : undefined;
-		let footer = footerHint(this.#mode(), this.#thinkingLevelFor !== undefined);
-		if (this.#browser.filterFocused) footer = t("overlaysModel.modelPicker.footer.search");
+		let footer = this.#browser.filterFocused
+			? t("overlaysModel.modelPicker.footer.search")
+			: this.#browser.pickerSelected
+				? footerHint(this.#mode(), slider !== undefined && !slider.disabled)
+				: t("overlaysModel.modelPicker.footer.noTarget", { close: editorKey("tui.select.cancel") });
+		if (!this.#browser.filterFocused && !this.#roleMode && !this.#browser.pickerSelected) {
+			if (this.#pickerScopes().length > 0)
+				footer += t("overlaysModel.modelPicker.footer.provider", { tab: formatKeyHint("tab") });
+			if (!this.#taskMode) footer += t("overlaysModel.modelPicker.footer.quickRoles");
+		}
 		if (this.#taskModeKey !== undefined && !this.#roleMode && !this.#browser.filterFocused) {
 			const target = t(`overlaysModel.modelPicker.target.${this.#taskMode ? "session" : "task"}`);
 			footer += ` · ${formatKeyHint(this.#taskModeKey)} ${target}`;
@@ -681,7 +722,9 @@ export class ModelPickerComponent implements Component {
 		const level = this.#levelProps();
 		const selected = this.#browser.pickerSelected;
 		const cursor = this.#browser.cursor;
-		const memo = `${getLocale()}\0${mode}\0${this.#configError ?? ""}\0${this.#browser.value}\0${cursor}\0${selected ?? ""}\0${this.#scope}\0${this.#browser.filterFocused}`;
+		const state = this.#browser.listState;
+		const failure = this.#statusError();
+		const memo = `${getLocale()}\0${mode}\0${state?.kind ?? ""}\0${state?.text ?? ""}\0${failure ?? ""}\0${this.#browser.value}\0${cursor}\0${selected ?? ""}\0${this.#scope}\0${this.#browser.filterFocused}`;
 		const cached = this.#pickerRoot;
 		if (
 			cached !== undefined &&
@@ -693,7 +736,6 @@ export class ModelPickerComponent implements Component {
 		) {
 			return cached.node;
 		}
-		const cycleKey = editorKey("app.model.cycleForward") || formatKeyHint("ctrl+p");
 		const node = picker({
 			icon: "cpu",
 			noun: t(`overlaysModel.modelPicker.noun.${mode === "role" ? "roles" : "models"}`),
@@ -707,14 +749,8 @@ export class ModelPickerComponent implements Component {
 			...(scopes ? { scopes, scope: this.#scope, scopeStyle: "rail" as const } : {}),
 			...this.#browser.pickerRows(catalogue, view, current),
 			level,
-			// The head is the search alone; a config error titles it instead (`message` shows only in the error state).
-			...(this.#configError
-				? { title: t("overlaysModel.modelPicker.title.error"), subtitle: [span(this.#configError, "error")] }
-				: {}),
-			empty:
-				mode === "role"
-					? t("overlaysModel.modelPicker.empty.roles", { key: cycleKey })
-					: t("overlaysModel.modelPicker.empty.models"),
+			...pickerListState(state),
+			...(failure ? { subtitle: [span(failure, "error")] } : {}),
 			// No action bar: click/Enter pick, Esc and the head's esc keycap close; the
 			// Task-subagent toggle sits in the head. An open `/` search shows only its
 			// Enter confirm (menu navigation: confirming never picks a row).
@@ -758,23 +794,23 @@ export class ModelPickerComponent implements Component {
 	/** Root card over the status line, the embedded browser, and the mode's key hints. */
 	#describeCard(): NativeNode {
 		const mode = this.#mode();
-		const memo = `${getLocale()}\0${mode}\0${this.#configError ?? ""}\0${this.#taskModeKey ?? ""}`;
+		const hasTarget = this.#browser.pickerSelected !== null;
+		const failure = this.#statusError();
+		const state = this.#browser.listState;
+		const memo = `${getLocale()}\0${mode}\0${hasTarget}\0${state?.kind ?? ""}\0${state?.text ?? ""}\0${failure ?? ""}\0${this.#taskModeKey ?? ""}`;
 		if (this.#nativeRoot?.memo === memo) return this.#nativeRoot.node;
 
-		const status = this.#configError
-			? span(this.#configError, "error")
-			: this.#taskMode
-				? span(statusHint("task"), "error")
-				: span(statusHint(mode), "muted");
+		const status = failure ? span(failure, "error") : span(statusHint(mode), this.#taskMode ? "error" : "muted");
 		const hints: (NativeHint | undefined)[] = [
-			actionHint(
-				["tui.select.up", "tui.select.down"],
-				t(`overlaysModel.modelPicker.noun.${mode === "role" ? "roles" : "models"}`),
-			),
-			{
-				keys: ["enter"],
-				label: t(`overlaysModel.modelPicker.hint.${mode}`),
-			},
+			...(hasTarget
+				? [
+						actionHint(
+							["tui.select.up", "tui.select.down"],
+							t(`overlaysModel.modelPicker.noun.${mode === "role" ? "roles" : "models"}`),
+						),
+						{ keys: ["enter"] as const, label: t(`overlaysModel.modelPicker.hint.${mode}`) },
+					]
+				: []),
 			{ keys: ["/"], label: t("overlaysModel.modelPicker.hint.search") },
 		];
 		hints.push(actionHint("tui.select.cancel", t("overlaysModel.modelPicker.hint.close")));

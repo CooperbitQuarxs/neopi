@@ -91,7 +91,7 @@ import type { AgentHubOpenOptions, InteractiveModeContext, ResumeSessionOptions 
 import type { AgentViewSession } from "../../session/agent-session-handle";
 import type { TreeNavigationExpected } from "../../session/tree-navigation";
 import type { SessionOAuthAccountList } from "../../session/agent-session-types";
-import type { ResetCreditAccountStatus, ResetCreditRedeemOutcome } from "../../session/auth-storage";
+import type { ResetCreditRedeemOutcome } from "../../session/auth-storage";
 import {
 	createForeignSessionStore,
 	foreignSessionInfoToSessionInfo,
@@ -176,7 +176,7 @@ import { createModelBrowserSource } from "../model-browser-source";
 import { sessionModelAvailability } from "../../config/model-availability";
 import { formatSessionContinuationNotice } from "../persistence-failure";
 import { ModelPickerComponent } from "@oh-my-pi/pi-tui/overlays/model-picker";
-import { PluginSelectorComponent } from "@oh-my-pi/pi-tui/overlays/plugin-selector";
+import { type PluginItem, PluginSelectorComponent } from "@oh-my-pi/pi-tui/overlays/plugin-selector";
 import { type ResetUsageAccount, ResetUsageSelectorComponent } from "@oh-my-pi/pi-tui/overlays/reset-usage-selector";
 import { type BranchVariantPath, RewindSelectorComponent } from "@oh-my-pi/pi-tui/overlays/rewind-selector";
 import { SessionAccountSelectorComponent } from "@oh-my-pi/pi-tui/overlays/session-account-selector";
@@ -2598,92 +2598,88 @@ export class SelectorController {
 	}
 
 	async #loadPluginSelector(mode: "install" | "uninstall", menu: OpenMenu): Promise<void> {
-		const mgr = new MarketplaceManager({
-			marketplacesRegistryPath: getMarketplacesRegistryPath(),
-			installedRegistryPath: getInstalledPluginsRegistryPath(),
-			projectInstalledRegistryPath: (await resolveActiveProjectRegistryPath(getProjectDir())) ?? undefined,
-			marketplacesCacheDir: getMarketplacesCacheDir(),
-			pluginsCacheDir: getPluginsCacheDir(),
-			clearPluginRootsCache: clearPluginRootsAndCaches,
-		});
-
-		const [marketplaces, installed] = await Promise.all([mgr.listMarketplaces(), mgr.listInstalledPlugins()]);
-		if (this.#openMenus.get(menu.kind) !== menu) return;
-		const installedIds = new Set(installed.map(p => p.id));
-
-		if (mode === "uninstall") {
-			// Show only installed plugins for uninstall
-			const items = installed.map(p => {
-				const entry = p.entries[0];
-				const atIdx = p.id.lastIndexOf("@");
-				const pluginName = atIdx > 0 ? p.id.slice(0, atIdx) : p.id;
-				const mkt = atIdx > 0 ? p.id.slice(atIdx + 1) : "unknown";
-				return {
-					plugin: { name: pluginName, version: entry?.version, description: undefined as string | undefined },
-					marketplace: mkt,
-					scope: p.scope,
-				};
-			});
-			this.#showInlineSelector(done => {
-				const selector = new PluginSelectorComponent(mode, marketplaces.length, items, new Set(), {
-					onSelect: async (name, marketplace, scope) => {
-						done();
-						const pluginId = `${name}@${marketplace}`;
-						this.ctx.showStatus(t("overlaysModel.controller.plugin.uninstalling", { plugin: pluginId }));
-						this.ctx.ui.requestRender();
-						try {
-							await mgr.uninstallPlugin(pluginId, scope);
-							this.ctx.showStatus(t("overlaysModel.controller.plugin.uninstalled", { plugin: pluginId }));
-						} catch (err) {
-							this.ctx.showStatus(t("overlaysModel.controller.plugin.uninstall_failed", { error: String(err) }));
-						}
-						this.ctx.ui.requestRender();
-					},
-					onCancel: () => {
-						done();
-						this.ctx.ui.requestRender();
-					},
-				});
-				return { component: selector, focus: selector.getSelectList() };
-			}, menu);
-			return;
-		}
-
-		// Install mode: show all available plugins from all marketplaces
-		const allPlugins: Array<{
-			plugin: { name: string; version?: string; description?: string };
-			marketplace: string;
-		}> = [];
-		for (const mkt of marketplaces) {
-			const plugins = await mgr.listAvailablePlugins(mkt.name);
-			if (this.#openMenus.get(menu.kind) !== menu) return;
-			for (const plugin of plugins) {
-				allPlugins.push({ plugin, marketplace: mkt.name });
-			}
-		}
-
+		let manager: MarketplaceManager | undefined;
+		let installedIds = new Set<string>();
+		let selector: PluginSelectorComponent | undefined;
 		this.#showInlineSelector(done => {
-			const selector = new PluginSelectorComponent(mode, marketplaces.length, allPlugins, installedIds, {
-				onSelect: async (name, marketplace) => {
+			selector = new PluginSelectorComponent(mode, {
+				onSelect: async (name, marketplace, scope) => {
+					if (!manager) return;
 					done();
-					this.ctx.showStatus(t("overlaysModel.controller.plugin.installing", { name, marketplace }));
+					const pluginId = `${name}@${marketplace}`;
+					this.ctx.showStatus(
+						mode === "uninstall"
+							? t("overlaysModel.controller.plugin.uninstalling", { plugin: pluginId })
+							: t("overlaysModel.controller.plugin.installing", { name, marketplace }),
+					);
 					this.ctx.ui.requestRender();
 					try {
-						const force = installedIds.has(`${name}@${marketplace}`);
-						await mgr.installPlugin(name, marketplace, { force });
-						this.ctx.showStatus(t("overlaysModel.controller.plugin.installed", { name, marketplace }));
+						if (mode === "uninstall") {
+							await manager.uninstallPlugin(pluginId, scope);
+							this.ctx.showStatus(t("overlaysModel.controller.plugin.uninstalled", { plugin: pluginId }));
+						} else {
+							await manager.installPlugin(name, marketplace, { force: installedIds.has(pluginId) });
+							this.ctx.showStatus(t("overlaysModel.controller.plugin.installed", { name, marketplace }));
+						}
 					} catch (err) {
-						this.ctx.showStatus(t("overlaysModel.controller.plugin.install_failed", { error: String(err) }));
+						this.ctx.showStatus(
+							t(
+								mode === "uninstall"
+									? "overlaysModel.controller.plugin.uninstall_failed"
+									: "overlaysModel.controller.plugin.install_failed",
+								{ error: String(err) },
+							),
+						);
 					}
 					this.ctx.ui.requestRender();
 				},
-				onCancel: () => {
-					done();
-					this.ctx.ui.requestRender();
-				},
+				onCancel: done,
 			});
 			return { component: selector, focus: selector.getSelectList() };
 		}, menu);
+		if (!selector) return;
+
+		try {
+			manager = new MarketplaceManager({
+				marketplacesRegistryPath: getMarketplacesRegistryPath(),
+				installedRegistryPath: getInstalledPluginsRegistryPath(),
+				projectInstalledRegistryPath: (await resolveActiveProjectRegistryPath(getProjectDir())) ?? undefined,
+				marketplacesCacheDir: getMarketplacesCacheDir(),
+				pluginsCacheDir: getPluginsCacheDir(),
+				clearPluginRootsCache: clearPluginRootsAndCaches,
+			});
+			const installed = await manager.listInstalledPlugins();
+			if (this.#openMenus.get(menu.kind) !== menu) return;
+			if (mode === "uninstall") {
+				const items: PluginItem[] = installed.map(plugin => {
+					const atIdx = plugin.id.lastIndexOf("@");
+					return {
+						plugin: {
+							name: atIdx > 0 ? plugin.id.slice(0, atIdx) : plugin.id,
+							version: plugin.entries[0]?.version,
+						},
+						marketplace: atIdx > 0 ? plugin.id.slice(atIdx + 1) : "unknown",
+						scope: plugin.scope,
+					};
+				});
+				selector.setPlugins(0, items, installedIds);
+			} else {
+				installedIds = new Set(installed.map(plugin => plugin.id));
+				const marketplaces = await manager.listMarketplaces();
+				const items: PluginItem[] = [];
+				for (const marketplace of marketplaces) {
+					if (this.#openMenus.get(menu.kind) !== menu) return;
+					const plugins = await manager.listAvailablePlugins(marketplace.name);
+					for (const plugin of plugins) items.push({ plugin, marketplace: marketplace.name });
+				}
+				if (this.#openMenus.get(menu.kind) !== menu) return;
+				selector.setPlugins(marketplaces.length, items, installedIds);
+			}
+		} catch (err) {
+			if (this.#openMenus.get(menu.kind) !== menu) return;
+			selector.setLoadError(err instanceof Error ? err.message : String(err));
+		}
+		this.ctx.ui.requestRender();
 	}
 
 	/** The rewind selector (Esc Esc), its outline on the latest turn, or on entry `startAt` (a turn's Rewind to here…). */
@@ -4077,56 +4073,62 @@ export class SelectorController {
 			return;
 		}
 
-		const { getOAuthProviders, OAuthSelectorComponent } = await loadProviderAuthUi();
-		if (mode === "logout") {
-			await this.#refreshOAuthProviderAuthState();
-			const oauthProviders = getOAuthProviders();
-			const loggedInProviders = oauthProviders.filter(provider =>
-				this.ctx.session.modelRegistry.authStorage.credentials.has(provider.id),
-			);
-			if (loggedInProviders.length === 0) {
-				this.ctx.showStatus(t("overlaysModel.controller.account.no_credentials"));
-				return;
-			}
-		}
+		const { OAuthSelectorComponent } = await loadProviderAuthUi();
+		if (this.#focusOpenMenu("oauth-selector")) return;
+		const menu = this.#claimMenu("oauth-selector", () => void this.showOAuthSelector(mode, providerId));
 
-		this.showSelector(
-			done => {
-				const selector = new OAuthSelectorComponent(
-					mode,
-					this.ctx.session.modelRegistry.authStorage,
-					async (selectedProviderId: string) => {
-						selector.stopValidation();
-						done();
-						if (mode === "login") {
-							await this.#handleOAuthLogin(selectedProviderId);
-						} else {
-							await this.#showOAuthLogoutAccountSelector(selectedProviderId);
-						}
+		this.#showInlineSelector(done => {
+			const selector = new OAuthSelectorComponent(
+				mode,
+				this.ctx.session.modelRegistry.authStorage,
+				async (selectedProviderId: string) => {
+					selector.stopValidation();
+					done();
+					if (mode === "login") {
+						await this.#handleOAuthLogin(selectedProviderId);
+					} else {
+						await this.#showOAuthLogoutAccountSelector(selectedProviderId);
+					}
+				},
+				() => {
+					selector.stopValidation();
+					done();
+					this.ctx.ui.requestRender();
+				},
+				{
+					disabledProviders: cfgDisabledProviders.get(settings),
+					validateAuth: async (selectedProviderId: string) => {
+						const apiKey = await this.ctx.session.modelRegistry.getApiKeyForProvider(
+							selectedProviderId,
+							this.ctx.session.sessionId,
+						);
+						return !!apiKey;
 					},
-					() => {
-						selector.stopValidation();
-						done();
+					requestRender: () => {
 						this.ctx.ui.requestRender();
 					},
-					{
-						disabledProviders: cfgDisabledProviders.get(settings),
-						validateAuth: async (selectedProviderId: string) => {
-							const apiKey = await this.ctx.session.modelRegistry.getApiKeyForProvider(
-								selectedProviderId,
-								this.ctx.session.sessionId,
-							);
-							return !!apiKey;
-						},
-						requestRender: () => {
-							this.ctx.ui.requestRender();
-						},
-					},
-				);
-				return { component: selector, focus: selector };
-			},
-			{ kind: "oauth-selector", reopen: () => void this.showOAuthSelector(mode, providerId) },
-		);
+					source: mode === "logout" ? { kind: "loading" } : undefined,
+				},
+			);
+			if (mode === "logout") {
+				void this.#refreshOAuthProviderAuthState()
+					.then(() => {
+						if (this.#openMenus.get(menu.kind) !== menu) return;
+						selector.refreshAuth();
+						this.ctx.ui.requestRender();
+					})
+					.catch((error: unknown) => {
+						if (this.#openMenus.get(menu.kind) !== menu) return;
+						selector.setSourceError(
+							t("overlaysModel.controller.account.credentials_load_failed", {
+								error: error instanceof Error ? error.message : String(error),
+							}),
+						);
+						this.ctx.ui.requestRender();
+					});
+			}
+			return { component: selector, focus: selector };
+		}, menu);
 	}
 
 	async showSessionPinSelector(): Promise<void> {
@@ -4215,56 +4217,46 @@ export class SelectorController {
 		}, menu);
 	}
 
-	async showResetUsageSelector(): Promise<void> {
-		if (this.#focusOpenMenu("reset-usage-selector")) return;
+	showResetUsageSelector(): Promise<void> {
+		if (this.#focusOpenMenu("reset-usage-selector")) return Promise.resolve();
 		const menu = this.#claimMenu("reset-usage-selector", () => void this.showResetUsageSelector());
 		const session = this.ctx.session;
-		this.ctx.showStatus(t("overlaysModel.controller.account.checking_resets"), { dim: true });
-		let statuses: ResetCreditAccountStatus[];
-		try {
-			statuses = await session.listResetCredits();
-		} catch (error) {
-			if (this.#openMenus.get(menu.kind) !== menu) return;
-			this.#releaseMenu(menu.kind, menu);
-			this.ctx.showError(
-				sanitizeText(
-					t("overlaysModel.controller.account.load_resets_failed", {
+		const load = async (selector: ResetUsageSelectorComponent, signal: AbortSignal) => {
+			try {
+				const statuses = await session.listResetCredits(signal);
+				if (this.#openMenus.get(menu.kind) !== menu) return;
+				selector.setAccounts(toResetUsageAccounts(statuses));
+			} catch (error: unknown) {
+				if (this.#openMenus.get(menu.kind) !== menu) return;
+				selector.setAccounts([], {
+					kind: "error",
+					reason: t("overlaysModel.controller.account.load_resets_failed", {
 						error: error instanceof Error ? error.message : String(error),
-					}).replace(/[\r\n\t]+/g, " "),
-				),
-			);
-			return;
-		}
-		if (this.#openMenus.get(menu.kind) !== menu) return;
-		const accounts = toResetUsageAccounts(statuses);
-		if (accounts.length === 0) {
-			this.#releaseMenu(menu.kind, menu);
-			this.ctx.showStatus(t("overlaysModel.controller.account.none_found"));
-			return;
-		}
-		if (!accounts.some(account => account.availableCount > 0)) {
-			this.#releaseMenu(menu.kind, menu);
-			this.ctx.showStatus(
-				accounts.some(account => account.error)
-					? t("overlaysModel.controller.account.no_resets_unreachable")
-					: t("overlaysModel.controller.account.no_resets"),
-			);
-			return;
-		}
+					}),
+				});
+			}
+			this.ctx.ui.requestRender();
+		};
+		const controller = new AbortController();
+		let pending = Promise.resolve();
 		this.#showInlineSelector(done => {
 			const selector = new ResetUsageSelectorComponent(
-				accounts,
+				[],
 				account => {
 					done();
 					void this.#redeemReset(account);
 				},
 				() => {
 					done();
+					controller.abort();
 					this.ctx.ui.requestRender();
 				},
+				{ kind: "loading", message: t("overlaysModel.controller.account.checking_resets") },
 			);
+			pending = load(selector, controller.signal);
 			return { component: selector, focus: selector };
 		}, menu);
+		return pending;
 	}
 
 	async #redeemReset(account: ResetUsageAccount): Promise<void> {

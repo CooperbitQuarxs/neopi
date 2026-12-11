@@ -6,6 +6,15 @@ import { MenuKeyReader } from "@oh-my-pi/pi-tui/components/menu-navigation";
 import { KeybindingsManager, setKeybindings, TUI_KEYBINDINGS } from "@oh-my-pi/pi-tui/keybindings";
 import type { SgrMouseEvent } from "@oh-my-pi/pi-tui/mouse";
 import { visibleWidth } from "@oh-my-pi/pi-tui/utils";
+import { SelectListSheet } from "@oh-my-pi/pi-tui/native/picker";
+
+const nativeContext = {
+	cols: 100,
+	dark: true,
+	reduceMotion: false,
+	supports: () => true,
+	feature: () => true,
+};
 
 const testTheme = {
 	selectedPrefix: (text: string) => text,
@@ -80,6 +89,74 @@ describe("SelectList", () => {
 		} finally {
 			setLocale(previousLocale);
 		}
+	});
+
+	it("reports the source lifecycle, not a stale result or a synthetic selectable row", () => {
+		const list = new SelectList([], 5, testTheme, {
+			search: "always",
+			emptyText: "Nothing saved yet. Use New to add an item.",
+		});
+		const sheet = new SelectListSheet(list, { title: "Records", confirm: "Remove" }, { docked: false });
+		const removed: string[] = [];
+		list.onSelect = item => removed.push(item.value);
+		const cases = [
+			{ kind: "empty", text: "Nothing saved yet. Use New to add an item." },
+			{ kind: "loading", text: "Loading records…" },
+			{ kind: "error", text: "Error: cannot read the records" },
+			{ kind: "unavailable", text: "Unavailable: enable storage first" },
+			{ kind: "noMatches", text: "No matching items. Press Esc to clear the search." },
+		] as const;
+		for (const { kind, text } of cases) {
+			if (kind === "loading") {
+				list.setItems([{ value: "saved-record", label: "Saved record" }]);
+				list.setSourceState({ kind, message: text });
+			} else if (kind === "error") list.setSourceState({ kind, reason: "cannot read the records" });
+			else if (kind === "unavailable") list.setSourceState({ kind, reason: "enable storage first" });
+			else if (kind === "noMatches") {
+				list.setSourceState(undefined);
+				list.setFilter("zzzzz");
+			}
+			expect(list.render(100).join("\n")).toContain(text);
+			expect(list.describe(nativeContext).c?.[0]).toMatchObject({
+				k: "list",
+				p: { empty: text, selected: null },
+			});
+			expect(sheet.describe()).toMatchObject({
+				k: "picker",
+				p: {
+					...(kind === "error" || kind === "loading" ? { state: kind, message: text } : { empty: text }),
+					items: [],
+					actions: [{ id: "close" }],
+				},
+			});
+			sheet.handle({ type: "action", key: "", act: "confirm", mods: [] });
+			list.clickItem(0);
+			list.handleInput("\r");
+		}
+		expect(removed).toEqual([]);
+		sheet.handle({ type: "action", key: "", act: "close", mods: [] });
+		sheet.handle({ type: "action", key: "", act: "confirm", mods: [] });
+		expect(removed).toEqual(["saved-record"]);
+	});
+
+	it("does not let a malformed draft activate the previous result in any renderer", () => {
+		const selected: string[] = [];
+		const list = new SelectList([{ value: "record", label: "Record" }], 5, testTheme, { search: "always" });
+		const sheet = new SelectListSheet(list, { title: "Records" }, { docked: false });
+		list.onSelect = item => selected.push(item.value);
+		list.handleInput("/");
+		list.handleInput("re:[");
+		expect(list.render(120).join("\n")).toContain("Invalid regex:");
+		expect(list.describe(nativeContext).c?.[0]).toMatchObject({ p: { selected: null } });
+		expect(sheet.describe()).toMatchObject({ p: { state: "error", items: [], actions: [{ id: "close" }] } });
+		list.handleInput("\r");
+		list.handleNativeEvent({ type: "activate", key: "list", item: "record" });
+		sheet.handle({ type: "activate", key: "", item: "record" });
+		sheet.handle({ type: "action", key: "", act: "confirm", mods: [] });
+		expect(selected).toEqual([]);
+		sheet.handle({ type: "action", key: "", act: "close", mods: [] });
+		list.handleInput("\r");
+		expect(selected).toEqual(["record"]);
 	});
 
 	it("lets a parent own gg prefixes while applying decoded list actions", () => {

@@ -9,15 +9,14 @@ beforeAll(async () => {
 
 function make(mode: "install" | "uninstall") {
 	const selected: string[] = [];
-	const selector = new PluginSelectorComponent(
-		mode,
+	const selector = new PluginSelectorComponent(mode, { onSelect: name => selected.push(name), onCancel: () => {} });
+	selector.setPlugins(
 		1,
 		[
 			{ plugin: { name: "alpha", description: "First plugin" }, marketplace: "shop", scope: "user" },
 			{ plugin: { name: "beta", description: "Second plugin" }, marketplace: "shop", scope: "user" },
 		],
 		new Set(),
-		{ onSelect: name => selected.push(name), onCancel: () => {} },
 	);
 	return { selector, list: selector.getSelectList(), selected };
 }
@@ -75,6 +74,44 @@ describe("plugin picker activation policy", () => {
 		expect(root?.c?.[0]).toMatchObject({ k: "picker", p: { actions: [{ label: "Uninstall" }, { label: "Close" }] } });
 		selector.handleNativeEvent({ type: "action", key: "^picker", act: "confirm", mods: [] });
 		expect(selected).toEqual(["alpha"]);
+	});
+
+	it("renders acquisition guidance instead of uninstalling a placeholder or stale search result", () => {
+		const { selector, list, selected } = make("uninstall");
+		const cx = { cols: 100, dark: true, reduceMotion: false, supports: () => true, feature: () => true };
+		list.setFilter("zzzzz");
+		expect(Bun.stripANSI(selector.render(100).join("\n"))).toContain("Press Esc to clear the search");
+		expect(selector.describe(cx)?.c?.[0]).toMatchObject({ p: { items: [], actions: [{ id: "close" }] } });
+		selector.handleNativeEvent({ type: "action", key: "^picker", act: "confirm", mods: [] });
+		list.handleInput("\r");
+		expect(selected).toEqual([]);
+
+		selector.setPlugins(1, [], new Set());
+		const output = Bun.stripANSI(selector.render(100).join("\n"));
+		expect(output).toContain("No plugins installed yet. Use /marketplace install");
+		expect(output).not.toContain("Add a marketplace");
+		expect(selector.describe(cx)?.c?.[0]).toMatchObject({
+			p: { items: [], empty: "No plugins installed yet. Use /marketplace install to browse and install one." },
+		});
+	});
+
+	it("separates catalog loading, load errors and a missing marketplace", () => {
+		const selector = new PluginSelectorComponent("install", { onSelect: () => {}, onCancel: () => {} });
+		const cx = { cols: 100, dark: true, reduceMotion: false, supports: () => true, feature: () => true };
+		expect(Bun.stripANSI(selector.render(100).join("\n"))).toContain("Loading plugins");
+		expect(selector.describe(cx)?.c?.[0]).toMatchObject({ p: { state: "loading" } });
+
+		selector.setLoadError("catalog cannot be read");
+		expect(Bun.stripANSI(selector.render(100).join("\n"))).toContain("Error: catalog cannot be read");
+		expect(selector.describe(cx)?.c?.[0]).toMatchObject({
+			p: { state: "error", message: "Error: catalog cannot be read" },
+		});
+
+		selector.setPlugins(0, [], new Set());
+		expect(Bun.stripANSI(selector.render(100).join("\n"))).toContain("Unavailable: Add a marketplace first");
+		expect(selector.describe(cx)?.c?.[0]).toMatchObject({
+			p: { empty: "Unavailable: Add a marketplace first: /marketplace add <source>" },
+		});
 	});
 });
 

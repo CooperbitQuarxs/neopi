@@ -22,6 +22,8 @@ Text input is the exception. Focused fields keep printable keys and editing bind
 
 Before binding a single printable key on a menu surface, check the table: a surface action that collides with a navigation key moves to another key rather than shadowing navigation. Leave a key unbound where its meaning would be nonsensical for that surface instead of forcing parity, and record the decision in the issue's menu inventory. Opening a single-instance menu goes through `SelectorController`'s menu registry so the menu history can return to it with its state.
 
+For list presentation, use `resolveListState` (`packages/tui/src/components/list-state.ts`) with the true source count, visible count, and current filter error. An empty collection explains how to add the first item; a filter that removed all results explains how to clear or widen it. A blocked source reports loading, the error, or the missing prerequisite instead. Use the resolved message in every renderer, never a selectable placeholder, and omit target-only actions until an eligible row exists.
+
 ## TUI Sanitization
 
 All text displayed in tool renderers must be sanitized. Raw content (file contents, error messages, tool output) breaks terminal rendering: tabs → visual holes, long lines → overflow, paths → leak home directory.

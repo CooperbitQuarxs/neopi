@@ -28,68 +28,29 @@ export interface PluginItem {
 export class PluginSelectorComponent extends OverlayPanel {
 	#selectList: SelectList;
 	#sheet: SelectListSheet;
+	readonly #badgesByValue = new Map<string, NonNullable<TspPickerItem["badges"]>>();
 
 	constructor(
-		mode: "install" | "uninstall",
-		marketplaceCount: number,
-		plugins: PluginItem[],
-		installedIds: Set<string>,
+		private readonly mode: "install" | "uninstall",
 		callbacks: PluginSelectorCallbacks,
 	) {
 		super(t("settings.selector.plugins"), "omp.overlay.plugins");
 
-		// The sheet draws version, install state and scope as badges instead of bracketed label text.
-		const badgesByValue = new Map<string, NonNullable<TspPickerItem["badges"]>>();
-		const items: SelectItem[] = plugins.map(({ plugin, marketplace, scope }) => {
-			// Encode scope into the value so onSelect can recover it without a parallel Map.
-			// Format: "name@marketplace" or "name@marketplace#scope"
-			const id = scope ? `${plugin.name}@${marketplace}#${scope}` : `${plugin.name}@${marketplace}`;
-			const installed = installedIds.has(`${plugin.name}@${marketplace}`);
-			const version = plugin.version ? `@${plugin.version}` : "";
-			const status = installed ? t("overlays.plugin_selector.installed_tag") : "";
-			const scopeTag = scope ? ` [${scope}]` : "";
-			badgesByValue.set(id, [
-				...(plugin.version ? [{ text: plugin.version }] : []),
-				...(installed ? [{ text: "installed", tone: "success" as const }] : []),
-				...(scope ? [{ text: scope, tone: "accent" as const }] : []),
-			]);
-
-			return {
-				value: id,
-				label: `${plugin.name}${version}${status}${scopeTag}`,
-				description: plugin.description,
-				hint: marketplace,
-			};
-		});
-
-		if (items.length === 0) {
-			items.push({
-				value: "__empty__",
-				label: t("overlays.plugin_selector.no_plugins"),
-				description:
-					marketplaceCount === 0
-						? t("overlays.plugin_selector.add_marketplace")
-						: t("overlays.plugin_selector.marketplaces_empty"),
-				disabled: true,
-			});
-		}
-
-		this.#selectList = new SelectList(items, Math.min(items.length, 20), getSelectListTheme(), {
+		this.#selectList = new SelectList([], 20, getSelectListTheme(), {
 			search: "always",
 			activateOnSpace: mode !== "uninstall",
+			emptyText: t(
+				mode === "uninstall"
+					? "overlays.plugin_selector.none_installed"
+					: "overlays.plugin_selector.marketplaces_empty",
+			),
+			sourceState: { kind: "loading", message: t("overlays.plugin_selector.loading") },
 		});
-
 		this.#selectList.onSelect = item => {
 			const [name, marketplace, scope] = splitPluginId(item.value);
-			if (name && marketplace) {
-				callbacks.onSelect(name, marketplace, scope);
-			}
+			if (name && marketplace) callbacks.onSelect(name, marketplace, scope);
 		};
-
-		this.#selectList.onCancel = () => {
-			callbacks.onCancel();
-		};
-
+		this.#selectList.onCancel = callbacks.onCancel;
 		this.addChild(this.#selectList);
 		this.#sheet = new SelectListSheet(this.#selectList, {
 			title: t("settings.selector.plugins"),
@@ -102,12 +63,48 @@ export class PluginSelectorComponent extends OverlayPanel {
 				if (!name) return undefined;
 				return {
 					label: name,
-					badges: badgesByValue.get(item.value) ?? [],
+					badges: this.#badgesByValue.get(item.value) ?? [],
 					...(item.hint ? { facts: { marketplace: item.hint } } : {}),
 				};
 			},
 			columns: [{ id: "marketplace", format: "dim" }],
 		});
+	}
+
+	setPlugins(marketplaceCount: number, plugins: readonly PluginItem[], installedIds: ReadonlySet<string>): void {
+		this.#badgesByValue.clear();
+		const items: SelectItem[] = plugins.map(({ plugin, marketplace, scope }) => {
+			// Encode scope into the value so onSelect can recover it without a parallel Map.
+			// Format: "name@marketplace" or "name@marketplace#scope"
+			const id = scope ? `${plugin.name}@${marketplace}#${scope}` : `${plugin.name}@${marketplace}`;
+			const installed = installedIds.has(`${plugin.name}@${marketplace}`);
+			const version = plugin.version ? `@${plugin.version}` : "";
+			const status = installed ? t("overlays.plugin_selector.installed_tag") : "";
+			const scopeTag = scope ? ` [${scope}]` : "";
+			this.#badgesByValue.set(id, [
+				...(plugin.version ? [{ text: plugin.version }] : []),
+				...(installed ? [{ text: t("overlays.plugin_selector.installed_badge"), tone: "success" as const }] : []),
+				...(scope ? [{ text: scope, tone: "accent" as const }] : []),
+			]);
+
+			return {
+				value: id,
+				label: `${plugin.name}${version}${status}${scopeTag}`,
+				description: plugin.description,
+				hint: marketplace,
+			};
+		});
+
+		this.#selectList.setItems(items);
+		this.#selectList.setSourceState(
+			this.mode === "install" && marketplaceCount === 0
+				? { kind: "unavailable", reason: t("overlays.plugin_selector.add_marketplace") }
+				: undefined,
+		);
+	}
+
+	setLoadError(reason: string): void {
+		this.#selectList.setSourceState({ kind: "error", reason });
 	}
 
 	override describe(cx: DescribeContext): NativeNode | null {

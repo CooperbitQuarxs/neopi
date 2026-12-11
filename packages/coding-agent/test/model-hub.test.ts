@@ -3081,7 +3081,7 @@ describe("ModelHub", () => {
 			},
 		);
 
-		test.each(["/(", "re:("])("models reports invalid regex %s while retaining the last valid results", query => {
+		test.each(["/(", "re:("])("models reports invalid regex %s instead of showing stale selectable rows", query => {
 			const { hub, onAssign } = createHub({ models: [makeModel("test", "live")], scoped: true });
 			hub.handleInput("/");
 			for (const ch of query) hub.handleInput(ch);
@@ -3089,7 +3089,7 @@ describe("ModelHub", () => {
 			const rendered = normalize(hub.render(220));
 			expect(rendered).toMatch(/invalid.*(?:regex|pattern)|(?:regex|pattern).*error/i);
 			expect(rendered).not.toContain("No matching models");
-			expect(rendered).toContain("test/live");
+			expect(rendered).not.toContain("test/live");
 			hub.handleInput("\n");
 			expect(onAssign).not.toHaveBeenCalled();
 			expect(hub.navigationSnapshot().strip).toBeNull();
@@ -3133,7 +3133,7 @@ describe("ModelHub", () => {
 			expect(rendered).toContain("custom-provider/glm-5.2");
 		});
 
-		test("a provider scope that loses every match falls back to All models", () => {
+		test("keeps the provider scope when the query has no matches anywhere", () => {
 			const openrouterGlm = makeModel("openrouter", "z-ai/glm-5.2");
 			const customGlm = makeModel("custom-provider", "glm-5.2");
 			const { hub } = createHub({ models: [openrouterGlm, customGlm] });
@@ -3150,8 +3150,8 @@ describe("ModelHub", () => {
 			hub.handleInput("\n");
 
 			const rendered = normalize(hub.render(220));
-			expect(rendered).toContain("All available models");
-			expect(rendered).toContain("No matching models");
+			expect(rendered).toContain("No matching models in openrouter");
+			expect(rendered).toContain("switch to All models");
 		});
 
 		test("scope hop skips providers without matches while searching", () => {
