@@ -11,9 +11,10 @@ import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import { parseJsonlLenient } from "@oh-my-pi/pi-utils/stream";
 import { toError } from "@oh-my-pi/pi-utils/type-guards";
 import { EVAL_STATE_CONTEXT_TYPE } from "../eval/state";
-import { visitEntriesFromFile } from "./session-loader";
+import { hasFileAsPathComponent, visitEntriesFromFile } from "./session-loader";
 import { computeDefaultSessionDir } from "./session-paths";
 import { FileSessionStorage, type SessionStorage, type SessionStorageStat } from "./session-storage";
+import { enotdir } from "./session-storage-errors";
 import { listSessionTitles, lookupSessionTitle, recordSessionTitle, recordSessionTitles } from "./session-index";
 
 /**
@@ -763,7 +764,8 @@ export interface PickerListing extends SessionListing<SessionInfo> {
  * title history.db indexes, built without reading a session file, so the
  * picker opens at once over thousands of sessions; `complete` settles with
  * the full scan, newest first, untitled empties dropped unless pinned. With
- * nothing indexed, `sessions` waits for the full scan.
+ * nothing indexed, `sessions` waits for the full scan. A missing directory
+ * is empty; an unexpected enumeration failure rejects the listing.
  */
 export async function listSessionsForPicker(
 	sessionDir: string,
@@ -771,11 +773,29 @@ export async function listSessionsForPicker(
 	pinnedIds: ReadonlySet<string>,
 	siblingDirs: readonly string[] = [],
 ): Promise<PickerListing> {
-	let files: string[];
-	try {
-		files = await listSessionDirFiles(sessionDir, storage, siblingDirs);
-	} catch {
-		return settledListing([]);
+	await recoverOrphanedBackups(sessionDir, storage);
+	const files: string[] = [];
+	for (const dir of [sessionDir, ...siblingDirs]) {
+		if (storage instanceof FileSessionStorage) {
+			// Unlike the best-effort storage glob, a picker scan must report
+			// failures opening or enumerating the directory.
+			for (const entry of await readSessionDirectory(dir, "strict")) {
+				if (!entry.name.endsWith(".jsonl") || entry.name.startsWith(".")) continue;
+				if (!entry.isFile() && !entry.isSymbolicLink()) continue;
+				const file = path.join(dir, entry.name);
+				if (entry.isSymbolicLink()) {
+					const target = await fs.promises.stat(file).catch(() => undefined);
+					if (!target?.isFile()) continue;
+				}
+				files.push(file);
+			}
+		} else {
+			try {
+				for (const file of storage.listFilesSync(dir, "*.jsonl")) files.push(file);
+			} catch (error) {
+				if (!isEnoent(error)) throw error;
+			}
+		}
 	}
 	return pickerListing(files, storage, pinnedIds, () => collectSessionsFromFiles(files, storage, true));
 }
@@ -786,12 +806,7 @@ export async function listAllSessionsForPicker(
 	pinnedIds: ReadonlySet<string>,
 	sessionsRoot: string = getSessionsDir(),
 ): Promise<PickerListing> {
-	let files: string[];
-	try {
-		files = await scanBucketFiles(sessionsRoot, "*.jsonl");
-	} catch {
-		return settledListing([]);
-	}
+	const files = await scanBucketFiles(sessionsRoot, "*.jsonl", "strict");
 	// Realpath dedupe costs a syscall per file, so only the full scan pays it;
 	// the indexed rows keep one row per session id instead.
 	return pickerListing(files, storage, pinnedIds, async () =>
@@ -824,7 +839,12 @@ async function pickerListing(
 		if (useIndex) indexScannedTitles(scanned, titles);
 		return filterSessionsForPicker(scanned, pinnedIds);
 	});
-	return sessions.length > 0 ? { sessions, complete } : settledListing(await complete);
+	if (sessions.length === 0) return settledListing(await complete);
+	// A caller can leave before observing the full scan (e.g. switch scope
+	// while the picker awaits the listing). Keep it handled without replacing
+	// the original promise, whose rejection still reaches an active picker.
+	void complete.catch(() => {});
+	return { sessions, complete };
 }
 
 /**
@@ -1446,6 +1466,23 @@ async function dedupeRealPaths(files: readonly string[]): Promise<string[]> {
 	return out;
 }
 
+/** In best-effort scans a non-directory root stays equivalent to a missing one. */
+async function readSessionDirectory(dir: string, policy: "strict" | "best-effort"): Promise<fs.Dirent[]> {
+	try {
+		return await fs.promises.readdir(dir, { withFileTypes: true });
+	} catch (error) {
+		if (isEnoent(error)) {
+			// Windows can report ENOENT for a path with a regular-file component.
+			if (policy === "strict" && process.platform === "win32" && (await hasFileAsPathComponent(dir))) {
+				throw enotdir(dir);
+			}
+			return [];
+		}
+		if (policy === "best-effort" && isEnotdir(error)) return [];
+		throw error;
+	}
+}
+
 /**
  * Session files matching `pattern` (a leaf pattern such as `*.jsonl`) under
  * every project bucket of `root`.
@@ -1461,14 +1498,12 @@ async function dedupeRealPaths(files: readonly string[]): Promise<string[]> {
  * Unavailable buckets are skipped individually. Unexpected enumeration errors
  * propagate so callers can distinguish a failed scan from an empty result.
  */
-async function scanBucketFiles(root: string, pattern: string): Promise<string[]> {
-	let entries: fs.Dirent[];
-	try {
-		entries = await fs.promises.readdir(root, { withFileTypes: true });
-	} catch (err) {
-		if (isEnoent(err) || isEnotdir(err)) return [];
-		throw err;
-	}
+async function scanBucketFiles(
+	root: string,
+	pattern: string,
+	rootPolicy: "strict" | "best-effort" = "best-effort",
+): Promise<string[]> {
+	const entries = await readSessionDirectory(root, rootPolicy);
 	const out: string[] = [];
 	for (const entry of entries) {
 		if (entry.isSymbolicLink() || !entry.isDirectory()) continue;

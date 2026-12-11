@@ -159,6 +159,14 @@ describe("SelectList", () => {
 		expect(selected).toEqual(["record"]);
 	});
 
+	it("does not offer a destructive action for a disabled row", () => {
+		const list = new SelectList([{ value: "builtin", label: "Built-in", disabled: true }], 5, testTheme);
+		const sheet = new SelectListSheet(list, { title: "Records", confirm: "Remove" }, { docked: false });
+		expect(sheet.describe()).toMatchObject({
+			p: { items: [{ id: "builtin", disabled: true }], actions: [{ id: "close" }] },
+		});
+	});
+
 	it("lets a parent own gg prefixes while applying decoded list actions", () => {
 		const list = new SelectList(
 			["a", "b", "c"].map(value => ({ value, label: value })),

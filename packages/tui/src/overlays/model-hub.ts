@@ -2296,10 +2296,15 @@ export class ModelHubComponent implements Component {
 		if (entry.kind === "folder" && entry.folder?.models.length) {
 			return { kind: "unavailable", reason: t("overlaysModel.hub.empty.folderUnavailable") };
 		}
-		if (entry.kind === "recent" && this.#settings.mruOrder.length > 0) {
-			return { kind: "unavailable", reason: t("overlaysModel.hub.empty.recentUnavailable") };
+		if (entry.kind === "recent") {
+			return (
+				this.#blockingCatalogState() ??
+				(this.#settings.mruOrder.length > 0
+					? { kind: "unavailable", reason: t("overlaysModel.hub.empty.recentUnavailable") }
+					: undefined)
+			);
 		}
-		if (entry.kind === "folder" || entry.kind === "recent" || entry.kind === "newModels") return undefined;
+		if (entry.kind === "folder" || entry.kind === "newModels") return undefined;
 
 		if (entry.kind === "provider") {
 			const providerId = entry.providerId ?? "";
@@ -2348,13 +2353,18 @@ export class ModelHubComponent implements Component {
 			}
 		}
 
+		const blocked = this.#blockingCatalogState();
+		if (blocked || this.#availableItems.length > 0) return blocked;
+		if (this.#catalogModels.length > 0) {
+			return { kind: "unavailable", reason: t("overlaysModel.hub.empty.unconfigured") };
+		}
+	}
+
+	#blockingCatalogState(): ListSourceState | undefined {
 		if (this.#availableItems.length > 0) return undefined;
 		if (this.#refreshingAllProviders) return { kind: "loading", message: t("overlaysModel.hub.empty.refreshingAll") };
 		const error = this.#catalogError ?? this.#catalogRefreshError;
 		if (error) return { kind: "error", reason: t("overlaysModel.browser.error.catalog", { error }) };
-		if (this.#catalogModels.length > 0) {
-			return { kind: "unavailable", reason: t("overlaysModel.hub.empty.unconfigured") };
-		}
 	}
 
 	// ═══════════════════════════════════════════════════════════════════════
@@ -2884,9 +2894,9 @@ export class ModelHubComponent implements Component {
 				this.#focus = "list";
 			return;
 		}
-		this.#syncEffortSelection();
+		const indices = this.#syncEffortSelection();
 		const count = this.#rules().length;
-		if (this.#effortIndex < 0) return;
+		if (this.#effortIndex < 0 || this.#effortListState(indices.length)) return;
 		if (matchesKey(data, "enter") || matchesKey(data, "return") || data === "\n") {
 			this.#filterEditing = false;
 			if (this.#effortIndex === count) {
@@ -4635,7 +4645,7 @@ export class ModelHubComponent implements Component {
 
 	/** One Roles-view command on the selected row (keys and action-bar buttons share it). */
 	#runRolesAction(action: RolesAction): void {
-		const row = this.#rolesRows[this.#roleIndex];
+		const row = this.#rolesListState() ? undefined : this.#rolesRows[this.#roleIndex];
 		const role = row?.kind === "role" ? row.role : undefined;
 		switch (action) {
 			case "pick":
@@ -5501,7 +5511,13 @@ export class ModelHubComponent implements Component {
 		}
 		const entry = this.#activeEntry();
 		if (entry.kind === "effort") {
-			return this.#focus === "list" ? t("overlaysModel.hub.footer.rules") : t("overlaysModel.hub.footer.ruleScopes");
+			if (this.#focus !== "list") return t("overlaysModel.hub.footer.ruleScopes");
+			const visible = this.#syncEffortSelection();
+			if (this.#effortListState(visible.length) || this.#effortIndex < 0)
+				return t("overlaysModel.hub.footer.noListTarget", { left, cancel });
+			return t("overlaysModel.hub.footer.rules", {
+				savedActions: this.#rules()[this.#effortIndex] ? t("overlaysModel.hub.footer.savedRuleActions") : "",
+			});
 		}
 		if (entry.kind === "roles") {
 			if (this.#focus !== "list") {
@@ -5517,7 +5533,8 @@ export class ModelHubComponent implements Component {
 					cancel,
 				});
 			}
-			const row = this.#rolesRows[this.#roleIndex];
+			const row = this.#rolesListState() ? undefined : this.#rolesRows[this.#roleIndex];
+			if (!row) return t("overlaysModel.hub.footer.noListTarget", { left, cancel });
 			const copyKeys = getMenuSearchVimMode() ? (["y", "shift+y"] as const) : (["alt+y", "alt+shift+y"] as const);
 			const pasteKey = getMenuSearchVimMode() ? "p" : "alt+p";
 			if (row?.kind === "fallback") {
@@ -5566,11 +5583,15 @@ export class ModelHubComponent implements Component {
 				row?.kind === "role" && (this.#fallbackChains()[row.role]?.length ?? 0) > 0
 					? t("overlaysModel.hub.footer.yankChain")
 					: t("overlaysModel.hub.footer.yankModel");
+			const assignment = row.kind === "role" ? this.#roles[row.role] : undefined;
 			return t("overlaysModel.hub.footer.roleActions", {
 				upDown,
 				enter,
 				fallback: formatKeyHint("f"),
-				clear: formatKeyHint("x"),
+				clear:
+					assignment && !assignment.autoSelected
+						? t("overlaysModel.hub.footer.roleClear", { key: formatKeyHint("x") })
+						: "",
 				cycle: formatKeyHint("c"),
 				newRole: formatKeyHint("n"),
 				copy: formatKeyHint(getMenuSearchVimMode() ? "y" : "alt+y"),
@@ -6494,7 +6515,6 @@ export class ModelHubComponent implements Component {
 				tab: this.#modelKindTab,
 				...this.#browser.pickerRows(catalogue, view, currentSelector),
 				...(entry.kind === "newModels" ? { columns: this.#localizedPickerColumns.newModels } : {}),
-				...pickerListState(this.#browser.listState),
 			},
 			this.#browser.pickerPreview("full", currentSelector),
 		);

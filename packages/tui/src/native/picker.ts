@@ -268,7 +268,8 @@ export function selectListPicker(list: SelectList, o: SelectPickerOptions): TspP
 		...o.decorate?.(item),
 	}));
 	const pending = view.pending === null ? undefined : view.items.find(item => item.value === view.pending);
-	const hasTarget = view.selected !== null;
+	const selected = list.getSelectedItem();
+	const hasTarget = selected !== null && !selected.disabled;
 	return {
 		title: o.title,
 		...(o.subtitle ? { subtitle: o.subtitle } : {}),
@@ -330,12 +331,13 @@ export function routeSelectListPicker(list: SelectList, event: NativeUiEvent, ke
 		return false;
 	}
 	const index = view.items.findIndex(item => item.value === ev.item);
-	if (index < 0) return false;
+	const item = view.items[index];
+	if (!item || item.disabled) return false;
 	if (ev.kind === "activate") {
 		list.clickItem(index);
 	} else {
 		list.setSelectedIndex(index);
-		list.onSelectionChange?.(view.items[index]!);
+		list.onSelectionChange?.(item);
 	}
 	return true;
 }

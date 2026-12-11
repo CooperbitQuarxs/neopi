@@ -163,6 +163,24 @@ test("only Launch returns the draft, with a real supported effort and externally
 	);
 });
 
+test("spawn model sheet shows an invalid regex without a stale Use model action", () => {
+	const { screen } = createScreen();
+	activate(screen, "model");
+	for (const key of "/re:(") screen.handleInput(key);
+	const picker = screen.describe(cx);
+	if (picker.k !== "picker") throw new Error("Expected the model picker");
+	expect(picker.p).toMatchObject({
+		state: "error",
+		message: expect.stringMatching(/invalid regex/i),
+		order: [],
+		selected: null,
+	});
+	expect(picker.p?.actions?.map(action => action.id)).toEqual(["close"]);
+	screen.handleNativeEvent({ type: "action", key: "", act: "use", mods: [] });
+	activate(screen, selector);
+	expect(screen.describe(cx).p).toMatchObject({ state: "error", selected: null });
+});
+
 test("assignment uses Vim when enabled; Escape navigates, app.interrupt cancels the draft", () => {
 	const { screen, done } = createScreen();
 	setMenuSearchVimMode(true);

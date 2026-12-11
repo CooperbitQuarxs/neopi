@@ -796,6 +796,54 @@ test("Recent shows first-use guidance only before any model was used", () => {
 	}
 });
 
+test("session-only Recent reports a registry load failure on first render", () => {
+	const hub = new ModelHubComponent(
+		ui,
+		source({}, []),
+		{
+			...registry([]),
+			getAvailable: () => {
+				throw new Error("fixture catalog load failed");
+			},
+		},
+		[],
+		{ onAssign: () => {}, onUnassign: () => {}, onCancel: () => {} },
+		{ sessionOnly: true },
+	);
+	hubs.push(hub);
+	expect(props(hub.describe(withPicker)).scope).toBe("recent");
+	expectModelListState(hub, "fixture catalog load failed", "error");
+});
+
+test.each([false, true])(
+	"session-only Recent exposes catalog loading and failure without usable models (has history: %s)",
+	async hasHistory => {
+		const pending = Promise.withResolvers<void>();
+		const modelRegistry = { ...registry([]), refresh: () => pending.promise };
+		const hub = new ModelHubComponent(
+			ui,
+			source({}, hasHistory ? ["demo/used"] : []),
+			modelRegistry,
+			[],
+			{ onAssign: () => {}, onUnassign: () => {}, onCancel: () => {} },
+			{ sessionOnly: true },
+		);
+		hubs.push(hub);
+		expect(props(hub.describe(withPicker)).scope).toBe("recent");
+		vi.useFakeTimers();
+		try {
+			hub.handleNativeEvent({ type: "action", key: "", act: "refreshAll", mods: [] });
+			expectModelListState(hub, "Refreshing", "loading");
+			vi.advanceTimersByTime(1);
+			pending.reject(new Error("fixture catalog refresh failed"));
+			await pending.promise.catch(() => {});
+			expectModelListState(hub, "fixture catalog refresh failed", "error");
+		} finally {
+			vi.useRealTimers();
+		}
+	},
+);
+
 test("folder scope distinguishes an empty folder, unusable members, and a search miss", () => {
 	const hub = openHub({ assign: [], cancel: 0 }, MODELS, {
 		modelFolders: {
@@ -1806,6 +1854,36 @@ test("Roles, models and effort rules keep separate confirmed queries while switc
 	expect(hub.navigationSnapshot().rolesQuery).toBe("default");
 });
 
+test("Roles hides its clear hint and ignores stale clear actions after a confirmed miss", () => {
+	const unassign = vi.fn();
+	const hub = new ModelHubComponent(
+		ui,
+		source({ default: "demo/demo" }, []),
+		registry(MODELS),
+		MODELS.map(entry => ({ model: entry })),
+		{ onAssign: () => {}, onUnassign: unassign, onCancel: () => {} },
+	);
+	hubs.push(hub);
+	hub.handleNativeEvent({ type: "action", key: "", act: "scope", value: "roles", mods: [] });
+	hub.handleNativeEvent({ type: "select", key: "", item: "role:default" });
+	expect(hub.render(220).map(plainText).join("\n")).toContain("x clear");
+	expect(JSON.stringify(hub.describe(withoutPicker).c?.at(-1))).toContain("x clear");
+	for (const key of "/re:.*(") hub.handleInput(key);
+	expect(props(hub.describe(withPicker))).toMatchObject({ state: "error", order: [], selected: null });
+	expect(JSON.stringify(hub.describe(withoutPicker).c?.at(-1))).not.toContain("x clear");
+	hub.handleNativeEvent({ type: "action", key: "", act: "roles:clear", mods: [] });
+	expect(unassign).not.toHaveBeenCalled();
+	hub.handleInput("\x03");
+	for (const key of "/no-such-role") hub.handleInput(key);
+	hub.handleInput("\r");
+	expect(props(hub.describe(withPicker))).toMatchObject({ order: [], selected: null });
+	expect(hub.render(220).map(plainText).join("\n")).not.toContain("x clear");
+	expect(JSON.stringify(hub.describe(withoutPicker).c?.at(-1))).not.toContain("x clear");
+	hub.handleInput("x");
+	hub.handleNativeEvent({ type: "action", key: "", act: "roles:clear", mods: [] });
+	expect(unassign).not.toHaveBeenCalled();
+});
+
 test("effort rule search stays in section and destructive actions target the filtered source row", () => {
 	let rules: HubEffortRule[] = [
 		{ selector: "demo/first", allowed: [] },
@@ -1841,7 +1919,16 @@ test("effort rule search stays in section and destructive actions target the fil
 	expect(p.query).toBe("needle");
 	expect(p.order).toEqual(["effort:1"]);
 	expect(p.selected).toBe("effort:1");
+	expect(hub.render(220).map(plainText).join("\n")).toContain("x remove");
+	expect(JSON.stringify(hub.describe(withoutPicker).c?.at(-1))).toContain("x remove");
 	const filtered = hub.navigationSnapshot();
+	hub.handleInput("\x1b");
+	for (const key of "/re:.*(") hub.handleInput(key);
+	expect(props(hub.describe(withPicker))).toMatchObject({ state: "error", order: [], selected: null });
+	expect(JSON.stringify(hub.describe(withoutPicker).c?.at(-1))).not.toContain("x remove");
+	hub.handleNativeEvent({ type: "action", key: "", act: "effort:remove", mods: [] });
+	expect(rules.map(rule => rule.selector)).toEqual(["demo/first", "demo/needle"]);
+	hub.handleInput("\x03");
 	rules = rules.toReversed();
 	hub.restoreNavigation(filtered);
 	expect(props(hub.describe(withPicker)).selected).toBe("effort:0");
@@ -1850,11 +1937,18 @@ test("effort rule search stays in section and destructive actions target the fil
 	p = props(hub.describe(withPicker));
 	expect(p.order).toEqual([]);
 	expect(p.selected).toBeNull();
+	expect(hub.render(220).map(plainText).join("\n")).not.toContain("x remove");
+	expect(JSON.stringify(hub.describe(withoutPicker).c?.at(-1))).not.toContain("x remove");
+	hub.handleNativeEvent({ type: "action", key: "", act: "effort:remove", mods: [] });
 	hub.restoreNavigation(filtered);
 	expect(rules.map(rule => rule.selector)).toEqual(["demo/first"]);
 	expect(props(hub.describe(withPicker)).query).toBe("needle");
 	hub.handleNativeEvent({ type: "action", key: "", act: "clear", mods: [] });
 	expect(props(hub.describe(withPicker)).order).toContain("effort:0");
+	hub.handleNativeEvent({ type: "select", key: "", item: "effort:1" });
+	expect(props(hub.describe(withPicker)).selected).toBe("effort:1"); // Add exact, not a saved rule.
+	expect(hub.render(220).map(plainText).join("\n")).not.toContain("x remove");
+	expect(JSON.stringify(hub.describe(withoutPicker).c?.at(-1))).not.toContain("x remove");
 });
 
 test("provider navigation counts ignore the retained All-models query outside All", () => {

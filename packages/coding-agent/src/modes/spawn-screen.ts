@@ -533,7 +533,7 @@ export class SpawnScreen implements Component {
 					placeholder: "Search models…",
 					...browser.pickerRows(catalogue, order, undefined),
 					actions: [
-						pickerAction("use", "Use model", "enter", { primary: true }),
+						...(browser.pickerSelected ? [pickerAction("use", "Use model", "enter", { primary: true })] : []),
 						{ ...CLOSE_ACTION, label: browser.filterFocused ? "Back to list" : "Back" },
 					],
 				},

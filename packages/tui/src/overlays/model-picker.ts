@@ -13,7 +13,7 @@ import { getLocale, t } from "@oh-my-pi/pi-utils/i18n";
 import { addKeyAliases, canonicalKeyId } from "../keybindings";
 import { type KeyId, matchesKey, parseKey } from "../keys";
 import { MenuKeyReader } from "../components/menu-navigation";
-import { type ListSourceState, pickerListState } from "../components/list-state";
+import type { ListSourceState } from "../components/list-state";
 import type { Component, TUI } from "../tui";
 import { type ThemeColor, theme } from "../theme/theme";
 import {
@@ -749,7 +749,6 @@ export class ModelPickerComponent implements Component {
 			...(scopes ? { scopes, scope: this.#scope, scopeStyle: "rail" as const } : {}),
 			...this.#browser.pickerRows(catalogue, view, current),
 			level,
-			...pickerListState(state),
 			...(failure ? { subtitle: [span(failure, "error")] } : {}),
 			// No action bar: click/Enter pick, Esc and the head's esc keycap close; the
 			// Task-subagent toggle sits in the head. An open `/` search shows only its

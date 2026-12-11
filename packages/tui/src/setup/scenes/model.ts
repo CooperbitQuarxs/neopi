@@ -53,7 +53,9 @@ class ModelSceneController implements SetupSceneController {
 
 	constructor(host: SetupSceneHost) {
 		this.#host = host;
-		this.#browser = new ModelBrowser(host.ctx.modelSource);
+		this.#browser = new ModelBrowser(host.ctx.modelSource, {
+			emptyText: () => "No models yet. Skip this step and run /login to sign in to a provider.",
+		});
 		this.#browser.onActivate = item => {
 			void this.#select(item.model, item.selector);
 		};
@@ -144,7 +146,7 @@ class ModelSceneController implements SetupSceneController {
 				this.#host.finish("skipped");
 				return;
 			case "retry":
-				if (this.#discoveryError !== undefined) void this.#refreshModels();
+				if (this.#canRetry()) void this.#refreshModels();
 				return;
 			case "save": {
 				const selected = this.#browser.pickerSelected;
@@ -170,7 +172,9 @@ class ModelSceneController implements SetupSceneController {
 
 	/** Discovery failed and nothing is listed: Enter and the primary action retry it. */
 	#canRetry(): boolean {
-		return this.#discoveryError !== undefined && this.#browser.pickerSelected === null;
+		return (
+			this.#discoveryError !== undefined && !this.#browser.filterFocused && this.#browser.pickerSelected === null
+		);
 	}
 
 	#describeSheet(): NativeNode {
@@ -189,6 +193,7 @@ class ModelSceneController implements SetupSceneController {
 			browser.value,
 			browser.cursor,
 			browser.pickerSelected,
+			browser.filterFocused,
 			this.#current,
 			this.#discovering,
 			this.#discoveryError,
@@ -198,25 +203,24 @@ class ModelSceneController implements SetupSceneController {
 		return this.#sheet.get(deps, () => {
 			const rows = browser.pickerRows(catalogue, view, this.#current);
 			const listed = view.count > 0 || query.length > 0;
-			const state: TspPickerProps["state"] = listed
-				? "ready"
-				: this.#discoveryError !== undefined
-					? "error"
-					: this.#discovering
-						? "loading"
-						: "ready";
+			const discovery =
+				rows.state === "error" || listed
+					? {}
+					: this.#discoveryError !== undefined
+						? { state: "error" as const, message: this.#discoveryError, empty: undefined }
+						: this.#discovering
+							? { state: "loading" as const, empty: undefined }
+							: {};
 			const saving = this.#saving !== undefined;
 			const retry = this.#canRetry();
 			const primary = retry
 				? pickerAction("retry", "Retry", "enter", { primary: true })
-				: pickerAction("save", saving ? "Saving…" : "Set as default", "enter", {
-						primary: true,
-						...(saving
-							? { disabled: "Saving the default model" }
-							: rows.selected
-								? {}
-								: { disabled: "No model highlighted" }),
-					});
+				: saving || rows.selected
+					? pickerAction("save", saving ? "Saving…" : "Set as default", "enter", {
+							primary: true,
+							...(saving ? { disabled: "Saving the default model" } : {}),
+						})
+					: undefined;
 			// The reconciler hoists the picker into `layer`; the column is its place in the page.
 			return dockedPicker(
 				{
@@ -230,10 +234,8 @@ class ModelSceneController implements SetupSceneController {
 					preview: "side",
 					placeholder: "Search models…",
 					...rows,
-					state,
-					...(state === "error" && this.#discoveryError !== undefined ? { message: this.#discoveryError } : {}),
-					empty: "No models yet. Skip this step and run /login to sign in to a provider.",
-					actions: [pickerAction("skip", "Skip", "escape", { end: true }), primary],
+					...discovery,
+					actions: [pickerAction("skip", "Skip", "escape", { end: true }), ...(primary ? [primary] : [])],
 				},
 				this.#saveError === undefined
 					? preview

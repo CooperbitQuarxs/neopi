@@ -5,6 +5,7 @@ import * as path from "node:path";
 import { closeSessionIndex } from "@oh-my-pi/pi-coding-agent/session/session-index";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { getConfigRootDir, removeSyncWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
+import { getSessionsDir } from "@oh-my-pi/pi-utils/dirs";
 import { makeAssistantMessage } from "../session-manager/helpers";
 
 /**
@@ -47,6 +48,26 @@ describe("resume picker title index", () => {
 		await session.close();
 		return file;
 	}
+
+	it("distinguishes a missing folder from a failed folder picker scan", async () => {
+		const folderDir = path.join(testAgentDir, "folder-sessions");
+		expect((await SessionManager.listForPicker(cwd, folderDir, undefined, "directory")).sessions).toEqual([]);
+
+		await Bun.write(folderDir, "not a directory");
+		await expect(SessionManager.listForPicker(cwd, folderDir, undefined, "directory")).rejects.toMatchObject({
+			code: "ENOTDIR",
+		});
+		expect(await SessionManager.list(cwd, folderDir)).toEqual([]);
+	});
+
+	it("distinguishes a missing sessions root from a failed all-projects picker scan", async () => {
+		const sessionsRoot = getSessionsDir();
+		expect((await SessionManager.listAllForPicker()).sessions).toEqual([]);
+
+		await Bun.write(sessionsRoot, "not a directory");
+		await expect(SessionManager.listAllForPicker()).rejects.toMatchObject({ code: "ENOTDIR" });
+		expect(await SessionManager.listAll()).toEqual([]);
+	});
 
 	it("lists indexed titles without reading session files, then completes with the full scan", async () => {
 		const titled = await createSession("Indexed title");

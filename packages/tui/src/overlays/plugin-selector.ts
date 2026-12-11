@@ -5,7 +5,7 @@
  * Enter installs or uninstalls the selected plugin. Space never uninstalls. Esc cancels.
  */
 import { t } from "@oh-my-pi/pi-utils/i18n";
-import { type SelectItem, SelectList, type SgrMouseEvent } from "../index";
+import { type SelectItem, SelectList, type SelectListNavigationState, type SgrMouseEvent } from "../index";
 import { getSelectListTheme } from "../theme/theme";
 import { OverlayPanel } from "../chrome/overlay-box";
 import { routeSelectListMouseWithTopBorder } from "../chrome/select-list-mouse-routing";
@@ -29,6 +29,8 @@ export class PluginSelectorComponent extends OverlayPanel {
 	#selectList: SelectList;
 	#sheet: SelectListSheet;
 	readonly #badgesByValue = new Map<string, NonNullable<TspPickerItem["badges"]>>();
+	#loading = true;
+	#restoredSelection: string | undefined;
 
 	constructor(
 		private readonly mode: "install" | "uninstall",
@@ -49,6 +51,9 @@ export class PluginSelectorComponent extends OverlayPanel {
 		this.#selectList.onSelect = item => {
 			const [name, marketplace, scope] = splitPluginId(item.value);
 			if (name && marketplace) callbacks.onSelect(name, marketplace, scope);
+		};
+		this.#selectList.onSelectionChange = () => {
+			this.#restoredSelection = undefined;
 		};
 		this.#selectList.onCancel = callbacks.onCancel;
 		this.addChild(this.#selectList);
@@ -72,6 +77,9 @@ export class PluginSelectorComponent extends OverlayPanel {
 	}
 
 	setPlugins(marketplaceCount: number, plugins: readonly PluginItem[], installedIds: ReadonlySet<string>): void {
+		const state = this.navigationSnapshot();
+		this.#loading = false;
+		this.#restoredSelection = undefined;
 		this.#badgesByValue.clear();
 		const items: SelectItem[] = plugins.map(({ plugin, marketplace, scope }) => {
 			// Encode scope into the value so onSelect can recover it without a parallel Map.
@@ -101,9 +109,11 @@ export class PluginSelectorComponent extends OverlayPanel {
 				? { kind: "unavailable", reason: t("overlays.plugin_selector.add_marketplace") }
 				: undefined,
 		);
+		if (state.selectedValue !== undefined) this.restoreNavigation(state);
 	}
 
 	setLoadError(reason: string): void {
+		this.#loading = false;
 		this.#selectList.setSourceState({ kind: "error", reason });
 	}
 
@@ -120,12 +130,26 @@ export class PluginSelectorComponent extends OverlayPanel {
 		return this.#selectList;
 	}
 
-	navigationSnapshot(): unknown {
-		return this.#selectList.navigationState();
+	navigationSnapshot(): SelectListNavigationState {
+		const state = this.#selectList.navigationState();
+		return state.selectedValue === undefined && this.#restoredSelection !== undefined
+			? { ...state, selectedValue: this.#restoredSelection }
+			: state;
 	}
 
 	restoreNavigation(snapshot: unknown): void {
 		this.#selectList.restoreNavigation(snapshot);
+		const key =
+			typeof snapshot === "object" && snapshot !== null && "selectedValue" in snapshot
+				? snapshot.selectedValue
+				: undefined;
+		this.#restoredSelection = undefined;
+		if (typeof key !== "string") return;
+		if (this.#loading) this.#restoredSelection = key;
+		else if (this.mode === "uninstall" && this.#selectList.navigationState().selectedValue !== key) {
+			this.#restoredSelection = key;
+			this.#selectList.clearSelection();
+		}
 	}
 
 	routeMouse(event: SgrMouseEvent, line: number, col: number): void {

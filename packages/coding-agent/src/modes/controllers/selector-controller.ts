@@ -596,18 +596,6 @@ export class SelectorController {
 		return acquireModelRoleMutation();
 	}
 
-	async #refreshOAuthProviderAuthState(): Promise<void> {
-		const { getOAuthProviders } = await loadProviderAuthUi();
-		const oauthProviders = getOAuthProviders();
-		await Promise.all(
-			oauthProviders.map(provider =>
-				this.ctx.session.modelRegistry
-					.getApiKeyForProvider(provider.id, this.ctx.session.sessionId)
-					.catch(() => undefined),
-			),
-		);
-	}
-
 	/**
 	 * Restore keyboard focus to whatever currently owns the editor slot. The
 	 * slot can hold the editor itself or a hook selector/input/editor pushed
@@ -3063,11 +3051,6 @@ export class SelectorController {
 		const expected = target && this.#treeExpected(target);
 		let labeling: Promise<void> | undefined;
 
-		if (tree.length === 0) {
-			this.ctx.showStatus(t("overlaysModel.controller.session.no_entries"));
-			return;
-		}
-
 		this.showSelector(
 			done => {
 				const selector = new TreeSelectorComponent(
@@ -3447,13 +3430,11 @@ export class SelectorController {
 					undefined,
 					cfgSessionWorktreeScope.get(this.ctx.settings),
 					this.ctx.settings,
-				),
+				).catch((error: unknown) => ({ error })),
 				loadPinnedSessionIds(),
-			]).catch(error => {
-				this.#releaseMenu(menu.kind, menu);
-				throw error;
-			});
-			sessions = listing.sessions;
+			]);
+			if (this.#openMenus.get(menu.kind) !== menu) return;
+			sessions = "error" in listing ? [] : listing.sessions;
 			const historyStorage = this.ctx.historyStorage;
 			const historyMatcher = historyStorage
 				? (query: string) => historyStorage.matchingSessionIds(query)
@@ -3513,7 +3494,9 @@ export class SelectorController {
 					this.ctx.applySessionPin(session.id, pinned);
 				},
 				historyMatcher,
-				completeSessions: listing.complete,
+				// Use the picker's folder failure state even if no preliminary rows
+				// could be loaded. The all-projects scope can still be opened.
+				completeSessions: "error" in listing ? Promise.reject(listing.error) : listing.complete,
 				loadAllSessions: () => SessionManager.listAllForPicker(),
 				pinnedIds,
 				// Live getter so detach/newSession stays accurate; tolerant of partial
@@ -4076,11 +4059,12 @@ export class SelectorController {
 		const { OAuthSelectorComponent } = await loadProviderAuthUi();
 		if (this.#focusOpenMenu("oauth-selector")) return;
 		const menu = this.#claimMenu("oauth-selector", () => void this.showOAuthSelector(mode, providerId));
+		const { authStorage } = this.ctx.session.modelRegistry;
 
 		this.#showInlineSelector(done => {
 			const selector = new OAuthSelectorComponent(
 				mode,
-				this.ctx.session.modelRegistry.authStorage,
+				authStorage,
 				async (selectedProviderId: string) => {
 					selector.stopValidation();
 					done();
@@ -4111,7 +4095,8 @@ export class SelectorController {
 				},
 			);
 			if (mode === "logout") {
-				void this.#refreshOAuthProviderAuthState()
+				void authStorage.credentials
+					.revalidate()
 					.then(() => {
 						if (this.#openMenus.get(menu.kind) !== menu) return;
 						selector.refreshAuth();

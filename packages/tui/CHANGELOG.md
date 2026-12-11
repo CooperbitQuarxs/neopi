@@ -13,6 +13,7 @@
 ### Changed
 
 - Model, account, session, and plugin pickers distinguish empty lists from filtered results, loading, errors, and unavailable sources, with a next step and no destructive action until there is a target.
+- Spawn, Advisor, and setup model sheets explain invalid searches without offering to use a hidden model, and Recent reports catalog failures when no models are usable.
 - Retry the last failed turn with Ctrl+Alt+R instead of F5 or Alt+R.
 - Ctrl+R redoes edits in Vim Normal mode alongside Alt+U; prompt-history search moves to Ctrl+H on terminals that distinguish it from Backspace.
 - IRC messages in the transcript show the whole message, rendered as Markdown at full width, between an opening rule (sender, group or recipient, time) and a closing rule in the sender's Agent Hub colour, with a rail of that colour down the body.

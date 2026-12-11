@@ -113,6 +113,62 @@ describe("plugin picker activation policy", () => {
 			p: { empty: "Unavailable: Add a marketplace first: /marketplace add <source>" },
 		});
 	});
+
+	it("restores the exact uninstall scope after the picker remounts before its rows arrive", () => {
+		const plugin = { name: "shared" };
+		const user = { plugin, marketplace: "shop", scope: "user" } as const;
+		const project = { plugin, marketplace: "shop", scope: "project" } as const;
+		const uninstalled: Array<string | undefined> = [];
+		const callbacks = {
+			onSelect: (_name: string, _marketplace: string, scope?: string) => uninstalled.push(scope),
+			onCancel: () => {},
+		};
+		const original = new PluginSelectorComponent("uninstall", callbacks);
+		original.setPlugins(1, [user, project], new Set());
+		original.getSelectList().setFilter("shop");
+		original.getSelectList().setSelectedValue("shared@shop#project");
+
+		const pending = new PluginSelectorComponent("uninstall", callbacks);
+		pending.restoreNavigation(original.navigationSnapshot());
+		pending.getSelectList().handleInput("\r");
+		expect(uninstalled).toEqual([]);
+
+		const restored = new PluginSelectorComponent("uninstall", callbacks);
+		restored.restoreNavigation(pending.navigationSnapshot());
+		restored.setPlugins(1, [user, project], new Set());
+		expect(restored.getSelectList().getFilter()).toBe("shop");
+		restored.getSelectList().handleInput("\r");
+		expect(uninstalled).toEqual(["project"]);
+	});
+
+	it("refuses to replace a missing uninstall target until another target is explicitly chosen", () => {
+		const plugin = { name: "shared" };
+		const user = { plugin, marketplace: "shop", scope: "user" } as const;
+		const project = { plugin, marketplace: "shop", scope: "project" } as const;
+		const uninstalled: Array<string | undefined> = [];
+		const callbacks = {
+			onSelect: (_name: string, _marketplace: string, scope?: string) => uninstalled.push(scope),
+			onCancel: () => {},
+		};
+		const original = new PluginSelectorComponent("uninstall", callbacks);
+		original.setPlugins(1, [project, user], new Set());
+		const restored = new PluginSelectorComponent("uninstall", callbacks);
+		restored.restoreNavigation(original.navigationSnapshot());
+		restored.setPlugins(1, [user], new Set());
+		const cx = { cols: 100, dark: true, reduceMotion: false, supports: () => true, feature: () => true };
+		const list = restored.getSelectList();
+		expect(restored.describe(cx)?.c?.[0]).toMatchObject({
+			p: { items: [{ id: "shared@shop#user" }], selected: null, actions: [{ id: "close" }] },
+		});
+		list.setFilter("shop");
+		list.handleInput("\r");
+		restored.handleNativeEvent({ type: "action", key: "^picker", act: "confirm", mods: [] });
+		expect(uninstalled).toEqual([]);
+
+		list.handleInput("j");
+		list.handleInput("\r");
+		expect(uninstalled).toEqual(["user"]);
+	});
 });
 
 let previousVimMode: boolean;

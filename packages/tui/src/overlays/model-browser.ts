@@ -22,7 +22,7 @@ import type { Component } from "../tui";
 import { FuzzyCorpus, FuzzyQuery, FuzzyText, fuzzyRank } from "../fuzzy";
 import { compileMenuRegex } from "../menu-search";
 import { ScrollView } from "../components/scroll-view";
-import { type ListSourceState, type ListState, resolveListState } from "../components/list-state";
+import { type ListSourceState, type ListState, pickerListState, resolveListState } from "../components/list-state";
 import type { SgrMouseEvent } from "../mouse";
 import { replaceTabs, truncateToWidth, visibleWidth } from "../utils";
 import { formatNumber, sanitizeText } from "@oh-my-pi/pi-utils";
@@ -1154,7 +1154,7 @@ export interface ModelPickerCatalogue {
 	readonly itemsDel?: readonly string[];
 }
 
-/** The search, fact-column and row props every model `picker` sheet sends ({@link ModelBrowser.pickerRows}). */
+/** Search, status, fact-column and row props for a model `picker` sheet ({@link ModelBrowser.pickerRows}). */
 export type ModelPickerRows = Pick<
 	TspPickerProps,
 	| "query"
@@ -1168,6 +1168,9 @@ export type ModelPickerRows = Pick<
 	| "selected"
 	| "current"
 	| "total"
+	| "state"
+	| "message"
+	| "empty"
 >;
 
 /** How {@link ModelBrowser.pickerOrder} heads its rows. */
@@ -2453,8 +2456,8 @@ export class ModelBrowser implements Component {
 	/**
 	 * A model picker's search field, fact columns and rows: `catalogue` (from
 	 * {@link pickerItems}) in `view` order (from {@link pickerOrder}), the
-	 * selection, and `current` checked. Memoize hosts on its inputs plus
-	 * {@link value}, {@link cursor} and {@link pickerSelected}.
+	 * selection, list state, and `current` checked. Memoize hosts on its inputs
+	 * plus {@link value}, {@link cursor}, {@link pickerSelected} and the list state's text.
 	 */
 	pickerRows(catalogue: ModelPickerCatalogue, view: ModelPickerOrder, current: string | undefined): ModelPickerRows {
 		return {
@@ -2467,6 +2470,7 @@ export class ModelBrowser implements Component {
 			selected: this.pickerSelected,
 			...(current ? { current: [current] } : {}),
 			total: this.baseCount,
+			...pickerListState(this.listState),
 		};
 	}
 

@@ -54,13 +54,17 @@ interface Mounted {
 	finished: Promise<SetupSceneResult>;
 }
 
-function mount(models: Model[], selectModel: SetupHost["selectModel"]): Mounted {
+function mount(
+	models: Model[],
+	selectModel: SetupHost["selectModel"],
+	refreshModels: SetupHost["refreshModels"] = async () => {},
+): Mounted {
 	const results: SetupSceneResult[] = [];
 	const finished = Promise.withResolvers<SetupSceneResult>();
 	const ctx = {
 		modelSource: source,
 		getModels: () => ({ available: models, all: models, current: undefined }),
-		refreshModels: async () => {},
+		refreshModels,
 		selectModel,
 	} as unknown as SetupHost;
 	const scene = modelSetupScene.mount({
@@ -101,6 +105,38 @@ describe("setup model scene under native rendering", () => {
 		for (let i = 0; i < 35; i++) scene.handleInput?.(DOWN);
 
 		expect(sheet(scene).selected).toBe(rows[35]);
+	});
+
+	it("shows an invalid regex instead of discovery loading or failure while editing", async () => {
+		const discovery = Promise.withResolvers<void>();
+		let refreshes = 0;
+		const { scene } = mount(
+			[],
+			async () => {},
+			() => {
+				refreshes++;
+				return discovery.promise;
+			},
+		);
+		const mounted = scene.onMount?.();
+		expect(sheet(scene).state).toBe("loading");
+		for (const key of "/re:(") scene.handleInput?.(key);
+		expect(sheet(scene)).toMatchObject({ state: "error", message: expect.stringMatching(/invalid regex/i) });
+		discovery.reject(new Error("fixture discovery failed"));
+		await mounted;
+		const invalid = sheet(scene);
+		expect(invalid).toMatchObject({
+			state: "error",
+			message: expect.stringMatching(/invalid regex/i),
+			order: [],
+			selected: null,
+		});
+		expect(invalid.actions?.map(action => action.id)).toEqual(["skip"]);
+		scene.handleInput?.(ENTER);
+		expect(refreshes).toBe(1);
+		scene.handleInput?.("\x03");
+		expect(sheet(scene)).toMatchObject({ state: "error", message: "fixture discovery failed" });
+		expect(sheet(scene).actions?.map(action => action.id)).toContain("retry");
 	});
 
 	it("keeps the scene and its list on a failed save, then saves on the next Enter", async () => {

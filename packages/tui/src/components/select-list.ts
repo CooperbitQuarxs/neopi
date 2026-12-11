@@ -347,6 +347,11 @@ export class SelectList implements Component, MouseRoutable {
 		if (this.#selection.setSelectedKey(value)) this.#viewport.reveal();
 	}
 
+	/** Leave the rows available, but do not replace a missing target with another. */
+	clearSelection(): void {
+		this.#selection.clearSelection();
+	}
+
 	/** Every item, before filtering. */
 	get items(): readonly SelectItem[] {
 		return this.#selection.items;
