@@ -1,9 +1,8 @@
 /**
  * Live server-event delivery across the call's two channels: the sideband WebSocket and the native
- * peer's `oai-events` data channel. One channel receives at a time. A sideband that stays OPEN but
- * delivers nothing (a half-open TCP connection) must not leave the call deaf, nothing short of
- * protocol evidence condemns a sideband, and a call whose events stop arriving warns instead of
- * talking on unheard or being ended on a guess.
+ * peer's `oai-events` data channel. One channel receives, chosen by heartbeat evidence alone. A
+ * sideband that stays OPEN but delivers nothing (a half-open TCP connection) must not leave the call
+ * deaf, a sideband that answers its heartbeat is never abandoned, and every switch is reported.
  */
 import { afterEach, describe, expect, test, vi } from "bun:test";
 import { mkdtempSync } from "node:fs";
@@ -17,7 +16,7 @@ import {
 	type LiveClientMessage,
 	type LiveServerEvent,
 } from "@oh-my-pi/pi-coding-agent/live/protocol";
-import { LiveTransport } from "@oh-my-pi/pi-coding-agent/live/transport";
+import { type LiveDeliveryNotice, LiveTransport } from "@oh-my-pi/pi-coding-agent/live/transport";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import * as natives from "@oh-my-pi/pi-natives";
 import { asGlobalFetch } from "../helpers/fetch-mock";
@@ -179,20 +178,20 @@ async function elapse(ms: number, step = 500): Promise<void> {
 	}
 }
 
-/** The voice model speaks one response of `ms` in ~50 ms output windows, then falls quiet. */
-async function respond(peer: FakePeer, ms: number, during?: (elapsed: number) => void): Promise<void> {
+/** The voice model speaks for `ms` in ~50 ms output windows; `during` runs once per window. */
+async function speak(peer: FakePeer, ms: number, during?: (elapsed: number) => void): Promise<void> {
 	for (let elapsed = 0; elapsed < ms; elapsed += 50) {
 		vi.advanceTimersByTime(50);
 		peer.level(0.5);
 		during?.(elapsed);
 		await settle(4);
 	}
-	await elapse(1_000);
 }
 
 async function connectedTransport(options: { sdpOffer?: string } = {}) {
 	installFakes();
 	const events: LiveServerEvent[] = [];
+	const notices: LiveDeliveryNotice[] = [];
 	const transport = new LiveTransport({
 		authStorage: {} as AuthStorage,
 		endpoint: { baseUrl: ENDPOINT },
@@ -201,18 +200,22 @@ async function connectedTransport(options: { sdpOffer?: string } = {}) {
 		voice: "marin",
 		model: "gpt-realtime",
 		sdpOffer: options.sdpOffer,
-		callbacks: { onEvent: event => events.push(event), onOutputLevel() {} },
+		callbacks: {
+			onEvent: event => events.push(event),
+			onOutputLevel() {},
+			onDeliveryNotice: notice => notices.push(notice),
+		},
 	});
 	await transport.connect();
 	await settle();
-	return { transport, events, peer: FakePeer.instances[0], sideband: FakeSideband.instances[0]! };
+	return { transport, events, notices, peer: FakePeer.instances[0], sideband: FakeSideband.instances[0]! };
 }
 
 function liveHarness(options: { sdpOffer?: string } = {}) {
 	const transcripts: Array<LiveTranscript | undefined> = [];
 	const speech: string[] = [];
 	const deliveries: string[] = [];
-	const stalls: Array<{ voiceTold: boolean } | undefined> = [];
+	const notices: LiveDeliveryNotice[] = [];
 	const terminal: Array<Error | undefined> = [];
 	const artifactDir = mkdtempSync(join(tmpdir(), "live-sideband-"));
 	const session = {
@@ -244,17 +247,17 @@ function liveHarness(options: { sdpOffer?: string } = {}) {
 			onUserSpeech: ({ text, final }) => {
 				if (final) speech.push(text);
 			},
-			onDeliveryStall: stall => stalls.push(stall),
+			onDeliveryNotice: notice => notices.push(notice),
 		},
 		extractAssistantText: () => "",
 		createTransport: transportOptions => new LiveTransport({ ...transportOptions, endpoint: { baseUrl: ENDPOINT } }),
 		createRecorder: () => ({ stop() {} }),
 		sdpOffer: options.sdpOffer,
 	});
-	return { controller, transcripts, speech, deliveries, stalls, terminal };
+	return { controller, transcripts, speech, deliveries, notices, terminal };
 }
 
-/** Voice-model notices sent at session level with no channel: the ones it speaks. */
+/** Session-level context with no channel: what the voice model speaks. */
 function spokenNotices(sent: LiveClientMessage[]): string[] {
 	return sent.flatMap(message =>
 		message.type === "session.context.append" && message.channel === undefined
@@ -283,153 +286,137 @@ afterEach(() => {
 });
 
 describe("live calls whose sideband goes half-open", () => {
-	test("transcripts and delegations reach the controller over the data channel", async () => {
+	test("the data channel delivers transcripts and delegations once the sideband cannot come back", async () => {
 		vi.useFakeTimers();
 		installFakes();
 		const h = liveHarness();
 		try {
 			await h.controller.start();
 			await settle();
-			FakeSideband.instances[0]!.stall();
-			await elapse(3_000);
 			const peer = FakePeer.instances[0]!;
+			FakeSideband.instances[0]!.stall();
+			FakeSideband.refuse = true;
+			// Heartbeat at 15 s, unanswered by 25 s; three refused reconnects.
+			await elapse(27_000);
 			for (const event of [userDelta, userDone, delegation]) peer.emit(event);
-			// The data channel's events prompt a ping; the half-open sideband never answers it.
-			await elapse(10_000);
+			await settle();
 			expect(h.speech).toEqual([REQUEST]);
-			expect(h.transcripts.some(transcript => transcript?.text.includes(REQUEST))).toBe(true);
 			expect(h.deliveries.join("\n")).toContain(REQUEST);
+			expect(h.notices.map(notice => notice.kind)).toEqual(["gap", "failed", "restored"]);
+			// The voice model hears about the gap over the data channel, which now carries sends.
+			expect(spokenNotices(peer.sent).join("\n")).toContain("delegate it again");
 			expect(h.terminal).toEqual([]);
 		} finally {
 			await h.controller.stop();
 		}
 	});
 
-	test("a delegation from a reattached sideband never overtakes the transcript it depends on", async () => {
-		vi.useFakeTimers();
-		installFakes();
-		const h = liveHarness();
-		try {
-			await h.controller.start();
-			await settle();
-			FakeSideband.instances[0]!.close(1006);
-			await settle();
-			const replacement = FakeSideband.instances[1]!;
-			expect(replacement.readyState).toBe(SOCKET_OPEN);
-			// The replacement attached after the operator spoke: it sees only the handoff.
-			replacement.emit(delegation);
-			const peer = FakePeer.instances[0]!;
-			for (const event of [userDelta, userDone, delegation]) peer.emit(event);
-			await settle();
-			expect(h.speech).toEqual([REQUEST]);
-			expect(h.deliveries.join("\n")).toContain(REQUEST);
-		} finally {
-			await h.controller.stop();
-		}
-	});
-
-	test("replays only what the data channel carried after the sideband's last event", async () => {
+	test("reconnects a sideband that misses a heartbeat it answered before, and reports the gap", async () => {
 		vi.useFakeTimers();
 		const call = await connectedTransport();
-		const peer = call.peer!;
-		const [a, b, c, d] = [said("a"), said("b"), said("c"), said("d")];
-		call.sideband.emit(a);
-		call.sideband.emit(b);
-		for (const event of [a, b, c, d]) peer.emit(event);
-		call.sideband.close(1006);
-		await settle();
-		expect(call.events).toEqual([a, b, c, d] as LiveServerEvent[]);
+		const lastFrame = Date.now();
+		call.sideband.stall();
+		await elapse(24_500);
+		expect(FakeSideband.instances).toHaveLength(1);
+		await elapse(1_000);
+		expect(call.sideband.terminated).toBe(true);
+		const replacement = FakeSideband.instances[1]!;
+		expect(call.notices).toEqual([{ kind: "gap", since: lastFrame }]);
+
+		replacement.emit(userDelta);
+		const reply = buildSessionContextAppend("The suites passed.");
+		await call.transport.send(reply);
+		expect(call.events).toEqual([userDelta] as LiveServerEvent[]);
+		expect(replacement.sent).toEqual([reply]);
 		await call.transport.close();
 	});
 
-	test("skips a lagging data channel's copies of events the sideband delivered just before failover", async () => {
+	test("checks the sideband early when the voice model is audible while the sideband is quiet", async () => {
 		vi.useFakeTimers();
 		const call = await connectedTransport();
-		const peer = call.peer!;
-		const [a, b, c] = [said("a"), said("b"), said("c")];
-		call.sideband.emit(a);
-		call.sideband.emit(b);
-		peer.emit(a);
+		call.sideband.stall();
+		await elapse(3_000);
+		call.peer!.level(0.5);
+		expect(call.sideband.pings).toBe(2);
+		await elapse(10_000);
+		expect(FakeSideband.instances).toHaveLength(2);
+		await call.transport.close();
+	});
+
+	test("nothing from the data channel interleaves with a reconnected sideband's events", async () => {
+		vi.useFakeTimers();
+		const call = await connectedTransport();
 		call.sideband.close(1006);
 		await settle();
-		peer.emit(b);
-		peer.emit(c);
-		expect(call.events).toEqual([a, b, c] as LiveServerEvent[]);
+		const replacement = FakeSideband.instances[1]!;
+		replacement.emit(delegation);
+		for (const event of [userDelta, userDone, delegation]) call.peer!.emit(event);
+		expect(call.events).toEqual([delegation] as LiveServerEvent[]);
+		expect(call.notices.map(notice => notice.kind)).toEqual(["gap"]);
 		await call.transport.close();
 	});
 });
 
-describe("live sideband liveness", () => {
-	test("the sideband's events are delivered exactly as it sends them, whatever the data channel carries", async () => {
+describe("live sideband heartbeat", () => {
+	test("a heartbeat-answering sideband stays the receiver whatever the data channel carries", async () => {
+		vi.useFakeTimers();
 		const call = await connectedTransport();
 		const peer = call.peer!;
 		const yes = said(" yes");
-		// The same text on both channels may be one event or two; only the receiving channel decides.
-		peer.emit(yes);
-		call.sideband.emit(userDelta);
 		call.sideband.emit(yes);
+		await elapse(500);
+		peer.emit(yes);
 		peer.emit(userDelta);
-		peer.emit(yes);
-		call.sideband.emit(yes);
-		expect(call.events).toEqual([userDelta, yes, yes] as LiveServerEvent[]);
+		// Audible output, delayed data copies and a minute of heartbeats.
+		for (let second = 0; second < 60; second += 1) {
+			peer.level(0.5);
+			peer.emit(said(`data ${second}`));
+			await elapse(1_000);
+		}
+		call.sideband.emit(userDone);
+		expect(call.events).toEqual([yes, userDone] as LiveServerEvent[]);
+		expect(call.notices).toEqual([]);
+		expect(FakeSideband.instances).toHaveLength(1);
+		const reply = buildSessionContextAppend("ok");
+		await call.transport.send(reply);
+		expect(call.sideband.sent.at(-1)).toEqual(reply);
+		expect(peer.sent).toEqual([]);
 		await call.transport.close();
 	});
 
-	test("a data-only event never condemns a sideband that answers pings", async () => {
+	test("a native call leaves a sideband that never answers its heartbeat, for receiving and sending", async () => {
 		vi.useFakeTimers();
+		FakeSideband.ignoresPings = true;
 		const call = await connectedTransport();
-		await elapse(3_000);
-		call.peer!.emit(userDelta);
-		await elapse(30_000);
-		expect(call.sideband.terminated).toBe(false);
+		const peer = call.peer!;
+		// Nothing is replayed across the switch: this data-channel event predates it.
+		peer.emit(said("before"));
+		await elapse(10_000);
+		expect(call.sideband.terminated).toBe(true);
+		expect(call.notices.map(notice => notice.kind)).toEqual(["gap"]);
+
+		peer.emit(userDelta);
+		call.sideband.emit(said("stale"));
+		const reply = buildSessionContextAppend("ok");
+		await call.transport.send(reply);
+		expect(call.events).toEqual([userDelta] as LiveServerEvent[]);
+		expect(peer.sent).toEqual([reply]);
 		expect(FakeSideband.instances).toHaveLength(1);
 		await call.transport.close();
 	});
 
-	test("replaces a sideband that stops answering pings it used to answer", async () => {
-		vi.useFakeTimers();
-		// A caller-owned peer: the sideband is the only event channel.
-		const call = await connectedTransport({ sdpOffer: "v=0 offer" });
-		call.sideband.stall();
-		await elapse(25_000);
-		expect(call.sideband.terminated).toBe(true);
-		expect(FakeSideband.instances).toHaveLength(2);
-		const reply = buildSessionContextAppend("The suites passed.");
-		await call.transport.send(reply);
-		expect(FakeSideband.instances[1]!.sent).toEqual([reply]);
-		await call.transport.close();
-	});
-
-	test("keeps a sideband whose server never answers pings", async () => {
+	test("a caller-owned call keeps a sideband that never answers pings, since nothing else can carry it", async () => {
 		vi.useFakeTimers();
 		FakeSideband.ignoresPings = true;
 		const call = await connectedTransport({ sdpOffer: "v=0 offer" });
-		await elapse(120_000, 5_000);
-		expect(call.sideband.pings).toBeGreaterThan(1);
+		await elapse(60_000, 5_000);
+		call.sideband.emit(userDelta);
 		expect(call.sideband.terminated).toBe(false);
-		expect(FakeSideband.instances).toHaveLength(1);
+		expect(call.events).toEqual([userDelta] as LiveServerEvent[]);
 		await call.transport.close();
 	});
 
-	test("keeps the call on a healthy data channel when the sideband cannot reconnect", async () => {
-		vi.useFakeTimers();
-		const call = await connectedTransport();
-		const peer = call.peer!;
-		FakeSideband.refuse = true;
-		call.sideband.close(1006);
-		await elapse(2_000);
-		expect(FakeSideband.instances).toHaveLength(4);
-
-		// Client events go over `oai-events`, and server events keep arriving.
-		const reply = buildSessionContextAppend("The suites passed.");
-		await call.transport.send(reply);
-		expect(peer.sent).toEqual([reply]);
-		for (const event of [userDelta, userDone, delegation]) peer.emit(event);
-		expect(call.events).toEqual([userDelta, userDone, delegation] as LiveServerEvent[]);
-		await call.transport.close();
-	});
-
-	test("reports an error when the sideband is lost and no data channel can carry the call", async () => {
+	test("reports an error when a caller-owned call's sideband is lost and cannot reconnect", async () => {
 		vi.useFakeTimers();
 		const call = await connectedTransport({ sdpOffer: "v=0 offer" });
 		FakeSideband.refuse = true;
@@ -490,8 +477,8 @@ describe("stopping a live call while its sideband reconnects", () => {
 	});
 });
 
-describe("live calls whose events stop arriving", () => {
-	test("warns, tells the voice model, and clears the warning when delivery recovers", async () => {
+describe("live calls on a healthy sideband", () => {
+	test("natural pauses in a response with only a final transcript raise no warning", async () => {
 		vi.useFakeTimers();
 		installFakes();
 		const h = liveHarness();
@@ -500,115 +487,15 @@ describe("live calls whose events stop arriving", () => {
 			await settle();
 			const peer = FakePeer.instances[0]!;
 			const sideband = FakeSideband.instances[0]!;
-			// The server goes quiet on both channels while the voice model keeps answering.
-			await respond(peer, 1_000);
-			expect(h.stalls).toEqual([]);
-			await respond(peer, 1_000);
-			expect(h.stalls).toEqual([{ voiceTold: true }]);
-			expect(spokenNotices(sideband.sent).join("\n")).toContain("can no longer hear the call");
-
-			// A startup frame is not a transcript: the warning stands.
-			sideband.emit({ type: "session.started", session: { id: "sess_again" } });
-			expect(h.stalls).toEqual([{ voiceTold: true }]);
-			sideband.emit(said("I'm here"));
-			expect(h.stalls).toEqual([{ voiceTold: true }, undefined]);
-
-			// A fresh outage warns again. The response after recovery is credited with that transcript.
-			for (let response = 0; response < 3; response += 1) await respond(peer, 1_000);
-			expect(h.stalls).toEqual([{ voiceTold: true }, undefined, { voiceTold: true }]);
-			expect(h.terminal).toEqual([]);
-		} finally {
-			await h.controller.stop();
-		}
-	});
-
-	test("raises no warning when the delivery check restores events", async () => {
-		vi.useFakeTimers();
-		installFakes();
-		const h = liveHarness();
-		try {
-			await h.controller.start();
-			await settle();
-			const peer = FakePeer.instances[0]!;
-			FakeSideband.instances[0]!.stall();
-			await respond(peer, 1_000);
-			await respond(peer, 1_000);
-			// The check's ping is unanswered; meanwhile the data channel carries the operator's words.
-			peer.emit(userDelta);
-			await elapse(12_000);
-			expect(h.transcripts.some(transcript => transcript?.text.includes(REQUEST))).toBe(true);
-			expect(h.stalls).toEqual([]);
-		} finally {
-			await h.controller.stop();
-		}
-	});
-
-	test("warns only after a slow sideband reconnection settles, telling the voice model over the data channel", async () => {
-		vi.useFakeTimers();
-		installFakes();
-		const h = liveHarness();
-		try {
-			await h.controller.start();
-			await settle();
-			const peer = FakePeer.instances[0]!;
-			FakeSideband.instances[0]!.stall();
-			FakeSideband.hang = true;
-			await respond(peer, 1_000);
-			await respond(peer, 1_000);
-			// Unanswered ping (10 s), then three 5 s handshakes that never complete.
-			await elapse(14_000);
-			expect(FakeSideband.instances.length).toBeGreaterThan(1);
-			expect(h.stalls).toEqual([]);
-			await elapse(14_000);
-			expect(h.stalls).toEqual([{ voiceTold: true }]);
-			expect(spokenNotices(peer.sent).join("\n")).toContain("can no longer hear the call");
-			expect(h.terminal).toEqual([]);
-		} finally {
-			await h.controller.stop();
-		}
-	});
-
-	test("says when the voice model could not be told", async () => {
-		vi.useFakeTimers();
-		installFakes();
-		const h = liveHarness();
-		try {
-			await h.controller.start();
-			await settle();
-			const peer = FakePeer.instances[0]!;
-			peer.rejectSends = true;
-			FakeSideband.refuse = true;
-			FakeSideband.instances[0]!.close(1006);
-			await elapse(2_000);
-			await respond(peer, 1_000);
-			await respond(peer, 1_000);
-			expect(h.stalls).toEqual([{ voiceTold: false }]);
-			expect(h.terminal).toEqual([]);
-		} finally {
-			await h.controller.stop();
-		}
-	});
-
-	test("responses with transcripts, even a single final one per response, never warn", async () => {
-		vi.useFakeTimers();
-		installFakes();
-		const h = liveHarness();
-		try {
-			await h.controller.start();
-			await settle();
-			const peer = FakePeer.instances[0]!;
-			const sideband = FakeSideband.instances[0]!;
-			for (let response = 0; response < 3; response += 1) {
-				await respond(peer, 40_000, elapsed => {
-					if (elapsed === 39_950)
-						sideband.emit({ type: "turn.done", turn: { role: "assistant", transcript: "…" } });
-				});
+			for (let phrase = 0; phrase < 6; phrase += 1) {
+				await speak(peer, 2_500);
+				await elapse(800);
 			}
-			await respond(peer, 5_000, elapsed => {
-				if (elapsed % 1_000 === 0) sideband.emit(said(`${elapsed} `));
-			});
-			expect(h.stalls).toEqual([]);
+			sideband.emit({ type: "turn.done", turn: { role: "assistant", transcript: "A long answer." } });
+			expect(h.notices).toEqual([]);
 			expect(FakeSideband.instances).toHaveLength(1);
+			expect(spokenNotices(sideband.sent)).toEqual([]);
+			expect(h.terminal).toEqual([]);
 		} finally {
 			await h.controller.stop();
 		}

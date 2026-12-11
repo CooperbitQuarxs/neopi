@@ -476,18 +476,18 @@ export class LiveCommandController {
 					session.refreshTurnGate(false);
 					this.#ctx.ui.requestRender();
 				},
-				onDeliveryStall: stall => {
+				onDeliveryNotice: notice => {
 					if (this.#session !== session) return;
-					if (!stall) {
-						this.#ctx.showStatus(t("overlays.live_command_controller.delivery_recovered"));
+					if (notice.kind === "restored") {
+						this.#ctx.showStatus(t("overlays.live_command_controller.delivery_restored"));
 						return;
 					}
 					this.#ctx.showWarning(
-						t(
-							stall.voiceTold
-								? "overlays.live_command_controller.delivery_stalled"
-								: "overlays.live_command_controller.delivery_stalled_untold",
-						),
+						notice.kind === "failed"
+							? t("overlays.live_command_controller.delivery_failed")
+							: t("overlays.live_command_controller.delivery_gap", {
+									time: new Date(notice.since).toLocaleTimeString(),
+								}),
 					);
 				},
 				onTerminal: error => {
