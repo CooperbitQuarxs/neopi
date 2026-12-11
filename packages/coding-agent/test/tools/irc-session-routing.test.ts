@@ -344,7 +344,7 @@ describe("session-addressed IRC", () => {
 		expect(deliver).toHaveBeenCalledTimes(1);
 	});
 
-	it("keeps a file-backed child eligible for direct and everyone IRC across /move", async () => {
+	it("routes direct and everyone IRC to a file-backed child across /move and its later grandchild", async () => {
 		using temp = TempDir.createSync("irc-session-move-");
 		const manager = SessionManager.create(temp.path(), temp.join("before"));
 		const { bus, registry, root, send, list } = fixture(undefined, manager);
@@ -362,17 +362,17 @@ describe("session-addressed IRC", () => {
 			});
 			const origin: SessionIrcOrigin = { ...peer, actingId: peer.primaryId, role: "primary" };
 			const payload = { actingId: peer.primaryId, to: root.id, body: "Hello" };
-			const exercise = async (stage: string) => {
-				await bus.sendToSession("Child", peer.sessionId, stage, { target: { peer: peer.primaryId } });
+			const exercise = async (stage: string, id = "Child", deliver = deliverIrcMessage) => {
+				await bus.sendToSession(id, peer.sessionId, stage, { target: { peer: peer.primaryId } });
 				expect(send).toHaveBeenLastCalledWith(
 					peer.sessionId,
-					expect.objectContaining({ actingId: "Child", body: stage }),
+					expect.objectContaining({ actingId: id, body: stage }),
 					expect.any(Function),
 				);
-				deliverIrcMessage.mockClear();
-				await bus.receiveSessionMessage(root, origin, { ...payload, target: { peer: "Child" } });
+				deliver.mockClear();
+				await bus.receiveSessionMessage(root, origin, { ...payload, target: { peer: id } });
 				await bus.receiveSessionMessage(root, origin, { ...payload, target: { group: "everyone" } }, () => true);
-				expect(deliverIrcMessage.mock.calls.map(([message]) => message.group)).toEqual([undefined, "everyone"]);
+				expect(deliver.mock.calls.map(([message]) => message.group)).toEqual([undefined, "everyone"]);
 			};
 			await exercise("before");
 			const sessionId = manager.getSessionId();
@@ -386,6 +386,24 @@ describe("session-addressed IRC", () => {
 			).toBe(true);
 			bus.setSessionTransport(root, { send, list });
 			await exercise("after");
+
+			// The retained child still allocates below the artifact path it opened before /move.
+			const grandchild = SessionManager.create(temp.path(), sessionFile.slice(0, -".jsonl".length));
+			try {
+				await grandchild.ensureOnDisk();
+				const deliver = vi.fn(async (_message: IrcMessage) => "injected" as const);
+				registry.register({
+					id: "Grandchild",
+					kind: "sub",
+					displayName: "Grandchild",
+					parentId: "Child",
+					sessionFile: grandchild.getSessionFile(),
+					session: { deliverIrcMessage: deliver } as unknown as AgentSessionHandle,
+				});
+				await exercise("spawned after move", "Grandchild", deliver);
+			} finally {
+				await grandchild.close();
+			}
 		} finally {
 			await manager.close();
 		}

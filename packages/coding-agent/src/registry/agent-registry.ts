@@ -261,18 +261,16 @@ export class AgentRegistry implements AgentRegistryApi {
 	register(input: RegisterInput): AgentRef {
 		const now = Date.now();
 		const parent = input.kind === "sub" && input.parentId ? this.#refs.get(input.parentId) : undefined;
-		const root = parent?.kind === "main" ? parent : parent && this.rootOf(parent.id);
-		const manager = root?.session?.sessionManager;
-		const rootSessionId = manager?.getSessionId();
-		const ownerSessionId = parent === root ? rootSessionId : parent?.ownerSessionId;
+		const manager = parent?.kind === "main" ? parent.session?.sessionManager : undefined;
 		const ref: AgentRef = {
 			id: input.id,
 			generation: ++this.#generation,
 			displayName: input.displayName,
 			kind: input.kind,
 			parentId: input.parentId,
-			ownerSessionId,
-			ownerSessionFile: ownerSessionId === rootSessionId ? manager?.getSessionFile?.() : undefined,
+			// Nested spawns allocate beneath their parent's transcript, even after the root moves.
+			ownerSessionId: parent?.kind === "sub" ? parent.ownerSessionId : manager?.getSessionId(),
+			ownerSessionFile: parent?.kind === "sub" ? parent.ownerSessionFile : manager?.getSessionFile?.(),
 			status: input.status ?? "running",
 			session: input.session,
 			sessionFile: input.sessionFile ?? null,
