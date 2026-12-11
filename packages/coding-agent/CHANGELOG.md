@@ -230,6 +230,7 @@
 - Eval `completion()` accepts `provider/model[:effort]` and `@role[:effort]` selectors in addition to the `smol`, `default` and `slow` tiers; bad selectors fail before any request ([#230](https://github.com/PsychedelicShayna/neopi/issues/230)).
 ### Fixed
 
+- Live calls keep receiving your transcripts and the voice model's delegations when the call's control connection silently stops responding; it reconnects in the background. If the call stops delivering them altogether, the voice model says so and the call ends with an error instead of carrying on unheard.
 - Projects can no longer authorize automatic spending of saved Codex or Claude resets. Set consent in user settings or answer the spend prompt.
 - Only user settings can authorize the proxy to redeem saved Codex reset credits; overlays, projects, and session overrides cannot opt in ([#735](https://github.com/PsychedelicShayna/neopi/issues/735)).
 - In Tern, long IRC conversation names are shortened and unread counts stay in the sidebar instead of spilling into the message pane.

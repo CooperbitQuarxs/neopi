@@ -27,6 +27,7 @@ import { stripLiveKeyword } from "./keywords";
 import { resolveLiveInstructions } from "./personas";
 import agentFinalMessageTemplate from "./prompts/agent-final-message.md" with { type: "text" };
 import codexFinalMessageTemplate from "./prompts/codex-final-message.md" with { type: "text" };
+import eventDeliveryLostTemplate from "./prompts/event-delivery-lost.md" with { type: "text" };
 import operatorSharedMessageTemplate from "./prompts/operator-shared-message.md" with { type: "text" };
 import operatorTurnAnswerTemplate from "./prompts/operator-turn-answer.md" with { type: "text" };
 import operatorSubmittedMessageTemplate from "./prompts/operator-submitted-message.md" with { type: "text" };
@@ -56,6 +57,8 @@ const DEFAULT_SPEAKABLE_IDLE_MS = 10_000;
 const DEFAULT_THINKING_FLUSH_MS = 3_000;
 /** Voice-triggering items retained while the operator is active. Thinking and progress collapse to one slot each. */
 const HELD_CONTEXT_CAP = 8;
+/** Time the voice model gets to tell the operator that event delivery was lost before the call ends. */
+const EVENT_LOSS_GRACE_MS = 6_000;
 const ALWAYS_DELIVER = (): boolean => true;
 
 function truncateToChunk(text: string): string {
@@ -295,6 +298,7 @@ export class LiveSessionController {
 	#lastKeywordSubmission: string | undefined;
 	readonly #captureComposerExcludingTurns: ((turns: readonly number[]) => LiveComposerSubmission) | undefined;
 	#suppressedResponse = false;
+	#eventLossTimer: NodeJS.Timeout | undefined;
 	readonly #sdpOffer: string | undefined;
 
 	readonly #createTransport: (options: ConstructorParameters<typeof LiveTransport>[0]) => LiveTransportLike;
@@ -552,6 +556,7 @@ export class LiveSessionController {
 				callbacks: {
 					onEvent: event => this.#guardEvent(() => this.#handleLiveEvent(event)),
 					onOutputLevel: level => this.#guardEvent(() => this.#handleOutputLevel(level)),
+					onEventDeliveryLost: () => this.#guardEvent(() => this.#handleEventDeliveryLost()),
 				},
 			});
 			// Stop may have finished while persona/settings loaded, before it could own this transport.
@@ -667,6 +672,8 @@ export class LiveSessionController {
 		this.#voiceFloorTimer = undefined;
 		clearTimeout(this.#transcriptKeywordTimer);
 		this.#transcriptKeywordTimer = undefined;
+		clearTimeout(this.#eventLossTimer);
+		this.#eventLossTimer = undefined;
 		this.#deferredVoiceDelegation = undefined;
 		this.#completedResponse = undefined;
 		this.#coConsumedDelegationIds.length = 0;
@@ -801,6 +808,30 @@ export class LiveSessionController {
 				this.#reportFailure(new Error(event.message));
 				break;
 		}
+	}
+
+	/**
+	 * The call stopped delivering transcripts and delegations while the voice model kept talking.
+	 * Tell the voice model, so it stops answering as if the agent heard the operator, give it a
+	 * moment to say so, then end the call with a visible error.
+	 */
+	#handleEventDeliveryLost(): void {
+		if (this.#eventLossTimer) return;
+		const notice = renderPromptAsset(
+			"live/event-delivery-lost.md",
+			eventDeliveryLostTemplate,
+			{},
+			{ cwd: this.#session.sessionManager.getCwd(), kind: "notice" },
+		);
+		void this.#queueSend(buildSessionContextAppend(notice));
+		this.#eventLossTimer = setTimeout(() => {
+			this.#eventLossTimer = undefined;
+			this.#reportFailure(
+				new Error(
+					"Live call stopped delivering transcripts and delegations, so the agent could no longer hear it; the call was ended.",
+				),
+			);
+		}, EVENT_LOSS_GRACE_MS);
 	}
 
 	/**

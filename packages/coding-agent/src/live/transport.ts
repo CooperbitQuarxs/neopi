@@ -11,6 +11,7 @@ import type { ScopeLike } from "../config/registry";
 import { resolveConfigValue } from "../config/resolve-config-value";
 import { generateCodexAttestation } from "./attestation";
 import { type NeoProxyLiveEndpoint, resolveNeoProxyLiveEndpoint } from "./neoproxy";
+import { OUTPUT_ACTIVE_LEVEL } from "./output-activity";
 import {
 	buildLiveSessionPayload,
 	buildLiveSessionUpdate,
@@ -24,6 +25,20 @@ const SIGNALING_URL = `${CODEX_BASE_URL}/codex/realtime/calls?intent=quicksilver
 const MAX_ERROR_BODY_LENGTH = 2_048;
 const SIDEBAND_CONNECT_ATTEMPTS = 5;
 const SIDEBAND_CONNECT_TIMEOUT_MS = 15_000;
+/**
+ * Both channels carry the same server events. A sideband that sends no frame at all for this long
+ * after the data channel delivered an event it has not echoed has stalled (a half-open connection
+ * still reports OPEN).
+ */
+const SIDEBAND_LAG_MS = 5_000;
+/** A sideband idle this long is pinged; one that answered pings before and misses the next is stalled. */
+const SIDEBAND_PING_INTERVAL_MS = 15_000;
+/** Events delivered from one channel that still await their copy from the other. */
+const MAX_AWAITED_COPIES = 256;
+/** Voice-model speech with no server event on any channel before event delivery counts as stalled. */
+const EVENT_SILENT_SPEECH_MS = 15_000;
+/** Longest gap between output-level windows (~50 ms each) still counted as continuous speech. */
+const MAX_LEVEL_GAP_MS = 250;
 const LIVE_PROVIDER = "openai-codex";
 const LIVE_ORIGINATOR = "Codex Desktop";
 const LIVE_CALL_ID_PATTERN = /^rtc_[\w-]+$/;
@@ -90,9 +105,18 @@ class LiveSignalingError extends Error {
 
 /** Callbacks emitted by the live WebRTC transport. */
 export interface LiveTransportCallbacks {
+	/** One server event, delivered once even when both channels carry it. */
 	onEvent(event: LiveServerEvent): void;
 	onOutputLevel(level: number): void;
+	/**
+	 * The voice model kept speaking while no channel delivered a server event, even after the
+	 * sideband reconnected: the call's transcripts and delegations are being lost.
+	 */
+	onEventDeliveryLost(): void;
 }
+
+/** A channel that carries the call's server events. */
+type EventChannel = "sideband" | "data";
 
 /** Configuration required to establish a live call. */
 export interface LiveTransportOptions {
@@ -221,6 +245,23 @@ export class LiveTransport {
 	#sdpAnswer: string | undefined;
 	readonly #voiceSessionId = crypto.randomUUID();
 	#sideband: Bun.WebSocket | undefined;
+	/** Where the sideband connects, kept to reconnect it when it stalls. */
+	#sidebandRoute: LiveSideband | undefined;
+	/** Reconnection of a stalled sideband; sends wait for it. */
+	#sidebandRecovery: Promise<void> | undefined;
+	/** Keys of events one channel delivered that the named channel has not echoed yet. */
+	readonly #awaitedCopies: Record<EventChannel, string[]> = { sideband: [], data: [] };
+	#sidebandLagTimer: NodeJS.Timeout | undefined;
+	#sidebandKeepalive: NodeJS.Timeout | undefined;
+	#sidebandLastFrameAt = 0;
+	#sidebandPingPending = false;
+	/** The current sideband has answered a ping, so a missed pong means it stalled. */
+	#sidebandAnswersPings = false;
+	#lastOutputLevelAt: number | undefined;
+	/** Voice-model speech since the last server event on any channel. */
+	#silentSpeechMs = 0;
+	#silentSpeechReconnected = false;
+	#eventDeliveryLostReported = false;
 	#state: Lifecycle = "idle";
 	#connectPromise: Promise<void> | undefined;
 	#closePromise: Promise<void> | undefined;
@@ -299,12 +340,15 @@ export class LiveTransport {
 		if (this.#state !== "connecting") throw abortReason(this.#options.signal);
 		await this.#connectSideband(signaling.sideband);
 		if (this.#state !== "connecting") throw abortReason(this.#options.signal);
+		this.#sidebandRoute = signaling.sideband;
 		// Only an explicit custom endpoint got the bare SDP; NeoProxy received the Codex session config.
 		if (route.kind === "custom") {
 			const update = buildLiveSessionUpdate(this.#options.instructions, this.#options.voice);
 			this.#sideband?.send(JSON.stringify(update));
 		}
 		this.#state = "connected";
+		this.#sidebandKeepalive = setInterval(() => this.#checkSidebandLiveness(), SIDEBAND_PING_INTERVAL_MS);
+		this.#sidebandKeepalive.unref?.();
 	}
 
 	#createPeer(): LiveWebRtcPeer {
@@ -313,7 +357,7 @@ export class LiveTransport {
 				if (error) {
 					this.#reportFailure(error.message);
 				} else {
-					this.#handleServerEvent(payload);
+					this.#acceptServerPayload("data", payload);
 				}
 			},
 			(error, level) => {
@@ -553,14 +597,22 @@ export class LiveTransport {
 			settled = true;
 			cleanup();
 			this.#sideband = socket;
+			this.#sidebandLastFrameAt = Date.now();
 			resolve();
 		};
+		socket.addEventListener("pong", () => {
+			if (this.#sideband !== socket) return;
+			this.#sidebandAnswersPings = true;
+			this.#noteSidebandFrame();
+		});
 		socket.onmessage = event => {
+			if (this.#sideband !== socket) return;
+			this.#noteSidebandFrame();
 			if (typeof event.data !== "string") {
 				this.#reportFailure(`${this.#label} sideband returned an unexpected binary frame.`);
 				return;
 			}
-			this.#handleSidebandEvent(event.data);
+			this.#acceptServerPayload("sideband", event.data);
 		};
 		socket.onerror = event => {
 			const detail = event instanceof ErrorEvent && event.message ? `: ${event.message}` : "";
@@ -569,6 +621,7 @@ export class LiveTransport {
 				socket.close(1011, "connection failed");
 				return;
 			}
+			if (this.#sideband !== socket) return;
 			this.#reportFailure(`${this.#label} sideband failed${detail}`);
 		};
 		socket.onclose = event => {
@@ -596,28 +649,139 @@ export class LiveTransport {
 		await promise;
 	}
 
-	#handleSidebandEvent(payload: string): void {
+	/**
+	 * Deliver one server event from either channel. Both channels carry the call's events, so the
+	 * first copy is delivered at once and the other channel's copy is dropped; a channel that stalls
+	 * therefore costs nothing while the other still delivers.
+	 */
+	#acceptServerPayload(channel: EventChannel, payload: string): void {
 		if (this.#state === "closing" || this.#state === "closed") return;
 		const event = parseLiveServerEvent(payload);
 		if (!event) return;
+		this.#silentSpeechMs = 0;
+		this.#silentSpeechReconnected = false;
+		// Unknown wire events are ignored downstream and may be specific to one channel.
+		if (event.type !== "unknown") {
+			const key = JSON.stringify(event);
+			const awaited = this.#awaitedCopies[channel];
+			const copy = awaited.indexOf(key);
+			if (copy >= 0) {
+				// Channels are ordered: anything awaited before this copy is an event this channel skipped.
+				awaited.splice(0, copy + 1);
+				return;
+			}
+			const other: EventChannel = channel === "sideband" ? "data" : "sideband";
+			// Record only while the other channel can still echo this event.
+			const otherCarries =
+				other === "data" ? this.#peer !== undefined : this.#sideband?.readyState === WebSocket.OPEN;
+			if (otherCarries) {
+				const pending = this.#awaitedCopies[other];
+				pending.push(key);
+				if (pending.length > MAX_AWAITED_COPIES) pending.shift();
+				if (other === "sideband") this.#armSidebandLag();
+			}
+		}
 		try {
 			this.#options.callbacks.onEvent(event);
 		} catch {}
 	}
 
-	#handleServerEvent(payload: string): void {
-		if (this.#state === "closing" || this.#state === "closed") return;
-		const event = parseLiveServerEvent(payload);
-		if (!event || (this.#sideband?.readyState === WebSocket.OPEN && event.type !== "error")) return;
-		try {
-			this.#options.callbacks.onEvent(event);
-		} catch {}
+	/** The sideband must show any sign of life soon after the data channel delivered an event it lacks. */
+	#armSidebandLag(): void {
+		if (this.#sidebandLagTimer || this.#state !== "connected") return;
+		this.#sidebandLagTimer = setTimeout(() => {
+			this.#sidebandLagTimer = undefined;
+			this.#recoverSideband("it delivered nothing while the data channel delivered events");
+		}, SIDEBAND_LAG_MS);
+		this.#sidebandLagTimer.unref?.();
+	}
+
+	#noteSidebandFrame(): void {
+		this.#sidebandLastFrameAt = Date.now();
+		this.#sidebandPingPending = false;
+		clearTimeout(this.#sidebandLagTimer);
+		this.#sidebandLagTimer = undefined;
+	}
+
+	/** Keepalive tick: ping an idle sideband, and treat a missed pong as a stall once it has answered pings. */
+	#checkSidebandLiveness(): void {
+		const socket = this.#sideband;
+		if (!socket || this.#state !== "connected" || this.#sidebandRecovery) return;
+		if (this.#sidebandPingPending) {
+			// A server that never answers pings is not judged by them.
+			if (this.#sidebandAnswersPings) this.#recoverSideband("it stopped answering pings");
+			return;
+		}
+		if (Date.now() - this.#sidebandLastFrameAt < SIDEBAND_PING_INTERVAL_MS) return;
+		this.#sidebandPingPending = true;
+		socket.ping();
+	}
+
+	/** Replace a sideband that reports OPEN but no longer delivers; events keep flowing over the data channel. */
+	#recoverSideband(reason: string): void {
+		const route = this.#sidebandRoute;
+		if (this.#state !== "connected" || this.#sidebandRecovery || !route) return;
+		const stale = this.#sideband;
+		this.#sideband = undefined;
+		clearTimeout(this.#sidebandLagTimer);
+		this.#sidebandLagTimer = undefined;
+		this.#sidebandPingPending = false;
+		this.#sidebandAnswersPings = false;
+		// A new connection does not replay what the stalled one missed.
+		this.#awaitedCopies.sideband.length = 0;
+		stale?.terminate();
+		logger.warn("Live sideband stalled; reconnecting", { label: this.#label, reason });
+		const recovery = this.#connectSideband(route).then(
+			() => {
+				if (this.#state === "connected") {
+					logger.info("Live sideband reconnected", { label: this.#label });
+					return;
+				}
+				const late = this.#sideband;
+				this.#sideband = undefined;
+				late?.close(1000, "done");
+			},
+			cause => {
+				this.#reportFailure(
+					`${this.#label} sideband stopped responding (${reason}) and could not reconnect: ${toError(cause).message}`,
+				);
+			},
+		);
+		this.#sidebandRecovery = recovery.finally(() => {
+			this.#sidebandRecovery = undefined;
+		});
 	}
 
 	#handleOutputLevel(level: number): void {
 		if (this.#state !== "connected" || !Number.isFinite(level)) return;
+		const clamped = Math.min(1, Math.max(0, level));
+		this.#watchSilentSpeech(clamped);
 		try {
-			this.#options.callbacks.onOutputLevel(Math.min(1, Math.max(0, level)));
+			this.#options.callbacks.onOutputLevel(clamped);
+		} catch {}
+	}
+
+	/**
+	 * The voice model speaking with no server event on either channel means event delivery stopped:
+	 * reconnect the sideband once, and report the loss if speech stays eventless.
+	 */
+	#watchSilentSpeech(level: number): void {
+		const now = Date.now();
+		const previous = this.#lastOutputLevelAt;
+		this.#lastOutputLevelAt = now;
+		if (previous === undefined || level <= OUTPUT_ACTIVE_LEVEL || this.#eventDeliveryLostReported) return;
+		this.#silentSpeechMs += Math.min(now - previous, MAX_LEVEL_GAP_MS);
+		if (this.#silentSpeechMs < EVENT_SILENT_SPEECH_MS) return;
+		this.#silentSpeechMs = 0;
+		if (!this.#silentSpeechReconnected) {
+			this.#silentSpeechReconnected = true;
+			this.#recoverSideband("the voice model spoke while no channel delivered events");
+			return;
+		}
+		this.#eventDeliveryLostReported = true;
+		logger.warn("Live event delivery lost", { label: this.#label });
+		try {
+			this.#options.callbacks.onEventDeliveryLost();
 		} catch {}
 	}
 
@@ -633,7 +797,8 @@ export class LiveTransport {
 
 	/** Serialize one Frameless Bidi control message onto the call's sideband WebSocket. */
 	send(message: LiveClientMessage): Promise<void> {
-		const operation = this.#sendTail.then(() => {
+		const operation = this.#sendTail.then(async () => {
+			if (this.#sidebandRecovery) await this.#sidebandRecovery;
 			if (this.#state !== "connected") throw new Error("Live transport is not connected");
 			const sideband = this.#sideband;
 			if (!sideband || sideband.readyState !== WebSocket.OPEN) {
@@ -686,6 +851,10 @@ export class LiveTransport {
 
 	async #close(): Promise<void> {
 		this.#options.signal?.removeEventListener("abort", this.#abortListener);
+		clearInterval(this.#sidebandKeepalive);
+		clearTimeout(this.#sidebandLagTimer);
+		this.#sidebandKeepalive = undefined;
+		this.#sidebandLagTimer = undefined;
 		const sideband = this.#sideband;
 		const peer = this.#peer;
 		this.#sideband = undefined;
