@@ -131,6 +131,8 @@ export interface MenuSearchState {
 
 export interface MenuSearchTheme {
 	muted(text: string): string;
+	/** Disable when the surrounding list already renders its diagnostic. */
+	showRegexError?: boolean;
 }
 
 let menuSearchVimMode = false;
@@ -267,7 +269,7 @@ export class MenuSearchField {
 		if (showKeyHints && !this.focused && this.value.length === 0)
 			return theme.muted(truncateToWidth(t("tui.components.search.placeholder"), columns));
 		const prefix = t("tui.components.search.prefix");
-		const error = compileMenuRegex(this.value)?.error;
+		const error = theme.showRegexError === false ? undefined : compileMenuRegex(this.value)?.error;
 		const hint = error
 			? ` · ${t("tui.components.search.invalid_regex", { error })}`
 			: !showKeyHints

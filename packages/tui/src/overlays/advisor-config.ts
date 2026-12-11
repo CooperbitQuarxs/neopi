@@ -1068,9 +1068,10 @@ export class AdvisorConfigOverlayComponent implements Component {
 				preview: "below",
 				placeholder: t("overlaysModel.advisorConfig.searchModels"),
 				...browser.pickerRows(catalogue, order, this.#modelCurrent),
-				empty: t("overlaysModel.advisorConfig.noModels"),
 				actions: [
-					pickerAction("use", t("overlaysModel.advisorConfig.useForAdvisor"), "enter", { primary: true }),
+					...(browser.pickerSelected
+						? [pickerAction("use", t("overlaysModel.advisorConfig.useForAdvisor"), "enter", { primary: true })]
+						: []),
 					{
 						...CLOSE_ACTION,
 						label: browser.filterFocused
@@ -2431,7 +2432,9 @@ export class AdvisorConfigOverlayComponent implements Component {
 		this.#modelItems = items;
 		this.#modelCurrent = current;
 
-		const picker = new ModelBrowser(this.#deps.browserSource, {});
+		const picker = new ModelBrowser(this.#deps.browserSource, {
+			emptyText: () => t("overlaysModel.advisorConfig.noModels"),
+		});
 		picker.setMruOrder(mruOrder);
 		picker.setPerfStats(this.#deps.browserSource.modelPerf);
 		picker.setItems(items);

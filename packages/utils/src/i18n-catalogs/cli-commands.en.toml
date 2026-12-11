@@ -314,6 +314,8 @@
 "cli.commands.cleanse.confirm" = "Cleanse"
 "cli.commands.cleanse.describe_request" = "Describe what to detect and fix (e.g. \"ts errors\"):"
 "cli.commands.setup.model_picker.models" = "models"
+"cli.commands.setup.model_picker.discovering" = "Discovering available models…"
+"cli.commands.setup.model_picker.empty" = "No models yet. Skip this step and run /login to sign in to a provider."
 "cli.commands.shell_visualizer.close" = "Escape closes"
 "cli.commands.shell_visualizer.unavailable" = "No complete bash command available"
 "cli.commands.shell_visualizer.raw" = "Raw"
