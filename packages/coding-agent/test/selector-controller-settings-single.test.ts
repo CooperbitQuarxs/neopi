@@ -896,6 +896,38 @@ describe("single-instance menus", () => {
 		press(component, ESC, ESC);
 	});
 
+	it("keeps a renamed inherited Live Persona inactive until explicitly selected", async () => {
+		stubLivePersonaStore({ iris: { instructions: "Iris instructions." } });
+		const settings = Settings.isolated();
+		settings.writeScopeValue(cfgLivePersona, "iris", "global");
+		settings.writeScopeValue(cfgLivePersona, "Codex", "project");
+		const { component, action, waitForFrame, frame } = await openSettingsChildFixture(settings);
+		try {
+			action("page", "providers");
+			action("edit", "live.persona");
+			await waitForFrame("Save & apply");
+			press(component, "\x1b[F", "\x1b[A", "\r"); // End, Up, Enter: Inherit.
+			expect(await waitForFrame("This scope now inherits.")).toContain("● iris");
+
+			press(component, "\x1b[H", DOWN, DOWN, "\r", "\r"); // Iris → Name.
+			press(component, "\x15", "fern", "\r", ESC, "s"); // Ctrl+U replaces the whole name.
+			const saved = await waitForFrame("Saved 1 live persona.");
+			expect(saved).toContain("● default");
+			expect(saved).toContain("○ fern");
+			expect(settings.readScopeValue(cfgLivePersona, "project")).toBeUndefined();
+			expect(settings.readScopeValue(cfgLivePersona, "global")).toBe("iris");
+
+			press(component, " ");
+			expect(frame()).toContain("● fern");
+			press(component, "s");
+			await waitForFrame("fern' selected in project scope");
+			expect(settings.readScopeValue(cfgLivePersona, "project")).toBe("fern");
+			expect(settings.readScopeValue(cfgLivePersona, "global")).toBe("iris");
+		} finally {
+			component.dispose();
+		}
+	});
+
 	it.each(["escape", "history"] as const)(
 		"refreshes the Live Persona link until Settings leaves via %s",
 		async via => {

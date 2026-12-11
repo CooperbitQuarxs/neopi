@@ -1631,7 +1631,7 @@ export class PersonaConfigOverlayComponent implements Component {
 					this.#flash(t("overlaysModel.personaConfig.invalidNamedEntry", { name }));
 					return;
 				}
-				if (this.#doc.active === entry.name) this.#doc.active = name;
+				if (this.#doc.active === entry.name) this.#doc.active = this.#doc.inheritSelection ? undefined : name;
 				entry.name = name;
 				this.#dirty = true;
 			}
