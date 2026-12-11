@@ -469,6 +469,45 @@ describe("AgentsHub definition editing", () => {
 		hub.dispose();
 	});
 
+	test.each(["current", "restored"] as const)(
+		"deleting a definition with a %s unsaved rename names and removes the saved agent",
+		async draft => {
+			const filePath = "/project/.omp/agents/dev.md";
+			const original: HubAgent = {
+				name: "dev",
+				description: "Development",
+				systemPrompt: "",
+				source: "project",
+				disabled: false,
+				filePath,
+			};
+			const deleted: HubAgent[] = [];
+			const { hub, strip } = await createHub(new TestSettings(), {
+				loadAgents: async () => (deleted.length ? [] : [{ ...original }]),
+				deleteDefinition: async agent => {
+					deleted.push(agent);
+				},
+			});
+			hub.handleNativeEvent({ type: "action", key: "", act: "edit", value: "name", mods: [] });
+			hub.handleInput("-updated");
+			hub.handleInput("\r");
+			if (draft === "restored") hub.restoreNavigation(hub.navigationSnapshot());
+			expect(hub.navigationSnapshot().create?.definition.name).toBe("dev-updated");
+
+			hub.handleInput("\x1b[3~");
+			expect(strip()).toContain("Delete dev? · Enter choose · Esc cancel");
+			const prompt = pickerProps(hub);
+			expect(prompt.title).toBe("Delete dev?");
+			expect(prompt.items?.find(item => item.id === "confirm")?.detail).toBe("dev");
+			expect(deleted).toEqual([]);
+
+			hub.handleNativeEvent({ type: "activate", key: "", item: "confirm" });
+			await timers.setImmediate();
+			expect(deleted).toEqual([expect.objectContaining({ name: "dev", filePath })]);
+			hub.dispose();
+		},
+	);
+
 	test("native Edit opens bundled definitions as editable drafts", async () => {
 		const { hub } = await createHub(new TestSettings());
 		hub.handleNativeEvent({ type: "select", key: "", item: "agent:bundled:scout" });

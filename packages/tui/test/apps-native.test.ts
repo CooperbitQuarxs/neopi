@@ -93,6 +93,94 @@ describe("ps-top native", () => {
 		}
 	});
 
+	it.each(["keyboard", "native", "refresh", "new generation"] as const)(
+		"invalidates an armed Kill when the %s changes the target",
+		async change => {
+			const tui = new TUI(new VirtualTerminal(80, 24));
+			let rendered = Promise.withResolvers<void>();
+			const renderSpy = spyOn(tui, "requestRender").mockImplementation(() => rendered.resolve());
+			const api = unit("api");
+			const web = unit("web");
+			let units = [api, web];
+			let refresh!: () => void;
+			const killed: UnitSnapshot[] = [];
+			const component = new PsTopComponent(
+				tui,
+				{ all: false },
+				{
+					...fakeHost([]),
+					collectBoard: async () => ({
+						daemon: { pid: 42, build: "test", startedAt: 0 },
+						reports: [{ scope, units }],
+					}),
+					watch: onChange => {
+						refresh = onChange;
+						return () => {};
+					},
+					act: async (current, verb) => {
+						if (verb === "kill") killed.push(current);
+						return current;
+					},
+				},
+			);
+			const action = (act: string) => {
+				component.handleNativeEvent({ type: "action", key: "", act, mods: [] });
+			};
+			const confirmation = () => nodes([component.describe()]).find(n => n.p?.role === "omp.app.confirm");
+			const confirmAction = (panel: NativeNode | undefined): string => {
+				const button = nodes(panel?.c).find(n => n.key === "kill-confirm");
+				const act = button?.k === "row" || button?.k === "button" ? button.p?.actions?.click : undefined;
+				if (typeof act !== "string") throw new Error("no Kill confirmation described");
+				return act;
+			};
+			void component.run();
+			await rendered.promise;
+			try {
+				action("kill");
+				expect(JSON.stringify(confirmation())).toContain("api");
+				const stale = confirmAction(confirmation());
+				let target = web;
+				if (change === "keyboard") {
+					component.handleInput("\x1b[B");
+					expect(confirmation()).toBeUndefined();
+					component.handleInput("\x1b[A");
+					expect(confirmation()).toBeUndefined(); // Returning to A cannot re-arm its prompt.
+					component.handleInput("\x1b[B");
+				} else if (change === "native") {
+					const item = nodes([component.describe()])
+						.filter(n => n.k === "item")
+						.at(-1);
+					component.handleNativeEvent({ type: "select", key: "", item: item!.key! });
+				} else {
+					if (change === "new generation") target = { ...api, generation: "g2", pids: [200] };
+					units = change === "refresh" ? [web] : [target, web];
+					rendered = Promise.withResolvers<void>();
+					refresh();
+					await rendered.promise;
+				}
+				action(stale);
+				expect(killed).toEqual([]);
+				expect(confirmation()).toBeUndefined();
+
+				action("kill");
+				expect(JSON.stringify(confirmation())).toContain(target.label);
+				const current = confirmAction(confirmation());
+				action(stale); // A stale click cannot approve a different prompt either.
+				expect(killed).toEqual([]);
+				action(current);
+				action(current);
+				expect(killed).toEqual([target]);
+				if (change === "keyboard") {
+					component.handleInput("x");
+					expect(killed).toEqual([target, target]);
+				}
+			} finally {
+				component.dispose();
+				renderSpy.mockRestore();
+			}
+		},
+	);
+
 	it("shares row motions, view-only scroll and slash filtering without stealing literal input", async () => {
 		const described: string[] = [];
 		const tui = new TUI(new VirtualTerminal(90, 24));

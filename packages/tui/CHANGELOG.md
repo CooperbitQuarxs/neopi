@@ -82,6 +82,11 @@
 
 ### Fixed
 
+- Sign Out requires activation or confirmation for the selected account; a stale button cannot sign out a different account. A search miss is distinct from having no stored accounts.
+- Plan Review rejects decisions, including extension answers, remote cancellation, and Save, while an annotation or its chooser is open.
+- Process monitor Kill confirmations expire when their process or its generation changes, rather than acting on the new selection.
+- Agent Delete names the saved agent it will remove, even when the draft has an unsaved rename.
+- Activating a saved mixture leaves unrelated edits unsaved and cannot select a same-named mixture from another scope.
 - Corrected moon and star provenance in Settings, slash-command completion, hotkeys, and interactive feature titles. Green moons now require a published stable release; surviving additions from older upstream syncs show bronze stars.
 - Model catalog settings appear under their own heading in the Models tab.
 - On Tern, the models hub sheet keeps its editing scope visible as the first action button (`Scope: project`), moves its preview below the list or hides it on narrower panes so the table keeps its columns, and drops whole low-priority action buttons instead of clipping the bar.

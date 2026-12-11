@@ -157,8 +157,9 @@ export class PsTopComponent implements Component {
 	#statusTone: PsStatusTone = "muted";
 	#statusAt = 0;
 	#logsError: string | undefined;
-	/** Process key a pointer `Kill` waits on for confirmation. */
-	#killConfirm: string | undefined;
+	/** The exact unit generation shown by the pointer confirmation, and that prompt's actions. */
+	#killConfirm: { unit: UnitSnapshot; confirm: string; cancel: string } | undefined;
+	#killPromptId = 0;
 	#disposed = false;
 	readonly #native = new Memo();
 
@@ -237,6 +238,7 @@ export class PsTopComponent implements Component {
 			: this.#sourceReports;
 		this.#flat = this.#reports.flatMap(report => report.units.map(unit => ({ scope: report.scope, unit })));
 		this.#restoreSelection();
+		this.#killConfirm = this.#currentKillConfirmation();
 	}
 
 	#setStatus(tone: PsStatusTone, text: string): void {
@@ -249,14 +251,21 @@ export class PsTopComponent implements Component {
 
 	// -- actions ---------------------------------------------------------------
 
-	async #act(verb: "stop" | "kill" | "restart"): Promise<void> {
-		const entry = this.#flat[this.#selected];
-		if (!entry) return;
-		const name = unitName(entry.unit);
+	#currentKillConfirmation() {
+		const pending = this.#killConfirm;
+		if (!pending || this.#view !== "table" || this.#disposed) return undefined;
+		const current = this.#flat[this.#selected]?.unit;
+		return current?.id === pending.unit.id && current.generation === pending.unit.generation ? pending : undefined;
+	}
+
+	async #act(verb: "stop" | "kill" | "restart", target = this.#flat[this.#selected]?.unit): Promise<void> {
+		if (!target) return;
+		this.#killConfirm = undefined;
+		const name = unitName(target);
 		const messages = ACTION_MESSAGES[verb];
 		this.#setStatus("warning", t(messages.pending, { name }));
 		try {
-			const unit = await this.#host.act(entry.unit, verb);
+			const unit = await this.#host.act(target, verb);
 			this.#setStatus("success", t(messages.success, { unit: unitLabel(unit) }));
 			void this.#refresh();
 		} catch (error) {
@@ -270,6 +279,7 @@ export class PsTopComponent implements Component {
 	async #openInfo(): Promise<void> {
 		const entry = this.#flat[this.#selected];
 		if (!entry) return;
+		this.#killConfirm = undefined;
 		this.#search.focused = false;
 		this.#keys.reset();
 		this.#stopLogsPoll();
@@ -290,6 +300,7 @@ export class PsTopComponent implements Component {
 	#openLogs(): void {
 		const entry = this.#flat[this.#selected];
 		if (!entry) return;
+		this.#killConfirm = undefined;
 		this.#search.focused = false;
 		this.#keys.reset();
 		this.#view = "logs";
@@ -397,6 +408,7 @@ export class PsTopComponent implements Component {
 	}
 
 	#toggleAll(): void {
+		this.#killConfirm = undefined;
 		this.#all = !this.#all;
 		this.#setStatus("muted", this.#all ? t("cli.commands.ps.scope.showAll") : t("cli.commands.ps.scope.showCurrent"));
 		void this.#refresh();
@@ -406,6 +418,7 @@ export class PsTopComponent implements Component {
 		if (this.#flat.length === 0) return;
 		this.#selected = Math.max(0, Math.min(this.#flat.length - 1, this.#selected + delta));
 		this.#selectedKey = flatKey(this.#flat[this.#selected]);
+		this.#killConfirm = this.#currentKillConfirmation();
 		this.#ui.requestRender();
 	}
 
@@ -451,18 +464,14 @@ export class PsTopComponent implements Component {
 			case "restart":
 				void this.#act(act);
 				return;
-			case "kill":
-				this.#killConfirm = this.#selectedKey;
+			case "kill": {
+				const unit = this.#flat[this.#selected]?.unit;
+				if (!unit || this.#view !== "table" || this.#killConfirm) return;
+				const id = ++this.#killPromptId;
+				this.#killConfirm = { unit, confirm: `kill-confirm:${id}`, cancel: `kill-cancel:${id}` };
 				this.#ui.requestRender();
 				return;
-			case "kill-confirm":
-				this.#killConfirm = undefined;
-				void this.#act("kill");
-				return;
-			case "kill-cancel":
-				this.#killConfirm = undefined;
-				this.#ui.requestRender();
-				return;
+			}
 			case "back":
 				if (this.#search.focused || this.#search.value) this.handleInput("\x1b");
 				else this.#closeView();
@@ -471,6 +480,14 @@ export class PsTopComponent implements Component {
 				if (this.#search.focused || this.#search.value) this.handleInput("\x1b");
 				else this.#done.resolve();
 				return;
+			default: {
+				const pending = this.#currentKillConfirmation();
+				if (!pending || (act !== pending.confirm && act !== pending.cancel)) return;
+				this.#killConfirm = undefined;
+				if (act === pending.confirm) void this.#act("kill", pending.unit);
+				else this.#ui.requestRender();
+				return;
+			}
 		}
 	}
 
@@ -637,13 +654,9 @@ export class PsTopComponent implements Component {
 	/** The action bar for the view, or the kill confirmation that replaces it. */
 	#describeActions(): NativeNode {
 		const entry = this.#flat[this.#selected];
-		if (
-			this.#view === "table" &&
-			entry &&
-			this.#killConfirm === this.#selectedKey &&
-			this.#killConfirm !== undefined
-		) {
-			const pids = pidsCell(entry.unit);
+		const pending = this.#currentKillConfirmation();
+		if (pending) {
+			const pids = pidsCell(pending.unit);
 			return keyed(
 				row(
 					[
@@ -651,7 +664,7 @@ export class PsTopComponent implements Component {
 							[
 								span(
 									t("cli.commands.ps.confirm.kill", {
-										unit: unitName(entry.unit),
+										unit: unitName(pending.unit),
 										pid: pids === "-" ? "" : t("cli.commands.ps.confirm.pid", { pid: pids }),
 									}),
 									"strong",
@@ -660,8 +673,11 @@ export class PsTopComponent implements Component {
 							],
 							{ truncate: "end", grow: 1 },
 						),
-						actionButton(t("cli.commands.ps.cancel"), "kill-cancel"),
-						actionButton(t("cli.commands.ps.actions.kill"), "kill-confirm", { tone: "error" }),
+						actionButton(t("cli.commands.ps.cancel"), pending.cancel, { key: "kill-cancel" }),
+						actionButton(t("cli.commands.ps.actions.kill"), pending.confirm, {
+							key: "kill-confirm",
+							tone: "error",
+						}),
 					],
 					{ gap: "sm", align: "center", role: "omp.app.confirm", tone: "error" },
 				),

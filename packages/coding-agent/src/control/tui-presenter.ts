@@ -5,6 +5,7 @@
  */
 import { runWithDetachedDraft } from "@oh-my-pi/pi-tui/draft-scope";
 import type { Component } from "@oh-my-pi/pi-tui";
+import { PlanReviewOverlay } from "@oh-my-pi/pi-tui/overlays/plan-review-overlay";
 import { encodeKeyId } from "./keys";
 import { trackMountedDialog } from "./dialogs";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
@@ -63,6 +64,8 @@ export function attachTuiPresenter(host: ControlHost, surface: TuiControlSurface
 		host.bumpDraft();
 	};
 	surface.ui.onOverlayShown = (component, hide) => {
+		// Plan Review registers its own dialog so it can enforce annotation ownership.
+		if (component instanceof PlanReviewOverlay) return;
 		const kind = component.constructor?.name || "overlay";
 		return trackMountedDialog({
 			family: "app",
