@@ -429,9 +429,8 @@ describe("classifier one-shot Agent invocation", () => {
 				return Response.json({
 					model: jev.id,
 					answers: {
-						"score:A": score,
 						"score:B": score,
-						"depth:1": score,
+						"depth:1": { type: "score" },
 						"alert:A": {
 							type: "choice",
 							choice: "authorized",
@@ -460,13 +459,21 @@ describe("classifier one-shot Agent invocation", () => {
 			});
 			expect(result.failure).toBeUndefined();
 			expect(wire).toHaveBeenCalledTimes(1);
-			expect([...result.scores]).toEqual([
-				["A", 0.75],
-				["B", 0.75],
-			]);
-			expect([...result.depthWeights!]).toEqual([[1, 0.75]]);
+			expect([...result.scores]).toEqual([["B", 0.75]]);
+			expect(result.depthWeights?.size).toBe(0);
 			expect(result.alerts?.get("A")?.authorized).toBe(true);
 			expect(result.alerts?.get("B")?.authorized).toBe(false);
+			for (const flag of ["models.noJudge", "models.offline"]) {
+				const restricted = Settings.isolated({
+					[flag]: true,
+					modelRoles: { judge: "typesafe/jev-1.14.0" },
+					"retry.fallbackChains": { judge: ["anthropic/claude-haiku-4-5"] },
+				});
+				expect(resolveClassifierSelections(restricted, registry)).toEqual([]);
+				expect(resolveClassifierSelections(restricted, registry, haiku).map(({ model }) => model.id)).toEqual([
+					haiku.id,
+				]);
+			}
 		} finally {
 			wire.mockRestore();
 		}

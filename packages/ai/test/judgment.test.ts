@@ -323,6 +323,20 @@ describe("NativeJudge", () => {
 		expect(result.usage.totalTokens).toBe(6);
 	});
 
+	it("leaves the deadline and transient retry to the caller when requested", async () => {
+		const controller = new AbortController();
+		const observed: (AbortSignal | null | undefined)[] = [];
+		const judge = new NativeJudge({
+			apiKey: "ts-key",
+			fetch: async (_url, init) => {
+				observed.push(init?.signal);
+				return Response.json({ error: "Unavailable" }, { status: 503 });
+			},
+		});
+		await expect(judge.judge(request, { signal: controller.signal, retryByCaller: true })).rejects.toThrow("503");
+		expect(observed).toEqual([controller.signal]);
+	});
+
 	it("redacts credentials from the state under an active redaction policy", async () => {
 		const token = `ghp_${"aB1".repeat(12)}`;
 		const state = { recent: [{ role: "user", text: `rotate ${token} for deploys` }] };

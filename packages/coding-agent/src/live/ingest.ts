@@ -1431,7 +1431,11 @@ export class LiveIngest {
 			});
 		};
 		try {
-			const selections = resolveClassifierSelections(this.#deps.session.settings, this.#deps.session.modelRegistry);
+			const selections = resolveClassifierSelections(
+				this.#deps.session.settings,
+				this.#deps.session.modelRegistry,
+				this.#deps.session.model,
+			);
 			let attempts = 0;
 			for (const selection of selections) {
 				if (controller.signal.aborted || sourceEpoch !== this.#sourceEpoch) break;

@@ -19,7 +19,7 @@ import type { Settings } from "../config/settings";
 import type { ModelRegistry } from "../config/model-registry";
 import { resolveRoleChain } from "../config/model-resolver";
 import { roleCandidatePool } from "../config/model-roles";
-import { connectNativeJudge } from "../judgment";
+import { connectNativeJudge, judgeProviderRestriction } from "../judgment";
 import { LIVE_DELEGATION_MESSAGE_TYPE } from "../session/messages";
 import systemPrompt from "./prompts/subagent-importance.md" with { type: "text" };
 import { resolvePromptAsset } from "@oh-my-pi/pi-utils/prompt-assets";
@@ -180,9 +180,17 @@ export function renderClassifierProse(messages: readonly AgentMessage[], numbere
 	return { blocks, subject, historyComplete };
 }
 
-export function resolveClassifierSelections(settings: Settings, registry: ModelRegistry): ClassifierSelection[] {
+export function resolveClassifierSelections(
+	settings: Settings,
+	registry: ModelRegistry,
+	sessionModel?: Model,
+): ClassifierSelection[] {
+	const provider = judgeProviderRestriction(settings, sessionModel);
+	if (provider === null) return [];
 	// Local inference's judge adapter only answers keyword questions and cannot emit the chat JSON reply.
-	const pool = roleCandidatePool("judge", settings, registry).filter(model => model.api !== "local-inference");
+	const pool = roleCandidatePool("judge", settings, registry).filter(
+		model => model.api !== "local-inference" && (provider === undefined || model.provider === provider),
+	);
 	return resolveRoleChain("judge", settings, pool).map(candidate => {
 		const requested = concreteThinkingLevel(candidate.thinkingLevel) ?? ThinkingLevel.Medium;
 		const thinkingLevel = resolveThinkingLevelForModel(candidate.model, requested) ?? ThinkingLevel.Inherit;
@@ -398,15 +406,20 @@ async function classifyNatively(
 	const judge = await connectNativeJudge(deps.modelRegistry, model, sessionId, signal);
 	signal.throwIfAborted();
 	deps.onPromptStart?.();
-	const { answers } = await judge.judge({ state: { rubric, snapshot }, questions }, { signal });
+	const { answers } = await judge.judgePartial(
+		{ state: { rubric, snapshot }, questions },
+		{ signal, retryByCaller: true },
+	);
 	const scores = new Map<string, number>();
 	const depthWeights = new Map<number, number>();
 	const alerts = new Map<string, { authorized: boolean; reason: string }>();
 	for (const agent of input.agents) {
 		const importance = answers[`score:${agent.token}`];
-		if (importance?.type === "score") scores.set(agent.token, Math.max(0, Math.min(1, importance.score)));
+		if (importance?.type === "score" && Number.isFinite(importance.score))
+			scores.set(agent.token, Math.max(0, Math.min(1, importance.score)));
 		const weight = answers[`depth:${agent.depth}`];
-		if (weight?.type === "score") depthWeights.set(agent.depth, Math.max(0.05, Math.min(1, weight.score)));
+		if (weight?.type === "score" && Number.isFinite(weight.score))
+			depthWeights.set(agent.depth, Math.max(0.05, Math.min(1, weight.score)));
 	}
 	for (const candidate of input.alertCandidates) {
 		const decision = answers[`alert:${candidate.token}`];

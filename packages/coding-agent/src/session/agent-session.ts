@@ -180,7 +180,12 @@ import {
 import { expandPromptTemplate, type PromptTemplate } from "../config/prompt-templates";
 import { buildServiceTierByFamily, isServiceTierForFamily, serviceTierSettingToTier } from "../config/service-tier";
 import { combine, type SettingsScope } from "../config/registry";
-import { Settings, withActiveSettings } from "../config/settings";
+import {
+	migrateClassifierSelector,
+	normalizeRuntimeModelOverrides,
+	Settings,
+	withActiveSettings,
+} from "../config/settings";
 import { controlActorForOrigin, runAsControlCommand } from "../control/actor";
 import { RawSseDebugBuffer } from "@oh-my-pi/pi-tui/apps/debug/raw-sse-buffer";
 import { getEditStore } from "../edit/store";
@@ -14851,6 +14856,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 		let targetModel = this.model;
 		if (loadout) {
+			loadout = {
+				...loadout,
+				...normalizeRuntimeModelOverrides(loadout),
+				mainModel: migrateClassifierSelector(loadout.mainModel),
+			};
 			const candidateSettings = Settings.isolated({
 				modelRoles: loadout.modelRoles,
 				"retry.fallbackChains": loadout.retryFallbackChains,

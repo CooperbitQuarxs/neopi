@@ -225,6 +225,8 @@ export interface NativeJudgeOptions extends NativeJudgeConnection {
 
 /** Per-call options for {@link NativeJudge.judge}. */
 export interface NativeJudgeCallOptions extends JudgeOptions {
+	/** Use only the caller's signal for timeout and make one transport attempt per chunk. */
+	retryByCaller?: boolean;
 	/** Assets keyed by their existing references; wires without asset transport reject them. */
 	imageAssets?: JudgmentImageAssets;
 	/**
@@ -234,6 +236,10 @@ export interface NativeJudgeCallOptions extends JudgeOptions {
 	 */
 	onPartialUsage?: (usage: Usage) => void;
 }
+
+type PartialNativeJudgment<Q extends Questions> = Omit<JudgmentResult<Q>, "answers"> & {
+	answers: Partial<JudgmentResult<Q>["answers"]>;
+};
 
 /** Non-2xx response from a native judgment API; `code` is the error envelope's `code` or `type`. */
 export class JudgmentApiError extends AIError.ProviderHttpError {
@@ -407,6 +413,23 @@ export class NativeJudge implements Judge {
 		request: JudgmentRequest<Q>,
 		options?: NativeJudgeCallOptions,
 	): Promise<JudgmentResult<Q>> {
+		// Strict decoding throws if any requested question has no answer.
+		return (await this.#judge(request, options, false)) as JudgmentResult<Q>;
+	}
+
+	/** Return the answered questions even when the provider omitted or refused others. */
+	async judgePartial<Q extends Questions>(
+		request: JudgmentRequest<Q>,
+		options?: NativeJudgeCallOptions,
+	): Promise<PartialNativeJudgment<Q>> {
+		return this.#judge(request, options, true);
+	}
+
+	async #judge<Q extends Questions>(
+		request: JudgmentRequest<Q>,
+		options: NativeJudgeCallOptions | undefined,
+		partial: boolean,
+	): Promise<PartialNativeJudgment<Q>> {
 		// The state goes to the wire as is, past the message transforms that redact chat requests.
 		const redacted = redactSensitiveInObject(request.state);
 		if (redacted.changed) request = { ...request, state: redacted.result as JudgmentState };
@@ -427,8 +450,8 @@ export class NativeJudge implements Judge {
 		}
 		const ids = Object.keys(request.questions);
 		const cap = this.#maxQuestions;
-		if (cap !== undefined && ids.length > cap) return this.#judgeChunked(request, ids, cap, options);
-		return this.#judgeOnce(request, options);
+		if (cap !== undefined && ids.length > cap) return this.#judgeChunked(request, ids, cap, options, partial);
+		return this.#judgeOnce(request, options, partial);
 	}
 
 	/** Effective image detail for cache identity after applying this wire's forwarding behavior. */
@@ -447,7 +470,8 @@ export class NativeJudge implements Judge {
 		ids: string[],
 		cap: number,
 		options: NativeJudgeCallOptions | undefined,
-	): Promise<JudgmentResult<Q>> {
+		partial: boolean,
+	): Promise<PartialNativeJudgment<Q>> {
 		const chunks: Questions[] = [];
 		for (let start = 0; start < ids.length; start += cap) {
 			const questions: Questions = {};
@@ -457,7 +481,7 @@ export class NativeJudge implements Judge {
 		const failed = new AbortController();
 		const signal = options?.signal ? AbortSignal.any([options.signal, failed.signal]) : failed.signal;
 		const imageAssets = options?.imageAssets;
-		const results: JudgmentResult[] = [];
+		const results: PartialNativeJudgment<Questions>[] = [];
 		let next = 0;
 		const drain = async (): Promise<void> => {
 			while (next < chunks.length && !signal.aborted) {
@@ -466,7 +490,7 @@ export class NativeJudge implements Judge {
 				// TypeSafe refuses unreferenced assets: a chunk carries only those its own questions or the state use.
 				const chunkAssets = imageAssets === undefined ? undefined : referencedImageAssets(chunk, imageAssets);
 				try {
-					results[index] = await this.#judgeOnce(chunk, { signal, imageAssets: chunkAssets });
+					results[index] = await this.#judgeOnce(chunk, { ...options, signal, imageAssets: chunkAssets }, partial);
 				} catch (error) {
 					failed.abort(error);
 					throw error;
@@ -497,7 +521,7 @@ export class NativeJudge implements Judge {
 			api: this.api,
 			provider: this.provider,
 			model: results[0].model,
-			answers: answers as JudgmentResult<Q>["answers"],
+			answers: answers as PartialNativeJudgment<Q>["answers"],
 			usage: tokenUsage(input, output, cost),
 		};
 	}
@@ -505,13 +529,18 @@ export class NativeJudge implements Judge {
 	async #judgeOnce<Q extends Questions>(
 		request: JudgmentRequest<Q>,
 		options: NativeJudgeCallOptions | undefined,
-	): Promise<JudgmentResult<Q>> {
+		partial: boolean,
+	): Promise<PartialNativeJudgment<Q>> {
 		const encoded = this.#wire.encode(request, this.model, options?.imageAssets);
 		const body = JSON.stringify(this.#extraBody ? { ...encoded, ...this.#extraBody } : encoded);
 		const hasImages = (request.images?.length ?? 0) > 0 || Object.keys(options?.imageAssets ?? {}).length > 0;
 		const requestHeaders = hasImages ? this.#wire.imageHeaders : undefined;
 		const signal = options?.signal;
-		const payload = await withAuth(this.#apiKey, key => this.#attempt(body, key, signal, requestHeaders), { signal });
+		const payload = await withAuth(
+			this.#apiKey,
+			key => this.#attempt(body, key, signal, requestHeaders, options?.retryByCaller === true),
+			{ signal },
+		);
 		const decoded = this.#wire.decode(payload, request);
 		if (!decoded) {
 			throw new AIError.ProviderResponseError(`${this.label} returned a malformed judgment response`, {
@@ -523,6 +552,7 @@ export class NativeJudge implements Judge {
 		for (const id in request.questions) {
 			const type = request.questions[id].type;
 			if (decoded.refused.includes(id)) {
+				if (partial) continue;
 				throw new AIError.ProviderResponseError(`${this.label} refused to answer question "${id}"`, {
 					provider: this.provider,
 					kind: "content-blocked",
@@ -530,6 +560,7 @@ export class NativeJudge implements Judge {
 			}
 			const answer = decoded.answers[id];
 			if (!isAnswerOf(answer, type)) {
+				if (partial) continue;
 				throw new AIError.ProviderResponseError(
 					`${this.label} response is missing a "${type}" answer for question "${id}"`,
 					{ provider: this.provider, kind: "envelope" },
@@ -542,7 +573,7 @@ export class NativeJudge implements Judge {
 			provider: this.provider,
 			model: decoded.model ?? this.model,
 			// Each id was checked against its question's type above.
-			answers: answers as JudgmentResult<Q>["answers"],
+			answers: answers as PartialNativeJudgment<Q>["answers"],
 			usage: decoded.usage,
 		};
 	}
@@ -552,6 +583,7 @@ export class NativeJudge implements Judge {
 		key: string,
 		signal: AbortSignal | undefined,
 		requestHeaders: Readonly<Record<string, string>> | undefined,
+		retryByCaller: boolean,
 	): Promise<unknown> {
 		const target = this.#wire.target(this.baseUrl, this.model, key);
 		const headers: Record<string, string> = {
@@ -565,7 +597,7 @@ export class NativeJudge implements Judge {
 		};
 		for (let attempt = 0; ; attempt++) {
 			signal?.throwIfAborted();
-			const timeout = AbortSignal.timeout(this.#timeoutMs);
+			const timeout = retryByCaller ? undefined : AbortSignal.timeout(this.#timeoutMs);
 			let response: Response;
 			try {
 				response = await this.#fetch(
@@ -574,11 +606,11 @@ export class NativeJudge implements Judge {
 						method: "POST",
 						headers,
 						body,
-						signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+						signal: signal && timeout ? AbortSignal.any([signal, timeout]) : (signal ?? timeout),
 					}),
 				);
 			} catch (error) {
-				if (signal?.aborted || attempt + 1 >= MAX_ATTEMPTS) throw error;
+				if (retryByCaller || signal?.aborted || attempt + 1 >= MAX_ATTEMPTS) throw error;
 				await Bun.sleep(backoffMs(attempt, undefined));
 				continue;
 			}
@@ -591,7 +623,7 @@ export class NativeJudge implements Judge {
 			const transient =
 				(response.status === 408 || response.status === 429 || response.status >= 500) &&
 				!isGatewayCredentialsExhausted(error);
-			if (!transient || attempt + 1 >= MAX_ATTEMPTS) throw error;
+			if (retryByCaller || !transient || attempt + 1 >= MAX_ATTEMPTS) throw error;
 			await Bun.sleep(backoffMs(attempt, response.headers));
 		}
 	}

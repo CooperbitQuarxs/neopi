@@ -2731,6 +2731,7 @@ describe("Settings", () => {
 					classifier: "anthropic/claude-sonnet-4-5",
 					effort: "openai-codex/gpt-6-sol",
 					custom: "@classifier:high",
+					customList: ["@classifier", "anthropic/claude-haiku-4-5"],
 				},
 				roleEffortSelections: { classifier: fixed },
 				"retry.fallbackChains": { classifier: [fallback], custom: ["pi/classifier:low"] },
@@ -2739,12 +2740,14 @@ describe("Settings", () => {
 				},
 				modelTags: { classifier: { name: "Live judgment", description: "Ranks live work" } },
 				cycleOrder: ["default", "classifier"],
+				modelPresets: { legacy: { modelRoles: { classifier: fallback, custom: "pi/classifier" } } },
 			});
 
 			const settings = await Settings.init({ cwd: projectDir, agentDir });
 			expect(settings.getModelRoles()).toMatchObject({
 				judge: "anthropic/claude-sonnet-4-5",
 				effort: "openai-codex/gpt-6-sol",
+				customList: "@judge,anthropic/claude-haiku-4-5",
 				custom: "@judge:high",
 			});
 			expect(settings.getRoleEffortSelection("judge")).toEqual(fixed);
@@ -2756,12 +2759,18 @@ describe("Settings", () => {
 			expect(cfgModelTags.get(settings)).toEqual({
 				judge: { name: "Live judgment", description: "Ranks live work" },
 			});
+			expect(settings.getOwnedModelPreset("legacy")?.entry).toEqual({
+				modelRoles: { judge: fallback, custom: "pi/judge" },
+			});
 			expect(cfgCycleOrder.get(settings)).toEqual(["default", "judge"]);
 			expect(getKnownRoleIds(settings)).not.toContain("classifier");
 
 			cfgSetupVersion.set(settings, 42);
 			await settings.flush();
-			expect((await readSettings()).modelRoles).toEqual(settings.getModelRoles());
+			expect((await readSettings()).modelRoles).toEqual({
+				...settings.getModelRoles(),
+				customList: ["@judge", "anthropic/claude-haiku-4-5"],
+			});
 		});
 
 		it("keeps explicit Judge assignments and empty fallback lists in TOML", async () => {
@@ -2779,6 +2788,22 @@ describe("Settings", () => {
 				modelRoles: { judge: "typesafe/jev-latest" },
 				retry: { fallbackChains: { judge: [] } },
 			});
+		});
+
+		it("installs legacy volatile loadout role assignments and aliases as Judge settings", () => {
+			const settings = Settings.isolated();
+			const model = "anthropic/claude-haiku-4-5";
+			settings.applyRuntimeOverridesAtomically({
+				modelRoles: { classifier: model },
+				retryFallbackChains: { classifier: [], smol: ["@classifier"] },
+				taskAgentModelOverrides: { scout: "pi/classifier:high" },
+			});
+			expect(settings.getRuntimeModelOverrides()).toEqual({
+				modelRoles: { judge: model },
+				retryFallbackChains: { judge: [], smol: ["@judge"] },
+				taskAgentModelOverrides: { scout: "pi/judge:high" },
+			});
+			expect(settings.getModelRoles()).toEqual({ judge: model });
 		});
 
 		it("does not clobber an explicit mnemopi block when the legacy mnemosyne block is also present", async () => {

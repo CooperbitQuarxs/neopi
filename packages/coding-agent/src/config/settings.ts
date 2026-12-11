@@ -97,7 +97,8 @@ function assertRuntimeSelector(value: unknown, label: string): asserts value is 
 	}
 }
 
-function validateRuntimeModelOverrides(overrides: RuntimeModelOverrides): RuntimeModelOverrides {
+/** Validate a saved model bundle and migrate its selectors before resolving or installing it. */
+export function normalizeRuntimeModelOverrides(overrides: RuntimeModelOverrides): RuntimeModelOverrides {
 	const validateSelectorMap = (value: unknown, label: string): Record<string, string> => {
 		if (!isRecord(value)) throw new Error(`${label} must be a record`);
 		const result: Record<string, string> = {};
@@ -119,11 +120,16 @@ function validateRuntimeModelOverrides(overrides: RuntimeModelOverrides): Runtim
 			return selector;
 		});
 	}
-	return {
+	const raw = {
 		modelRoles: validateSelectorMap(overrides.modelRoles, "modelRoles"),
-		retryFallbackChains,
-		taskAgentModelOverrides: validateSelectorMap(overrides.taskAgentModelOverrides, "taskAgentModelOverrides"),
+		retry: { fallbackChains: retryFallbackChains },
 	};
+	migrateLiveClassifierRole(raw);
+	const taskAgentModelOverrides = validateSelectorMap(overrides.taskAgentModelOverrides, "taskAgentModelOverrides");
+	for (const [agent, selector] of Object.entries(taskAgentModelOverrides)) {
+		setOwn(taskAgentModelOverrides, agent, migrateClassifierSelector(selector));
+	}
+	return { modelRoles: raw.modelRoles, retryFallbackChains: raw.retry.fallbackChains, taskAgentModelOverrides };
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -747,6 +753,11 @@ function migrateKokoroSpeechSettings(raw: RawSettings): void {
 	}
 }
 
+/** Convert a saved reference to the retired Classifier role, preserving its selector form and effort. */
+export function migrateClassifierSelector(selector: string): string {
+	return selector.replace(/(^|,)(\s*)(@|pi\/)classifier(?=[:\s,]|$)/g, "$1$2$3judge");
+}
+
 /** Retire the live Classifier role without replacing any explicit Judge configuration in the same layer. */
 function migrateLiveClassifierRole(raw: RawSettings): void {
 	const rolePaths = [
@@ -786,21 +797,19 @@ function migrateLiveClassifierRole(raw: RawSettings): void {
 			: raw.cycleOrder.map(role => (role === "classifier" ? "judge" : role));
 	}
 
-	const migrateSelector = (selector: string): string =>
-		selector.replace(/(^|,)(\s*)(@|pi\/)classifier(?=[:\s,]|$)/g, "$1$2$3judge");
+	const migrateSelector = (selector: unknown): unknown =>
+		typeof selector === "string" ? migrateClassifierSelector(selector) : selector;
 	const modelRoles = raw.modelRoles;
 	if (isRecord(modelRoles)) {
 		for (const [role, selector] of Object.entries(modelRoles)) {
-			if (typeof selector === "string") setOwn(modelRoles, role, migrateSelector(selector));
+			setOwn(modelRoles, role, Array.isArray(selector) ? selector.map(migrateSelector) : migrateSelector(selector));
 		}
 	}
 	for (const chains of [getByPath(raw, ["retry", "fallbackChains"]), raw["retry.fallbackChains"]]) {
 		if (!isRecord(chains)) continue;
 		for (const [role, selectors] of Object.entries(chains)) {
 			if (!Array.isArray(selectors)) continue;
-			const migrated = selectors.map(selector =>
-				typeof selector === "string" ? migrateSelector(selector) : selector,
-			);
+			const migrated = selectors.map(migrateSelector);
 			if (migrated.some((selector, index) => selector !== selectors[index])) setOwn(chains, role, migrated);
 		}
 	}
@@ -812,12 +821,20 @@ function migrateLiveClassifierRole(raw: RawSettings): void {
 		for (const selectors of Object.values(efforts)) {
 			if (!isRecord(selectors)) continue;
 			for (const [selector, effort] of Object.entries(selectors)) {
-				const migrated = migrateSelector(selector);
+				const migrated = migrateClassifierSelector(selector);
 				if (migrated === selector) continue;
 				if (!Object.hasOwn(selectors, migrated)) setOwn(selectors, migrated, effort);
 				delete selectors[selector];
 			}
 		}
+	}
+}
+
+function migrateLiveClassifierSettings(raw: RawSettings): void {
+	migrateLiveClassifierRole(raw);
+	if (!isRecord(raw.modelPresets)) return;
+	for (const preset of Object.values(raw.modelPresets)) {
+		if (isRecord(preset)) migrateLiveClassifierRole(preset);
 	}
 }
 
@@ -1869,7 +1886,7 @@ export class Settings {
 				)
 			: layers.yaml;
 		assertKnownSettingPaths(parsed);
-		migrateLiveClassifierRole(parsed);
+		migrateLiveClassifierSettings(parsed);
 		for (const setting of allSettings()) {
 			const value = getByPath(parsed, setting.segments);
 			if (value !== undefined) setting.assertWritable(value);
@@ -2169,7 +2186,7 @@ export class Settings {
 		) {
 			return;
 		}
-		const validated = overrides === undefined ? undefined : validateRuntimeModelOverrides(overrides);
+		const validated = overrides === undefined ? undefined : normalizeRuntimeModelOverrides(overrides);
 		const previous = this.#snapshot();
 		if (validated && !this.#runtimeModelOverrideBaseline) {
 			this.#runtimeModelOverrideBaseline = {
@@ -4224,7 +4241,7 @@ export class Settings {
 		);
 		const source = await settingsTomlSource(this.#agentDir);
 		const toml = source ? parseSettingsToml(source.content, source.filePath) : {};
-		migrateLiveClassifierRole(toml);
+		migrateLiveClassifierSettings(toml);
 		for (const filename of MAIN_CONFIG_FILENAMES) {
 			const configPath = path.join(this.#agentDir, filename);
 			const loaded = startup
@@ -4336,7 +4353,7 @@ export class Settings {
 		const source = await settingsTomlSource(projectConfigDir);
 		const toml = source ? parseSettingsToml(source.content, source.filePath) : {};
 		const newSources = new Set(projectItems.map(item => item.path).filter(filePath => !files.has(filePath)));
-		migrateLiveClassifierRole(toml);
+		migrateLiveClassifierSettings(toml);
 		for (const [filePath, stamp] of await checkSettingsFiles(newSources, this.#projectSettingsFiles)) {
 			files.set(filePath, stamp);
 		}
@@ -5249,7 +5266,7 @@ export class Settings {
 		);
 
 		migrateKokoroSpeechSettings(raw);
-		migrateLiveClassifierRole(raw);
+		migrateLiveClassifierSettings(raw);
 
 		// BM25 tool discovery removal: tools.discoveryMode / tools.essentialOverride /
 		// mcp.discoveryMode / mcp.discoveryDefaultServers are gone with no
@@ -5645,7 +5662,7 @@ export class Settings {
 		const source = await settingsTomlSource(path.dirname(configPath));
 		if (!source) return { loaded: yaml, writePath: yamlWritePath, sourceMatches: !expectedTomlPath };
 		const toml = parseSettingsToml(source.content, source.filePath);
-		migrateLiveClassifierRole(toml);
+		migrateLiveClassifierSettings(toml);
 		return {
 			loaded: {
 				settings: overlaySettingsToml(yaml.settings ?? {}, toml),

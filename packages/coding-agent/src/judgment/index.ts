@@ -471,14 +471,18 @@ export function onJudgeRejection(registry: ModelRegistry, listener: () => void):
 	};
 }
 
-/** Restrict auxiliary judgments to the active provider when requested; an unknown provider fails closed. */
+/** Undefined permits any provider; null means a restriction is enabled but its provider is unknown. */
+export function judgeProviderRestriction(settings: Settings, sessionModel?: Model): string | null | undefined {
+	return cfgNoJudge.get(settings) || cfgOffline.get(settings) ? (sessionModel?.provider ?? null) : undefined;
+}
+
 function allowedJudgeCandidates(
 	candidates: RoleChainCandidate[],
 	settings: Settings,
 	sessionModel?: Model,
 ): RoleChainCandidate[] {
-	if (!cfgNoJudge.get(settings) && !cfgOffline.get(settings)) return candidates;
-	const provider = sessionModel?.provider;
+	const provider = judgeProviderRestriction(settings, sessionModel);
+	if (provider === undefined) return candidates;
 	return provider ? candidates.filter(candidate => candidate.model.provider === provider) : [];
 }
 
