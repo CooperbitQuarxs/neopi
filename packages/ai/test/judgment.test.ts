@@ -337,6 +337,24 @@ describe("NativeJudge", () => {
 		expect(observed).toEqual([controller.signal]);
 	});
 
+	it("keeps good answers and their usage when another partial chunk fails", async () => {
+		const judge = new NativeJudge({
+			apiKey: "ts-key",
+			maxQuestions: 1,
+			fetch: async (_url, init) => {
+				const { questions } = JSON.parse(String(init?.body));
+				return questions.urgent ? answered() : Response.json({ error: "Unavailable" }, { status: 503 });
+			},
+		});
+		const result = await judge.judgePartial(
+			{ ...request, questions: { broken: request.questions.urgent, ...request.questions } },
+			{ retryByCaller: true },
+		);
+		expect(result.answers).toEqual({ urgent: { type: "noul", noul: 0.92 } });
+		expect(String(result.chunkFailure)).toContain("503");
+		expect(result.usage.input).toBe(5);
+	});
+
 	it("redacts credentials from the state under an active redaction policy", async () => {
 		const token = `ghp_${"aB1".repeat(12)}`;
 		const state = { recent: [{ role: "user", text: `rotate ${token} for deploys` }] };

@@ -2,6 +2,7 @@ import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import type { CustomMessage } from "@oh-my-pi/pi-agent-core";
 import { logger } from "@oh-my-pi/pi-utils";
 import { sanitizeErrorLine } from "@oh-my-pi/pi-tui/chrome/error-block";
+import { journalJudgmentUsage } from "../judgment";
 import type { AgentSession, AgentSessionEvent } from "../session/agent-session";
 import { MAIN_AGENT_ID, type AgentRegistryApi, type RegistryEvent } from "../registry/agent-registry";
 import {
@@ -1437,7 +1438,14 @@ export class LiveIngest {
 				this.#deps.session.model,
 			);
 			let attempts = 0;
-			for (const selection of selections) {
+			const sessionManager = this.#deps.session.sessionManager;
+			const judgment = {
+				onUsage: journalJudgmentUsage(sessionManager),
+				sessionId: sessionManager?.getSessionId(),
+				costGate: this.#deps.session.costGate,
+				telemetry: this.#deps.session.agent?.telemetry,
+			};
+			candidates: for (const selection of selections) {
 				if (controller.signal.aborted || sourceEpoch !== this.#sourceEpoch) break;
 				if (!budgetClassifierInput(input, selection)) {
 					if (needsScores()) recordFailure(selection, "request does not fit the standard context window");
@@ -1470,6 +1478,7 @@ export class LiveIngest {
 								...opts,
 								settings: this.#deps.session.settings,
 								modelRegistry: this.#deps.session.modelRegistry,
+								judgment,
 								providerSessionState: this.#deps.session.providerSessionState,
 								preferWebsockets: this.#deps.session.preferWebsockets,
 							}));
@@ -1501,6 +1510,8 @@ export class LiveIngest {
 							this.#rememberSettled(record);
 							if (!decision.authorized) this.#speakAlert(record, true);
 						}
+					if (result.stopBatch) break candidates;
+					if (result.skipCandidate) break;
 				}
 				if (!remaining.size && !needsScores()) break;
 			}

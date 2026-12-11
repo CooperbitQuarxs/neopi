@@ -479,7 +479,7 @@ describe("live ingest", () => {
 		expect(calls[1].journal.at(-1)?.id).toBe("journal-b-512");
 		h.ingest.detach();
 	});
-	test.each(["empty", "error", "authorized"] as const)(
+	test.each(["empty", "error", "authorized", "unauthorized"] as const)(
 		"ranks subagents through the configured fallback when the primary returns %s without scores",
 		async failure => {
 			const luna = getBundledModel("openai-codex", "gpt-6-luna")!;
@@ -491,11 +491,18 @@ describe("live ingest", () => {
 			const attempted: string[] = [];
 			const io = { stat: async () => ({ mtimeMs: 1, size: 5 }), readFile: async () => catalog() };
 			const h = harness(
-				{ classifierQuietMs: 2_000, voicedSlotsByDepth: [1], effortAlerts: failure === "authorized" },
+				{
+					classifierQuietMs: 2_000,
+					voicedSlotsByDepth: [1],
+					effortAlerts: failure === "authorized" || failure === "unauthorized",
+				},
 				async (input, options) => {
 					attempted.push(options.selection.model.id);
 					if (options.selection.model.id === luna.id) {
 						if (failure === "error") throw new Error("classifier request failed");
+						if (failure === "unauthorized") {
+							return { scores: new Map(), skipCandidate: true, failure: "credentials exhausted" };
+						}
 						return {
 							scores: new Map(),
 							alerts: new Map(
@@ -506,7 +513,15 @@ describe("live ingest", () => {
 							),
 						};
 					}
-					return { scores: new Map(input.agents.map(agent => [agent.token, agent.token === "B" ? 1 : 0])) };
+					return {
+						scores: new Map(input.agents.map(agent => [agent.token, agent.token === "B" ? 1 : 0])),
+						alerts: new Map(
+							input.alertCandidates.map(candidate => [
+								candidate.token,
+								{ authorized: true, reason: "approved" },
+							]),
+						),
+					};
 				},
 				io,
 				{ settings, models: [luna, haiku] },
@@ -527,9 +542,13 @@ describe("live ingest", () => {
 				expect(warn).toHaveBeenCalledWith("live ingest: classifier attempt failed", {
 					model: "openai-codex/gpt-6-luna",
 					reason:
-						failure === "error" ? "classifier request failed" : "response contained no usable importance scores",
+						failure === "error"
+							? "classifier request failed"
+							: failure === "unauthorized"
+								? "credentials exhausted"
+								: "response contained no usable importance scores",
 					agents: 2,
-					alertCandidates: failure === "authorized" ? 2 : 0,
+					alertCandidates: failure === "authorized" || failure === "unauthorized" ? 2 : 0,
 				});
 				h.terminal(first, "completed", "low priority result");
 				h.terminal(second, "completed", "high priority result");

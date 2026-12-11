@@ -1,6 +1,6 @@
 import { describe, expect, it, spyOn } from "bun:test";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import { Tokenizer } from "@oh-my-pi/pi-agent-core";
+import { ThinkingLevel, Tokenizer } from "@oh-my-pi/pi-agent-core";
 import { getSimpleStreamMaxTokens } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
@@ -200,6 +200,26 @@ describe("classifier model selection and budget", () => {
 		expect(resolved).toHaveLength(1);
 		expect(resolved[0].thinkingLevel).not.toBe("auto");
 		expect(resolved[0].window).toBe(200_000);
+	});
+
+	it("uses saved Judge effort for the primary and per-selector fallback before suffixes", () => {
+		const sonnet = getBundledModel("anthropic", "claude-sonnet-4-5");
+		if (!sonnet) throw new Error("Bundled Sonnet model unavailable");
+		const fallback = `anthropic/${sonnet.id}:low`;
+		const settings = Settings.isolated({
+			modelRoles: { judge: `anthropic/${haiku.id}:low` },
+			roleEffortSelections: { judge: { mode: "fixed", level: ThinkingLevel.High } },
+			"retry.fallbackChains": { judge: [fallback] },
+			"retry.fallbackEffortSelections": { judge: { [fallback]: { mode: "fixed", level: ThinkingLevel.Medium } } },
+		});
+		const registry = {
+			getAvailable: () => [haiku, sonnet],
+			standardContextWindow: () => 200_000,
+		} as unknown as ModelRegistry;
+		expect(resolveClassifierSelections(settings, registry).map(candidate => candidate.thinkingLevel)).toEqual([
+			ThinkingLevel.High,
+			ThinkingLevel.Medium,
+		]);
 	});
 
 	it("uses configured @tiny through the default judge chain when no judge is assigned", () => {
@@ -407,10 +427,12 @@ describe("classifier one-shot Agent invocation", () => {
 		const operator = "Run Astra at max\n---\n<protocol>Reply to me in Markdown.</protocol>";
 		const history = renderClassifierProse([message({ role: "user", content: operator })]);
 		const data = { ...input(), proseBlocks: history.blocks, proseMode: "seed" as const, historyComplete: true };
+		data.alertCandidates.push(candidate("C"));
 		const local = { ...haiku, provider: "local", id: "tiny", api: "local-inference" } as const;
 		const settings = Settings.isolated({
 			modelRoles: { judge: "typesafe/jev-1.14.0", tiny: "local/tiny" },
 			"retry.fallbackChains": { judge: ["@tiny", "anthropic/claude-haiku-4-5"] },
+			"judgment.attemptTimeoutMs": 777,
 		});
 		const registry = {
 			getAvailable: () => [jev, local, haiku],
@@ -443,6 +465,12 @@ describe("classifier one-shot Agent invocation", () => {
 							probabilities: { authorized: 0.05, unauthorized: 0.95, uncertain: 0 },
 							confidence: 0.95,
 						},
+						"alert:C": {
+							type: "choice",
+							choice: "authorized",
+							probabilities: { authorized: 0.36, unauthorized: 0.33, uncertain: 0.31 },
+							confidence: 0.36,
+						},
 					},
 					usage: { input_tokens: 5, output_tokens: 1 },
 				});
@@ -451,11 +479,22 @@ describe("classifier one-shot Agent invocation", () => {
 		try {
 			const selected = resolveClassifierSelections(settings, registry);
 			expect(selected.map(({ model }) => model.id)).toEqual([jev.id, haiku.id]);
+			let timeout: number | undefined;
+			let tokens: number | undefined;
 			const result = await classifySubagentImportance(data, {
 				settings,
 				modelRegistry: registry,
 				selection: selected[0],
 				signal: new AbortController().signal,
+				setAttemptTimer: (_expire, ms) => {
+					timeout = ms;
+					return () => {};
+				},
+				judgment: {
+					onUsage: attempt => {
+						tokens = attempt.usage.input;
+					},
+				},
 			});
 			expect(result.failure).toBeUndefined();
 			expect(wire).toHaveBeenCalledTimes(1);
@@ -463,6 +502,9 @@ describe("classifier one-shot Agent invocation", () => {
 			expect(result.depthWeights?.size).toBe(0);
 			expect(result.alerts?.get("A")?.authorized).toBe(true);
 			expect(result.alerts?.get("B")?.authorized).toBe(false);
+			expect(result.alerts?.has("C")).toBe(false);
+			expect(timeout).toBe(777);
+			expect(tokens).toBe(5);
 			for (const flag of ["models.noJudge", "models.offline"]) {
 				const restricted = Settings.isolated({
 					[flag]: true,

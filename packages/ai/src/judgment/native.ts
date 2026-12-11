@@ -225,8 +225,10 @@ export interface NativeJudgeOptions extends NativeJudgeConnection {
 
 /** Per-call options for {@link NativeJudge.judge}. */
 export interface NativeJudgeCallOptions extends JudgeOptions {
-	/** Use only the caller's signal for timeout and make one transport attempt per chunk. */
+	/** No transient retries or per-fetch deadline. Authentication may still refresh credentials after 401/403. */
 	retryByCaller?: boolean;
+	/** Stop dispatching new chunks on a terminal transport error, without discarding completed answers. */
+	stopPartialOnError?: (error: unknown) => boolean;
 	/** Assets keyed by their existing references; wires without asset transport reject them. */
 	imageAssets?: JudgmentImageAssets;
 	/**
@@ -239,6 +241,7 @@ export interface NativeJudgeCallOptions extends JudgeOptions {
 
 type PartialNativeJudgment<Q extends Questions> = Omit<JudgmentResult<Q>, "answers"> & {
 	answers: Partial<JudgmentResult<Q>["answers"]>;
+	chunkFailure?: unknown;
 };
 
 /** Non-2xx response from a native judgment API; `code` is the error envelope's `code` or `type`. */
@@ -482,9 +485,11 @@ export class NativeJudge implements Judge {
 		const signal = options?.signal ? AbortSignal.any([options.signal, failed.signal]) : failed.signal;
 		const imageAssets = options?.imageAssets;
 		const results: PartialNativeJudgment<Questions>[] = [];
+		let chunkFailure: unknown;
+		let terminalFailure = false;
 		let next = 0;
 		const drain = async (): Promise<void> => {
-			while (next < chunks.length && !signal.aborted) {
+			while (next < chunks.length && !signal.aborted && !terminalFailure) {
 				const index = next++;
 				const chunk = { ...request, questions: chunks[index] };
 				// TypeSafe refuses unreferenced assets: a chunk carries only those its own questions or the state use.
@@ -492,6 +497,13 @@ export class NativeJudge implements Judge {
 				try {
 					results[index] = await this.#judgeOnce(chunk, { ...options, signal, imageAssets: chunkAssets }, partial);
 				} catch (error) {
+					if (partial && !signal.aborted) {
+						if (options?.stopPartialOnError?.(error)) {
+							terminalFailure = true;
+							chunkFailure = error;
+						} else chunkFailure ??= error;
+						continue;
+					}
 					failed.abort(error);
 					throw error;
 				}
@@ -517,12 +529,14 @@ export class NativeJudge implements Judge {
 			if (settled > 0) options?.onPartialUsage?.(tokenUsage(input, output, cost));
 			throw signal.reason;
 		}
+		if (settled === 0 && chunkFailure !== undefined) throw chunkFailure;
 		return {
 			api: this.api,
 			provider: this.provider,
-			model: results[0].model,
+			model: results.find(result => result !== undefined)?.model ?? this.model,
 			answers: answers as PartialNativeJudgment<Q>["answers"],
 			usage: tokenUsage(input, output, cost),
+			chunkFailure,
 		};
 	}
 

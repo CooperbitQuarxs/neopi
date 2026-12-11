@@ -1630,6 +1630,10 @@ export function resolveModelRoleValue(
 	// rebuilding it per pattern inside parseModelPattern.
 	const preferenceContext = buildPreferenceContext(availableModels, matchPreferences);
 	for (const [patternIndex, effectivePattern] of effectivePatterns.entries()) {
+		if (/^(?:@|pi\/)classifier(?::|$)/.test(effectivePattern)) {
+			warning ??= "Unknown model role: classifier. Use @judge instead.";
+			continue;
+		}
 		const qualified = options?.providerCatalog
 			? matchCatalogQualifiedRolePattern(
 					effectivePattern,

@@ -9,17 +9,21 @@ import {
 	type Model,
 	type ProviderSessionState,
 } from "@oh-my-pi/pi-ai";
-import {
-	concreteThinkingLevel,
-	resolveThinkingLevelForModel,
-	shouldDisableReasoning,
-	toReasoningEffort,
-} from "@oh-my-pi/pi-tui/thinking";
+import { resolveThinkingLevelForModel, shouldDisableReasoning, toReasoningEffort } from "@oh-my-pi/pi-tui/thinking";
 import type { Settings } from "../config/settings";
 import type { ModelRegistry } from "../config/model-registry";
 import { resolveRoleChain } from "../config/model-resolver";
 import { roleCandidatePool } from "../config/model-roles";
-import { connectNativeJudge, judgeProviderRestriction } from "../judgment";
+import { cfgJudgmentAttemptTimeoutMs } from "../config/model-settings";
+import {
+	configuredJudgmentEffort,
+	connectNativeJudge,
+	judgeProviderRestriction,
+	judgmentRejectionOf,
+	runPartialNativeJudgment,
+	type JudgeDeps,
+} from "../judgment";
+import { CostCapError } from "../session/cost-gate";
 import { LIVE_DELEGATION_MESSAGE_TYPE } from "../session/messages";
 import systemPrompt from "./prompts/subagent-importance.md" with { type: "text" };
 import { resolvePromptAsset } from "@oh-my-pi/pi-utils/prompt-assets";
@@ -98,6 +102,8 @@ export interface ClassifierResult {
 	alerts?: Map<string, { authorized: boolean; reason: string }>;
 	/** Failed attempt detail retained for the ingestion warning and logs. */
 	failure?: string;
+	skipCandidate?: boolean;
+	stopBatch?: boolean;
 }
 
 export interface ClassifierProse {
@@ -191,8 +197,13 @@ export function resolveClassifierSelections(
 	const pool = roleCandidatePool("judge", settings, registry).filter(
 		model => model.api !== "local-inference" && (provider === undefined || model.provider === provider),
 	);
+	// Unlike calibrated ChainJudge callers, live ingest intentionally tries chat after native failure.
+	let inherited: ThinkingLevel | undefined;
 	return resolveRoleChain("judge", settings, pool).map(candidate => {
-		const requested = concreteThinkingLevel(candidate.thinkingLevel) ?? ThinkingLevel.Medium;
+		const { selection } = configuredJudgmentEffort(settings, "judge", candidate);
+		if (selection?.mode === "fixed") inherited = selection.level;
+		else if (selection?.mode === "auto") inherited = ThinkingLevel.Medium;
+		const requested = inherited ?? ThinkingLevel.Medium;
 		const thinkingLevel = resolveThinkingLevelForModel(candidate.model, requested) ?? ThinkingLevel.Inherit;
 		const options = {
 			reasoning: toReasoningEffort(thinkingLevel),
@@ -344,6 +355,7 @@ export function parseClassifierReply(
 export interface ClassifierDependencies {
 	settings: Settings;
 	modelRegistry: ModelRegistry;
+	judgment?: Pick<JudgeDeps, "costGate" | "onUsage" | "telemetry" | "sessionId">;
 	providerSessionState?: Map<string, ProviderSessionState>;
 	preferWebsockets?: boolean;
 	signal: AbortSignal;
@@ -352,7 +364,7 @@ export interface ClassifierDependencies {
 	onPromptStart?: () => void;
 	/** Test seam; production always uses the plain streamSimple function. */
 	streamFn?: AgentOptions["streamFn"];
-	/** Per-attempt deadline; production defaults to 60 seconds. */
+	/** Test override; native attempts otherwise use judgment.attemptTimeoutMs. */
 	attemptTimeoutMs?: number;
 	/** Deterministic timer seam. */
 	setAttemptTimer?: (fn: () => void, ms: number) => () => void;
@@ -401,14 +413,17 @@ async function classifyNatively(
 ): Promise<ClassifierResult> {
 	const model = deps.selection.model;
 	if (!(await deps.modelRegistry.getApiKey(model, sessionId, { signal }))) {
-		return { scores: new Map(), failure: `no API key for ${model.provider}/${model.id}` };
+		return { scores: new Map(), failure: `no API key for ${model.provider}/${model.id}`, skipCandidate: true };
 	}
 	const judge = await connectNativeJudge(deps.modelRegistry, model, sessionId, signal);
 	signal.throwIfAborted();
 	deps.onPromptStart?.();
-	const { answers } = await judge.judgePartial(
+	const { answers, chunkFailure } = await runPartialNativeJudgment(
+		judge,
+		model,
 		{ state: { rubric, snapshot }, questions },
-		{ signal, retryByCaller: true },
+		signal,
+		{ purpose: "live-subagent-importance", ...deps.judgment },
 	);
 	const scores = new Map<string, number>();
 	const depthWeights = new Map<number, number>();
@@ -424,13 +439,23 @@ async function classifyNatively(
 	for (const candidate of input.alertCandidates) {
 		const decision = answers[`alert:${candidate.token}`];
 		if (decision?.type !== "choice") continue;
-		if (decision.choice === "authorized") {
+		if (decision.choice === "authorized" && decision.probabilities?.authorized >= 0.5) {
 			alerts.set(candidate.token, { authorized: true, reason: "Judge found explicit operator authorization." });
 		} else if (decision.choice === "unauthorized" && snapshot.authorizationHistoryComplete === true) {
 			alerts.set(candidate.token, { authorized: false, reason: "Judge found no explicit operator authorization." });
 		}
 	}
-	return { scores, depthWeights, alerts };
+	return {
+		scores,
+		depthWeights,
+		alerts,
+		...(chunkFailure === undefined
+			? {}
+			: {
+					failure: chunkFailure instanceof Error ? chunkFailure.message : String(chunkFailure),
+					skipCandidate: judgmentRejectionOf(chunkFailure) !== undefined,
+				}),
+	};
 }
 
 /** One settled attempt; the caller owns the retry chain and its single-flight slot. */
@@ -455,7 +480,8 @@ export async function classifySubagentImportance(
 	const abort = () => agent?.abort(signal.reason);
 	signal.addEventListener("abort", abort, { once: true });
 	const expire = () => timeout.abort("classifier attempt timed out");
-	const attemptTimeoutMs = deps.attemptTimeoutMs ?? ATTEMPT_TIMEOUT_MS;
+	const attemptTimeoutMs =
+		deps.attemptTimeoutMs ?? (questions ? cfgJudgmentAttemptTimeoutMs.get(deps.settings) : ATTEMPT_TIMEOUT_MS);
 	const cancelTimeout = deps.setAttemptTimer
 		? deps.setAttemptTimer(expire, attemptTimeoutMs)
 		: (() => {
@@ -465,6 +491,7 @@ export async function classifySubagentImportance(
 	const timeoutFailure = { ...result, failure: "classifier attempt timed out" };
 	try {
 		if (signal.aborted) return deps.signal.aborted ? result : timeoutFailure;
+		deps.judgment?.costGate?.admit();
 		const snapshot: Record<string, JsonValue> = JSON.parse(finalJson);
 		if (questions) {
 			const judged = await classifyNatively(input, snapshot, rubric, questions, deps, sessionId, signal);
@@ -506,7 +533,12 @@ export async function classifySubagentImportance(
 	} catch (error) {
 		if (deps.signal.aborted) return result;
 		if (timeout.signal.aborted) return timeoutFailure;
-		return { ...result, failure: error instanceof Error ? error.message : String(error) };
+		return {
+			...result,
+			failure: error instanceof Error ? error.message : String(error),
+			skipCandidate: questions !== undefined && judgmentRejectionOf(error) !== undefined,
+			stopBatch: error instanceof CostCapError,
+		};
 	} finally {
 		cancelTimeout();
 		signal.removeEventListener("abort", abort);

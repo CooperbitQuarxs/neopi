@@ -23,6 +23,8 @@ import { getBundledModels } from "@oh-my-pi/pi-catalog/models";
 import { resolveRoleChain } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import { getKnownRoleIds } from "@oh-my-pi/pi-coding-agent/config/model-roles";
 import { cfgCycleOrder, cfgModelTags } from "@oh-my-pi/pi-coding-agent/config/model-settings";
+import type { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { hasNativeJudge } from "@oh-my-pi/pi-coding-agent/judgment";
 import { cfgFallbackEffortSelections } from "@oh-my-pi/pi-coding-agent/config/effort-policy";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import { createSubagentSettings } from "@oh-my-pi/pi-coding-agent/task/executor";
@@ -2723,7 +2725,7 @@ describe("Settings", () => {
 			expect(settings.getModelRole("speech")).toBe("local/phonon-31m");
 		});
 
-		it("migrates saved Classifier assignments, effort, and fallbacks without resurrecting a custom role", async () => {
+		it("drops Classifier settings without changing default Judge and rewrites saved selector values", async () => {
 			const fixed = { mode: "fixed", level: ThinkingLevel.High } as const;
 			const fallback = "anthropic/claude-haiku-4-5";
 			await writeSettings({
@@ -2741,29 +2743,36 @@ describe("Settings", () => {
 				modelTags: { classifier: { name: "Live judgment", description: "Ranks live work" } },
 				cycleOrder: ["default", "classifier"],
 				modelPresets: { legacy: { modelRoles: { classifier: fallback, custom: "pi/classifier" } } },
+				enabledModels: ["@classifier", "anthropic/claude-haiku-4-5"],
+				task: { agentModelOverrides: { scout: "pi/classifier:high" }, agentPrewalk: { scout: "@classifier" } },
 			});
 
 			const settings = await Settings.init({ cwd: projectDir, agentDir });
 			expect(settings.getModelRoles()).toMatchObject({
-				judge: "anthropic/claude-sonnet-4-5",
 				effort: "openai-codex/gpt-6-sol",
 				customList: "@judge,anthropic/claude-haiku-4-5",
 				custom: "@judge:high",
 			});
-			expect(settings.getRoleEffortSelection("judge")).toEqual(fixed);
-			expect(cfgRetryFallbackChains.get(settings)).toEqual({ judge: [fallback], custom: ["pi/judge:low"] });
+			expect(settings.getModelRole("judge")).toBeUndefined();
+			expect(settings.getRoleEffortSelection("judge")).toBeUndefined();
+			expect(cfgRetryFallbackChains.get(settings)).toEqual({ custom: ["pi/judge:low"] });
 			expect(cfgFallbackEffortSelections.get(settings)).toEqual({
-				judge: { [fallback]: fixed },
 				custom: { "pi/judge:low": fixed },
 			});
-			expect(cfgModelTags.get(settings)).toEqual({
-				judge: { name: "Live judgment", description: "Ranks live work" },
-			});
+			expect(cfgModelTags.get(settings)).toEqual({});
 			expect(settings.getOwnedModelPreset("legacy")?.entry).toEqual({
-				modelRoles: { judge: fallback, custom: "pi/judge" },
+				modelRoles: { custom: "pi/judge" },
 			});
-			expect(cfgCycleOrder.get(settings)).toEqual(["default", "judge"]);
+			expect(cfgCycleOrder.get(settings)).toEqual(["default"]);
 			expect(getKnownRoleIds(settings)).not.toContain("classifier");
+			expect(settings.startupWarnings.filter(line => line.includes("Live narration now uses Judge"))).toEqual([
+				expect.stringContaining("anthropic/claude-sonnet-4-5"),
+			]);
+			const jev = getBundledModels("typesafe").find(model => model.id === "jev-1.14.0");
+			if (!jev) throw new Error("JEV catalog fixture missing");
+			const registry = { getAvailable: () => [jev] } as unknown as ModelRegistry;
+			expect(hasNativeJudge(Settings.isolated(), registry)).toBe(true);
+			expect(hasNativeJudge(settings, registry)).toBe(true);
 
 			cfgSetupVersion.set(settings, 42);
 			await settings.flush();
@@ -2771,6 +2780,54 @@ describe("Settings", () => {
 				...settings.getModelRoles(),
 				customList: ["@judge", "anthropic/claude-haiku-4-5"],
 			});
+			expect(await readSettings()).toMatchObject({
+				enabledModels: ["@judge", "anthropic/claude-haiku-4-5"],
+				task: { agentModelOverrides: { scout: "pi/judge:high" }, agentPrewalk: { scout: "@judge" } },
+			});
+		});
+
+		it("leaves global Judge intact under project and overlay Classifier settings", async () => {
+			await writeSettings({ modelRoles: { judge: "typesafe/jev-latest", classifier: "old/chat" } });
+			await Bun.write(
+				path.join(getProjectAgentDir(projectDir), "config.yml"),
+				"modelRoles: {classifier: project/chat}\n",
+			);
+			const overlay = tempDir.join("role-overlay.yml");
+			await Bun.write(overlay, "modelRoles: {classifier: null}\n");
+			const settings = await Settings.init({ cwd: projectDir, agentDir, configFiles: [overlay] });
+			expect(settings.getModelRoles()).toEqual({ judge: "typesafe/jev-latest" });
+		});
+
+		it("inlines existing direct Judge references and drops dangling ones", async () => {
+			await writeSettings({
+				modelRoles: { judge: "@classifier", classifier: "old/chat" },
+				retry: { fallbackChains: { judge: ["@classifier", "other/chat"] } },
+			});
+			const overlay = tempDir.join("role-overlay.yml");
+			await Bun.write(overlay, 'modelRoles: {judge: "@classifier"}\n');
+			const settings = await Settings.init({ cwd: projectDir, agentDir, configFiles: [overlay] });
+			expect(settings.getModelRole("judge")).toBe("old/chat");
+			expect(cfgRetryFallbackChains.get(settings).judge).toEqual(["old/chat", "other/chat"]);
+		});
+
+		it("keeps the Judge selected by the older judgmentProvider migration", async () => {
+			await writeSettings({ providers: { judgmentProvider: "llm" }, modelRoles: { classifier: "old/chat" } });
+			const settings = await Settings.init({ cwd: projectDir, agentDir });
+			expect(settings.getModelRole("judge")).toBe("@tiny");
+		});
+
+		it("rewrites quoted dotted TOML chains in place without masking YAML retry siblings", async () => {
+			await writeSettings({ retry: { maxRetries: 7 } });
+			const config = path.join(agentDir, "settings.toml");
+			await Bun.write(config, '"retry.fallbackChains" = { classifier = ["old/chat"], custom = ["@classifier"] }\n');
+			const settings = await Settings.init({ cwd: projectDir, agentDir });
+			expect(cfgRetryFallbackChains.get(settings)).toEqual({ custom: ["@judge"] });
+			expect(settings.getGlobalSettings()).toMatchObject({ retry: { maxRetries: 7 } });
+			cfgSetupVersion.set(settings, 42);
+			await settings.flush();
+			const raw = Bun.TOML.parse(await Bun.file(config).text());
+			expect(raw).toMatchObject({ "retry.fallbackChains": { custom: ["@judge"] } });
+			expect(raw).not.toHaveProperty("retry");
 		});
 
 		it("keeps explicit Judge assignments and empty fallback lists in TOML", async () => {
@@ -2790,7 +2847,7 @@ describe("Settings", () => {
 			});
 		});
 
-		it("installs legacy volatile loadout role assignments and aliases as Judge settings", () => {
+		it("drops the volatile Classifier assignment without creating Judge, and rewrites aliases", () => {
 			const settings = Settings.isolated();
 			const model = "anthropic/claude-haiku-4-5";
 			settings.applyRuntimeOverridesAtomically({
@@ -2799,11 +2856,11 @@ describe("Settings", () => {
 				taskAgentModelOverrides: { scout: "pi/classifier:high" },
 			});
 			expect(settings.getRuntimeModelOverrides()).toEqual({
-				modelRoles: { judge: model },
-				retryFallbackChains: { judge: [], smol: ["@judge"] },
+				modelRoles: {},
+				retryFallbackChains: { smol: ["@judge"] },
 				taskAgentModelOverrides: { scout: "pi/judge:high" },
 			});
-			expect(settings.getModelRoles()).toEqual({ judge: model });
+			expect(settings.getModelRoles()).toEqual({});
 		});
 
 		it("does not clobber an explicit mnemopi block when the legacy mnemosyne block is also present", async () => {

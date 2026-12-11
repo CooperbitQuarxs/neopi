@@ -486,6 +486,28 @@ function allowedJudgeCandidates(
 	return provider ? candidates.filter(candidate => candidate.model.provider === provider) : [];
 }
 
+/** Resolve saved effort before selector suffixes, using the same key for every Judge consumer. */
+export function configuredJudgmentEffort(
+	settings: Settings,
+	role: "judge" | "effort",
+	candidate: RoleChainCandidate,
+): { selection?: EffortSelection; fallback: boolean } {
+	const primarySelector = settings.getModelRole(role)?.trim() || formatModelRoleAlias(role);
+	const fallback = candidate.selector !== primarySelector;
+	const selection =
+		(fallback
+			? cfgFallbackEffortSelections.get(settings)[role]?.[candidate.selector]
+			: cfgRoleEffortSelections.get(settings)[role]) ??
+		(candidate.thinkingLevel === undefined
+			? undefined
+			: candidate.thinkingLevel === "auto"
+				? { mode: "auto" as const }
+				: candidate.thinkingLevel === ThinkingLevel.Inherit
+					? { mode: "inherit" as const }
+					: { mode: "fixed" as const, level: candidate.thinkingLevel });
+	return { selection, fallback };
+}
+
 /** Connect a catalog model to its native judgment transport. The caller owns attempt scheduling. */
 export async function connectNativeJudge(
 	registry: ModelRegistry,
@@ -714,7 +736,7 @@ export class ChainJudge implements Judge {
 				const timedOut =
 					timeout !== undefined && (timeout.aborted || (error instanceof Error && error.name === "TimeoutError"));
 				if (!timedOut && isAbortOrTimeout(error)) throw error;
-				const rejected = rejectionOf(error);
+				const rejected = judgmentRejectionOf(error);
 				if (rejected) {
 					const fresh = !rejections.has(identity);
 					rejections.set(identity, { until: Date.now() + rejected.cooldownMs, reason: rejected.reason });
@@ -756,24 +778,7 @@ export class ChainJudge implements Judge {
 
 	/** Attribute one attempt: the ledger unless answered wholly from cache, and one telemetry span. */
 	#report(attempt: JudgmentAttempt): void {
-		const { startedAt, responseModel, questions, cachedQuestions, ...rest } = attempt;
-		const usage: JudgmentUsage = { purpose: this.#deps.purpose, ...rest };
-		if (questions === undefined || cachedQuestions !== questions) {
-			this.#deps.costGate?.record(usage.usage.cost.total);
-			this.#deps.onUsage?.(usage);
-		}
-		recordJudgmentTelemetry(this.#telemetry, {
-			provider: usage.provider,
-			model: usage.model,
-			responseModel,
-			purpose: usage.purpose,
-			usage: usage.usage,
-			stopReason: usage.stopReason,
-			errorMessage: usage.errorMessage,
-			startTime: startedAt,
-			questions,
-			cachedQuestions,
-		}).catch(error => logger.warn("judgment telemetry failed", { error: String(error) }));
+		reportJudgmentAttempt(this.#deps, this.#telemetry, attempt);
 	}
 
 	#rejections(): Map<string, CandidateRejection> {
@@ -927,21 +932,7 @@ export class ChainJudge implements Judge {
 		return new TextJudge(backend);
 	}
 	#configuredSelection(candidate: RoleChainCandidate): { selection?: EffortSelection; fallback: boolean } {
-		const settings = this.#deps.settings;
-		const primarySelector = settings.getModelRole(this.#role)?.trim() || formatModelRoleAlias(this.#role);
-		const fallback = candidate.selector !== primarySelector;
-		const selection =
-			(fallback
-				? cfgFallbackEffortSelections.get(settings)[this.#role]?.[candidate.selector]
-				: cfgRoleEffortSelections.get(settings)[this.#role]) ??
-			(candidate.thinkingLevel === undefined
-				? undefined
-				: candidate.thinkingLevel === "auto"
-					? { mode: "auto" as const }
-					: candidate.thinkingLevel === ThinkingLevel.Inherit
-						? { mode: "inherit" as const }
-						: { mode: "fixed" as const, level: candidate.thinkingLevel });
-		return { selection, fallback };
+		return configuredJudgmentEffort(this.#deps.settings, this.#role, candidate);
 	}
 
 	#judgeEffortForCandidate(
@@ -1097,10 +1088,11 @@ function withCandidateSignal(judge: Judge, parent: AbortSignal | undefined): Jud
 }
 
 /** `answers` reduced to the headline values a `model_usage` entry journals. */
-function journaledAnswers(answers: Readonly<Record<string, Answer>>): Record<string, JudgmentRecordAnswer> {
+function journaledAnswers(answers: Readonly<Record<string, Answer | undefined>>): Record<string, JudgmentRecordAnswer> {
 	const journaled: Record<string, JudgmentRecordAnswer> = {};
 	for (const id in answers) {
 		const answer = answers[id];
+		if (!answer) continue;
 		switch (answer.type) {
 			case "noul":
 				journaled[id] = answer.noul;
@@ -1117,6 +1109,85 @@ function journaledAnswers(answers: Readonly<Record<string, Answer>>): Record<str
 		}
 	}
 	return journaled;
+}
+
+function reportJudgmentAttempt(
+	deps: Pick<JudgeDeps, "purpose" | "costGate" | "onUsage">,
+	telemetry: AgentTelemetry | undefined,
+	attempt: JudgmentAttempt,
+): void {
+	const { startedAt, responseModel, questions, cachedQuestions, ...rest } = attempt;
+	const usage: JudgmentUsage = { purpose: deps.purpose, ...rest };
+	if (questions === undefined || cachedQuestions !== questions) {
+		deps.costGate?.record(usage.usage.cost.total);
+		deps.onUsage?.(usage);
+	}
+	recordJudgmentTelemetry(telemetry, {
+		provider: usage.provider,
+		model: usage.model,
+		responseModel,
+		purpose: usage.purpose,
+		usage: usage.usage,
+		stopReason: usage.stopReason,
+		errorMessage: usage.errorMessage,
+		startTime: startedAt,
+		questions,
+		cachedQuestions,
+	}).catch(error => logger.warn("judgment telemetry failed", { error: String(error) }));
+}
+
+/** Attribute a single native attempt while the live classifier owns retries and accepts partial results. */
+export async function runPartialNativeJudgment(
+	judge: NativeJudge,
+	model: Model,
+	request: JudgmentRequest,
+	signal: AbortSignal,
+	deps: Pick<JudgeDeps, "purpose" | "costGate" | "onUsage" | "telemetry" | "sessionId">,
+) {
+	const startedAt = Date.now();
+	const telemetry = resolveTelemetry(deps.telemetry, deps.sessionId);
+	const attempt = {
+		role: TYPESAFE_PROVIDER,
+		api: judge.api,
+		provider: judge.provider,
+		model: model.id,
+		startedAt,
+		questions: Object.keys(request.questions).length,
+	};
+	const state = judgmentStateId(request);
+	let usage = tokenUsage(0, 0);
+	let failure: unknown;
+	let responseModel: string | undefined;
+	let answers: Record<string, JudgmentRecordAnswer> = {};
+	try {
+		const result = await judge.judgePartial(request, {
+			signal,
+			retryByCaller: true,
+			stopPartialOnError: error => judgmentRejectionOf(error) !== undefined,
+			onPartialUsage: billed => {
+				usage = billed;
+			},
+		});
+		usage = result.usage;
+		failure = result.chunkFailure;
+		responseModel = result.model;
+		answers = journaledAnswers(result.answers);
+		return result;
+	} catch (error) {
+		failure = error;
+		throw error;
+	} finally {
+		if (usage.cost.total === 0) calculateCost(model, usage);
+		reportJudgmentAttempt(deps, telemetry, {
+			...attempt,
+			usage,
+			responseModel,
+			duration: Date.now() - startedAt,
+			judgment: { state, answers },
+			stopReason: failure === undefined ? "stop" : isAbortOrTimeout(failure) ? "aborted" : "error",
+			errorMessage: failure === undefined ? undefined : failure instanceof Error ? failure.message : String(failure),
+		});
+	}
 }
 
 /**
@@ -1255,7 +1326,7 @@ interface CandidateRejection {
  * the process; a 404 for a model the route does not serve, or a gateway 502 saying every upstream key for
  * the model failed, for {@link CANDIDATE_REJECTION_COOLDOWN_MS}. Else `undefined`.
  */
-function rejectionOf(error: unknown): { reason: string; cooldownMs: number } | undefined {
+export function judgmentRejectionOf(error: unknown): { reason: string; cooldownMs: number } | undefined {
 	if (isGatewayCredentialsExhausted(error)) {
 		return { reason: "had no usable gateway credentials", cooldownMs: CANDIDATE_REJECTION_COOLDOWN_MS };
 	}
