@@ -479,6 +479,10 @@ describe("classifier one-shot Agent invocation", () => {
 		const settings = Settings.isolated({
 			modelRoles: { judge: "typesafe/jev-1.14.0", tiny: "local/tiny" },
 			"retry.fallbackChains": { judge: ["@tiny", "anthropic/claude-haiku-4-5"] },
+			"retry.fallbackEffortSelections": {
+				judge: { "anthropic/claude-haiku-4-5": { mode: "fixed", level: ThinkingLevel.High } },
+			},
+			"effort.rules": [{ selector: "anthropic/claude-haiku-4-5", allowed: [Effort.Max] }],
 			"judgment.attemptTimeoutMs": 777,
 		});
 		const registry = {
@@ -532,6 +536,7 @@ describe("classifier one-shot Agent invocation", () => {
 		try {
 			const selected = resolveClassifierSelections(settings, registry);
 			expect(selected.map(({ model }) => model.id)).toEqual([jev.id, haiku.id]);
+			expect(selected[1].effortFailure).toContain("No permitted effort");
 			let timeout: number | undefined;
 			let tokens: number | undefined;
 			const result = await classifySubagentImportance(data, {

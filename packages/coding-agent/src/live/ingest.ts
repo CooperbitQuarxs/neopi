@@ -3,6 +3,7 @@ import type { CustomMessage } from "@oh-my-pi/pi-agent-core";
 import { logger } from "@oh-my-pi/pi-utils";
 import { sanitizeErrorLine } from "@oh-my-pi/pi-tui/chrome/error-block";
 import { journalJudgmentUsage } from "../judgment";
+import { formatModelStringWithRouting } from "../config/model-resolver";
 import type { AgentSession, AgentSessionEvent } from "../session/agent-session";
 import { MAIN_AGENT_ID, type AgentRegistryApi, type RegistryEvent } from "../registry/agent-registry";
 import {
@@ -1363,55 +1364,6 @@ export class LiveIngest {
 		const scoringRevision = this.#scoringRevision,
 			alertRevision = this.#alertRevision,
 			sourceEpoch = this.#sourceEpoch;
-		const journal = this.#journal.filter(row => row.seq > this.#lastJournalSeqSent);
-		this.#lastJournalSeqSent = this.#journal.at(-1)?.seq ?? this.#lastJournalSeqSent;
-		const roster = [...this.#tracked.values()].map(run => ({
-			run,
-			revision: run.attributionRevision,
-			model: run.model,
-			thinkingLevel: run.thinkingLevel,
-			seq: run.seq,
-		}));
-		const prose = renderClassifierProse(this.#deps.session.messages);
-		const input: ClassifierInput = {
-			agents: roster.map(({ run: r, model, thinkingLevel }) => ({
-				token: r.token,
-				id: r.id,
-				name: r.agent,
-				model: model ?? "unknown",
-				thinkingLevel: thinkingLevel ?? "unknown",
-				depth: r.depth,
-				state: "running",
-				parentId: r.parentId,
-				runKind: r.runKind,
-				startedAt: r.startedAt,
-				lastActivityAt: r.lastActivityAt,
-				idleMs: Math.max(0, now - r.lastActivityAt),
-				description: r.description,
-				excerpt: r.excerpt,
-			})),
-			alertCandidates: captured.map(r => ({
-				token: r.token,
-				id: r.id,
-				agent: r.agent,
-				slug: r.slug,
-				effort: r.effort,
-				depth: r.depth,
-				parentId: r.parentId,
-				observedAt: r.observedAt,
-				endedAt: r.endedAt,
-			})),
-			previous: [...this.#scoresById].map(([id, score]) => ({
-				id,
-				importance: score.importance,
-				lastScoredAt: score.lastScoredAt,
-			})),
-			journal,
-			subject: prose.subject,
-			proseBlocks: prose.blocks,
-			proseMode: this.#seedPending ? "seed" : alerts ? "authorizationHistory" : "recentProse",
-			historyComplete: prose.historyComplete,
-		};
 		const controller = new AbortController();
 		const parentAbort = () => controller.abort(this.#abort.signal.reason);
 		this.#abort.signal.addEventListener("abort", parentAbort, { once: true });
@@ -1420,6 +1372,7 @@ export class LiveIngest {
 		let applied = false;
 		const needsScores = () => scoring && !applied && scoringRevision === this.#scoringRevision && this.#scoring();
 		const remaining = new Map(captured.map(r => [r.token, r]));
+		let roster: Array<{ run: Run; revision: number; model?: string; thinkingLevel?: string; seq: number }> = [];
 		let firstFailure: string | undefined;
 		const recordFailure = (selection: ClassifierSelection, reason: string) => {
 			const model = `${selection.model.provider}/${selection.model.id}`;
@@ -1431,7 +1384,57 @@ export class LiveIngest {
 				alertCandidates: captured.length,
 			});
 		};
+		// Everything after capture is guarded: any planning failure still settles current judging alerts.
 		try {
+			const journal = this.#journal.filter(row => row.seq > this.#lastJournalSeqSent);
+			this.#lastJournalSeqSent = this.#journal.at(-1)?.seq ?? this.#lastJournalSeqSent;
+			roster = [...this.#tracked.values()].map(run => ({
+				run,
+				revision: run.attributionRevision,
+				model: run.model,
+				thinkingLevel: run.thinkingLevel,
+				seq: run.seq,
+			}));
+			const prose = renderClassifierProse(this.#deps.session.messages);
+			const input: ClassifierInput = {
+				agents: roster.map(({ run: r, model, thinkingLevel }) => ({
+					token: r.token,
+					id: r.id,
+					name: r.agent,
+					model: model ?? "unknown",
+					thinkingLevel: thinkingLevel ?? "unknown",
+					depth: r.depth,
+					state: "running",
+					parentId: r.parentId,
+					runKind: r.runKind,
+					startedAt: r.startedAt,
+					lastActivityAt: r.lastActivityAt,
+					idleMs: Math.max(0, now - r.lastActivityAt),
+					description: r.description,
+					excerpt: r.excerpt,
+				})),
+				alertCandidates: captured.map(r => ({
+					token: r.token,
+					id: r.id,
+					agent: r.agent,
+					slug: r.slug,
+					effort: r.effort,
+					depth: r.depth,
+					parentId: r.parentId,
+					observedAt: r.observedAt,
+					endedAt: r.endedAt,
+				})),
+				previous: [...this.#scoresById].map(([id, score]) => ({
+					id,
+					importance: score.importance,
+					lastScoredAt: score.lastScoredAt,
+				})),
+				journal,
+				subject: prose.subject,
+				proseBlocks: prose.blocks,
+				proseMode: this.#seedPending ? "seed" : alerts ? "authorizationHistory" : "recentProse",
+				historyComplete: prose.historyComplete,
+			};
 			const selections = resolveClassifierSelections(
 				this.#deps.session.settings,
 				this.#deps.session.modelRegistry,
@@ -1446,10 +1449,21 @@ export class LiveIngest {
 				telemetry: this.#deps.session.agent?.telemetry,
 				sessionManager,
 				metadataResolver: (provider: string) => this.#deps.session.agent?.metadataForProvider?.(provider),
-				onEffortDisclosure: (message: string) => this.#deps.notify?.("warning", message),
+			};
+			// Shared Judge disclosures repeat on every attempt; voice each routed candidate's once per owning session.
+			const warnOnce = (selection: ClassifierSelection, message: string) => {
+				const key = `effort:${judgment.sessionId ?? ""}:${formatModelStringWithRouting(selection.model)}`;
+				if (this.#oneTimeNotices.has(key)) return;
+				this.#oneTimeNotices.add(key);
+				this.#deps.notify?.("warning", message);
 			};
 			candidates: for (const selection of selections) {
 				if (controller.signal.aborted || sourceEpoch !== this.#sourceEpoch) break;
+				if (selection.effortFailure !== undefined) {
+					recordFailure(selection, selection.effortFailure);
+					warnOnce(selection, `Live ingest: skipping Judge candidate. ${selection.effortFailure}`);
+					continue;
+				}
 				if (!budgetClassifierInput(input, selection)) {
 					if (needsScores()) recordFailure(selection, "request does not fit the standard context window");
 					continue;
@@ -1481,7 +1495,7 @@ export class LiveIngest {
 								...opts,
 								settings: this.#deps.session.settings,
 								modelRegistry: this.#deps.session.modelRegistry,
-								judgment,
+								judgment: { ...judgment, onEffortDisclosure: message => warnOnce(selection, message) },
 								providerSessionState: this.#deps.session.providerSessionState,
 								preferWebsockets: this.#deps.session.preferWebsockets,
 							}));
@@ -1518,13 +1532,6 @@ export class LiveIngest {
 				}
 				if (!remaining.size && !needsScores()) break;
 			}
-			if (!controller.signal.aborted && alertRevision === this.#alertRevision && this.#alerts())
-				for (const record of remaining.values()) {
-					if (this.#judgingAlerts.get(record.token) !== record) continue;
-					this.#judgingAlerts.delete(record.token);
-					this.#rememberSettled(record);
-					this.#speakAlert(record, false);
-				}
 			if (!controller.signal.aborted && scoring && !applied && !this.#oneTimeNotices.has("classifier")) {
 				this.#oneTimeNotices.add("classifier");
 				const reason = sanitizeErrorLine(firstFailure ?? "no available classifier model");
@@ -1533,7 +1540,18 @@ export class LiveIngest {
 					`Live ingest: classifier unavailable; tracking subagents in start order. ${reason}`,
 				);
 			}
+		} catch (error) {
+			logger.warn("live ingest: classifier batch failed", {
+				reason: error instanceof Error ? error.message : String(error),
+			});
 		} finally {
+			if (!controller.signal.aborted && alertRevision === this.#alertRevision && this.#alerts())
+				for (const record of remaining.values()) {
+					if (this.#judgingAlerts.get(record.token) !== record) continue;
+					this.#judgingAlerts.delete(record.token);
+					this.#rememberSettled(record);
+					this.#speakAlert(record, false);
+				}
 			this.#abort.signal.removeEventListener("abort", parentAbort);
 			if (this.#alertOnlyAbort === controller) this.#alertOnlyAbort = undefined;
 			this.#batchInFlight = false;

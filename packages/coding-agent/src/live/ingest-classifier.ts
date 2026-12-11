@@ -11,7 +11,7 @@ import {
 } from "@oh-my-pi/pi-ai";
 import { concreteThinkingLevel, shouldDisableReasoning, toReasoningEffort } from "@oh-my-pi/pi-tui/thinking";
 import { getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
-import type { EffortOrigin, EffortSelection } from "../config/effort-policy";
+import { EffortPolicyError, type EffortOrigin, type EffortSelection } from "../config/effort-policy";
 import type { Settings } from "../config/settings";
 import type { ModelRegistry } from "../config/model-registry";
 import { resolveRoleChain, type RoleChainCandidate } from "../config/model-resolver";
@@ -106,6 +106,8 @@ export interface ClassifierSelection {
 		origin: EffortOrigin;
 		allowedProvider?: string;
 	};
+	/** Shared Judge effort policy permits no effort for this chat candidate; it is skipped, not attempted. */
+	effortFailure?: string;
 }
 
 export interface ClassifierResult {
@@ -198,6 +200,15 @@ export function renderClassifierProse(messages: readonly AgentMessage[], numbere
 	return { blocks, subject, historyComplete };
 }
 
+function candidateChatEffort<T>(resolve: () => T): { effort?: T; effortFailure?: string } {
+	try {
+		return { effort: resolve() };
+	} catch (error) {
+		if (!(error instanceof EffortPolicyError)) throw error;
+		return { effortFailure: error.message };
+	}
+}
+
 export function resolveClassifierSelections(
 	settings: Settings,
 	registry: ModelRegistry,
@@ -216,7 +227,10 @@ export function resolveClassifierSelections(
 		carried = next;
 		const judgeEffort = { candidate, selection, origin, allowedProvider: provider };
 		const native = isJudgmentApi(candidate.model.api);
-		const effort = native ? undefined : judgmentChatEffort({ settings, registry }, candidate, selection, origin);
+		// A broken candidate must not block healthier ones, so a policy rejection stays with its candidate.
+		const { effort, effortFailure } = candidateChatEffort(() =>
+			native ? undefined : judgmentChatEffort({ settings, registry }, candidate, selection, origin),
+		);
 		const thinkingLevel = concreteThinkingLevel(effort?.reasoning) ?? ThinkingLevel.Inherit;
 		const output = native ? 0 : getSimpleStreamMaxTokens(candidate.model, { reasoning: effort?.reasoning });
 		const effectiveOutputAllowance = effort?.resolveReasoning
@@ -232,8 +246,9 @@ export function resolveClassifierSelections(
 			thinkingLevel,
 			tokenizer: new Tokenizer(candidate.model),
 			window: registry.standardContextWindow(candidate.model, LIVE_INGEST_FALLBACK_WINDOW_TOKENS),
-			effectiveOutputAllowance,
+			effectiveOutputAllowance: effortFailure === undefined ? effectiveOutputAllowance : undefined,
 			judgeEffort,
+			...(effortFailure === undefined ? {} : { effortFailure }),
 		};
 	});
 }
@@ -582,7 +597,8 @@ export async function classifySubagentImportance(
 		return {
 			...result,
 			failure: error instanceof Error ? error.message : String(error),
-			skipCandidate: questions !== undefined && judgmentRejectionOf(error) !== undefined,
+			skipCandidate:
+				error instanceof EffortPolicyError || (questions !== undefined && judgmentRejectionOf(error) !== undefined),
 			stopBatch: error instanceof CostCapError,
 		};
 	} finally {
