@@ -19,6 +19,7 @@ import {
 import { type LiveDeliveryNotice, LiveTransport } from "@oh-my-pi/pi-coding-agent/live/transport";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import * as natives from "@oh-my-pi/pi-natives";
+import { logger } from "@oh-my-pi/pi-utils";
 import { asGlobalFetch } from "../helpers/fetch-mock";
 
 const ENDPOINT = "http://127.0.0.1:9/v1";
@@ -430,6 +431,51 @@ describe("live sideband heartbeat", () => {
 		const failure = call.events.at(-1);
 		expect(failure?.type).toBe("error");
 		expect(failure?.type === "error" && failure.message).toContain("could not reconnect");
+		await call.transport.close();
+	});
+});
+
+describe("canary logs", () => {
+	test("logs an answered first heartbeat once per call, with the route and round trip", async () => {
+		vi.useFakeTimers();
+		const info = vi.spyOn(logger, "info");
+		const call = await connectedTransport();
+		await elapse(45_000);
+		const heartbeats = info.mock.calls.filter(([message]) => message.startsWith("Live sideband heartbeat"));
+		expect(heartbeats).toEqual([["Live sideband heartbeat answered", { route: "custom", rttMs: 0 }]]);
+		await call.transport.close();
+	});
+
+	test("logs an unanswered first heartbeat and the switch to the data channel, with the reason", async () => {
+		vi.useFakeTimers();
+		FakeSideband.ignoresPings = true;
+		const info = vi.spyOn(logger, "info");
+		const call = await connectedTransport();
+		await elapse(10_000);
+		expect(info.mock.calls.map(([message]) => message)).toEqual(
+			expect.arrayContaining([
+				"Live sideband heartbeat unanswered; using data channel",
+				"Live events and sends now use the data channel",
+			]),
+		);
+		expect(info).toHaveBeenCalledWith("Live events and sends now use the data channel", {
+			route: "custom",
+			reason: "the sideband never answered a heartbeat",
+		});
+		await call.transport.close();
+	});
+
+	test("logs a reconnect with its reason", async () => {
+		vi.useFakeTimers();
+		const info = vi.spyOn(logger, "info");
+		const call = await connectedTransport();
+		call.sideband.close(1006);
+		await settle();
+		expect(info).toHaveBeenCalledWith("Live sideband lost; reconnecting", {
+			route: "custom",
+			reason: "closed (1006)",
+		});
+		expect(info).toHaveBeenCalledWith("Live sideband reconnected", { route: "custom", reason: "closed (1006)" });
 		await call.transport.close();
 	});
 });

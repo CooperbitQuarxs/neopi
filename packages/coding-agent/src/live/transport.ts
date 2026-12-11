@@ -272,6 +272,11 @@ export class LiveTransport {
 	#recovery: { promise: Promise<void>; abort: AbortController } | undefined;
 	/** A `failed` notice stands until transcripts or delegations arrive again. */
 	#deliveryFailed = false;
+	/** Which kind of server the call reached, for canary-readable lifecycle logs. */
+	#route: "codex" | "neoproxy" | "custom" = "custom";
+	#heartbeatSentAt = 0;
+	/** The first heartbeat's outcome is logged once per call. */
+	#firstHeartbeatLogged = false;
 	#state: Lifecycle = "idle";
 	#connectPromise: Promise<void> | undefined;
 	#closePromise: Promise<void> | undefined;
@@ -321,6 +326,7 @@ export class LiveTransport {
 		if (this.#state !== "connecting") throw abortReason(this.#options.signal);
 		if (route.kind !== "custom") {
 			this.#provider = route.kind;
+			this.#route = route.kind === NEOPROXY_PROVIDER_ID ? "neoproxy" : "codex";
 			if (route.kind === NEOPROXY_PROVIDER_ID) this.#label = "NeoProxy Live";
 			this.#assertProviderAllowed();
 		}
@@ -626,6 +632,13 @@ export class LiveTransport {
 		socket.addEventListener("pong", () => {
 			if (this.#sideband !== socket) return;
 			this.#sidebandAnswersHeartbeat = true;
+			if (!this.#firstHeartbeatLogged) {
+				this.#firstHeartbeatLogged = true;
+				logger.info("Live sideband heartbeat answered", {
+					route: this.#route,
+					rttMs: Date.now() - this.#heartbeatSentAt,
+				});
+			}
 			this.#noteSidebandFrame();
 		});
 		socket.onmessage = event => {
@@ -734,15 +747,21 @@ export class LiveTransport {
 			if (this.#sideband !== socket || this.#state !== "connected") return;
 			if (this.#sidebandAnswersHeartbeat) {
 				this.#sidebandLost("missed heartbeat");
-			} else if (this.#peer) {
-				this.#failOver("the sideband never answered a heartbeat", this.#sidebandLastFrameAt);
-			} else {
-				logger.warn("Live sideband does not answer pings; its liveness cannot be checked", {
-					label: this.#label,
-				});
+				return;
 			}
+			if (!this.#firstHeartbeatLogged) {
+				this.#firstHeartbeatLogged = true;
+				logger.info(
+					this.#peer
+						? "Live sideband heartbeat unanswered; using data channel"
+						: "Live sideband heartbeat unanswered; no data channel, keeping the sideband",
+					{ route: this.#route },
+				);
+			}
+			this.#failOver("the sideband never answered a heartbeat", this.#sidebandLastFrameAt);
 		}, SIDEBAND_HEARTBEAT_TIMEOUT_MS);
 		this.#heartbeatTimeout.unref?.();
+		this.#heartbeatSentAt = Date.now();
 		socket.ping();
 	}
 
@@ -751,7 +770,7 @@ export class LiveTransport {
 		if (this.#state !== "connected" || this.#receiver !== "sideband") return;
 		const since = this.#sidebandLastFrameAt;
 		this.#dropSideband();
-		logger.warn("Live sideband lost", { label: this.#label, reason });
+		logger.info("Live sideband lost; reconnecting", { route: this.#route, reason });
 		this.#startRecovery(reason, since);
 	}
 
@@ -769,7 +788,7 @@ export class LiveTransport {
 		if (!this.#peer || this.#receiver === "data") return;
 		this.#dropSideband();
 		this.#receiver = "data";
-		logger.warn("Live events and sends now use the data channel", { label: this.#label, reason });
+		logger.info("Live events and sends now use the data channel", { route: this.#route, reason });
 		this.#notify({ kind: "gap", since });
 	}
 
@@ -786,7 +805,7 @@ export class LiveTransport {
 			.then(
 				() => {
 					if (this.#state !== "connected") return;
-					logger.info("Live sideband reconnected", { label: this.#label });
+					logger.info("Live sideband reconnected", { route: this.#route, reason });
 					this.#notify({ kind: "gap", since });
 				},
 				cause => {
