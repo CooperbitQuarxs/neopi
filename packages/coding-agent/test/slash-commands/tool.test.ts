@@ -138,7 +138,7 @@ describe("Settings Tools catalogue", () => {
 
 	it("renders each builtin once and groups available tools by the live canonical catalogue", () => {
 		const { prefs, session, host, device, execute } = settingsPanel();
-		const [available, other] = prefs().sections;
+		const [available, other] = prefs().sections.filter(section => section.rows.length > 0);
 		expect(available?.id).toBe("in-this-session");
 		expect(other?.id).toBe("other-tools");
 		const enabled = session
@@ -170,7 +170,9 @@ describe("Settings Tools catalogue", () => {
 
 	it("uses a supported text hint in Preferences and a muted span in the generic native card", () => {
 		const { prefs, selector } = settingsPanel();
-		const preferencesRow = prefs().sections[1]?.rows.find(row => row.label === "irc");
+		const preferencesRow = prefs()
+			.sections.find(section => section.id === "other-tools")
+			?.rows.find(row => row.label === "irc");
 		expect(preferencesRow?.hint).toMatch(/^Unavailable · Not loaded for this session/);
 		expect(preferencesRow?.control).toEqual({ k: "action", label: "Open setting", act: "tool-settings" });
 		expect(preferencesRow?.disabled).toBeUndefined();
@@ -201,7 +203,9 @@ describe("Settings Tools catalogue", () => {
 	it("keeps registered tool summaries out of Settings", () => {
 		const { prefs, device } = settingsPanel();
 		expect(device.summary).toBe("Summary for mcp:Server/Query");
-		const row = prefs().sections[0]?.rows.find(entry => entry.label === device.name);
+		const row = prefs()
+			.sections.find(section => section.id === "in-this-session")
+			?.rows.find(entry => entry.label === device.name);
 		expect(row?.hint).toContain("Registered tool");
 		expect(row?.hint).not.toContain(device.summary!);
 	});
@@ -213,11 +217,17 @@ describe("Settings Tools catalogue", () => {
 		prefs();
 		registry.set(name, { ...device, name });
 		mounts.add(name);
-		expect(prefs().sections[0]?.rows.find(row => row.label === name)?.control).toMatchObject({ label: "Via xd://" });
+		expect(
+			prefs()
+				.sections.find(section => section.id === "in-this-session")
+				?.rows.find(row => row.label === name)?.control,
+		).toMatchObject({ label: "Via xd://" });
 		mounts.delete(name);
-		expect(prefs().sections[1]?.rows.find(row => row.label === name)?.hint).toContain(
-			"Unavailable · Loaded but not enabled",
-		);
+		expect(
+			prefs()
+				.sections.find(section => section.id === "other-tools")
+				?.rows.find(row => row.label === name)?.hint,
+		).toContain("Unavailable · Loaded but not enabled");
 		registry.delete(name);
 		expect(
 			prefs()

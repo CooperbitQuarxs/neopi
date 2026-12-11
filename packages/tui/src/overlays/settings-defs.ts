@@ -203,11 +203,23 @@ export interface SettingsResolution {
 	source?: SettingsFileScope;
 }
 
+/** Redacted, display-ready value. Long values can also carry a compact summary for the header. */
+export interface SettingsValueDetail {
+	value: string;
+	summary?: string;
+}
+
+export interface SettingsValueDetails extends Record<SettingsFileScope, SettingsValueDetail> {
+	effective: SettingsValueDetail;
+	winner: string;
+	shadowed: boolean;
+}
+
 export interface SettingsHost {
 	entries: readonly SettingsDisplayEntry[];
 	readonly scope?: SettingsFileScope;
-	cycleScope?(): void;
-	details?(path: string): { shadowed: boolean; description: string };
+	selectScope?(scope: SettingsFileScope): void;
+	details?(path: string): SettingsValueDetails;
 	/** Adopted durable layers changed, including values hidden by a higher scope. */
 	onReload?(listener: () => void): () => void;
 	/** The resolved value at the selected scope: `resolve(path).value` for scoped hosts. */

@@ -183,6 +183,8 @@ export interface SettingsListOptions {
 	hint?: string;
 	/** Fixed split-sidebar width (columns incl. indent+gap); default derives from section names. */
 	sidebarWidth?: number;
+	/** The host places the description outside this viewport. */
+	externalDescription?: boolean;
 }
 
 export interface SettingsListNavigationState {
@@ -552,7 +554,7 @@ export class SettingsList implements Component {
 
 	/** Resize the visible viewport (fullscreen hosts call this every render). */
 	setMaxVisible(rows: number): void {
-		const next = Math.max(3, Math.floor(rows));
+		const next = Math.max(this.#options.externalDescription ? 1 : 3, Math.floor(rows));
 		if (next === this.#maxVisible) return;
 		this.#maxVisible = next;
 		this.#clampSelectedIndex();
@@ -784,9 +786,7 @@ export class SettingsList implements Component {
 	 * height forces the terminal to re-anchor and can strand scrollback rows.
 	 */
 	#stableHeight(): number {
-		// viewport + blank + 3 description rows, plus the optional search status
-		// row and the optional blank+hint footer.
-		let height = this.#maxVisible + 4;
+		let height = this.#maxVisible + (this.#options.externalDescription ? 0 : 4);
 		if (this.#options.typeToSearch !== false) height += 1;
 		if (this.#options.hint !== "") height += 2;
 		return height;
@@ -1068,32 +1068,34 @@ export class SettingsList implements Component {
 			while (lines.length < this.#maxVisible) lines.push("");
 		}
 
-		// Description area: 1 blank + exactly 3 rows, clamped with an ellipsis,
-		// so moving between items with/without descriptions never shifts rows.
-		// The risk note leads so it survives the clamp when both are present.
-		lines.push("");
-		const selectedItem = this.#filteredItems[this.#selectedIndex];
-		const descLines: string[] = [];
-		if (selectedItem && !selectedItem.heading) {
-			if (selectedItem.warning) {
-				const warningStyle = this.#theme.warning ?? this.#theme.description;
-				const mark = this.#theme.warningMark ? `${this.#theme.warningMark} ` : "";
-				for (const line of wrapTextWithAnsi(`${mark}${selectedItem.warning}`, width - 4)) {
-					descLines.push(warningStyle(`  ${line}`));
+		if (!this.#options.externalDescription) {
+			// Description area: 1 blank + exactly 3 rows, clamped with an ellipsis,
+			// so moving between items with/without descriptions never shifts rows.
+			// The risk note leads so it survives the clamp when both are present.
+			lines.push("");
+			const selectedItem = this.#filteredItems[this.#selectedIndex];
+			const descLines: string[] = [];
+			if (selectedItem && !selectedItem.heading) {
+				if (selectedItem.warning) {
+					const warningStyle = this.#theme.warning ?? this.#theme.description;
+					const mark = this.#theme.warningMark ? `${this.#theme.warningMark} ` : "";
+					for (const line of wrapTextWithAnsi(`${mark}${selectedItem.warning}`, width - 4)) {
+						descLines.push(warningStyle(`  ${line}`));
+					}
+				}
+				if (selectedItem.description) {
+					for (const line of wrapTextWithAnsi(selectedItem.description, width - 4)) {
+						descLines.push(this.#theme.description(`  ${line}`));
+					}
+				}
+				if (descLines.length > 3) {
+					descLines.splice(3);
+					descLines[2] = truncateToWidth(`${descLines[2]}…`, width);
 				}
 			}
-			if (selectedItem.description) {
-				for (const line of wrapTextWithAnsi(selectedItem.description, width - 4)) {
-					descLines.push(this.#theme.description(`  ${line}`));
-				}
-			}
-			if (descLines.length > 3) {
-				descLines.splice(3);
-				descLines[2] = truncateToWidth(`${descLines[2]}…`, width);
-			}
+			while (descLines.length < 3) descLines.push("");
+			lines.push(...descLines);
 		}
-		while (descLines.length < 3) descLines.push("");
-		lines.push(...descLines);
 
 		// External-search mode: the host renders the query; skip the status row.
 		if (this.#options.typeToSearch !== false) {
@@ -1184,7 +1186,9 @@ export class SettingsList implements Component {
 
 		const separator = this.#theme.hint("│ ");
 		const lines: string[] = [];
-		const height = Math.max(this.#maxVisible, sidebarRows.length);
+		const height = this.#options.externalDescription
+			? this.#maxVisible
+			: Math.max(this.#maxVisible, sidebarRows.length);
 		for (let i = 0; i < height; i++) {
 			const left = sidebarRows[i] ?? padding(sidebarWidth);
 			lines.push(truncateToWidth(left + separator + (paneRows[i] ?? ""), width));

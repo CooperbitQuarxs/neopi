@@ -195,6 +195,7 @@ export class SelectList implements Component, MouseRoutable {
 		{ sourceLabel: string; sourceDescription: string | undefined; label: string; description: string | undefined }
 	>();
 	#maxVisible: number;
+	#preferredRows: number;
 	#selection: MenuSelection<SelectItem>;
 	#sourceState: ListSourceState | undefined;
 	#hoveredIndex: number | null = null;
@@ -220,6 +221,7 @@ export class SelectList implements Component, MouseRoutable {
 		private readonly layout: SelectListLayoutOptions = {},
 	) {
 		this.#maxVisible = Math.max(1, Math.trunc(maxVisible));
+		this.#preferredRows = this.#maxVisible;
 		this.#sourceState = layout.sourceState;
 		this.#selection = new MenuSelection(items, {
 			getKey: item => item.value,
@@ -299,6 +301,22 @@ export class SelectList implements Component, MouseRoutable {
 	/** Refit the visible row budget (hosts clamp the list to available height). */
 	setMaxVisible(rows: number): void {
 		this.#maxVisible = Math.max(1, Math.trunc(rows));
+		this.#preferredRows = this.#maxVisible;
+	}
+
+	/** Space for one choice plus a status/filter row when the choices overflow. */
+	get minimumRows(): number {
+		return this.#shouldRenderSearchStatus(1) ? 2 : 1;
+	}
+
+	/** Fit both the choices and their search/status row into a form's remaining space. */
+	fitRows(rows: number): void {
+		const candidate = Math.max(1, Math.min(this.#preferredRows, rows));
+		const budget = this.#shouldRenderSearchStatus(candidate)
+			? Math.max(1, Math.min(this.#preferredRows, rows - 1))
+			: candidate;
+		if (budget < this.#maxVisible) this.#viewport.reveal();
+		this.#maxVisible = budget;
 	}
 
 	/** Report a blocked source without replacing the rows that will return when it is ready. */
@@ -894,14 +912,14 @@ export class SelectList implements Component, MouseRoutable {
 							: ""));
 	}
 
-	#shouldRenderSearchStatus(): boolean {
+	#shouldRenderSearchStatus(visibleRows = this.#maxVisible): boolean {
 		const policy = this.layout.search ?? (this.layout.overflowSearch === false ? "never" : "overflow");
 		return (
 			this.#search.focused ||
 			this.#selection.pendingKey !== undefined ||
 			this.layout.statusText !== undefined ||
 			(policy !== "never" && this.#search.value.length > 0) ||
-			(this.#canEditSearch() && this.#selection.items.length > this.#maxVisible)
+			(policy !== "never" && this.#selection.items.length > visibleRows)
 		);
 	}
 

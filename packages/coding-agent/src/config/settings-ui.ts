@@ -5,9 +5,9 @@ import { t } from "@oh-my-pi/pi-utils/i18n";
 import { isNativeRendering } from "@oh-my-pi/pi-tui/native/state";
 import {
 	SETTING_TABS,
-	SETTINGS_FILE_SCOPES,
 	type SettingsDisplayEntry,
 	type SettingsHost,
+	type SettingsValueDetail,
 } from "@oh-my-pi/pi-tui/overlays/settings-defs";
 import { isSettingsInitialized, Settings, settings, type SettingsScope } from "./settings";
 import { orderedSettings } from "./all-settings";
@@ -143,9 +143,8 @@ export function createSettingsHost(scope: Settings = settings, initialScope: Set
 		get scope() {
 			return editingScope;
 		},
-		cycleScope: () => {
-			const scopes = SETTINGS_FILE_SCOPES;
-			editingScope = scopes[(scopes.indexOf(editingScope) + 1) % scopes.length];
+		selectScope: next => {
+			editingScope = next;
 		},
 		get: path => {
 			const value = resolve(path).value;
@@ -156,25 +155,27 @@ export function createSettingsHost(scope: Settings = settings, initialScope: Set
 		details: path => {
 			const setting = requireSetting(path);
 			const details = scope.getScopeDetails(setting, editingScope);
-			const format = (value: unknown) =>
-				setting.isCredential
-					? value === undefined
-						? t("settings.host.inherit")
-						: t("settings.host.redacted")
-					: (JSON.stringify(value) ?? t("settings.host.inherit"));
-			const effective = format(details.effective);
-			const winner = t(`settings.value.${details.winner}`);
+			const format = (value: unknown): SettingsValueDetail => {
+				if (value === undefined) return { value: t("settings.host.inherit") };
+				if (setting.isCredential) return { value: t("settings.host.redacted") };
+				const json = JSON.stringify(value) ?? String(value);
+				const count = Array.isArray(value)
+					? value.length
+					: value && typeof value === "object"
+						? Object.keys(value).length
+						: 0;
+				return {
+					value: json,
+					summary: count > 0 ? t("settings.host.entry_count", { count }) : undefined,
+				};
+			};
 			return {
 				shadowed: details.shadowed,
-				description:
-					(details.shadowed ? t("settings.host.shadowed", { winner, effective }) : "") +
-					t("settings.host.scope_details", {
-						global: format(details.global),
-						project: format(details.project),
-						session: format(details.session),
-						effective,
-						winner,
-					}),
+				global: format(details.global),
+				project: format(details.project),
+				session: format(details.session),
+				effective: format(details.effective),
+				winner: t(`settings.value.${details.winner}`),
 			};
 		},
 		set: (path, value) => {
