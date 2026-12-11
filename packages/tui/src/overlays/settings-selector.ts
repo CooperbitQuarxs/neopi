@@ -1392,6 +1392,10 @@ export class SettingsSelectorComponent implements Component {
 			list.setMaxVisible(contentRows);
 			const submenu = list.openSubmenu?.component;
 			const field = subtreeFormField(submenu);
+			// Decide the frame before rendering a choice field. Probing the
+			// smaller normal frame would scroll farther than the final budget.
+			if (submenu && field && field.minimumChoiceRows(innerWidth) > contentRows)
+				return this.#renderTightEditor(width, height, list, submenu, field, feedback);
 			if (field) field.setAvailableRows(contentRows);
 			else if (submenu && "setAvailableRows" in submenu && typeof submenu.setAvailableRows === "function")
 				submenu.setAvailableRows(contentRows);

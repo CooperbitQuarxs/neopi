@@ -296,6 +296,13 @@ export class FormField implements Component, Focusable, MouseRoutable {
 		this.#availableRows = rows;
 	}
 
+	/** Measure chrome before choosing a viewport; do not render or scroll the choices. */
+	minimumChoiceRows(width: number): number {
+		return this.control instanceof SelectList
+			? this.#beforeControl.render(width).length + this.control.minimumRows + this.#afterControl.render(width).length
+			: 0;
+	}
+
 	render(width: number): readonly string[] {
 		const renderWidth = Math.max(1, width);
 		const before = this.#beforeControl.render(renderWidth);

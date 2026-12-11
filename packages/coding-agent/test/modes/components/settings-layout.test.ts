@@ -173,7 +173,7 @@ describe("settings layout", () => {
 		}
 	});
 
-	it("shows the current Tool Calling Mode choice before committing in an 80×14 frame", () => {
+	it.each([14, 40])("keeps the Tool Calling Mode choice visible at 80×14 after starting at 80×%i", initialHeight => {
 		const settings = Settings.isolated();
 		const selector = new SettingsSelectorComponent(
 			{
@@ -187,16 +187,25 @@ describe("settings layout", () => {
 			{ onChange: () => {}, onCancel: () => {} },
 		);
 		const original = Object.getOwnPropertyDescriptor(process.stdout, "rows");
-		Object.defineProperty(process.stdout, "rows", { configurable: true, value: 14 });
+		Object.defineProperty(process.stdout, "rows", { configurable: true, value: initialHeight });
 		try {
 			selector.handleNativeEvent({ type: "action", key: "", act: "page", value: "context", mods: [] });
 			selector.handleNativeEvent({ type: "activate", key: "", item: cfgToolsFormat.id });
 			const cursor = getSelectListTheme().symbols?.cursor ?? "❯";
 			for (const option of ["Auto", "Native", "GLM", "Hermes", "Kimi", "XML"]) {
 				const screen = selector.render(80).map(Bun.stripANSI);
-				expect(screen.length).toBeLessThanOrEqual(14);
+				expect(screen.length).toBeLessThanOrEqual(initialHeight);
 				expect(screen.some(line => line.includes(`${cursor} ${option}`))).toBe(true);
 				if (option !== "XML") selector.handleInput("\x1b[B");
+			}
+			if (initialHeight !== 14) {
+				Object.defineProperty(process.stdout, "rows", { configurable: true, value: 14 });
+				const screen = selector.render(80).map(Bun.stripANSI);
+				expect(screen).toHaveLength(14);
+				expect(screen.some(line => line.includes(`${cursor} XML`))).toBe(true);
+				// Keep the preceding choice when it fits, rather than scrolling
+				// farther than the final compact viewport actually needs.
+				expect(screen.some(line => line.includes("Kimi"))).toBe(true);
 			}
 			expect(cfgToolsFormat.get(settings)).toBe("auto");
 			selector.handleInput("\r");
