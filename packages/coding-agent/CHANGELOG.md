@@ -14,9 +14,11 @@
 - `--tools` now restricts CLI and RPC sessions to the named built-in model tools, without discovered or host-registered extras. RPC hosts can require `restricted_tool_loadout` in `ready` and verify the live tool list using `get_state` ([#698](https://github.com/PsychedelicShayna/neopi/issues/698)).
 - Source installs and binary updates no longer wait for a manual install hold.
 - Removed the bundled Nix flake and modules. NixOS configurations that install a GitHub release binary can continue using that binary.
+- Live subagent importance and deployment authorization now use the Judge model role, including JEV. NeoPi migrates saved Classifier references without changing Judge and reports removed models and rewritten list entries.
 
 ### Added
 
+- Dictation, the `tts` tool, `say` and voice-mode replies can use AssemblyAI, ElevenLabs and Soniox models (`ASSEMBLYAI_API_KEY`, `ELEVENLABS_API_KEY`, `SONIOX_API_KEY`, or `/login`); the `tts` tool reports the cost of cloud synthesis.
 - Settings → Tools now lists this session's tools and how the agent can call them, with links to their settings. Tasks → Messaging explains how to opt in to messages from other NeoPi sessions.
 - New portable installs boot the entire system into RAM, load optional tools on demand, and save whole-system snapshots to encrypted storage only on request ([#49](https://github.com/PsychedelicShayna/neopi/issues/49)).
 - Draft personas, live personas, personalities, agents, and advisors with the model and effort saved for Agent author, or choose a one-run override. Drafts stay in their original destination until you save or discard them; menu history cannot reopen retired drafts.
@@ -41,6 +43,7 @@
 - Choose the live persona for `/live` in `/settings` (**Live Persona**) or `/live configure`, per user, project, or session; the previous selection carries over to your user settings. `/live configure` replaces `/persona live` and `/live-persona`.
 - Alt+I opens the IRC client for rooms, DMs and pinned conversations; Alt+Shift+I jumps to Traffic. Persisted sessions resume their recent IRC history in the same NeoPi profile ([#926](https://github.com/PsychedelicShayna/neopi/issues/926)).
 - Opted-in local sessions can exchange agent IRC DMs by exact session ID; Alt+I keeps each peer session separate and labels the sending agent.
+- IRC can now address a specific live peer or named group in an authorized session. Blank `session` fields no longer block local messages.
 - Choose which messages in each IRC room or DM show a card and draw Alt+I there, without losing unread counts. You can also turn off incoming DMs in Settings ([#930](https://github.com/PsychedelicShayna/neopi/issues/930)).
 - Three optional status-line segments, added in `/statusline`, count IRC messages you have not yet viewed in their own conversation: **IRC unread** (`300`), **IRC unread (thousands)** (`0.3k`) and **IRC unread (hex)** (`0x12C`), each with an editable template. The segment changes colour when a message arrives while IRC is closed; Alt+I resets the colour, and only the conversation it opens on leaves the count ([#932](https://github.com/PsychedelicShayna/neopi/issues/932)).
 - Alt+R opens the IRC reply composer for the latest message that notified you or the selected IRC message; retrying the last failed turn now uses Ctrl+Alt+R.
@@ -232,6 +235,7 @@
 - Eval `completion()` accepts `provider/model[:effort]` and `@role[:effort]` selectors in addition to the `smol`, `default` and `slow` tiers; bad selectors fail before any request ([#230](https://github.com/PsychedelicShayna/neopi/issues/230)).
 ### Fixed
 
+- Live calls made with a Codex sign-in notice when the call's control connection silently stops responding or drops, and reconnect it; if it cannot come back, the call carries on over its media connection. A warning shows when some speech around a given time may be missing from the transcript, and the voice model asks you to check whether anything it handed off in that moment reached the agent.
 - Settings opens the full Personality and Live Persona editors at the selected scope. Use **Inherit** to clear only that layer's selection, and Esc to return to the same Settings tab, search and scroll position. The rows stay up to date with the effective selection, and renaming an inherited Live Persona does not mark the renamed persona active.
 - Pressing `/` in Model Facts no longer activates the highlighted row or saves settings.
 - The language command appears as `/language` in English and `/idioma` in Spanish. Alternate spellings find the current name in autocomplete, or suggest it with the original arguments if submitted as an unknown command.
