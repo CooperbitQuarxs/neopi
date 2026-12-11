@@ -734,6 +734,106 @@ describe("persona generation through the author panel", () => {
 		);
 	});
 
+	/** Opens generation on a one-entry personality list, marks the first reference and generates. */
+	async function generatePersonality(press: Press) {
+		press(DOWN, DOWN, ENTER);
+		await markReferences(press, [0]);
+		writeBrief(press, "A calm pilot");
+		press(ENTER);
+		await Bun.sleep(0);
+	}
+
+	it("pins a generated draft until Save: history can neither leave nor rewind it, and Save retires it", async () => {
+		let cycles = 0;
+		const doc = { entries: [entry("work")] };
+		const h = makeOverlay(
+			doc,
+			"personality",
+			{ generation: generator(async () => "Generated personality.") },
+			{
+				editingScope: () => "session",
+				cycleScope: async () => {
+					cycles++;
+					return structuredClone(doc);
+				},
+			},
+		);
+		const list = h.overlay.navigationSnapshot();
+		expect(h.overlay.menuHistoryBlockedReason(undefined)).toBeUndefined();
+		await generatePersonality(h.press);
+		const draft = h.overlay.navigationSnapshot();
+		expect(draft.context.screen).toBe("detail");
+		const pending = t("overlaysModel.personaConfig.historyGeneratedDraft");
+		expect(h.overlay.menuHistoryBlockedReason(undefined)).toBe(pending);
+		expect(h.overlay.menuHistoryBlockedReason(list)).toBe(pending);
+		expect(h.overlay.menuHistoryBlockedReason(draft)).toBeUndefined();
+		h.overlay.restoreNavigation(list);
+		expect(h.overlay.navigationSnapshot().doc.entries.map(item => item.name)).toEqual(["work", "generated-persona"]);
+		expect(h.frame()).toContain(pending);
+		h.press("\x13");
+		await Bun.sleep(0);
+		expect(cycles).toBe(0);
+		h.press("s");
+		await Bun.sleep(0);
+		expect(h.saved.at(-1)?.entries.map(item => item.content)).toContain("Generated personality.");
+		const retired = t("overlaysModel.personaConfig.historyRetiredDraft");
+		expect(h.overlay.menuHistoryBlockedReason(undefined)).toBeUndefined();
+		expect(h.overlay.menuHistoryBlockedReason(draft)).toBe(retired);
+		h.overlay.restoreNavigation(draft);
+		const after = h.overlay.navigationSnapshot();
+		expect(after.generatedDraft).toBeUndefined();
+		expect(after.dirty).toBe(false);
+	});
+
+	it("never resurrects a discarded generated draft in a fresh editor", async () => {
+		const make = () =>
+			makeOverlay(
+				{ entries: [entry("work")] },
+				"personality",
+				{ generation: generator(async () => "Generated personality.") },
+				{ editingScope: () => "project" },
+			);
+		const first = make();
+		await generatePersonality(first.press);
+		const discarded = first.overlay.navigationSnapshot();
+		first.press(ESC, ESC, ESC);
+		expect(first.isClosed()).toBe(true);
+		const fresh = make();
+		fresh.overlay.restoreNavigation(discarded);
+		const state = fresh.overlay.navigationSnapshot();
+		expect(state.doc.entries.map(item => item.name)).toEqual(["work"]);
+		expect(state.dirty).toBe(false);
+		expect(fresh.frame()).toContain(t("overlaysModel.personaConfig.historyRetiredDraft"));
+	});
+
+	it("rejects restoring a snapshot into another scope or editor variant", () => {
+		let scope = "project";
+		const scoped = makeOverlay({ entries: [entry("work")] }, "personality", {}, { editingScope: () => scope });
+		const projectList = scoped.overlay.navigationSnapshot();
+		scope = "session";
+		const reason = t("overlaysModel.personaConfig.historyOtherScope", {
+			scope: t("overlaysModel.controller.scope.project"),
+		});
+		expect(scoped.overlay.menuHistoryBlockedReason(projectList)).toBe(reason);
+		scoped.overlay.restoreNavigation({ ...projectList, doc: { entries: [entry("leaked")] }, dirty: true });
+		expect(scoped.overlay.navigationSnapshot().doc.entries.map(item => item.name)).toEqual(["work"]);
+		expect(scoped.frame()).toContain(reason);
+
+		const persona = makeOverlay({ entries: [entry("reviewer")] }, "persona");
+		const live = makeOverlay(
+			{ entries: [entry("default", { builtin: true })] },
+			"live",
+			{},
+			{ editingScope: () => "project" },
+		);
+		const personaSnapshot = persona.overlay.navigationSnapshot();
+		expect(live.overlay.menuHistoryBlockedReason(personaSnapshot)).toBe(
+			t("overlaysModel.personaConfig.historyOtherEditor"),
+		);
+		live.overlay.restoreNavigation(personaSnapshot);
+		expect(live.overlay.navigationSnapshot().doc.entries.map(item => item.name)).toEqual(["default"]);
+	});
+
 	it("blocks scope cycling and history while mounted, and opening or cancelling records no visit", async () => {
 		let cycles = 0;
 		const doc = { entries: [entry("default", { builtin: true })] };

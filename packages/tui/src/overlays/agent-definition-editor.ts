@@ -2765,6 +2765,14 @@ export class AgentDefinitionEditor implements Component {
 			if (!hit || hit.index !== 1) return false;
 			pane = this.#split.locate(hit.line, hit.col);
 		}
+		// The mounted author panel owns its pane; don't pass outside hits to the editor behind it.
+		if (this.#active instanceof AuthorGeneration) {
+			if (pane?.pane === "left") {
+				this.#active.routeMouse(event, pane.line, pane.col);
+				this.#render();
+			}
+			return true;
+		}
 		if (this.#busy) return true;
 		if (pane?.pane === "right") {
 			if (event.wheel !== null) {

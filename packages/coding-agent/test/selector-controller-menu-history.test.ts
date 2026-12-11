@@ -29,6 +29,13 @@ import { executeBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-comm
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { initTheme } from "@oh-my-pi/pi-tui/theme";
 import * as piUtils from "@oh-my-pi/pi-utils";
+import * as personaGeneration from "@oh-my-pi/pi-coding-agent/live/persona-generation";
+import { BUILTIN_PERSONALITIES } from "@oh-my-pi/pi-coding-agent/neopi/personalities";
+import { listCustomPersonalitiesForScope } from "@oh-my-pi/pi-coding-agent/neopi/personality-settings";
+import { cfgCustomPersonalities } from "@oh-my-pi/pi-coding-agent/session/settings";
+import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
+import { AuthorOverrideMemory, type AuthorGenerationDeps } from "@oh-my-pi/pi-tui/overlays/author-generation";
+import { t } from "@oh-my-pi/pi-utils/i18n";
 import { createInteractiveModeContext, type SessionOverrides } from "./helpers/interactive-mode-context";
 
 const theme: SettingsListTheme = {
@@ -721,6 +728,84 @@ describe("controller menu timeline", () => {
 		expect(h.overlayStack).toHaveLength(2);
 		expect(h.status).toEqual(["Finish or cancel the prompt first"]);
 	});
+});
+
+it("keeps a Session-generated personality in Session across Back, Forward and Save", async () => {
+	const h = harness({ getAvailableThinkingLevels: () => [], getAvailableModels: () => [] });
+	h.ctx.refreshSlashCommandState = async () => {};
+	const settings = h.ctx.settings;
+	const before = {
+		project: settings.readScopeValue(cfgCustomPersonalities, "project"),
+		session: settings.readScopeValue(cfgCustomPersonalities, "session"),
+	};
+	const author: AuthorGenerationDeps = {
+		browserSource: createModelBrowserSource(settings),
+		models: () => [],
+		preview: () => ({ selector: "test/author", effort: ThinkingLevel.High }),
+		memory: new AuthorOverrideMemory(),
+	};
+	const generation = vi.spyOn(personaGeneration, "createLivePersonaGeneration").mockReturnValue({
+		author,
+		references: async () => [{ id: "calm", label: "Calm template" }],
+		generate: async () => "Generated session personality.",
+	});
+	try {
+		const failed = Promise.withResolvers<never>();
+		h.ctx.showError = message => failed.reject(new Error(message));
+		const mounted = h.nextMount();
+		h.controller.showPersonalityManager();
+		const editor = await Promise.race([mounted, failed.promise]);
+		if (!(editor instanceof PersonaConfigOverlayComponent)) throw new Error("Personality editor did not mount");
+		const until = (done: () => boolean) => {
+			const reached = Promise.withResolvers<void>();
+			h.ctx.ui.requestRender = () => {
+				if (done()) reached.resolve();
+			};
+			if (done()) reached.resolve();
+			return reached.promise;
+		};
+		const press = (...keys: string[]) => {
+			for (const key of keys) editor.handleInput(key);
+		};
+		const rendered = () => Bun.stripANSI(editor.render(120).join("\n"));
+		expect(rendered()).toContain("[project]");
+		const session = until(() => !editor.blocksMenuHistory && rendered().includes("[session]"));
+		press("\x13");
+		await session;
+		const rows = BUILTIN_PERSONALITIES.length + listCustomPersonalitiesForScope(settings, "session").length;
+		press(...Array<string>(rows + 1).fill("\x1b[B"), "\r");
+		expect(editor.render(120).join("\n")).toContain(t("overlaysModel.author.generateRole"));
+		const loaded = until(() => editor.render(120).join("\n").includes("Calm template"));
+		press("\x1b[H", "\x1b[B", "\r");
+		await loaded;
+		press("\x1b[H", "\x1b[B", " ", "\x1b");
+		press("\x1b[H", "\r", "A calm pilot", "\x11");
+		const generated = until(() => editor.navigationSnapshot().context.screen === "detail");
+		press("\r");
+		await generated;
+
+		expect(rendered()).toContain("[session]");
+		expect(h.controller.navigateMenuHistory(-1)).toBe(true);
+		expect(h.controller.navigateMenuHistory(-1)).toBe(true);
+		const reopened = h.nextMount();
+		h.controller.navigateMenuHistory(1);
+		const active = h.focused() === editor ? editor : await reopened;
+		if (!(active instanceof PersonaConfigOverlayComponent)) throw new Error("Personality editor did not restore");
+		expect(active.navigationSnapshot().dirty).toBe(true);
+		const saved = until(() => !active.navigationSnapshot().dirty);
+		active.handleInput("s");
+		await saved;
+		const written = (scope: "project" | "session") =>
+			settings.readScopeValue(cfgCustomPersonalities, scope) as Record<string, string> | undefined;
+		expect(written("project")).toEqual(before.project as Record<string, string> | undefined);
+		expect(written("session")?.["generated-persona"]).toBe("Generated session personality.");
+		expect(h.status).toContain(t("overlaysModel.personaConfig.historyGeneratedDraft"));
+	} finally {
+		generation.mockRestore();
+		settings.writeScopeValue(cfgCustomPersonalities, before.project, "project");
+		settings.writeScopeValue(cfgCustomPersonalities, before.session, "session");
+		await settings.flush();
+	}
 });
 
 describe("plugin picker controller", () => {

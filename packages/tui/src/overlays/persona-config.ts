@@ -206,6 +206,11 @@ interface PersonaListState {
 
 interface PersonaNavigationSnapshot {
 	context: PersonaNavigationContext;
+	/** Editor variant and scope the doc was read from; a snapshot never restores into another. */
+	variant: PersonaConfigVariant;
+	scope: string | undefined;
+	/** Pending generated draft, pinned to the editor that produced it until saved or discarded. */
+	generatedDraft: number | undefined;
 	doc: PersonaConfigDoc;
 	dirty: boolean;
 	previewScroll: number;
@@ -213,6 +218,8 @@ interface PersonaNavigationSnapshot {
 	lists: [string, PersonaListState][];
 	content: unknown;
 }
+
+let generatedDraftSerial = 0;
 
 export class PersonaConfigOverlayComponent implements Component {
 	#tui: TUI;
@@ -248,6 +255,8 @@ export class PersonaConfigOverlayComponent implements Component {
 	#yankedPersonality?: PersonaConfigEntry;
 	/** Mounted over the current page; never a history page, so open and cancel record no visit. */
 	#author: AuthorGeneration<string> | undefined;
+	/** Unsaved generated draft: history cannot leave or rewind it, and Save keeps the scope it was generated for. */
+	#generatedDraft: number | undefined;
 	onNavigationVisit?: (page: string, previousSnapshot: unknown) => void;
 
 	#bodyRowsLast = 3;
@@ -490,6 +499,7 @@ export class PersonaConfigOverlayComponent implements Component {
 					message => {
 						this.#saving = false;
 						this.#dirty = false;
+						this.#generatedDraft = undefined;
 						this.#showList(active instanceof SelectList ? active.getSelectedItem()?.value : undefined);
 						this.#flash(message, "success");
 					},
@@ -931,6 +941,7 @@ export class PersonaConfigOverlayComponent implements Component {
 				this.#saving = false;
 				for (const entry of this.#doc.entries) if (!entry.builtin) entry.originalName = entry.name;
 				this.#dirty = false;
+				this.#generatedDraft = undefined;
 				reshow();
 				this.#flash(message, "success");
 			},
@@ -1170,10 +1181,13 @@ export class PersonaConfigOverlayComponent implements Component {
 	#destination(): string {
 		if (this.#deps.variant === "persona") return t("overlaysModel.personaConfig.destinationPersona");
 		if (this.#deps.variant === "live") return t("overlaysModel.personaConfig.destinationLive");
-		const scope = this.#cb.editingScope?.() ?? "project";
 		return t("overlaysModel.personaConfig.destinationPersonality", {
-			scope: t(`overlaysModel.controller.scope.${scope === "global" ? "user" : scope}`),
+			scope: this.#scopeName(this.#cb.editingScope?.() ?? "project"),
 		});
+	}
+
+	#scopeName(scope: string): string {
+		return t(`overlaysModel.controller.scope.${scope === "global" ? "user" : scope}`);
 	}
 
 	#openAuthor(): void {
@@ -1196,6 +1210,7 @@ export class PersonaConfigOverlayComponent implements Component {
 			},
 			onResult: content => {
 				this.#author = undefined;
+				this.#generatedDraft = ++generatedDraftSerial;
 				const fresh = this.#deps.newEntrySources?.();
 				this.#doc.entries.push({
 					name: this.#uniqueName("generated-persona"),
@@ -1638,9 +1653,46 @@ export class PersonaConfigOverlayComponent implements Component {
 		);
 	}
 
+	/**
+	 * A pending generated draft may move only between pages showing that same draft; never leave or rewind it.
+	 * A snapshot of a draft that was since saved or discarded is never restorable.
+	 */
+	menuHistoryBlockedReason(snapshot: unknown): string | undefined {
+		const state =
+			typeof snapshot === "object" && snapshot !== null ? (snapshot as PersonaNavigationSnapshot) : undefined;
+		const otherScope = state && this.#otherScopeReason(state);
+		if (otherScope) return otherScope;
+		if (state?.generatedDraft !== undefined && state.generatedDraft !== this.#generatedDraft)
+			return t("overlaysModel.personaConfig.historyRetiredDraft");
+		if (this.#generatedDraft === undefined) return undefined;
+		if (
+			state?.generatedDraft === this.#generatedDraft &&
+			state.dirty === this.#dirty &&
+			Bun.deepEquals(state.doc, this.#doc)
+		)
+			return undefined;
+		return t("overlaysModel.personaConfig.historyGeneratedDraft");
+	}
+
+	onMenuHistoryBlocked(reason: string): void {
+		this.#flash(reason);
+	}
+
+	/** Keep /persona and /live configure history separate even though they share a menu kind. */
+	#otherScopeReason(state: PersonaNavigationSnapshot): string | undefined {
+		if (state.variant !== this.#deps.variant) return t("overlaysModel.personaConfig.historyOtherEditor");
+		if (state.scope === this.#cb.editingScope?.()) return undefined;
+		return state.scope === undefined
+			? t("overlaysModel.personaConfig.historyOtherEditor")
+			: t("overlaysModel.personaConfig.historyOtherScope", { scope: this.#scopeName(state.scope) });
+	}
+
 	navigationSnapshot(): PersonaNavigationSnapshot {
 		return {
 			context: structuredClone(this.#navigationContext),
+			variant: this.#deps.variant,
+			scope: this.#cb.editingScope?.(),
+			generatedDraft: this.#generatedDraft,
 			doc: structuredClone(this.#doc),
 			dirty: this.#dirty,
 			previewScroll: this.#previewScroll,
@@ -1660,10 +1712,17 @@ export class PersonaConfigOverlayComponent implements Component {
 		if (typeof snapshot !== "object" || snapshot === null) return;
 		const state = snapshot as PersonaNavigationSnapshot;
 		if (!state.context || !state.doc || !Array.isArray(state.doc.entries)) return;
+		// Same guard as the history preflight: no cross-scope restore, no retired or rewound generated draft.
+		const blocked = this.menuHistoryBlockedReason(state);
+		if (blocked) {
+			this.#flash(blocked);
+			return;
+		}
 		this.#restoringNavigation = true;
 		this.#keys.reset();
 		try {
 			this.#doc = structuredClone(state.doc);
+			this.#generatedDraft = state.generatedDraft;
 			this.#listStates.clear();
 			for (const [key, value] of state.lists ?? []) this.#listStates.set(key, structuredClone(value));
 			this.#dirty = state.dirty;

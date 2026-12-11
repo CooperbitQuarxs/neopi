@@ -259,6 +259,43 @@ describe("AgentsHub author adapter", () => {
 		expect(hub.blocksMenuHistory).toBe(true);
 		hub.dispose();
 	});
+
+	test("SGR clicks reach the mounted author panel's rows while clicks outside it stay blocked", async () => {
+		const requests: unknown[] = [];
+		const { hub, strip } = await createHub(new TestSettings(), {
+			editor: {
+				author,
+				tools: [],
+				listAdvisors: async () => [],
+				parse: raw => JSON.parse(raw),
+				serialize: definition => JSON.stringify(definition),
+				generate: request => {
+					requests.push(request);
+					return Promise.withResolvers<{ fields: { description: string } }>().promise;
+				},
+			},
+		});
+		hub.handleInput("\t");
+		hub.handleInput("R");
+		const at = (label: string) => {
+			const rendered = hub.render(120).map(line => line.replace(ANSI_PATTERN, ""));
+			const y = rendered.findIndex(line => line.includes(label));
+			expect(y).toBeGreaterThan(0);
+			return { x: rendered[y]!.indexOf(label), y };
+		};
+		const click = ({ x, y }: { x: number; y: number }) => {
+			hub.handleInput(`\x1b[<0;${x + 1};${y + 1}M`);
+			hub.handleInput(`\x1b[<0;${x + 1};${y + 1}m`);
+		};
+		// The panel fills the editor; its frame border on the Generate row lies outside the panel and stays inert.
+		const generate = at("Generate with Agent author");
+		click({ x: 0, y: generate.y });
+		expect(strip()).toContain("Generate with Agent author");
+		expect(requests).toEqual([]);
+		click(generate);
+		expect(requests).toMatchObject([{ target: "name", authorTarget: { kind: "role" } }]);
+		hub.dispose();
+	});
 });
 
 describe("AgentsHub configuration strips", () => {
