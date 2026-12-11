@@ -25,6 +25,9 @@ import type {
 /** Default bind. Loopback-only — front with reverse proxy for remote access. */
 export const DEFAULT_AUTH_GATEWAY_BIND = "127.0.0.1:4000";
 
+/** Protocol identity advertised by the live gateway's health endpoint. */
+export const AUTH_GATEWAY_HEALTH_SERVICE = "neopi-auth-gateway";
+
 /** Gateway-private selector. It is consumed server-side, never forwarded to providers. */
 export const NEOPROXY_CREDENTIAL_HEADER = "x-neopi-credential-id";
 
@@ -73,7 +76,7 @@ export interface AuthGatewayParsedRequestOptions {
 
 	// ── Tools ─────────────────────────────────────────────────────────────
 	toolChoice?: AuthGatewayToolChoice;
-	/** OpenAI `parallel_tool_calls`. */
+	/** OpenAI `parallel_tool_calls` or the inverse of Anthropic `disable_parallel_tool_use`. */
 	parallelToolCalls?: boolean;
 	/** OpenAI Responses fields requested in the response payload. */
 	include?: OpenAIResponseInclude[];
@@ -110,8 +113,6 @@ export interface AuthGatewayParsedRequestOptions {
 	cacheRetention?: CacheRetention;
 	/** OpenAI Responses `prompt_cache_key`; also seeds provider routing when no separate session id exists. */
 	promptCacheKey?: string;
-	/** OpenAI Responses `previous_response_id` for response chaining. */
-	previousResponseId?: string;
 	/** OpenAI / abuse-tracking `user` field. */
 	user?: string;
 
@@ -200,6 +201,8 @@ export interface AuthGatewayServerHandle {
 	 * the next request on; a request already in flight keeps the models and
 	 * accounts it was admitted with, retries included, until it finishes.
 	 * Throws, changing nothing, when the table is invalid. Turns bearer auth on.
+	 * `undefined` suspends scoped admission until a valid roster is loaded;
+	 * it does not retire the last valid roster or erase its accounting.
 	 */
-	setClients(clients: readonly AuthGatewayClient[]): void;
+	setClients(clients: readonly AuthGatewayClient[] | undefined): void;
 }

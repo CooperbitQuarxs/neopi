@@ -133,6 +133,23 @@ describe("registry model fact projection", () => {
 		expect(model.input).toEqual(["text"]);
 	});
 
+	test("adds override-only rows to a generic provider named proxy", async () => {
+		const configPath = path.join(dir, "models.yml");
+		await Bun.write(
+			configPath,
+			JSON.stringify({
+				providers: { proxy: { baseUrl: "https://generic.invalid/v1", auth: "none", discovery: { type: "proxy" } } },
+			}),
+		);
+		const settings = Settings.isolated();
+		cfgModelFactsEnabled.set(settings, true);
+		cfgModelFactsSources.set(settings, []);
+		cfgModelFactsOverrides.set(settings, { "proxy/manual-model": { contextWindow: 12_345 } });
+		const registry = new ModelRegistry(auth, configPath, { settings, cacheDbPath: path.join(dir, "models.db") });
+		await registry.reapplyModelPolicies();
+		expect(registry.find("proxy", "manual-model")).toMatchObject({ contextWindow: 12_345 });
+	});
+
 	for (const reasoning of [false, true]) {
 		test(`preserves paired nightly compat snapshots without resolved facts, reasoning ${reasoning}`, async () => {
 			const id = "unknown-hunt-model";

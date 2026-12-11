@@ -75,12 +75,14 @@ describe.skipIf(process.platform === "win32")("resume picker across git worktree
 
 	/** The resume picker's full scan for `cwd`. */
 	async function pickerSessions(cwd: string, worktreeScope?: "directory" | "repo"): Promise<SessionInfo[]> {
-		return (await SessionManager.listForPicker(cwd, undefined, undefined, worktreeScope)).complete;
+		const listing = await SessionManager.listForPicker(cwd, undefined, undefined, worktreeScope);
+		return (await listing.complete).sessions;
 	}
 
 	/** The all-projects resume picker's full scan. */
 	async function allPickerSessions(): Promise<SessionInfo[]> {
-		return (await SessionManager.listAllForPicker()).complete;
+		const listing = await SessionManager.listAllForPicker();
+		return (await listing.complete).sessions;
 	}
 
 	/** Runs `/wt`'s worktree creation and session move for a fresh session in `repo`. */

@@ -6,6 +6,7 @@ import { appendInlineArgsFallback, templateUsesInlineArgPlaceholders } from "../
 import type { SlashCommand } from "../discovery";
 import { loadCapability } from "../discovery";
 import { getEmbeddedCommandTemplates } from "../task/commands";
+import { readSlashCommandTags } from "../slash-commands/helpers/parse";
 import { parseCommandArgs, substituteArgs } from "../utils/command-args";
 
 export type SlashCommandSource = "extension" | "prompt" | "skill";
@@ -28,6 +29,7 @@ export type { BuiltinSlashCommand, SubcommandDef } from "../slash-commands/types
 export interface FileSlashCommand {
 	name: string;
 	description: string;
+	tags?: readonly string[];
 	/** Argument hint from `argument-hint`/`argumentHint` frontmatter, shown as inline ghost text. */
 	argumentHint?: string;
 	/** Explicit `argument-completions` frontmatter; independent of the display hint. */
@@ -45,6 +47,7 @@ export interface FileSlashCommand {
 
 interface ParsedCommandTemplate {
 	description: string;
+	tags?: readonly string[];
 	body: string;
 	argumentHint?: string;
 	argumentCompletions?: FileSlashCommand["argumentCompletions"];
@@ -73,7 +76,14 @@ function parseCommandTemplate(
 
 	const argumentCompletions =
 		frontmatter.argumentCompletions === "deck-active-tasks" ? "deck-active-tasks" : undefined;
-	return { description, body, argumentHint, argumentCompletions, side: frontmatter.side === true };
+	return {
+		description,
+		tags: readSlashCommandTags(frontmatter),
+		body,
+		argumentHint,
+		argumentCompletions,
+		side: frontmatter.side === true,
+	};
 }
 
 export interface LoadSlashCommandsOptions {
@@ -108,7 +118,7 @@ export async function loadSlashCommands(options: LoadSlashCommandsOptions = {}):
 			if (error instanceof FrontmatterSidecarError && level !== "fatal") continue;
 			throw error;
 		}
-		const { description, body, argumentHint, argumentCompletions, side } = parsed;
+		const { description, tags, body, argumentHint, argumentCompletions, side } = parsed;
 
 		// Format source label: "via ProviderName Level"
 		const capitalizedLevel = cmd.level.charAt(0).toUpperCase() + cmd.level.slice(1);
@@ -117,6 +127,7 @@ export async function loadSlashCommands(options: LoadSlashCommandsOptions = {}):
 		fileCommands.push({
 			name: cmd.name,
 			description,
+			tags,
 			argumentHint: cmd.argumentHint ?? argumentHint,
 			...(argumentCompletions ? { argumentCompletions } : {}),
 			content: body,
@@ -131,13 +142,14 @@ export async function loadSlashCommands(options: LoadSlashCommandsOptions = {}):
 		const name = cmd.name.replace(/\.md$/, "");
 		if (seenNames.has(name)) continue;
 
-		const { description, body, argumentHint, argumentCompletions, side } = parseCommandTemplate(cmd.content, {
+		const { description, tags, body, argumentHint, argumentCompletions, side } = parseCommandTemplate(cmd.content, {
 			source: `embedded:${cmd.name}`,
 			level: "fatal",
 		});
 		fileCommands.push({
 			name,
 			description,
+			tags,
 			argumentHint,
 			...(argumentCompletions ? { argumentCompletions } : {}),
 			content: body,

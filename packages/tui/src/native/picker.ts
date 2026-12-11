@@ -22,7 +22,9 @@ import type { KeyName } from "../key-hint-format";
 import { getKeybindings, type Keybinding } from "../keybindings";
 import type { Input } from "../components/input";
 import type { SelectItem, SelectList } from "../components/select-list";
-import { col, node } from "./describe";
+import { type ListState, pickerListState } from "../components/list-state";
+import { provenanceColor, provenanceGlyph } from "../theme/provenance";
+import { col, node, span } from "./describe";
 import type { NativeChild, NativeNode, NativeUiEvent } from "./node";
 
 /** The picker sheet; `preview` children fill its preview pane. */
@@ -258,12 +260,16 @@ export function selectListPicker(list: SelectList, o: SelectPickerOptions): TspP
 	const view = list.pickerView();
 	const items: TspPickerItem[] = view.items.map(item => ({
 		id: item.value,
-		label: item.label,
+		label: item.provenance
+			? [span(item.label), span(` ${provenanceGlyph(item.provenance)}`, provenanceColor(item.provenance))]
+			: item.label,
 		...(item.description ? { detail: item.description } : {}),
 		...(item.disabled ? { disabled: true as const } : {}),
 		...o.decorate?.(item),
 	}));
 	const pending = view.pending === null ? undefined : view.items.find(item => item.value === view.pending);
+	const selected = list.getSelectedItem();
+	const hasTarget = selected !== null && !selected.disabled;
 	return {
 		title: o.title,
 		...(o.subtitle ? { subtitle: o.subtitle } : {}),
@@ -279,8 +285,11 @@ export function selectListPicker(list: SelectList, o: SelectPickerOptions): TspP
 		selected: view.selected,
 		...(o.current ? { current: o.current } : {}),
 		...(o.columns ? { columns: o.columns } : {}),
+		...pickerListState(list.listState()),
 		actions: [
-			pickerAction("confirm", o.confirm ?? t("tui.picker.select"), "enter", { primary: true }),
+			...(hasTarget
+				? [pickerAction("confirm", o.confirm ?? t("tui.picker.select"), "enter", { primary: true })]
+				: []),
 			{
 				...CLOSE_ACTION,
 				label: list.filterFocused
@@ -322,12 +331,13 @@ export function routeSelectListPicker(list: SelectList, event: NativeUiEvent, ke
 		return false;
 	}
 	const index = view.items.findIndex(item => item.value === ev.item);
-	if (index < 0) return false;
+	const item = view.items[index];
+	if (!item || item.disabled) return false;
 	if (ev.kind === "activate") {
 		list.clickItem(index);
 	} else {
 		list.setSelectedIndex(index);
-		list.onSelectionChange?.(view.items[index]!);
+		list.onSelectionChange?.(item);
 	}
 	return true;
 }
@@ -347,6 +357,7 @@ export class SelectListSheet {
 				readonly pending: string | null;
 				readonly query: string;
 				readonly cursor: number;
+				readonly status: ListState | undefined;
 				readonly focused: boolean;
 				readonly locale: Locale;
 				readonly node: NativeNode;
@@ -373,6 +384,7 @@ export class SelectListSheet {
 
 	describe(): NativeNode {
 		const view = this.list.pickerView();
+		const status = this.list.listState();
 		const memo = this.#memo;
 		if (
 			memo !== undefined &&
@@ -381,6 +393,8 @@ export class SelectListSheet {
 			memo.pending === view.pending &&
 			memo.query === view.query &&
 			memo.cursor === view.cursor &&
+			memo.status?.kind === status?.kind &&
+			memo.status?.text === status?.text &&
 			memo.locale === getLocale() &&
 			memo.focused === this.list.filterFocused
 		) {
@@ -388,7 +402,7 @@ export class SelectListSheet {
 		}
 		const props = selectListPicker(this.list, this.#options());
 		const result = this.#docked ? dockedPicker(props) : picker(props);
-		this.#memo = { ...view, focused: this.list.filterFocused, locale: getLocale(), node: result };
+		this.#memo = { ...view, status, focused: this.list.filterFocused, locale: getLocale(), node: result };
 		return result;
 	}
 

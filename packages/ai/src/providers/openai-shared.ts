@@ -511,6 +511,7 @@ export function applyProviderReportedCost(model: Pick<Model, "provider">, usage:
 		}
 	}
 	if (typeof reportedCost !== "number" || !Number.isFinite(reportedCost) || reportedCost < 0) return;
+	usage.billedUsd = reportedCost;
 
 	const estimatedCost = usage.cost.total;
 	if (Number.isFinite(estimatedCost) && estimatedCost > 0) {
@@ -2805,7 +2806,11 @@ export function convertResponsesAssistantMessage<TApi extends Api>(
 			const messageItem: ResponsesReplayAssistantMessage = {
 				type: "message",
 				role: "assistant",
-				content: [{ type: "output_text", text: block.text.toWellFormed(), annotations: [] }],
+				content: block.refusalParts?.map(part =>
+					part.type === "refusal"
+						? { type: "refusal" as const, refusal: part.refusal.toWellFormed() }
+						: { type: "output_text" as const, text: part.text.toWellFormed(), annotations: [] },
+				) ?? [{ type: "output_text", text: block.text.toWellFormed(), annotations: [] }],
 				status: "completed",
 				...(msgId ? { id: msgId } : {}),
 				...(parsedSignature?.phase ? { phase: parsedSignature.phase } : {}),
@@ -3323,7 +3328,13 @@ export function appendMessageTextDelta(
 	} else {
 		lastPart.refusal = (optionalResponsesText(lastPart.refusal, "refusal") ?? "") + delta;
 	}
-	stream.push({ type: "text_delta", contentIndex, delta, partial: output });
+	stream.push({
+		type: "text_delta",
+		contentIndex,
+		delta,
+		partial: output,
+		refusal: partType === "refusal" ? true : undefined,
+	});
 }
 
 /** Recover text omitted from delta frames without replaying an already streamed prefix. */
@@ -3358,6 +3369,16 @@ function applyMessageTextDone(
 export function finalizeMessageText(item: ResponseOutputMessage, streamedText: string): string {
 	if (!item.content?.length) return streamedText || "";
 	return item.content.map(part => (part.type === "output_text" ? (part.text ?? "") : (part.refusal ?? ""))).join("");
+}
+
+/** Keep refusal identity without changing the text that existing transcript/UI consumers see. */
+export function captureMessageRefusalParts(item: ResponseOutputMessage, block: TextContent): void {
+	if (!item.content?.some(part => part.type === "refusal")) return;
+	block.refusalParts = item.content.map(part =>
+		part.type === "refusal"
+			? { type: "refusal", refusal: part.refusal ?? "" }
+			: { type: "output_text", text: part.text ?? "", annotations: [] },
+	);
 }
 export const JUICE_EFFORT_MAP: Record<string, number> = {
 	none: 0,
@@ -3440,6 +3461,7 @@ function getOpenAIResponsesTerminalEvent(event: ResponseStreamEvent): OpenAIResp
 }
 
 export interface ProcessResponsesStreamOptions {
+	onReportedUsage?: () => void;
 	onFirstToken?: () => void;
 	onOutputItemDone?: (item: ResponseOutputItem) => void;
 	/**
@@ -3985,6 +4007,12 @@ export async function processResponsesStream<TApi extends Api>(
 					pushContentBlock(synthesized);
 					contentIndex = output.content.length - 1;
 				}
+				const target = output.content[contentIndex];
+				if (target?.type === "text")
+					captureMessageRefusalParts(
+						item.content?.length ? item : ((entry?.item as ResponseOutputMessage | undefined) ?? item),
+						target,
+					);
 				stream.push({ type: "text_end", contentIndex, content: text, partial: output });
 				closeOpenItem(event.output_index, item.id, entry);
 			} else if (item.type === "function_call") {
@@ -4104,15 +4132,7 @@ export async function processResponsesStream<TApi extends Api>(
 			if (response?.id) {
 				output.responseId = response.id;
 			}
-			populateResponsesUsageFromResponse(output, response?.usage);
-			calculateCost(model, output.usage, output.timestamp);
-			applyProviderReportedCost(model, output.usage, response?.usage);
-			output.serviceTier = applyOpenAIResponsesServiceTierCost(
-				model,
-				output.usage,
-				(response as { service_tier?: unknown } | undefined)?.service_tier,
-				options?.requestServiceTier,
-			);
+			applyOpenAIResponsesTerminalUsage(output, model, response, options);
 			output.stopReason = mapOpenAIResponsesStopReason(response?.status);
 			const nativeError = getNativeFinishReasonError(
 				(response as { native_finish_reason?: unknown } | undefined)?.native_finish_reason,
@@ -4124,12 +4144,13 @@ export async function processResponsesStream<TApi extends Api>(
 				);
 			}
 			if (response?.status === "failed" || response?.status === "cancelled") {
-				throwOpenAIResponsesEventError(event, output, model.provider);
+				throwOpenAIResponsesEventError(event, output, model, options);
 			}
 			if (response?.status === "incomplete" && response.incomplete_details?.reason === "content_filter") {
 				// A content-filtered turn is a failure, not a token-cap truncation —
 				// mapping it to "length" would route the agent loop into "shorten your
 				// output" recovery against a filtered prompt.
+				output.stopDetails = { type: "content_filter" };
 				throw new AIError.ProviderResponseError("incomplete: content_filter", {
 					provider: model.provider,
 					kind: "content-blocked",
@@ -4157,10 +4178,8 @@ export async function processResponsesStream<TApi extends Api>(
 			// Breaking unwinds the iterator chain (the consumer's `.return()`
 			// reaches the SDK stream), actively releasing the connection.
 			break;
-		} else if (event.type === "error") {
-			throwOpenAIResponsesEventError(event, output, model.provider);
-		} else if (event.type === "response.failed") {
-			throwOpenAIResponsesEventError(event, output, model.provider);
+		} else if (event.type === "error" || event.type === "response.failed") {
+			throwOpenAIResponsesEventError(event, output, model, options);
 		}
 	}
 }
@@ -4710,11 +4729,32 @@ export function isOpenAIResponsesRefusedEncryptedReasoningError(error: unknown):
 	);
 }
 
+/** Normalize and price a terminal provider report before a retry can reset the message. */
+function applyOpenAIResponsesTerminalUsage(
+	output: AssistantMessage,
+	model: Model,
+	response: Partial<OpenAIResponse> | undefined,
+	options: ProcessResponsesStreamOptions | undefined,
+): void {
+	const usage = response?.usage;
+	populateResponsesUsageFromResponse(output, usage);
+	calculateCost(model, output.usage, output.timestamp);
+	applyProviderReportedCost(model, output.usage, usage);
+	output.serviceTier = applyOpenAIResponsesServiceTierCost(
+		model,
+		output.usage,
+		(response as { service_tier?: unknown } | undefined)?.service_tier,
+		options?.requestServiceTier,
+	);
+	if (usage) options?.onReportedUsage?.();
+}
+
 /** Preserve one error/usage mapping for ordinary processing and pre-generation validation negotiation. */
 export function throwOpenAIResponsesEventError(
 	event: ResponseStreamEvent,
 	output: AssistantMessage,
-	provider: string,
+	model: Model,
+	options?: ProcessResponsesStreamOptions,
 ): never {
 	const envelope = event as unknown as Record<string, unknown>;
 	if (event.type === "error") {
@@ -4723,11 +4763,13 @@ export function throwOpenAIResponsesEventError(
 		if (inBand) throw inBand;
 		throw new AIError.ProviderResponseError(
 			`Error Code ${error.code ?? "unknown"}: ${error.message ?? "no message"}`,
-			{ provider, kind: "output" },
+			{ provider: model.provider, kind: "output" },
 		);
 	}
 	const response = isRecord(envelope.response) ? envelope.response : undefined;
-	if (event.type === "response.failed") populateResponsesUsageFromResponse(output, event.response?.usage);
+	if (event.type === "response.failed" && event.response?.usage) {
+		applyOpenAIResponsesTerminalUsage(output, model, event.response, options);
+	}
 	const statusDetails = isRecord(response?.status_details) ? response.status_details : undefined;
 	const error = isRecord(response?.error)
 		? response.error
@@ -4746,5 +4788,5 @@ export function throwOpenAIResponsesEventError(
 				  statusDetails.reason.length > 0
 				? `status_details: ${statusDetails.reason}`
 				: "Unknown error (no error details in response)";
-	throw new AIError.ProviderResponseError(message, { provider, kind: "output" });
+	throw new AIError.ProviderResponseError(message, { provider: model.provider, kind: "output" });
 }

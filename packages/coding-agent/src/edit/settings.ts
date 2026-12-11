@@ -77,7 +77,8 @@ export const cfgEditFuzzyMatch = register({
 		tab: "files",
 		group: "Editing",
 		label: "Fuzzy Match",
-		description: "Accept high-confidence fuzzy matches for whitespace differences",
+		description:
+			"Allow fuzzy matches in replace and patch when exact matching fails. Patch still normalizes some text with this off.",
 	},
 });
 
@@ -96,7 +97,8 @@ export const cfgEditFuzzyThreshold = register({
 		tab: "files",
 		group: "Editing",
 		label: "Fuzzy Match Threshold",
-		description: "Similarity threshold (0-1) for accepting fuzzy matches",
+		description:
+			"Similarity from 0 to 1 for fuzzy matching in replace and some patch edits. Higher is stricter, but patch can retry at 0.92.",
 		options: [
 			{ value: "0.85", label: "0.85", description: "Lenient" },
 			{ value: "0.90", label: "0.90", description: "Moderate" },
@@ -126,7 +128,8 @@ export const cfgEditRecoverInlineEdits = register({
 		tab: "files",
 		group: "Editing",
 		label: "Recover Inline Edit Payloads",
-		description: "Execute edit payloads the model emits as plain text by converting them into edit tool calls",
+		description:
+			"In Sloppy mode, convert a valid Sloppy edit in a normally finished reply with no tool calls into an edit call. Normal validation and approval still apply.",
 	},
 });
 
@@ -162,7 +165,8 @@ export const cfgEditBlackboxEnabled = register({
 		tab: "files",
 		group: "Editing",
 		label: "Record Parse Regressions",
-		description: "Append full before/after source when an edit introduces an AST parse failure",
+		description:
+			"When an existing file stops parsing after an edit, save full before/after source and edit details to edit-blackbox.jsonl in the agent folder. Skip large files; Off keeps logs.",
 	},
 });
 
@@ -175,6 +179,6 @@ export const cfgEditAutoRepairEnabled = register({
 		group: "Editing",
 		label: "Auto-Repair Parse Regressions",
 		description:
-			"When an edit breaks a file's AST parse, ask the smol model to fix the broken region (validated by re-parse; falls back to a warning)",
+			"Send before/after snippets of a detected parse break to smol. Calls may cost money; prompts and replies may be saved. Skip large files; apply only non-reverts that parse.",
 	},
 });

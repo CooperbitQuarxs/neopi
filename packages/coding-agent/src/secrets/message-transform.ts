@@ -8,6 +8,7 @@ import type {
 	ProviderPayload,
 	TextContent,
 } from "@oh-my-pi/pi-ai";
+import { mapAssistantText } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import type { SessionContext } from "../session/session-context";
 import { getMessageEntryId, setMessageEntryId } from "../session/message-entry-ids";
@@ -88,10 +89,9 @@ export function deobfuscateAssistantContent(
 	let changed = false;
 	const result = content.map((block): AssistantMessage["content"][number] => {
 		if (block.type === "text") {
-			const text = deob(block.text);
-			if (text === block.text) return block;
-			changed = true;
-			return { ...block, text };
+			const text = mapAssistantText(block, deob);
+			if (text !== block) changed = true;
+			return text;
 		}
 
 		if (block.type === "toolCall") {
@@ -569,10 +569,9 @@ function obfuscateAssistantContentForReplay(
 	let changed = false;
 	const result = content.map((block): AssistantMessage["content"][number] => {
 		if (block.type === "text") {
-			const text = obfuscate(block.text);
-			if (text === block.text) return block;
-			changed = true;
-			return { ...block, text };
+			const text = mapAssistantText(block, obfuscate);
+			if (text !== block) changed = true;
+			return text;
 		}
 		if (block.type === "thinking") {
 			const thinking = obfuscate(block.thinking);

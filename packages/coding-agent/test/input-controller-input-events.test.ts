@@ -21,9 +21,10 @@ import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import type { BlobPutOptions, BlobPutResult } from "@oh-my-pi/pi-coding-agent/session/blob-store";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { lookupBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
+import { CombinedAutocompleteProvider } from "@oh-my-pi/pi-tui/autocomplete";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { getLocale, setLocale } from "@oh-my-pi/pi-utils/i18n";
 
 const ENTER = "\r";
 const FOLLOW_UP = "\x1b[13;5u";
@@ -106,8 +107,7 @@ async function createHarness(factory: ExtensionFactory) {
 		compactionQueuedMessages: [],
 		skillCommands: new Map<string, Skill>(),
 		fileSlashCommands: new Set<string>(),
-		isKnownSlashCommand: (text: string) =>
-			lookupBuiltinSlashCommand(text.slice(1).split(/\s|:/, 1)[0] ?? "") !== undefined,
+		slashCommandNames: new Set<string>(),
 		locallySubmittedUserSignatures: new Set<string>(),
 		mcpTestEscapeHandlers: new Set<() => void>(),
 		isBashMode: false,
@@ -127,6 +127,7 @@ async function createHarness(factory: ExtensionFactory) {
 		syncIdleMaintenanceView: vi.fn(),
 		flushPendingBashComponents: vi.fn(),
 		showStatus: vi.fn(),
+		showWarning: vi.fn(),
 		showError: vi.fn(),
 		handleClearCommand: vi.fn(),
 		resetDisplayAfterAppearanceRefresh: vi.fn(),
@@ -136,6 +137,7 @@ async function createHarness(factory: ExtensionFactory) {
 		isGuidedGoalInterviewActive: () => false,
 	} as unknown as InteractiveModeContext;
 	const helpers = new UiHelpers(ctx);
+	ctx.isKnownSlashCommand = text => helpers.isKnownSlashCommand(text);
 	ctx.queueCompactionMessage = (text, mode, images, options) =>
 		helpers.queueCompactionMessage(text, mode, images, options);
 	const controller = new InputController(ctx);
@@ -220,6 +222,102 @@ describe("interactive native input ingress", () => {
 			}
 		});
 	}
+
+	it("Ctrl+Enter loads a deferred extension before checking its exact command against catalog tags", async () => {
+		const h = await createHarness(() => {});
+		const authStorage = await AuthStorage.create(":memory:");
+		const mock = createMockModel({ handler: { content: ["unexpected model turn"] } });
+		const session = new AgentSession({
+			agent: new Agent({
+				initialState: { model: mock.model, systemPrompt: ["Test"], tools: [] },
+				streamFn: mock.stream,
+			}),
+			sessionManager: h.ctx.sessionManager,
+			settings: Settings.isolated({}),
+			modelRegistry: new ModelRegistry(authStorage),
+			extensionRunner: h.runner,
+		});
+		const command = vi.fn(async (_args: string) => {});
+		const previous = getLocale();
+		setLocale("en");
+		h.ctx.session = session;
+		session.setDeferredExtensionLoader(async () => {
+			const extension = await loadExtensionFromFactory(
+				pi => pi.registerCommand("sprache", { handler: command }),
+				process.cwd(),
+				new EventBus(),
+				new ExtensionRuntime(),
+				"deferred-language-command-test",
+			);
+			await h.runner.addExtensions([extension]);
+		});
+		try {
+			h.editor.setText("/sprache extension argument");
+			await h.pressSubmit(FOLLOW_UP);
+			expect(command).toHaveBeenCalledWith("extension argument", expect.anything());
+			expect(h.ctx.showWarning).not.toHaveBeenCalled();
+		} finally {
+			setLocale(previous);
+			await session.dispose();
+			authStorage.close();
+		}
+	});
+
+	it("Ctrl+Enter warns on a tag produced by a hook and restores the submission beside newer input", async () => {
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const h = await createHarness(pi => {
+			pi.on("input", async () => {
+				entered.resolve();
+				await release.promise;
+				return { text: "/idioma es" };
+			});
+		});
+		const previous = getLocale();
+		setLocale("en");
+		try {
+			h.draftWithImage();
+			const submitting = h.pressSubmit(FOLLOW_UP);
+			await entered.promise;
+			h.draftWithImage("keep newer [Image #1]", newerImage, "local://newer.jpg");
+			release.resolve();
+			await submitting;
+			expect(h.ctx.showWarning).toHaveBeenCalledWith(expect.stringContaining("Did you mean /language es?"));
+			expect(h.prompt).not.toHaveBeenCalled();
+			expect(h.editor.getExpandedText()).toBe("original [Image #2]\n\nkeep newer [Image #1]");
+			expect(h.editor.pendingImages).toEqual([newerImage, originalImage]);
+		} finally {
+			release.resolve();
+			setLocale(previous);
+		}
+	});
+
+	it("Ctrl+Enter twice on a bare tag with the popup open sends prose only after the warning", async () => {
+		const h = await createHarness(() => {});
+		const previous = getLocale();
+		setLocale("en");
+		try {
+			h.editor.setAutocompleteProvider(new CombinedAutocompleteProvider([{ name: "language", tags: ["idioma"] }]));
+			const shown = Promise.withResolvers<void>();
+			h.editor.onAutocompleteUpdate = () => {
+				if (h.editor.isShowingAutocomplete()) shown.resolve();
+			};
+			h.editor.handleInput("/idioma");
+			await shown.promise;
+			await h.pressSubmit(FOLLOW_UP);
+			const followUpKeys = h.ctx.keybindings.getDisplayString("app.message.followUp");
+			expect(h.ctx.showWarning).toHaveBeenCalledWith(
+				`Unknown command /idioma. Did you mean /language? Press ${followUpKeys} again to send it as a message.`,
+			);
+			expect(h.prompt).not.toHaveBeenCalled();
+			expect(h.editor.getText()).toBe("/idioma");
+			await h.pressSubmit(FOLLOW_UP);
+			expect(h.prompt.mock.calls).toEqual([["/idioma", { streamingBehavior: "followUp", images: undefined }]]);
+			expect(h.ctx.showWarning).toHaveBeenCalledTimes(1);
+		} finally {
+			setLocale(previous);
+		}
+	});
 
 	it("Ctrl+Enter chains partial text/image transforms and restores materialized images after rejection", async () => {
 		const seen: InputEvent[] = [];

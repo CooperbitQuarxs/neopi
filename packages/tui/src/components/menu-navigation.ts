@@ -131,6 +131,8 @@ export interface MenuSearchState {
 
 export interface MenuSearchTheme {
 	muted(text: string): string;
+	/** Disable when the surrounding list already renders its diagnostic. */
+	showRegexError?: boolean;
 }
 
 let menuSearchVimMode = false;
@@ -261,24 +263,29 @@ export class MenuSearchField {
 		return "edited";
 	}
 
-	render(width: number, theme: MenuSearchTheme): string {
+	render(width: number, theme: MenuSearchTheme, options?: { showKeyHints?: boolean }): string {
 		const columns = Math.max(0, Math.trunc(width));
-		if (!this.focused && this.value.length === 0)
+		const showKeyHints = options?.showKeyHints !== false;
+		if (showKeyHints && !this.focused && this.value.length === 0)
 			return theme.muted(truncateToWidth(t("tui.components.search.placeholder"), columns));
 		const prefix = t("tui.components.search.prefix");
-		const error = compileMenuRegex(this.value)?.error;
+		const error = theme.showRegexError === false ? undefined : compileMenuRegex(this.value)?.error;
 		const hint = error
 			? ` · ${t("tui.components.search.invalid_regex", { error })}`
-			: this.focused
-				? t("tui.components.search.focused_hint", {
-						vim: menuSearchVimMode ? `${this.vimMode === "insert" ? "I" : "N"} · ` : "",
-						escape: t(
-							menuSearchVimMode && this.vimMode === "insert"
-								? "tui.components.search.normal"
-								: "tui.components.search.cancel",
-						),
-					})
-				: t("tui.components.search.idle_hint");
+			: !showKeyHints
+				? this.focused && menuSearchVimMode
+					? ` · ${this.vimMode === "insert" ? "I" : "N"}`
+					: ""
+				: this.focused
+					? t("tui.components.search.focused_hint", {
+							vim: menuSearchVimMode ? `${this.vimMode === "insert" ? "I" : "N"} · ` : "",
+							escape: t(
+								menuSearchVimMode && this.vimMode === "insert"
+									? "tui.components.search.normal"
+									: "tui.components.search.cancel",
+							),
+						})
+					: t("tui.components.search.idle_hint");
 		// The field (its text and cursor) comes first; a hint that does not fit whole beside it is dropped,
 		// an invalid-regex error is cut instead, since it explains why nothing matches.
 		const room = Math.max(0, columns - visibleWidth(prefix));
@@ -516,6 +523,10 @@ export interface MenuHistoryParticipant {
 	onNavigationVisit?: (page: string, previousSnapshot: unknown) => void;
 	/** True only during an in-flight operation or credential prompt, not a pending second-press confirmation. */
 	readonly blocksMenuHistory?: boolean;
+	/** Why history cannot restore this snapshot, or leave the menu (no snapshot). Check before moving the cursor. */
+	menuHistoryBlockedReason?(snapshot: unknown): string | undefined;
+	/** Render the rejection in a fullscreen view whose ANSI transcript is hidden. */
+	onMenuHistoryBlocked?(reason: string): void;
 }
 
 export function isMenuHistoryParticipant(value: unknown): value is MenuHistoryParticipant {

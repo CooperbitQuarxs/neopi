@@ -11,6 +11,8 @@
  * newer broker. Request bodies the broker acts on use `"+": "reject"`: a broker
  * must not apply a write whose fields it cannot read. The observed-usage report
  * is the exception, since its unknown fields cannot change what gets recorded.
+ * The private meter routes keep strict response shapes so provider or account
+ * data cannot hitch a ride beside the measurements.
  * The OAuth credential schema keeps extra keys on writes too: it preserves
  * provider-specific extension fields so they round-trip through the broker
  * instead of being dropped (see below).
@@ -26,7 +28,8 @@ import {
 	type RemoteOAuthCredential,
 	type SnapshotCredential,
 } from "../auth-storage";
-import { usageStatusSchema, usageUnitSchema } from "../usage";
+import { usageAmountSchema as knownUsageAmountSchema, usageStatusSchema, usageUnitSchema } from "../usage";
+import type { MeterObservation } from "../auth/meter-observation";
 import type {
 	ClientUsageReportRequest,
 	ClientUsageReportResponse,
@@ -300,10 +303,86 @@ const arkUsageReportSchema = type({
  * keep `raw` optional in the underlying schema so a misconfigured broker that
  * forgot to strip still validates.
  */
-export const usageResponseSchema: Type<UsageResponse, unknown> = type({
+export const usageResponseSchema: Type<Omit<UsageResponse, "meterObservations">, unknown> = type({
 	generatedAt: "number",
 	reports: arkUsageReportSchema.array(),
+	"meterObservations?": "unknown",
 });
+
+export const MAX_METER_HEADERS_BODY_BYTES = 8 * 1024;
+
+// Optional HTTP headers keep the strict JSON bodies compatible with older peers.
+export const METER_REPORT_SERVER_TIME_HEADER = "X-Auth-Broker-Meter-Server-Time";
+export const METER_HEADERS_CAPTURE_TIME_HEADER = "X-Auth-Broker-Meter-Capture-Time";
+
+export function parseMeterTimestamp(value: string | null): number | undefined {
+	if (value === null || !/^[1-9]\d{0,15}$/.test(value)) return undefined;
+	const timestamp = Number(value);
+	return Number.isSafeInteger(timestamp) ? timestamp : undefined;
+}
+
+const meterBindingSchema = type({
+	"+": "reject",
+	provider: type("string").atLeastLength(1).atMostLength(128),
+	credentialId: "number.integer > 0",
+	fingerprint: /^[0-9a-f]{64}$/,
+});
+
+export const meterHeadersRequestSchema = type({
+	"+": "reject",
+	binding: meterBindingSchema,
+	headers: { "[string]": "string" },
+	responseStatus: "100 <= number.integer <= 599",
+});
+
+const meterScopeSchema = type({
+	"+": "reject",
+	provider: "string",
+	"modelId?": "string",
+	"tier?": "string",
+	"windowId?": "string",
+	"shared?": "boolean",
+	"sharedGroup?": "string",
+});
+
+const meterWindowSchema = type({
+	"+": "reject",
+	id: "string",
+	label: "string",
+	"durationMs?": "number",
+	"resetsAt?": "number",
+});
+
+const meterReportSchema = type({
+	"+": "reject",
+	provider: "string",
+	fetchedAt: "number",
+	limits: type({
+		"+": "reject",
+		id: "string",
+		label: "string",
+		scope: meterScopeSchema,
+		"window?": meterWindowSchema,
+		amount: knownUsageAmountSchema.onUndeclaredKey("reject"),
+		"status?": usageStatusSchema,
+	}).array(),
+	"metadata?": type({
+		"+": "reject",
+		inactiveSharedGates: type("'5h' | '7d'").array(),
+	}),
+});
+
+const meterObservationSchema: FluentType<Omit<MeterObservation, "timeUncertaintyMs">> = type({
+	"+": "reject",
+	binding: meterBindingSchema,
+	source: "'headers' | 'report'",
+	at: "number",
+	"report?": meterReportSchema,
+});
+
+// Validate separately so an absent or malformed sidecar never loses routing reports.
+export const usageMeterObservationsSchema = meterObservationSchema.array();
+export const meterHeadersResponseSchema = type({ "+": "reject", "observation?": meterObservationSchema });
 
 const usageHistoryEntrySchema = type({
 	recordedAt: "number",
@@ -399,6 +478,7 @@ export const disabledCredentialSummarySchema: FluentType<DisabledCredentialSumma
 	id: "number.integer",
 	provider: type("string").atLeastLength(1),
 	type: "'oauth' | 'api_key'",
+	"identityKey?": "string | null",
 	"email?": "string",
 	"accountId?": "string",
 	"orgId?": "string",
@@ -411,6 +491,14 @@ export const disabledCredentialSummarySchema: FluentType<DisabledCredentialSumma
 export const disabledCredentialsResponseSchema: FluentType<DisabledCredentialsResponse> = type({
 	generatedAt: "number",
 	disabled: disabledCredentialSummarySchema.array(),
+	"paused?": type({
+		"+": "reject",
+		id: "number.integer",
+		provider: type("string").atLeastLength(1),
+		type: "'oauth' | 'api_key'",
+		expiresAt: "number | null",
+		identityKey: "string | null",
+	}).array(),
 });
 
 // ─── Credential blocks ───────────────────────────────────────────────────────

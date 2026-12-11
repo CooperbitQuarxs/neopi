@@ -25,7 +25,6 @@ import {
 	isEnoent,
 	isPidAlive,
 	logger,
-	type CredentialRequestScope,
 	untilAborted,
 	wrapFetchForCredentialScope,
 } from "@oh-my-pi/pi-utils";
@@ -36,7 +35,9 @@ import {
 	isApiKeyResolver,
 	preferAuthRetryError,
 	resolvedApiKeyBearer,
+	type ResolvedApiKey,
 	resolveNextAuthRetryKey,
+	withProviderCredentialBinding,
 } from "./auth-retry";
 import type { OAuthRequestIdentity } from "./auth/types";
 import { AUTHENTICATED_SENTINEL } from "./registry/types";
@@ -96,12 +97,15 @@ import type {
 	StreamOptions,
 	ThinkingBudgets,
 	ToolChoice,
+	Usage,
 } from "./types";
 import { getHeaderCaseInsensitive, resolveCacheRetention } from "./utils";
 import { AssistantMessageEventStream } from "./utils/event-stream";
 import { applyGlyphCodec } from "./utils/glyph-codec";
 import { wrapLeakedThinkingStream } from "./utils/leaked-thinking-stream";
 import { withResolvedHeaders } from "./utils/model-headers";
+import { hasSensitiveHttpHeaders } from "./utils/http-inspector";
+import { hasAccountSelectingHeader } from "./auth/account-headers";
 import { withThinkingLoopGuard } from "./utils/thinking-loop";
 import { withTransportFetch } from "./utils/transport-fetch";
 import {
@@ -109,6 +113,7 @@ import {
 	providerObservationScope,
 	type ProviderSendReceipt,
 	providerSendScope,
+	providerWirePinScope,
 	stampProviderSettlement,
 } from "./utils/request-receipt";
 import { apiKeyAccountKey } from "./auth/types";
@@ -1034,7 +1039,19 @@ function streamDispatch<TApi extends Api>(
 	// Check custom API registry first (extension-provided APIs like "vertex-claude-api")
 	const customApiProvider = getCustomApi(model.api);
 	if (customApiProvider) {
-		return customApiProvider.stream(model, context, { ...requestOptions, waitForTerminalDrain: limited });
+		return customApiProvider.stream(model, requestOptions.prepareReplayContext?.(context, model) ?? context, {
+			...requestOptions,
+			waitForTerminalDrain: limited,
+		});
+	}
+	if (
+		requestOptions.prepareReplayContext &&
+		(model.provider === "gitlab-duo" ||
+			model.api === "gitlab-duo-agent" ||
+			model.api === "bedrock-converse-stream" ||
+			model.api === "factory-droid-agent")
+	) {
+		context = requestOptions.prepareReplayContext(context, model);
 	}
 
 	if (model.provider === "gitlab-duo") {
@@ -1098,6 +1115,17 @@ function streamDispatch<TApi extends Api>(
 			context,
 			providerOptions as OptionsForApi<"openai-responses">,
 		);
+	}
+	if (
+		providerOptions.prepareReplayContext &&
+		api !== "anthropic-messages" &&
+		api !== "openai-responses" &&
+		api !== "openai-codex-responses" &&
+		api !== "azure-openai-responses" &&
+		api !== "google-generative-ai" &&
+		api !== "google-gemini-cli"
+	) {
+		context = providerOptions.prepareReplayContext(context, providerModel);
 	}
 	switch (api) {
 		case "anthropic-messages": {
@@ -1446,7 +1474,7 @@ function forwardBedrockUserAgent(
 
 const CREDENTIAL_HEADER = /^(?:authorization|proxy-authorization|api-key|x-api-key|x-goog-api-key|cookie)$/i;
 
-function hasCredentialHeader(headers: Record<string, string> | undefined): boolean {
+export function hasCredentialHeader(headers: Record<string, string> | undefined): boolean {
 	return headers !== undefined && Object.keys(headers).some(name => CREDENTIAL_HEADER.test(name));
 }
 
@@ -1484,7 +1512,7 @@ function streamSimpleRequest<TApi extends Api>(
 			apiKey?: string,
 			credentialId?: number,
 			oauthIdentity?: OAuthRequestIdentity,
-			credentialScope?: CredentialRequestScope,
+			credentialScope?: ResolvedApiKey,
 		): Promise<AuthRetryFailure | undefined> => {
 			const bufferedEvents: AssistantMessageEvent[] = [];
 			let emittedReplayUnsafeEvent = false;
@@ -1497,18 +1525,39 @@ function streamSimpleRequest<TApi extends Api>(
 				bufferedEvents.length = 0;
 			};
 
+			const onRetriedUsage = requestOptions.onRetriedUsage;
 			try {
 				const attemptOptions = {
 					...requestOptions,
 					apiKey,
 					credentialId,
 					oauthIdentity,
+					prepareReplayContext: credentialScope?.prepareReplayContext,
 					fetch: wrapFetchForCredentialScope(requestOptions.fetch ?? fetch, credentialScope),
+					// Provider-internal retries stay inside this attempt's credential fence.
+					onRetriedUsage: onRetriedUsage
+						? (usage: Usage, timestamp: number) => onRetriedUsage(usage, timestamp, credentialId)
+						: undefined,
 				};
-				const inner =
+				const start = () =>
 					observation && canObserve
 						? providerSendScope.run(send, () => streamSimpleRequest(model, context, attemptOptions))
 						: streamSimpleRequest(model, context, attemptOptions);
+				const pin = providerWirePinScope.getStore();
+				// Plain bearer/token grammar excludes JSON envelopes and any auth
+				// shape the adapter could reinterpret before the final fetch.
+				if (
+					pin &&
+					(!apiKey ||
+						apiKey === NO_AUTH_SENTINEL ||
+						apiKey === AUTHENTICATED_SENTINEL ||
+						!/^[\w.~+/-]+=*$/.test(apiKey))
+				) {
+					pin.refuse("unsupported_adapter");
+				}
+				const inner = withProviderCredentialBinding(credentialScope, () =>
+					pin ? providerWirePinScope.run({ ...pin, bearer: apiKey }, start) : start(),
+				);
 				for await (const event of inner) {
 					if (credentialId !== undefined) {
 						if ("partial" in event) event.partial.credentialId = credentialId;
@@ -1596,6 +1645,10 @@ function streamSimpleRequest<TApi extends Api>(
 			}
 			return undefined;
 		};
+		const settleDiscarded = (failure: AuthRetryFailure): void => {
+			const message = failure.terminalEvent?.error;
+			if (message) requestOptions.onRetriedUsage?.(message.usage, message.timestamp, message.credentialId);
+		};
 		const emitFailure = (failure: AuthRetryFailure, observed = failure.attempt): void => {
 			if (observed && !signal?.aborted) providerObservationScope.getStore()?.settled(observed);
 			emitBufferedEvents(outer, failure.bufferedEvents);
@@ -1610,7 +1663,7 @@ function streamSimpleRequest<TApi extends Api>(
 			let lastKey: string | undefined;
 			let credentialId: number | undefined;
 			let oauthIdentity: OAuthRequestIdentity | undefined;
-			let credentialScope: CredentialRequestScope | undefined;
+			let credentialScope: ResolvedApiKey | undefined;
 			try {
 				const resolved = await apiKeyResolver({ lastChance: false, error: undefined, signal });
 				lastKey = resolvedApiKeyBearer(resolved);
@@ -1647,17 +1700,14 @@ function streamSimpleRequest<TApi extends Api>(
 				if (signal?.aborted) break;
 				let nextCredentialId: number | undefined;
 				let nextOAuthIdentity: OAuthRequestIdentity | undefined;
-				let nextScope: CredentialRequestScope | undefined;
-				const nextKey = await resolveNextAuthRetryKey(
-					retryState,
-					apiKeyResolver,
-					failure.error,
-					signal,
-					resolved => {
+				let nextScope: ResolvedApiKey | undefined;
+				const error = failure.error;
+				const nextKey = await withProviderCredentialBinding(credentialScope, () =>
+					resolveNextAuthRetryKey(retryState, apiKeyResolver, error, signal, resolved => {
 						nextCredentialId = typeof resolved === "string" ? undefined : resolved?.credentialId;
 						nextOAuthIdentity = typeof resolved === "string" ? undefined : resolved?.oauthIdentity;
 						nextScope = typeof resolved === "object" ? resolved : undefined;
-					},
+					}),
 				);
 				if (nextKey === undefined) break;
 				if (
@@ -1666,6 +1716,8 @@ function streamSimpleRequest<TApi extends Api>(
 				) {
 					providerObservationScope.getStore()?.abandoned(failure.attempt);
 				}
+				settleDiscarded(failure);
+				credentialScope = nextScope;
 				const next = await runAttempt(nextKey, nextCredentialId, nextOAuthIdentity, nextScope);
 				if (!next) return;
 				reportedFailure =
@@ -1674,6 +1726,7 @@ function streamSimpleRequest<TApi extends Api>(
 						: next;
 				failure = next;
 			}
+			if (failure !== reportedFailure) settleDiscarded(failure);
 			emitFailure(reportedFailure, failure.attempt);
 		})();
 		return outer;
@@ -1689,6 +1742,16 @@ function streamSimpleRequest<TApi extends Api>(
 	// (e.g. `x-goog-api-key`, `Authorization`), so the selected key is no longer
 	// evidence about who the provider answered.
 	const callerAuthOverride = hasCredentialHeader(model.headers) || hasCredentialHeader(requestOptions.headers);
+	const wirePin = providerWirePinScope.getStore();
+	if (
+		wirePin &&
+		(hasAccountSelectingHeader(model.headers) ||
+			hasAccountSelectingHeader(requestOptions.headers) ||
+			hasSensitiveHttpHeaders(model.headers) ||
+			hasSensitiveHttpHeaders(requestOptions.headers))
+	) {
+		wirePin.refuse();
+	}
 	const outerSend = providerSendScope.getStore();
 	if (outerSend && callerAuthOverride) outerSend.unattributable = true;
 	const observation = providerObservationScope.getStore();
@@ -1762,6 +1825,18 @@ function streamSimpleDispatch<TApi extends Api>(
 	context: Context,
 	requestOptions: SimpleStreamOptions,
 ): AssistantMessageEventStream {
+	// These paths bypass the adapters that can attest the resolved replay target.
+	if (
+		requestOptions.prepareReplayContext &&
+		(model.transport === "pi-native" ||
+			model.provider === "gitlab-duo" ||
+			model.api === "gitlab-duo-agent" ||
+			model.provider === "kimi-code" ||
+			model.provider === "synthetic" ||
+			getCustomApi(model.api))
+	) {
+		context = requestOptions.prepareReplayContext(context, model);
+	}
 	// Pi-native transport short-circuits the per-provider dispatch entirely:
 	// the gateway resolves provider + credential server-side, so we don't
 	// need an `apiKey` from `getEnvApiKey` here — `options.apiKey` carries
@@ -2175,6 +2250,7 @@ function mapOptionsForApi<TApi extends Api>(
 		presencePenalty: options?.presencePenalty,
 		repetitionPenalty: options?.repetitionPenalty,
 		stopSequences: options?.stopSequences,
+		parallelToolCalls: options?.parallelToolCalls,
 		frequencyPenalty: options?.frequencyPenalty,
 		maxTokens: options?.maxTokens ?? model.maxTokens ?? undefined,
 		signal: options?.signal,
@@ -2182,6 +2258,7 @@ function mapOptionsForApi<TApi extends Api>(
 		apiKey: apiKey ?? (typeof options?.apiKey === "string" ? options.apiKey : undefined),
 		credentialId: options?.credentialId,
 		oauthIdentity: options?.oauthIdentity,
+		prepareReplayContext: options?.prepareReplayContext,
 		cacheRetention: options?.cacheRetention,
 		headers: options?.headers,
 		initiatorOverride: options?.initiatorOverride,
@@ -2201,6 +2278,7 @@ function mapOptionsForApi<TApi extends Api>(
 		liveSteering: options?.liveSteering,
 		maxInFlightRequests: options?.maxInFlightRequests,
 		beforeDispatch: options?.beforeDispatch,
+		onRetriedUsage: options?.onRetriedUsage,
 		onPayload: options?.onPayload,
 		onResponse: options?.onResponse,
 		onSseEvent: options?.onSseEvent,

@@ -364,6 +364,7 @@ class Usage(TypedDict):
     cttl: NotRequired[JsonObject]
     server: NotRequired[JsonObject]
     credits: NotRequired[JsonObject]
+    billedUsd: NotRequired[float]
 
 
 ParentIrc = TypedDict("ParentIrc", {"from": "str", "body": "str"})

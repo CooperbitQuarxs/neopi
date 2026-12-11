@@ -1,4 +1,4 @@
-import { provenanceSuffix } from "../theme/provenance";
+import { provenanceGlyph, provenanceSuffix, uiProvenanceSuffix } from "../theme/provenance";
 import { slugify } from "@oh-my-pi/pi-utils";
 import { getLocale, t, type Locale } from "@oh-my-pi/pi-utils/i18n";
 import type { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
@@ -8,6 +8,7 @@ import {
 	Container,
 	FuzzyCorpus,
 	getSettingItemFilterText,
+	getKeybindings,
 	type ImageBudget,
 	Input,
 	matchesKey,
@@ -24,6 +25,8 @@ import {
 	visibleWidth,
 } from "../index";
 import { MenuHelp, menuHintLines } from "../components/menu-hints";
+import { adjacentScope, scopeLabel, ScopeSection } from "../components/scope-section";
+import { ScrollView } from "../components/scroll-view";
 import type { ShapeTarget } from "@oh-my-pi/snapcompact";
 import type {
 	ContextLineMode,
@@ -40,8 +43,11 @@ import {
 	type SubmenuOption,
 	TAB_METADATA,
 	type SettingTab,
+	type SettingsFileScope,
 	type SettingsHost,
+	type SettingsValueDetails,
 	type SettingsDisplayEntry,
+	type SettingsToolEntry,
 } from "./settings-defs";
 import type { TspPrefsControl, TspPrefsProps } from "@oh-my-pi/pi-wire";
 import { prefsSectionId, type SettingsListNavigationState } from "../components/settings-list";
@@ -62,9 +68,9 @@ import { formTheme } from "../chrome/form-theme";
 import { formatKeyHint } from "../app-keybindings";
 import { editorKey } from "../chrome/keybinding-hints";
 import type { DescribeContext, NativeChild, NativeNode, NativeUiEvent } from "../native/node";
-import { col, node, span, text } from "../native/describe";
+import { col, keyed, node, span, text } from "../native/describe";
 import { actionHint, hintsRow, type NativeHint, overlayCard } from "../native/overlay";
-import { styledSpans } from "../native/spans";
+import { plainLine, styledSpans } from "../native/spans";
 import { sameItems } from "../native/memo";
 import {
 	MenuKeyReader,
@@ -74,6 +80,7 @@ import {
 } from "../components/menu-navigation";
 import { compileMenuRegex } from "../menu-search";
 import type { KeyName } from "../key-hint-format";
+import { describeSettingsHelp, settingsHelpRows, settingsValuesRows, settingsValuesText } from "./settings-inspector";
 
 /** The native page id of the plugins tab. */
 const PLUGINS_PAGE = "plugins";
@@ -81,6 +88,8 @@ const PLUGINS_PAGE = "plugins";
 const PREFS_STATUS_ROLE = "omp.prefs.preview.status";
 /** Role of a sub-editor child without a native control: the page shows it in a card over itself. */
 const PREFS_EDITOR_ROLE = "omp.prefs.editor";
+const PREFS_CHROME = "settings-chrome";
+const DETAILS_KEY = "f2";
 /** Most choices a native popup menu lists; larger submenus open as a picker over the page. */
 const PREFS_MENU_MAX = 12;
 /** Text settings whose values are paths, ids or commands (drawn in mono). */
@@ -97,6 +106,13 @@ const PREVIEWED_SETTINGS = new Set([
 ]);
 /** The byte a cancel key sends: native menu closes go through the same cancel handling as the key. */
 const ESCAPE = "\x1b";
+
+const TOOL_ROW_PREFIX = "__tool:";
+const TOOL_GROUPS = ["In This Session", "Other Tools"] as const;
+
+function settingItemTab(item: SettingItem, entries: readonly SettingsDisplayEntry[]): SettingTab | undefined {
+	return item.id.startsWith(TOOL_ROW_PREFIX) ? "tools" : getSettingDef(entries, item.id)?.tab;
+}
 
 /** Footer hint set of the settings overlay, by what currently owns the keys. */
 type SettingsHintMode = "search" | "search-results" | "plugins" | "sections" | "rows" | "rows-sections";
@@ -115,11 +131,19 @@ function settingsTabsNode(tabs: readonly Tab[], active: string | undefined): Nat
 }
 
 /** Footer hints for `mode`, mirroring the ANSI footer line. */
-function settingsHintsNode(mode: SettingsHintMode, scoped: boolean): NativeNode {
+function settingsHintsNode(
+	mode: SettingsHintMode,
+	canUnset: boolean,
+	canScope: boolean,
+	canInspect: boolean,
+	toolLink: boolean,
+	extra: readonly (NativeHint | undefined)[],
+): NativeNode {
 	const confirmKeys: readonly KeyName[] = actionHint("tui.select.confirm", "")?.keys ?? [];
+	const openToolSettings = toolLink ? actionHint("tui.select.confirm", t("settings.tools.open_settings")) : undefined;
 	const close = actionHint("tui.select.cancel", t("settings.selector.close"));
 	const switchTabs: NativeHint = { keys: ["left", "right"], label: t("settings.selector.switch_tabs") };
-	const unset: NativeHint | undefined = scoped
+	const unset: NativeHint | undefined = canUnset
 		? { keys: ["backspace"], label: t("settings.selector.unset") }
 		: undefined;
 	let hints: (NativeHint | undefined)[];
@@ -127,7 +151,7 @@ function settingsHintsNode(mode: SettingsHintMode, scoped: boolean): NativeNode 
 		case "search":
 		case "search-results":
 			hints = [
-				actionHint("tui.select.confirm", t("settings.selector.change")),
+				openToolSettings ?? actionHint("tui.select.confirm", t("settings.selector.change")),
 				mode === "search-results" ? unset : undefined,
 				{ keys: ["tab"], label: t("settings.selector.jump_tabs") },
 				actionHint("tui.select.cancel", t("settings.selector.exit_search")),
@@ -147,17 +171,19 @@ function settingsHintsNode(mode: SettingsHintMode, scoped: boolean): NativeNode 
 		case "rows":
 		case "rows-sections":
 			hints = [
-				{ keys: [...confirmKeys, "space"], label: t("settings.selector.change") },
+				openToolSettings ?? { keys: [...confirmKeys, "space"], label: t("settings.selector.change") },
 				unset,
 				...(mode === "rows-sections"
 					? [{ keys: ["tab"], label: t("settings.selector.jump_sections") } satisfies NativeHint, switchTabs]
 					: [{ keys: ["tab"], label: t("settings.selector.switch_tabs") } satisfies NativeHint]),
-				{ keys: [], label: t("settings.selector.type_to_search") },
+				{ keys: ["/"], label: t("settings.selector.search") },
 				close,
 			];
 			break;
 	}
-	return hintsRow(hints);
+	if (canScope) hints.unshift({ keys: ["ctrl+s", "ctrl+shift+s"], label: t("tui.scope.label") });
+	if (canInspect) hints.push({ keys: [DETAILS_KEY], label: t("settings.inspector.details") });
+	return hintsRow([...hints, ...extra]);
 }
 
 interface SettingsNativeMemo {
@@ -167,7 +193,9 @@ interface SettingsNativeMemo {
 	tabs?: { tabs: readonly Tab[]; active: string | undefined; node: NativeNode };
 	search?: { input: Input; count: number; locale: Locale; node: NativeNode };
 	preview?: { source: string; node: NativeNode };
-	hints: Partial<Record<SettingsHintMode, NativeNode>>;
+	chrome?: { signature: string; children: readonly NativeNode[]; prefs: NativeNode };
+	help?: { item: SettingItem; node: NativeNode };
+	hints?: { signature: string; node: NativeNode };
 	root?: { children: readonly NativeChild[]; node: NativeNode };
 }
 
@@ -265,6 +293,11 @@ class NumericSettingsField extends Container {
 	routeMouse(event: SgrMouseEvent, line: number, col: number): void {
 		if (this.#field instanceof SelectFormField) this.#field.routeMouse(event, line, col);
 	}
+}
+
+function subtreeFormField(component: Component | undefined): FormField | undefined {
+	while (component instanceof Container && component.children.length === 1) component = component.children[0];
+	return component instanceof FormField ? component : undefined;
 }
 
 /** An enum setting's values as choices, each labelled by its value. */
@@ -567,6 +600,7 @@ class ProviderLimitsSubmenu extends Container {
 	readonly #providers: readonly string[];
 	readonly #onChange: (value: Record<string, number>) => void;
 	readonly #onCancel: () => void;
+	readonly #canWrite: () => boolean;
 	readonly #requestRender: (() => void) | undefined;
 	#editingProvider: string | undefined;
 	#restoringNavigation = false;
@@ -579,6 +613,7 @@ class ProviderLimitsSubmenu extends Container {
 		providers: readonly string[],
 		onChange: (value: Record<string, number>) => void,
 		onCancel: () => void,
+		canWrite: () => boolean,
 		requestRender?: () => void,
 	) {
 		super();
@@ -586,6 +621,7 @@ class ProviderLimitsSubmenu extends Container {
 		this.#providers = providers;
 		this.#onChange = onChange;
 		this.#onCancel = onCancel;
+		this.#canWrite = canWrite;
 		this.#requestRender = requestRender;
 		this.#showProviderList();
 	}
@@ -637,6 +673,7 @@ class ProviderLimitsSubmenu extends Container {
 			}),
 			onSubmit: value => {
 				if (value === "__clear_all") {
+					if (!this.#canWrite()) return;
 					this.#settings.set("providers.maxInFlightRequests", {});
 					this.#onChange({});
 					this.#requestRender?.();
@@ -695,6 +732,7 @@ class ProviderLimitsSubmenu extends Container {
 						next[provider] = Math.max(1, Math.floor(limit));
 					}
 					const normalized = this.#settings.validateProviderLimits(next);
+					if (!this.#canWrite()) return;
 					settings.set(path, normalized);
 					this.#onChange(settings.own ? settings.normalizeProviderLimits(settings.get(path)) : normalized);
 					this.#requestRender?.();
@@ -805,6 +843,8 @@ function getSettingsTabs(): Tab[] {
  */
 export interface SettingsRuntimeContext {
 	settings: SettingsHost;
+	/** Live catalogue, independent of the scope being edited. */
+	tools?: () => readonly SettingsToolEntry[];
 	plugins: PluginSettingsHost;
 	/** Available thinking levels (from session) */
 	availableThinkingLevels: Effort[];
@@ -836,12 +876,28 @@ export interface StatusLinePreviewSettings {
 	compactThinkingLevel?: boolean;
 }
 
+function personaEditorFor(path: string): "personality" | "live" | undefined {
+	if (path === "personality") return "personality";
+	if (path === "live.persona") return "live";
+	return undefined;
+}
+
 export interface SettingsCallbacks {
-	/** Allow the host to provide a richer personality picker. */
-	createPersonalityManager?: (currentValue: string, done: (value?: string) => void) => Component;
-	personalityOptions?: () => readonly SubmenuOption[];
-	/** Live personas (built-in and custom) for the `live.persona` picker. */
-	livePersonaOptions?: () => readonly SubmenuOption[];
+	/** Build the slash-command editor, pinned to the captured Settings scope. */
+	openPersonaEditor?: (
+		variant: "personality" | "live",
+		scope: SettingsFileScope,
+		close: () => void,
+	) => Promise<Component>;
+	/** Configured winner and provenance can differ from the persona that will actually run. */
+	personaSelection?: (variant: "personality" | "live") => {
+		configured: string;
+		source: string;
+		effective: string;
+		fallback?: "missing" | "unavailable";
+	};
+	/** Subscribe to changes in the checked persona definitions. */
+	onPersonaSelectionChange?: (refresh: () => void) => () => void;
 	/** Called when any setting value changes */
 	onChange: (path: string, newValue: unknown) => void;
 	/** Called for theme preview while browsing */
@@ -870,20 +926,26 @@ export class SettingsSelectorComponent implements Component {
 	#tabBar: TabBar;
 	/** The tab bar's current tab list (the bar keeps no public getter). */
 	#tabs: Tab[];
-	readonly #native: SettingsNativeMemo = { hints: {} };
+	readonly #native: SettingsNativeMemo = {};
 	/** Changed-setting counts per tab for the native page nav, cleared whenever the items rebuild. */
 	readonly #changedCounts = new Map<SettingTab, number>();
+	#tools: readonly SettingsToolEntry[] = [];
 	#currentList: SettingsList | null = null;
 	#searchList: SettingsList | null = null;
 	#pluginComponent: PluginSettingsComponent | null = null;
 	#pendingPluginWrites = 0;
 	#currentTabId: SettingTab | "plugins" = "appearance";
 	#preSearchTabId: SettingTab | "plugins" = "appearance";
+	#personaPage?: { component?: Component; close: () => void };
+	#personaFeedback?: string;
 	#preSearchList: SettingsListNavigationState | undefined;
 	#searchQuery = "";
 	/** Single-line editor backing the search banner (cursor, word ops, paste). */
 	readonly #search = new MenuSearchField();
 	#searchMatchCount = 0;
+	#searchItems: SettingItem[] = [];
+	/** Returning from a persona editor holds the result set while the query, scope, and visibility stay unchanged. */
+	#heldSearchScope?: SettingsFileScope;
 	/** First matching item id per tab id, for Tab-key jumps while searching. */
 	#searchFirstMatch = new Map<string, string>();
 	/**
@@ -892,15 +954,22 @@ export class SettingsSelectorComponent implements Component {
 	 * (`#refreshItems`, `#onSearchSettingChange`); rebuilt lazily by `#setSearchQuery`.
 	 */
 	#searchCorpora: { tab: SettingTab; corpus: FuzzyCorpus<SettingItem> }[] | null = null;
-	#textInputActive = false;
 	#restoringNavigation = false;
 	#externalEditPending = false;
 	#applyPending = false;
 	#applyFeedback = "";
 	#stopReload?: () => void;
+	#stopPersonaSelectionChange?: () => void;
 	#editingSetting?: { path: string; baseline: string | undefined; changedElsewhere: boolean };
+	#historyFeedback?: string;
 	readonly #menuKeys = new MenuKeyReader();
 	readonly #help = new MenuHelp();
+	readonly #scopeSection: ScopeSection;
+	#detailPage?: { item: SettingItem; values: SettingsValueDetails | undefined };
+	readonly #detailScroll = new ScrollView([], { height: 0 });
+	#scopeRow = -1;
+	#contentWidth = 0;
+	#hoverPoint?: { row: number; col: number };
 	onNavigationVisit?: (page: string, previousSnapshot: unknown) => void;
 	#hasSectionJump = false;
 	// Frame geometry from the last render, for mouse hit-testing (the
@@ -909,6 +978,7 @@ export class SettingsSelectorComponent implements Component {
 	#tabRowCount = 0;
 	#contentRowStart = 0;
 	#contentRowCount = 0;
+	#contentLineOffset = 0;
 	#sidebarWidth: number;
 	#locale = getLocale();
 	readonly #context: SettingsRuntimeContext;
@@ -917,6 +987,20 @@ export class SettingsSelectorComponent implements Component {
 	constructor(context: SettingsRuntimeContext, callbacks: SettingsCallbacks) {
 		this.#context = context;
 		this.#callbacks = callbacks;
+		const selector = this;
+		this.#scopeSection = new ScopeSection({
+			get scope() {
+				return context.settings.scope ?? "global";
+			},
+			get isLocked() {
+				return selector.#scopeLocked;
+			},
+			get lockReason() {
+				return undefined;
+			},
+			requestScope: next => this.#requestScope(next),
+			cycleScope: delta => this.#requestScope(adjacentScope(context.settings.scope ?? "global", delta)),
+		});
 		this.#sidebarWidth = settingsSidebarWidth(context.settings.entries);
 		// No label prefix (the frame title already says Settings) and no
 		// "(tab to cycle)" hint (folded into the footer hint line).
@@ -938,15 +1022,20 @@ export class SettingsSelectorComponent implements Component {
 		// Initialize with first tab
 		this.#switchToTab("appearance");
 		this.#stopReload = context.settings.onReload?.(() => this.#refreshReloadedSettings());
+		this.#stopPersonaSelectionChange = callbacks.onPersonaSelectionChange?.(() => this.refreshValues());
 	}
 
 	dispose(): void {
 		this.#stopReload?.();
 		this.#stopReload = undefined;
+		this.#stopPersonaSelectionChange?.();
+		this.#stopPersonaSelectionChange = undefined;
+		this.#personaPage = undefined;
 	}
 
 	/** Refresh existing lists: setItems preserves their cursor, filter, viewport and open editor. */
 	#refreshReloadedSettings(): void {
+		if (this.#personaPage) return;
 		const edit = this.#editingSetting;
 		if (edit && JSON.stringify(this.#getSettingEditValue(edit.path)) !== edit.baseline) edit.changedElsewhere = true;
 		this.#refreshItems();
@@ -962,18 +1051,26 @@ export class SettingsSelectorComponent implements Component {
 	#editSetting(
 		path: string,
 		done: (value?: string) => void,
-		build: (finish: (value?: string) => void) => Component,
+		build: (finish: (value?: string) => void, canWrite: () => boolean) => Component,
 	): Component {
-		this.#editingSetting = {
+		const scope = this.#context.settings.scope;
+		const edit = (this.#editingSetting = {
 			path,
 			baseline: JSON.stringify(this.#getSettingEditValue(path)),
 			changedElsewhere: false,
-		};
-		return build(value => {
-			this.#editingSetting = undefined;
-			done(value);
-			this.#refreshItems();
 		});
+		return build(
+			value => {
+				if (this.#editingSetting !== edit) return;
+				this.#editingSetting = undefined;
+				done(value);
+				this.#refreshItems();
+			},
+			() =>
+				this.#editingSetting === edit &&
+				this.#context.settings.scope === scope &&
+				this.#displayList?.openSubmenu?.id === path,
+		);
 	}
 
 	#getReloadConflict(): string | undefined {
@@ -984,21 +1081,50 @@ export class SettingsSelectorComponent implements Component {
 	}
 
 	invalidate(): void {
+		this.#personaPage?.component?.invalidate?.();
 		this.#tabBar.invalidate();
 		this.#currentList?.invalidate();
 		this.#searchList?.invalidate();
 		this.#pluginComponent?.invalidate();
 	}
 
-	/** Open the same personality manager used by the settings row. */
-	openPersonalityManager(): boolean {
-		this.#tabBar.selectTab("model");
-		const opened = this.#currentList?.openSubmenuFor("personality") !== undefined;
+	#openPersonaEditor(variant: "personality" | "live"): void {
+		const open = this.#callbacks.openPersonaEditor;
+		if (!open || this.#personaPage || this.#externalEditPending || this.#applyPending) return;
+		const scope = this.#context.settings.scope ?? "global";
+		const list = this.#displayList;
+		const navigation = list?.navigationSnapshot();
+		const tab = this.#tabBar.getActiveTab().id;
+		const page: { component?: Component; close: () => void } = {
+			close: () => {
+				if (this.#personaPage !== page) return;
+				this.#personaPage = undefined;
+				this.#heldSearchScope = list !== null && list === this.#searchList ? scope : undefined;
+				this.#refreshItems();
+				list?.restoreNavigation(navigation);
+				this.#tabBar.setActiveById(tab);
+				this.#context.requestRender?.();
+			},
+		};
+		this.#personaPage = page;
+		this.#personaFeedback = t("settings.selector.persona_loading");
+		void open(variant, scope, page.close)
+			.then(component => {
+				if (this.#personaPage !== page) return;
+				page.component = component;
+				this.#personaFeedback = undefined;
+				this.#context.requestRender?.();
+			})
+			.catch((error: unknown) => {
+				if (this.#personaPage !== page) return;
+				this.#personaFeedback = t("settings.selector.persona_load_failed", { error: String(error) });
+				page.close();
+			});
 		this.#context.requestRender?.();
-		return opened;
 	}
 
 	refreshValues(): void {
+		if (this.#personaPage) return;
 		this.#refreshItems();
 		this.#context.requestRender?.();
 	}
@@ -1024,13 +1150,77 @@ export class SettingsSelectorComponent implements Component {
 		});
 	}
 
+	get #showScope(): boolean {
+		return this.#context.settings.selectScope !== undefined && this.#currentTabId !== "plugins";
+	}
+
+	get #scopeLocked(): boolean {
+		return (
+			!this.#showScope ||
+			this.#personaPage !== undefined ||
+			this.#detailPage !== undefined ||
+			this.#help.open ||
+			this.#externalEditPending ||
+			this.#applyPending ||
+			this.#displayList?.hasOpenSubmenu() === true
+		);
+	}
+
+	#requestScope(scope: SettingsFileScope): void {
+		const settings = this.#context.settings;
+		if (this.#scopeLocked || scope === settings.scope) return;
+		settings.selectScope?.(scope);
+		this.#displayList?.setHoverItem(null);
+		this.#menuKeys.reset();
+		this.#refreshItems();
+		this.#context.requestRender?.();
+	}
+
+	#inspectedItem(pointer = false): SettingItem | undefined {
+		const list = this.#displayList;
+		if (list?.openSubmenu) {
+			const selected = list.getSelectedItem();
+			return selected?.id === list.openSubmenu.id ? selected : undefined;
+		}
+		return (
+			(pointer ? list?.getHoveredItem() : undefined) ?? (list?.sectionFocused ? undefined : list?.getSelectedItem())
+		);
+	}
+
+	#inspectedValues(item: SettingItem | undefined): SettingsValueDetails | undefined {
+		if (item && !item.id.startsWith(TOOL_ROW_PREFIX)) return this.#context.settings.details?.(item.id);
+	}
+
+	get #canUnset(): boolean {
+		const settings = this.#context.settings;
+		const list = this.#displayList;
+		const item = list?.getSelectedItem();
+		return (
+			!!item &&
+			!item.id.startsWith(TOOL_ROW_PREFIX) &&
+			!list?.sectionFocused &&
+			!list?.hasOpenSubmenu() &&
+			!this.#search.focused &&
+			!personaEditorFor(item.id) &&
+			settings.scope !== undefined &&
+			settings.resolve?.(item.id).source === settings.scope
+		);
+	}
+
+	#footerWithChrome(hint: string, canInspect: boolean): string {
+		if (!this.#scopeLocked) {
+			hint += ` · ${formatKeyHint("ctrl+s")}/${formatKeyHint("ctrl+shift+s")} ${t("tui.scope.label")}`;
+		}
+		if (canInspect) hint += ` · ${formatKeyHint(DETAILS_KEY)} ${t("settings.inspector.details")}`;
+		return hint;
+	}
+
 	#footerHintText(): string {
 		const confirm = editorKey("tui.select.confirm");
 		const cancel = editorKey("tui.select.cancel");
 		const tab = formatKeyHint("tab");
-		const unset = this.#context.settings.resolve
-			? ` · ${formatKeyHint("backspace")} ${t("settings.selector.unset")}`
-			: "";
+		const toolRow = this.#displayList?.getSelectedItem()?.id.startsWith(TOOL_ROW_PREFIX);
+		const unset = this.#canUnset ? ` · ${formatKeyHint("backspace")} ${t("settings.selector.unset")}` : "";
 		if (this.#searchList) {
 			return this.#search.focused
 				? t("settings.selector.search_focused_hint", { confirm, cancel })
@@ -1048,6 +1238,7 @@ export class SettingsSelectorComponent implements Component {
 			return t("settings.selector.sections_hint", { tab, confirm, cancel });
 		}
 		const nav = t(this.#hasSectionJump ? "settings.selector.nav_sections" : "settings.selector.nav_tabs", { tab });
+		if (toolRow) return t("settings.tools.rows_hint", { confirm, nav, cancel });
 		return t("settings.selector.rows_hint", {
 			confirm,
 			unset,
@@ -1060,15 +1251,51 @@ export class SettingsSelectorComponent implements Component {
 		});
 	}
 
-	#scopeTitle(styled = false): string {
-		const active = this.#context.settings.scope ?? "global";
-		const scopes = SETTINGS_FILE_SCOPES.map(scope => {
-			const label = t(`settings.value.${scope}`);
-			if (scope !== active) return label;
-			const marked = `[${label.toUpperCase()}]`;
-			return styled ? theme.bold(theme.fg("accent", marked)) : marked;
-		});
-		return t("settings.selector.scope_title", { scopes: scopes.join(" / ") });
+	#openDetails(item: SettingItem | undefined): void {
+		if (!item) return;
+		this.#detailPage = { item, values: this.#inspectedValues(item) };
+		this.#detailScroll.setScrollOffset(0);
+		this.#context.requestRender?.();
+	}
+
+	#closeDetails(): void {
+		this.#detailPage = undefined;
+		this.#context.requestRender?.();
+	}
+
+	#renderDetails(
+		width: number,
+		height: number,
+		page: { item: SettingItem; values: SettingsValueDetails | undefined },
+	): string[] {
+		const innerWidth = Math.max(1, width - 4);
+		const textWidth = Math.max(1, innerWidth - 1);
+		const lines = page.values ? [...settingsValuesRows(page.values, textWidth, true), ""] : [];
+		lines.push(...settingsHelpRows(page.item, textWidth));
+		const hints = menuHintLines(
+			`${editorKey("tui.select.pageUp")}/${editorKey("tui.select.pageDown")} ${t("settings.inspector.scroll")} · ${editorKey("tui.select.cancel")} ${t("settings.selector.close")}`,
+			innerWidth,
+			"",
+		);
+		this.#detailScroll.setHeight(Math.max(1, height - 3 - hints.length));
+		this.#detailScroll.setLines(lines);
+		return [
+			topBorder(width, page.item.label),
+			...this.#detailScroll.render(innerWidth).map(line => row(line, width)),
+			divider(width),
+			...hints.map(hint => row(theme.fg("dim", hint), width)),
+			bottomBorder(width),
+		];
+	}
+
+	#describeDetails(page: { item: SettingItem; values: SettingsValueDetails | undefined }): NativeNode {
+		const content = page.values
+			? [text(settingsValuesText(page.values), { wrap: "word" }), node("rule"), describeSettingsHelp(page.item)]
+			: [describeSettingsHelp(page.item)];
+		return overlayCard("omp.settings.details", page.item.label, [
+			col(content, { gap: "sm" }),
+			hintsRow([actionHint("tui.select.cancel", t("settings.selector.close"))]),
+		]);
 	}
 
 	/** Single-line search banner: accent icon, editable query with live cursor, right-aligned match count. */
@@ -1080,11 +1307,18 @@ export class SettingsSelectorComponent implements Component {
 				: t("settings.selector.match_many", { count: this.#searchMatchCount });
 		const rightWidth = visibleWidth(countText) + 1; // trailing margin
 		const prefix = ` ${theme.fg("accent", icon)} `;
-		// The input pads itself to exactly this width and keeps the cursor in view.
+		// Reserve the count's columns before the editable field lays out its cursor.
 		const inputWidth = Math.max(4, width - visibleWidth(prefix) - rightWidth - 1);
-		const inputLine = this.#search.render(inputWidth, { muted: text => theme.fg("muted", text) });
+		const inputLine = this.#search.render(
+			inputWidth,
+			{ muted: text => theme.fg("muted", text) },
+			{ showKeyHints: false },
+		);
 		const count = theme.fg(this.#searchMatchCount > 0 ? "dim" : "warning", countText);
-		return truncateToWidth(`${prefix}${theme.bold(inputLine)} ${count} `, width);
+		return truncateToWidth(
+			`${prefix}${theme.bold(truncateToWidth(inputLine, inputWidth, "", true))} ${count} `,
+			width,
+		);
 	}
 
 	get #hasSearchResults(): boolean {
@@ -1095,42 +1329,85 @@ export class SettingsSelectorComponent implements Component {
 		return this.#hasSearchResults ? this.#searchList : this.#currentList;
 	}
 
-	/**
-	 * Fullscreen frame: title border, tab row, divider, optional search banner,
-	 * the active content sized to fill the terminal, the appearance preview,
-	 * then a footer hint pinned above the bottom border.
-	 */
+	/** Fullscreen frame, with independent scope, value, help, and footer bands. */
 	render(width: number): readonly string[] {
+		if (this.#personaPage?.component) return this.#personaPage.component.render(width);
 		this.#refreshLocale();
+		this.#refreshTools();
 		const height = Math.max(14, process.stdout.rows || 40);
+		if (this.#detailPage) return this.#renderDetails(width, height, this.#detailPage);
 		const innerWidth = Math.max(1, width - 4);
+		this.#contentWidth = innerWidth;
+		const list = this.#displayList;
+		const hovered = list?.getHoveredItem();
+		const inspected = this.#inspectedItem(true);
+		const editing = list?.hasOpenSubmenu() === true;
+		const values = this.#inspectedValues(inspected);
+		const scopeLines = this.#showScope
+			? [row(this.#scopeSection.render(innerWidth, false), width), divider(width)]
+			: [];
+		const valuesLines =
+			this.#showScope && list
+				? [
+						...settingsValuesRows(values, Math.max(1, innerWidth - 2)).map(line =>
+							row(theme.fg("muted", line), width),
+						),
+						divider(width),
+					]
+				: [];
+		const feedback =
+			this.#pendingOperationReason() ?? this.#getReloadConflict() ?? this.#historyFeedback ?? this.#personaFeedback;
 		const hints = menuHintLines(
-			this.#getReloadConflict() ?? this.#footerHintText(),
+			editing ? (feedback ?? "") : this.#footerWithChrome(feedback ?? this.#footerHintText(), !!inspected),
 			innerWidth,
-			this.#search.focused || this.#textInputActive ? "" : undefined,
+			this.#search.focused || editing ? "" : undefined,
 		);
 
 		const tabLines = this.#tabBar.render(innerWidth);
 		const searching = this.#hasSearchResults;
 		const showSearch = searching || this.#search.focused;
-		const showPreview = !searching && this.#currentTabId === "appearance";
+		const fixedRows =
+			4 + scopeLines.length + valuesLines.length + tabLines.length + (showSearch ? 1 : 0) + hints.length;
+		const availableRows = Math.max(1, height - fixedRows);
+		const helpWidth = Math.max(1, innerWidth - 4);
+		// Give narrow prose more lines, but never let the hovered item resize
+		// the list. A different row or a tall description only changes the
+		// text in this band. F2 retains access to the complete help.
+		const helpAllowance = list && !editing ? Math.max(5, Math.ceil(360 / helpWidth)) : 0;
+		const showPreview =
+			!searching && !editing && this.#currentTabId === "appearance" && availableRows >= helpAllowance + 7;
 		const previewLines = showPreview
 			? ["", theme.fg("muted", t("settings.selector.preview")), this.#getStatusPreviewString()]
 			: [];
+		const bodyRows = availableRows - previewLines.length;
+		const helpRows = Math.min(helpAllowance, Math.max(0, bodyRows - 4));
+		const help = inspected && helpRows > 0 ? settingsHelpRows(inspected, helpWidth) : [];
+		const contentRows = bodyRows - (helpRows > 0 ? helpRows + 1 : 0);
+		this.#contentRowStart = 1 + scopeLines.length + valuesLines.length + tabLines.length + 1 + (showSearch ? 1 : 0);
+		this.#contentRowCount = contentRows;
+		this.#contentLineOffset = 0;
 
-		// Fixed chrome: top border, tabs, divider, [search row], divider, hint, bottom border.
-		const fixedRows = 1 + tabLines.length + 1 + (showSearch ? 1 : 0) + 1 + hints.length + 1;
-		const contentRows = Math.max(7, height - fixedRows - previewLines.length);
-
-		const list = this.#displayList;
 		let contentLines: readonly string[];
 		if (list) {
-			// SettingsList pads itself to viewport + blank + 3 description rows.
-			list.setMaxVisible(contentRows - 4);
+			list.setMaxVisible(contentRows);
 			const submenu = list.openSubmenu?.component;
-			if (submenu && "setAvailableRows" in submenu && typeof submenu.setAvailableRows === "function")
+			const field = subtreeFormField(submenu);
+			// Decide the frame before rendering a choice field. Probing the
+			// smaller normal frame would scroll farther than the final budget.
+			if (submenu && field && field.minimumChoiceRows(innerWidth) > contentRows)
+				return this.#renderTightEditor(width, height, list, submenu, field, feedback);
+			if (field) field.setAvailableRows(contentRows);
+			else if (submenu && "setAvailableRows" in submenu && typeof submenu.setAvailableRows === "function")
 				submenu.setAvailableRows(contentRows);
 			contentLines = list.render(innerWidth);
+			if (submenu && contentLines.length > contentRows) {
+				return this.#renderTightEditor(width, height, list, submenu, field, feedback);
+			}
+			const pointer = this.#hoverPoint;
+			if (hovered && pointer && list.hoverTest(pointer.row - this.#contentRowStart, pointer.col) !== hovered.id) {
+				list.setHoverItem(null);
+				return this.render(width);
+			}
 		} else if (this.#pluginComponent) {
 			contentLines = this.#pluginComponent.render(innerWidth);
 		} else {
@@ -1138,7 +1415,9 @@ export class SettingsSelectorComponent implements Component {
 		}
 
 		const out: string[] = [];
-		out.push(topBorder(width, this.#scopeTitle(true)));
+		out.push(topBorder(width, t("settings.selector.title")));
+		this.#scopeRow = scopeLines.length ? out.length : -1;
+		out.push(...scopeLines, ...valuesLines);
 		this.#tabRowStart = out.length;
 		this.#tabRowCount = tabLines.length;
 		for (const line of tabLines) {
@@ -1148,10 +1427,12 @@ export class SettingsSelectorComponent implements Component {
 		if (showSearch) {
 			out.push(row(this.#renderSearchBanner(innerWidth), width));
 		}
-		this.#contentRowStart = out.length;
-		this.#contentRowCount = contentRows;
 		for (let i = 0; i < contentRows; i++) {
 			out.push(row(contentLines[i] ?? "", width));
+		}
+		if (helpRows) {
+			out.push(row("", width));
+			for (let i = 0; i < helpRows; i++) out.push(row(`  ${help[i] ?? ""}`, width));
 		}
 		for (const line of previewLines) {
 			out.push(row(line, width));
@@ -1162,6 +1443,45 @@ export class SettingsSelectorComponent implements Component {
 		return this.#help.render(out, width);
 	}
 
+	/** An editor's controls take priority over the parent tabs, inspector, and preview. */
+	#renderTightEditor(
+		width: number,
+		height: number,
+		list: SettingsList,
+		editor: Component,
+		field: FormField | undefined,
+		feedback: string | undefined,
+	): string[] {
+		const innerWidth = Math.max(1, width - 4);
+		const hints = feedback ? menuHintLines(feedback, innerWidth, "") : [];
+		const out = [topBorder(width, t("settings.selector.title"))];
+		this.#scopeRow = this.#showScope ? out.length : -1;
+		if (this.#showScope) out.push(row(this.#scopeSection.render(innerWidth, false), width), divider(width));
+		const rows = Math.max(1, height - out.length - hints.length - 1);
+		list.setMaxVisible(rows);
+		if (field) field.setAvailableRows(rows);
+		else if ("setAvailableRows" in editor && typeof editor.setAvailableRows === "function")
+			editor.setAvailableRows(rows);
+		const lines = list.render(innerWidth);
+		// If the form chrome alone is too tall, favor the control and its
+		// current option (or a text input's validation message) over that prose.
+		let controlEnd = 0;
+		if (field) {
+			for (let i = 0; i < lines.length; i++) {
+				if (field.controlLineAt(i) !== undefined) controlEnd = i + 1;
+			}
+			if (controlEnd && field instanceof TextFormField && field.hasError) controlEnd += 2;
+		}
+		const start = Math.max(0, controlEnd - rows);
+		this.#contentRowStart = out.length;
+		this.#contentRowCount = rows;
+		this.#contentLineOffset = start;
+		for (let index = 0; index < rows; index++) out.push(row(lines[start + index] ?? "", width));
+		for (const hint of hints) out.push(row(theme.fg("dim", hint), width));
+		out.push(bottomBorder(width));
+		return out;
+	}
+
 	/**
 	 * Over a live session the native page is its own sheet: the backend puts
 	 * it in `layer`, where a terminal with the `aside` feature docks it at the
@@ -1169,7 +1489,7 @@ export class SettingsSelectorComponent implements Component {
 	 * fills a screen surface instead.
 	 */
 	nativeSheet(cx: DescribeContext): boolean {
-		return cx.supports("prefs") && cx.feature("aside");
+		return !this.#personaPage && !this.#detailPage && cx.supports("prefs") && cx.feature("aside");
 	}
 
 	/**
@@ -1177,9 +1497,76 @@ export class SettingsSelectorComponent implements Component {
 	 * root card of today's generic composition.
 	 */
 	describe(cx: DescribeContext): NativeNode {
+		if (this.#personaPage) {
+			const child = this.#personaPage.component;
+			return col(child ? [child] : [text([span(t("settings.selector.persona_loading"), "muted")])], {
+				role: "omp.settings.persona-editor",
+			});
+		}
 		this.#refreshLocale();
+		if (this.#detailPage) return this.#describeDetails(this.#detailPage);
+		this.#refreshTools();
 		if (this.#help.open) return this.#help.describe();
 		return cx.supports("prefs") ? this.#describePrefs() : this.#describeCard();
+	}
+
+	#nativeChrome(values: SettingsValueDetails | undefined): SettingsNativeMemo["chrome"] {
+		if (!this.#showScope) return undefined;
+		const valuesText = values ? settingsValuesText(values, 42) : undefined;
+		const signature = JSON.stringify([this.#locale, this.#context.settings.scope, this.#scopeLocked, valuesText]);
+		if (this.#native.chrome?.signature === signature) return this.#native.chrome;
+		const children = [this.#scopeSection.describe(), keyed(node("rule"), "after-scope")];
+		if (valuesText) {
+			children.push(
+				keyed(text([span(valuesText, "muted")], { wrap: "word", role: "omp.settings.values" }), "values"),
+				keyed(node("rule"), "after-values"),
+			);
+		}
+		return (this.#native.chrome = {
+			signature,
+			children,
+			prefs: node("col", { slot: `section:${PREFS_CHROME}`, gap: "xs" }, children, PREFS_CHROME),
+		});
+	}
+
+	#nativeFooter(canInspect: boolean): NativeNode {
+		const mode: SettingsHintMode = this.#search.focused
+			? "search"
+			: this.#hasSearchResults
+				? "search-results"
+				: this.#currentTabId === "plugins"
+					? "plugins"
+					: this.#currentList?.sectionFocused
+						? "sections"
+						: this.#hasSectionJump
+							? "rows-sections"
+							: "rows";
+		const canUnset = this.#canUnset;
+		const canScope = !this.#scopeLocked;
+		const selected = this.#displayList?.getSelectedItem();
+		const toolLink =
+			mode !== "search" &&
+			mode !== "sections" &&
+			selected?.id.startsWith(TOOL_ROW_PREFIX) === true &&
+			selected.openLink !== undefined;
+		const signature = JSON.stringify([this.#locale, mode, canUnset, canScope, canInspect, toolLink]);
+		if (this.#native.hints?.signature !== signature) {
+			this.#native.hints = {
+				signature,
+				node: keyed(
+					settingsHintsNode(mode, canUnset, canScope, canInspect, toolLink, [
+						this.#callbacks.onApply && mode !== "search"
+							? { keys: ["f6"], label: t("settings.selector.apply") }
+							: undefined,
+						this.#callbacks.onOpenConfigFile
+							? { keys: ["ctrl+g"], label: t("settings.selector.config_file") }
+							: undefined,
+					]),
+					"footer",
+				),
+			};
+		}
+		return this.#native.hints.node;
 	}
 
 	/**
@@ -1197,6 +1584,7 @@ export class SettingsSelectorComponent implements Component {
 		const plugins = this.#currentTabId === "plugins" ? this.#pluginComponent : null;
 		const pluginPage = plugins?.prefsPage();
 		const tab = this.#currentTabId === "plugins" ? undefined : this.#currentTabId;
+		const values = this.#inspectedValues(this.#inspectedItem());
 
 		const pages: TspPrefsProps["pages"][number][] = SETTING_TABS.map(id => {
 			const changed = this.#changedCount(id);
@@ -1222,19 +1610,46 @@ export class SettingsSelectorComponent implements Component {
 			sections = list.prefsSections(
 				item => {
 					const def = getSettingDef(entries, item.id);
-					const group = def?.group ?? "General";
+					const group = item.id.startsWith(TOOL_ROW_PREFIX)
+						? TOOL_GROUPS[item.muted ? 1 : 0]
+						: (def?.group ?? "General");
 					const id = prefsSectionId(group);
-					const title = settingsGroupLabel(group);
-					return searching && def ? { id: `${def.tab}/${id}`, title, page: def.tab } : { id, title };
+					const title = plainLine(this.#groupLabel(group));
+					const page = searching ? settingItemTab(item, entries) : undefined;
+					return page ? { id: `${page}/${id}`, title, page } : { id, title };
 				},
-				item => this.#prefsControl(item.id, item.currentValue),
+				item =>
+					item.id.startsWith(TOOL_ROW_PREFIX)
+						? {
+								k: "action",
+								label: item.muted ? t("settings.tools.open_settings") : item.currentValue,
+								act: "tool-settings",
+							}
+						: this.#prefsControl(item.id, item.currentValue),
 			);
 			const at = list.prefsFocus();
-			const focusedDef = at.section ? getSettingDef(entries, list.getSelectedItem()?.id ?? "") : undefined;
-			const focusedGroup = prefsSectionId(focusedDef?.group ?? "General");
-			focus =
-				at.row ??
-				(at.section ? (searching && focusedDef ? `${focusedDef.tab}/${focusedGroup}` : focusedGroup) : null);
+			const focused = list.getSelectedItem();
+			const page = searching && focused ? settingItemTab(focused, entries) : undefined;
+			const toolSection = at.section && TOOL_GROUPS.find(group => this.#groupLabel(group) === at.section);
+			const group = toolSection || (focused ? getSettingDef(entries, focused.id)?.group : undefined) || "General";
+			const id = prefsSectionId(group);
+			focus = at.row ?? (at.section ? (page ? `${page}/${id}` : id) : null);
+			if (this.#showScope && at.row) {
+				const scope = t("settings.inspector.write_scope", {
+					scope: scopeLabel(this.#context.settings.scope ?? "global"),
+				});
+				const provenance = values
+					? `${scope} · ${t("settings.inspector.effective_source", { source: values.winner })}`
+					: scope;
+				// Tern scrolls the divided inspector with the document. Keep
+				// just the write target and source beside keyboard focus.
+				for (const section of sections) {
+					const row = section.rows.find(row => row.id === at.row);
+					if (!row) continue;
+					row.hint = row.hint ? `${provenance} — ${row.hint}` : provenance;
+					break;
+				}
+			}
 			editing = list.prefsEditing(id => this.#inlineMenu(id));
 			const open = list.openSubmenu;
 			if (open && !editing) {
@@ -1265,10 +1680,21 @@ export class SettingsSelectorComponent implements Component {
 			}
 			children.push(memo.prefsPreview.node);
 		}
+		const chrome = this.#nativeChrome(values);
+		if (chrome) {
+			// Preferences places a section-slot child even when its section has
+			// no rows. Reserve the first section for shared Settings chrome.
+			sections = [
+				{ id: PREFS_CHROME, page: searching ? sections[0]?.page : undefined, title: "", rows: [] },
+				...sections,
+			];
+			children.unshift(chrome.prefs);
+		}
+		if (!list?.hasOpenSubmenu()) children.push(this.#nativeFooter(!!this.#inspectedItem()));
 
 		const searchError = searching ? compileMenuRegex(this.#searchQuery)?.error : undefined;
 		const props: TspPrefsProps = {
-			title: this.#scopeTitle(),
+			title: t("settings.selector.title"),
 			pages,
 			page: searching ? this.#preSearchTabId : this.#currentTabId,
 			lead: [
@@ -1277,10 +1703,8 @@ export class SettingsSelectorComponent implements Component {
 					: searching
 						? undefined
 						: (pluginPage?.lead ?? (tab ? t(`settings.tab.${tab}.lead`) : undefined)),
-				t("settings.selector.scope_hint", {
-					apply_hint: this.#callbacks.onApply ? t("settings.selector.apply_hint") : "",
-				}),
-				this.#applyFeedback,
+				this.#pendingOperationReason() ?? this.#historyFeedback ?? this.#applyFeedback,
+				this.#personaFeedback,
 				this.#getReloadConflict(),
 			]
 				.filter(Boolean)
@@ -1318,7 +1742,6 @@ export class SettingsSelectorComponent implements Component {
 
 	/** Whether row `id`'s choices fit its popup menu (else the submenu opens as a picker over the page). */
 	#inlineMenu(id: string): boolean {
-		if (id === "personality" && this.#callbacks.createPersonalityManager) return false;
 		const def = getSettingDef(this.#context.settings.entries, id);
 		return def?.type !== "submenu" || this.#submenuOptions(def).length <= PREFS_MENU_MAX;
 	}
@@ -1327,6 +1750,7 @@ export class SettingsSelectorComponent implements Component {
 	#prefsControl(id: string, shown: string): TspPrefsControl | undefined {
 		const def = getSettingDef(this.#context.settings.entries, id);
 		if (!def) return undefined;
+		if (personaEditorFor(id)) return { k: "action", label: shown, act: "edit" };
 		const value = this.#context.settings.get(def.path);
 		switch (def.type) {
 			case "boolean":
@@ -1341,7 +1765,7 @@ export class SettingsSelectorComponent implements Component {
 				}
 				const options = this.#submenuOptions(def).map(o => ({
 					value: o.value,
-					label: o.label,
+					label: o.provenance ? `${o.label} ${provenanceGlyph(o.provenance)}` : o.label,
 					detail: o.description,
 				}));
 				// Few short plain choices segment; described ones and live-previewed ones
@@ -1405,8 +1829,30 @@ export class SettingsSelectorComponent implements Component {
 	 */
 	#handlePrefsEvent(event: NativeUiEvent): void {
 		this.#menuKeys.reset();
+		const list = this.#displayList;
+		const open = list?.openSubmenu;
+		if (open) {
+			// The child owns its draft, including when a stale click reaches
+			// the page underneath a native picker or inline editor.
+			if (
+				event.type === "action" &&
+				event.act === "close" &&
+				(event.value === undefined || event.value === open.id)
+			) {
+				list?.handleInput(ESCAPE);
+				return;
+			}
+			if (
+				!(event.type === "select" && event.item.startsWith(`${open.id}=`)) &&
+				!(event.type === "change" && event.item === open.id && event.value !== null)
+			)
+				return;
+		}
 		if (event.type === "action" && event.act === "close" && event.value === undefined) {
-			const list = this.#searchList ?? this.#currentList;
+			if (this.#pendingOperationReason()) {
+				this.#requestClose();
+				return;
+			}
 			if (
 				(this.#searchList && (this.#search.focused || this.#searchQuery.length > 0)) ||
 				list?.filterFocused ||
@@ -1430,16 +1876,17 @@ export class SettingsSelectorComponent implements Component {
 				return;
 			}
 		}
-		const list = this.#searchList ?? this.#currentList;
 		switch (event.type) {
 			case "action":
 				if (event.act === "page" && event.value) {
 					this.#showPage(event.value);
 				} else if (event.act === "close") {
-					if (event.value === undefined) this.#callbacks.onCancel();
+					if (event.value === undefined) this.#requestClose();
 					else if (list?.openSubmenu?.id === event.value) list.handleInput(ESCAPE);
+				} else if (event.act === "tool-settings" && event.value?.startsWith(TOOL_ROW_PREFIX)) {
+					list?.handleNativeEvent({ type: "activate", key: event.key, item: event.value });
 				} else if (event.act === "edit" && event.value) {
-					list?.openSubmenuFor(event.value);
+					if (!list?.openLinkFor(event.value)) list?.openSubmenuFor(event.value);
 				}
 				return;
 			case "select": {
@@ -1454,12 +1901,12 @@ export class SettingsSelectorComponent implements Component {
 					if (item) select.onSelectionChange?.(item);
 					return;
 				}
-				if (list.openSubmenu) list.handleInput(ESCAPE);
 				list.selectItem(event.item);
 				return;
 			}
 			case "activate":
-				list?.openSubmenuFor(event.item);
+				if (event.item.startsWith(TOOL_ROW_PREFIX)) list?.handleNativeEvent(event);
+				else if (!list?.openLinkFor(event.item)) list?.openSubmenuFor(event.item);
 				return;
 			case "change":
 				if (list) this.#applyPrefsChange(list, event.item, event.value);
@@ -1482,13 +1929,9 @@ export class SettingsSelectorComponent implements Component {
 		value: boolean | number | string | readonly string[] | null,
 	): void {
 		const def = getSettingDef(this.#context.settings.entries, id);
-		if (!def) return;
+		if (!def || personaEditorFor(id) || (def.condition && !def.condition())) return;
 		if (value === null) {
 			this.#unsetSetting(def, list);
-			return;
-		}
-		if (id === "personality" && this.#callbacks.createPersonalityManager) {
-			list.openSubmenuFor(id);
 			return;
 		}
 		switch (def.type) {
@@ -1497,10 +1940,12 @@ export class SettingsSelectorComponent implements Component {
 				return;
 			case "enum": {
 				if (typeof value !== "string") return;
-				// A committed native pick closes the menu, even while its filter owns Escape.
 				const open = list.openSubmenu;
-				if (open?.id === id && open.component instanceof SelectFormField) open.component.selectList.onCancel?.();
-				list.applyValue(id, value);
+				if (open?.id === id && open.component instanceof SelectFormField) {
+					open.component.selectList.handleNativeEvent({ type: "activate", key: "", item: value });
+				} else {
+					list.applyValue(id, value);
+				}
 				return;
 			}
 			case "submenu": {
@@ -1551,6 +1996,7 @@ export class SettingsSelectorComponent implements Component {
 	}
 
 	#unsetSetting(def: SettingDef, list: SettingsList): void {
+		if (personaEditorFor(def.path)) return;
 		const settings = this.#context.settings;
 		// Ownership follows presence, the same rule as the yellow colour: a key set to null in the
 		// selected file is present and removable even though its own value reads as undefined.
@@ -1595,11 +2041,12 @@ export class SettingsSelectorComponent implements Component {
 		const memo = this.#native;
 		if (memo.locale !== getLocale()) {
 			memo.locale = getLocale();
-			memo.hints = {};
 			memo.preview = undefined;
 		}
 		const searching = this.#hasSearchResults;
+		const inspected = this.#inspectedItem();
 		const children: NativeChild[] = [];
+		children.push(...(this.#nativeChrome(this.#inspectedValues(inspected))?.children ?? []));
 
 		const active = this.#tabBar.getActiveTab()?.id;
 		if (memo.tabs?.tabs !== this.#tabs || memo.tabs.active !== active) {
@@ -1638,6 +2085,13 @@ export class SettingsSelectorComponent implements Component {
 
 		const content = this.#displayList ?? this.#pluginComponent;
 		if (content) children.push(content);
+		const editing = this.#displayList?.hasOpenSubmenu();
+		if (inspected && !editing && (inspected.warning || inspected.description)) {
+			if (memo.help?.item !== inspected) {
+				memo.help = { item: inspected, node: keyed(describeSettingsHelp(inspected), "help") };
+			}
+			children.push(memo.help.node);
+		}
 
 		if (!searching && this.#currentTabId === "appearance") {
 			const source = this.#getStatusPreviewString();
@@ -1659,19 +2113,10 @@ export class SettingsSelectorComponent implements Component {
 			children.push(memo.preview.node);
 		}
 
-		const mode: SettingsHintMode = searching
-			? this.#search.focused
-				? "search"
-				: "search-results"
-			: this.#currentTabId === "plugins"
-				? "plugins"
-				: this.#currentList?.sectionFocused
-					? "sections"
-					: this.#hasSectionJump
-						? "rows-sections"
-						: "rows";
-		memo.hints[mode] ??= settingsHintsNode(mode, this.#context.settings.resolve !== undefined);
-		children.push(memo.hints[mode]);
+		if (!editing) children.push(this.#nativeFooter(!!inspected));
+		const feedback =
+			this.#pendingOperationReason() ?? this.#historyFeedback ?? this.#applyFeedback ?? this.#personaFeedback;
+		if (feedback) children.push(keyed(text([span(feedback, "muted")]), "operation"));
 
 		if (memo.root && sameItems(memo.root.children, children)) return memo.root.node;
 		const root = overlayCard("omp.overlay.settings", t("settings.selector.title"), children);
@@ -1685,13 +2130,20 @@ export class SettingsSelectorComponent implements Component {
 	 * jump, while searching), unless an open submenu owns the pointer.
 	 */
 	handleNativeEvent(event: NativeUiEvent): void {
+		if (this.#personaPage || this.#detailPage || this.#help.open) return;
+		const scopeEvent = event.key.startsWith(`${PREFS_CHROME}/`)
+			? { ...event, key: event.key.slice(PREFS_CHROME.length + 1) }
+			: event;
+		if (this.#scopeSection.handleNativeEvent(scopeEvent)) return;
+		this.#displayList?.setHoverItem(null);
+		this.#personaFeedback = undefined;
 		this.#menuKeys.reset();
 		if (event.key === "") {
 			this.#handlePrefsEvent(event);
 			return;
 		}
 		if ((event.type !== "select" && event.type !== "activate") || event.key !== "tabs") return;
-		if ((this.#searchList ?? this.#currentList)?.hasOpenSubmenu()) return;
+		if (this.#displayList?.hasOpenSubmenu()) return;
 		this.#tabBar.selectTab(event.item);
 	}
 
@@ -1712,19 +2164,21 @@ export class SettingsSelectorComponent implements Component {
 		const contentColInset = 2;
 		const innerCol = event.col - contentColInset;
 		const contentLine = event.row - this.#contentRowStart;
+		const inside = innerCol >= 0 && innerCol < this.#contentWidth;
+		const overContent = inside && contentLine >= 0 && contentLine < this.#contentRowCount;
 
 		// An open submenu owns the pointer: wheel, hover, and clicks route into
 		// it (text-input submenus ignore routed events).
 		if (list?.hasOpenSubmenu()) {
-			list.routeSubmenuMouse(event, contentLine, innerCol);
+			if (overContent) list.routeSubmenuMouse(event, contentLine + this.#contentLineOffset, innerCol);
 			return true;
 		}
 
 		const tabLine = event.row - this.#tabRowStart;
-		const overTabs = tabLine >= 0 && tabLine < this.#tabRowCount;
-		const overContent = contentLine >= 0 && contentLine < this.#contentRowCount;
+		const overTabs = inside && tabLine >= 0 && tabLine < this.#tabRowCount;
 
 		if (event.wheel !== null) {
+			list?.setHoverItem(null);
 			if (overContent) {
 				list?.handleWheelAt(event.wheel, contentLine, innerCol);
 			}
@@ -1736,10 +2190,16 @@ export class SettingsSelectorComponent implements Component {
 			this.#tabBar.setHoverTab(hovered && !hovered.muted ? hovered.id : null);
 			// hoverTest: never light up pane rows while the pointer is on the
 			// sidebar — only rows the pointer is actually on.
+			this.#hoverPoint = { row: event.row, col: innerCol };
 			list?.setHoverItem(overContent ? (list.hoverTest(contentLine, innerCol) ?? null) : null);
 			return true;
 		}
 		if (!event.leftClick) return true;
+		list?.setHoverItem(null);
+		if (event.row === this.#scopeRow && inside) {
+			this.#scopeSection.handleClick(event.col);
+			return true;
+		}
 
 		if (overTabs) {
 			const tab = this.#tabBar.tabAt(tabLine, innerCol);
@@ -1768,6 +2228,8 @@ export class SettingsSelectorComponent implements Component {
 		this.#preSearchTabId = this.#currentTabId;
 		this.#preSearchList = this.#currentList?.navigationSnapshot();
 		this.#searchCorpora = null;
+		this.#tools = this.#context.tools?.() ?? [];
+		this.#heldSearchScope = undefined;
 		this.#search.setValue(initialQuery);
 		this.#search.focused = true;
 		const list = new SettingsList(
@@ -1781,6 +2243,7 @@ export class SettingsSelectorComponent implements Component {
 				typeToSearch: false,
 				emptyText: t("settings.selector.no_matches"),
 				hint: "",
+				externalDescription: true,
 			},
 		);
 		// Keep the footer tab highlight on the tab owning the selected result.
@@ -1801,6 +2264,31 @@ export class SettingsSelectorComponent implements Component {
 	 */
 	#setSearchQuery(query: string): void {
 		if (!this.#searchList) return;
+		this.#searchList.setHoverItem(null);
+		const settings = this.#context.settings;
+		if (this.#heldSearchScope === (settings.scope ?? "global") && query === this.#searchQuery) {
+			const refreshed: SettingItem[] = [];
+			for (const item of this.#searchItems) {
+				let next: SettingItem | null | undefined;
+				if (item.heading) next = item;
+				else if (item.id.startsWith(TOOL_ROW_PREFIX)) {
+					const name = item.id.slice(TOOL_ROW_PREFIX.length);
+					const tool = this.#tools.find(entry => entry.name === name);
+					next = tool && this.#toolItem(tool);
+				} else {
+					const def = getSettingDef(settings.entries, item.id);
+					next = def && this.#defToItem(def);
+				}
+				if (!next) break;
+				refreshed.push(next);
+			}
+			if (refreshed.length === this.#searchItems.length) {
+				this.#searchItems = refreshed;
+				this.#searchList.setItems(refreshed);
+				return;
+			}
+		}
+		this.#heldSearchScope = undefined;
 		this.#searchQuery = query;
 		this.#changedCounts.clear();
 
@@ -1811,6 +2299,7 @@ export class SettingsSelectorComponent implements Component {
 		let total = 0;
 		this.#searchCorpora ??= SETTING_TABS.map(tab => {
 			const candidates: SettingItem[] = [];
+			if (tab === "tools") candidates.push(...this.#tools.map(tool => this.#toolItem(tool)));
 			for (const def of getSettingsForTab(this.#context.settings.entries, tab)) {
 				const item = this.#defToItem(def);
 				if (item) candidates.push(item);
@@ -1845,6 +2334,7 @@ export class SettingsSelectorComponent implements Component {
 			items.push(...result.matched);
 		}
 
+		this.#searchItems = items;
 		this.#searchList.setItems(items);
 		this.#searchMatchCount = total;
 		if (this.#hasSearchResults) {
@@ -1868,8 +2358,7 @@ export class SettingsSelectorComponent implements Component {
 	#endSearch(jumpToSelection: boolean): void {
 		if (!this.#searchList) return;
 		const selected = jumpToSelection ? this.#searchList.getSelectedItem() : undefined;
-		const selectedDef = selected ? getSettingDef(this.#context.settings.entries, selected.id) : undefined;
-		const targetTab: SettingTab | "plugins" = selectedDef?.tab ?? this.#preSearchTabId;
+		const targetTab = (selected && settingItemTab(selected, this.#context.settings.entries)) ?? this.#preSearchTabId;
 		const previousList = this.#preSearchList;
 		this.#preSearchList = undefined;
 
@@ -1877,14 +2366,16 @@ export class SettingsSelectorComponent implements Component {
 		this.#search.setValue("");
 		this.#search.focused = false;
 		this.#searchCorpora = null;
+		this.#searchItems = [];
+		this.#heldSearchScope = undefined;
 		this.#searchFirstMatch.clear();
 		this.#searchMatchCount = 0;
 		this.#tabs = getSettingsTabs();
 		this.#tabBar.setTabs(this.#tabs, targetTab);
 		this.#switchToTab(targetTab);
 		if (!jumpToSelection && previousList) this.#currentList?.restoreNavigation(previousList);
-		if (selectedDef) {
-			this.#currentList?.selectItem(selectedDef.path);
+		if (selected) {
+			this.#currentList?.selectItem(selected.id);
 		}
 	}
 
@@ -1923,8 +2414,8 @@ export class SettingsSelectorComponent implements Component {
 
 	#syncTabBarToSelection(item: SettingItem | undefined): void {
 		if (!this.#hasSearchResults || !item) return;
-		const def = getSettingDef(this.#context.settings.entries, item.id);
-		if (def) this.#tabBar.setActiveById(def.tab);
+		const tab = settingItemTab(item, this.#context.settings.entries);
+		if (tab) this.#tabBar.setActiveById(tab);
 	}
 
 	/** Value-change dispatch for the search result list (any tab's setting). */
@@ -1966,8 +2457,8 @@ export class SettingsSelectorComponent implements Component {
 		const valueSymbol = source !== undefined && source !== settings.scope ? (`scope.${source}` as const) : undefined;
 		const item = {
 			id: def.path,
-			label: `${settings.details?.(def.path).shadowed ? "󰈉 " : ""}${def.label}${provenanceSuffix(def.provenance)}`,
-			description: [def.description, settings.details?.(def.path).description].filter(Boolean).join("\n"),
+			label: `${def.label}${provenanceSuffix(def.provenance)}`,
+			description: def.description,
 			warning:
 				[def.warning, this.#editingSetting?.path === def.path ? this.#getReloadConflict() : undefined]
 					.filter(Boolean)
@@ -1977,6 +2468,34 @@ export class SettingsSelectorComponent implements Component {
 			valueSymbol,
 			defaultLabel: changed ? this.#defaultLabel(def) : undefined,
 		};
+		const editor = personaEditorFor(def.path);
+		if (editor) {
+			const effective = this.#callbacks.personaSelection?.(editor);
+			const value = String(currentValue ?? "");
+			const summary = !effective
+				? value
+				: effective.fallback
+					? (value === effective.configured ? "" : `${value} · `) +
+						t("settings.selector.persona_fallback", {
+							configured: effective.configured,
+							source: effective.source,
+							reason: t(`settings.selector.persona_${effective.fallback}`),
+							effective: effective.effective,
+						})
+					: effective.effective === value
+						? t("settings.selector.persona_effective", { value, source: effective.source })
+						: t("settings.selector.persona_shadowed", {
+								value,
+								effective: effective.effective,
+								source: effective.source,
+							});
+			return {
+				...item,
+				description: effective?.fallback ? `${def.description}\n${summary}` : item.description,
+				currentValue: t("settings.selector.persona_link", { value: summary }),
+				openLink: () => this.#openPersonaEditor(editor),
+			};
+		}
 		const localized = getLocale() !== "en";
 
 		switch (def.type) {
@@ -2000,8 +2519,17 @@ export class SettingsSelectorComponent implements Component {
 						? value => options.find(option => option.value === value)?.label ?? value
 						: undefined,
 					menu: (cv, done) =>
-						createSettingsSelectField(def.label, def.description, options ?? enumOptions(def), cv, done, () =>
-							done(),
+						this.#editSetting(def.path, done, (finish, canWrite) =>
+							createSettingsSelectField(
+								def.label,
+								def.description,
+								options ?? enumOptions(def),
+								cv,
+								value => {
+									if (canWrite()) finish(value);
+								},
+								() => finish(),
+							),
 						),
 				};
 			}
@@ -2014,7 +2542,10 @@ export class SettingsSelectorComponent implements Component {
 					valueLabel: options
 						? value => options.find(option => option.value === value)?.label ?? value
 						: undefined,
-					submenu: (cv, done) => this.#editSetting(def.path, done, finish => this.#createSubmenu(def, cv, finish)),
+					submenu: (cv, done) =>
+						this.#editSetting(def.path, done, (finish, canWrite) =>
+							this.#createSubmenu(def, cv, finish, canWrite),
+						),
 				};
 			}
 
@@ -2022,7 +2553,8 @@ export class SettingsSelectorComponent implements Component {
 				return {
 					...item,
 					currentValue: this.#formatTextInputValue(def, currentValue),
-					submenu: (_cv, done) => this.#editSetting(def.path, done, finish => this.#createTextInput(def, finish)),
+					submenu: (_cv, done) =>
+						this.#editSetting(def.path, done, (finish, canWrite) => this.#createTextInput(def, finish, canWrite)),
 				};
 
 			case "providerLimits":
@@ -2030,7 +2562,9 @@ export class SettingsSelectorComponent implements Component {
 					...item,
 					currentValue: this.#formatProviderLimitsValue(currentValue),
 					submenu: (_cv, done) =>
-						this.#editSetting(def.path, done, finish => this.#createProviderLimitsInput(finish)),
+						this.#editSetting(def.path, done, (finish, canWrite) =>
+							this.#createProviderLimitsInput(finish, canWrite),
+						),
 				};
 
 			case "multiselect":
@@ -2038,7 +2572,9 @@ export class SettingsSelectorComponent implements Component {
 					...item,
 					currentValue: this.#formatMultiSelectValue(def, currentValue),
 					submenu: (_cv, done) =>
-						this.#editSetting(def.path, done, finish => this.#createMultiSelect(def, finish)),
+						this.#editSetting(def.path, done, (finish, canWrite) =>
+							this.#createMultiSelect(def, finish, canWrite),
+						),
 				};
 		}
 	}
@@ -2069,9 +2605,6 @@ export class SettingsSelectorComponent implements Component {
 
 	/** A submenu's choices: the declared ones, or the runtime ones (thinking levels, themes, composer shapes). */
 	#submenuOptions(def: SettingDef & { type: "submenu" }): readonly SubmenuOption[] {
-		if (def.path === "personality" && this.#callbacks.personalityOptions) return this.#callbacks.personalityOptions();
-		if (def.path === "live.persona" && this.#callbacks.livePersonaOptions)
-			return this.#callbacks.livePersonaOptions();
 		if (def.path === "defaultThinkingLevel") {
 			// Prepend `auto`; the rest are the model's runtime-supported efforts.
 			const levels: ConfiguredThinkingLevel[] = [AUTO_THINKING, ...this.#context.availableThinkingLevels];
@@ -2104,16 +2637,15 @@ export class SettingsSelectorComponent implements Component {
 		def: SettingDef & { type: "submenu" },
 		currentValue: string,
 		done: (value?: string) => void,
+		canWrite: () => boolean,
 	): Component {
-		if (def.path === "personality" && this.#callbacks.createPersonalityManager) {
-			return this.#callbacks.createPersonalityManager(currentValue, done);
-		}
 		if (def.customInput) {
 			return new NumericSettingsField(
 				def,
 				this.#submenuOptions(def),
 				currentValue,
 				value => {
+					if (!canWrite()) return;
 					if (value === "") this.#context.settings.unset(def.path);
 					else this.#setSettingValue(def.path, value);
 					this.#callbacks.onChange(def.path, this.#context.settings.get(def.path));
@@ -2202,6 +2734,7 @@ export class SettingsSelectorComponent implements Component {
 			options,
 			currentValue,
 			value => {
+				if (!canWrite()) return;
 				this.#setSettingValue(def.path, value);
 				this.#callbacks.onChange(def.path, value);
 				done(value);
@@ -2222,30 +2755,31 @@ export class SettingsSelectorComponent implements Component {
 	/**
 	 * Create a text input submenu for a string or structured setting.
 	 */
-	#createTextInput(def: SettingDef & { type: "text" }, done: (value?: string) => void): Component {
-		this.#textInputActive = true;
-		const wrappedDone = (value?: string) => {
-			this.#textInputActive = false;
-			done(value);
-		};
+	#createTextInput(
+		def: SettingDef & { type: "text" },
+		done: (value?: string) => void,
+		canWrite: () => boolean,
+	): Component {
 		return createSettingsTextField(
 			def.label,
 			def.description,
 			this.#formatTextInputEditValue(def.path, this.#getSettingEditValue(def.path)),
 			def.secret,
 			value => {
+				if (!canWrite()) return;
 				// An empty field removes the persisted value so the setting inherits again.
 				if (value === "") this.#context.settings.unset(def.path);
 				else this.#setSettingValue(def.path, value);
-				this.#callbacks.onChange(def.path, this.#context.settings.get(def.path));
-				wrappedDone(this.#formatTextInputValue(def, this.#context.settings.get(def.path)));
+				const current = this.#context.settings.get(def.path);
+				this.#callbacks.onChange(def.path, current);
+				done(this.#formatTextInputValue(def, current));
 			},
-			() => wrappedDone(),
+			() => done(),
 			this.#context.requestRender,
 		);
 	}
 
-	#createProviderLimitsInput(done: (value?: string) => void): Container {
+	#createProviderLimitsInput(done: (value?: string) => void, canWrite: () => boolean): Container {
 		return new ProviderLimitsSubmenu(
 			this.#context.settings,
 			this.#context.providers,
@@ -2254,6 +2788,7 @@ export class SettingsSelectorComponent implements Component {
 				done(this.#formatProviderLimitsValue(value));
 			},
 			() => done(),
+			canWrite,
 			this.#context.requestRender,
 		);
 	}
@@ -2265,7 +2800,11 @@ export class SettingsSelectorComponent implements Component {
 		return entries.map(([provider, limit]) => `${provider}: ${limit}`).join(", ");
 	}
 
-	#createMultiSelect(def: SettingDef & { type: "multiselect" }, done: (value?: string) => void): Container {
+	#createMultiSelect(
+		def: SettingDef & { type: "multiselect" },
+		done: (value?: string) => void,
+		canWrite: () => boolean,
+	): Container {
 		const current: unknown = this.#context.settings.get(def.path);
 		const initial = Array.isArray(current)
 			? current.filter((entry): entry is string => typeof entry === "string")
@@ -2277,6 +2816,7 @@ export class SettingsSelectorComponent implements Component {
 			initial,
 			def.ordered,
 			value => {
+				if (!canWrite()) return;
 				this.#context.settings.set(def.path, value);
 				this.#callbacks.onChange(def.path, value);
 			},
@@ -2353,6 +2893,7 @@ export class SettingsSelectorComponent implements Component {
 	 * Show a settings tab using definitions.
 	 */
 	#showSettingsTab(tabId: SettingTab): void {
+		if (tabId === "tools") this.#tools = this.#context.tools?.() ?? [];
 		const defs = getSettingsForTab(this.#context.settings.entries, tabId);
 
 		const items = this.#buildItemsForDefs(defs);
@@ -2391,10 +2932,10 @@ export class SettingsSelectorComponent implements Component {
 				// immediately instead of waiting for the next tab switch.
 				this.#refreshCurrentTabItems(getSettingsForTab(this.#context.settings.entries, tabId));
 			},
-			() => this.#callbacks.onCancel(),
+			() => this.#requestClose(),
 			// The selector owns type-to-search and the footer hint; pin the
 			// split sidebar width so the divider never jumps between tabs.
-			{ typeToSearch: false, hint: "", sidebarWidth: this.#sidebarWidth },
+			{ typeToSearch: false, hint: "", sidebarWidth: this.#sidebarWidth, externalDescription: true },
 		);
 	}
 
@@ -2406,6 +2947,15 @@ export class SettingsSelectorComponent implements Component {
 	#buildItemsForDefs(defs: SettingDef[]): SettingItem[] {
 		this.#changedCounts.clear();
 		const items: SettingItem[] = [];
+		if (this.#currentTabId === "tools") {
+			for (const group of TOOL_GROUPS) {
+				const available = group === TOOL_GROUPS[0];
+				const rows = this.#tools.filter(tool => tool.available === available);
+				if (rows.length === 0) continue;
+				items.push({ id: `__heading:${group}`, label: this.#groupLabel(group), currentValue: "", heading: true });
+				for (const tool of rows) items.push(this.#toolItem(tool));
+			}
+		}
 		let lastGroup: string | undefined;
 		for (const def of defs) {
 			const item = this.#defToItem(def);
@@ -2422,6 +2972,68 @@ export class SettingsSelectorComponent implements Component {
 			items.push(item);
 		}
 		return items;
+	}
+
+	#groupLabel(group: string): string {
+		return (
+			settingsGroupLabel(group) +
+			(TOOL_GROUPS.some(candidate => candidate === group)
+				? uiProvenanceSuffix("features", "settings-tool-catalogue", true)
+				: "")
+		);
+	}
+
+	#toolItem(tool: SettingsToolEntry): SettingItem {
+		const def = getSettingDef(this.#context.settings.entries, tool.setting);
+		const target = def && (!def.condition || def.condition()) ? def : undefined;
+		const destination =
+			target &&
+			[t(`settings.tab.${target.tab}.label`), target.group && settingsGroupLabel(target.group), target.label]
+				.filter(Boolean)
+				.join(" › ");
+		return {
+			id: TOOL_ROW_PREFIX + tool.name,
+			label: plainLine(tool.name),
+			currentValue: tool.status,
+			description: [
+				destination && t("settings.tools.link", { confirm: editorKey("tui.select.confirm"), destination }),
+				plainLine(tool.description),
+			]
+				.filter(Boolean)
+				.join("\n"),
+			muted: !tool.available,
+			openLink: target && (() => this.#followToolSetting(target)),
+		};
+	}
+
+	#followToolSetting(def: SettingDef): void {
+		const before = this.navigationSnapshot();
+		if (this.#searchList) this.#endSearch(false);
+		this.#tabBar.selectTab(def.tab);
+		this.#currentList?.selectItem(def.path);
+		if (!this.#restoringNavigation) this.onNavigationVisit?.(`${def.tab}:${def.path}`, before);
+	}
+
+	/** The session can register or re-route tools while Settings is open, e.g. deferred MCP. */
+	#refreshTools(): void {
+		if (!this.#context.tools || (this.#currentTabId !== "tools" && !this.#searchList)) return;
+		const next = this.#context.tools();
+		if (
+			next.length === this.#tools.length &&
+			next.every((tool, i) => {
+				const previous = this.#tools[i]!;
+				return (
+					tool.name === previous.name &&
+					tool.available === previous.available &&
+					tool.status === previous.status &&
+					tool.description === previous.description &&
+					tool.setting === previous.setting
+				);
+			})
+		)
+			return;
+		this.#tools = next;
+		this.#refreshItems();
 	}
 
 	/** Re-evaluate condition gates against the current settings and refresh the active list. */
@@ -2457,7 +3069,7 @@ export class SettingsSelectorComponent implements Component {
 
 	#showPluginsTab(): void {
 		this.#pluginComponent = new PluginSettingsComponent(this.#context.plugins, {
-			onClose: () => this.#callbacks.onCancel(),
+			onClose: () => this.#requestClose(),
 			onPluginChanged: () => this.#callbacks.onPluginsChanged?.(),
 			onPendingWrite: delta => {
 				this.#pendingPluginWrites += delta;
@@ -2467,83 +3079,75 @@ export class SettingsSelectorComponent implements Component {
 	}
 
 	handleInput(data: string): void {
-		// Nested managers own scope and external-editor shortcuts while open.
-		const nested = (this.#searchList ?? this.#currentList)?.openSubmenu?.component;
-		if (
-			nested &&
-			"managesScope" in nested &&
-			nested.managesScope === true &&
-			(matchesKey(data, "ctrl+s") || matchesKey(data, "ctrl+g"))
-		) {
-			nested.handleInput?.(data);
-			return;
-		}
-		if (
-			(this.#help.open ||
-				(!this.#search.focused &&
-					!this.#textInputActive &&
-					!this.#pluginComponent?.filterFocused &&
-					!this.#displayList?.filterFocused)) &&
-			this.#help.handleInput(data)
-		)
-			return;
-		if (matchesKey(data, "ctrl+s") && !this.#textInputActive) {
-			this.#context.settings.cycleScope?.();
-			this.#refreshItems();
-			this.#context.requestRender?.();
-			return;
-		}
-		if (matchesKey(data, "ctrl+g") && !this.#menuKeys.read(data) && this.#callbacks.onOpenConfigFile) {
-			if (!this.#externalEditPending) {
-				this.#externalEditPending = true;
-				void this.#callbacks.onOpenConfigFile().finally(() => {
-					this.#externalEditPending = false;
-					this.#refreshItems();
-					this.#context.requestRender?.();
-				});
+		if (this.#personaPage) {
+			const page = this.#personaPage;
+			if (page.component) page.component.handleInput?.(data);
+			else {
+				const action = this.#menuKeys.read(data);
+				if (action && action !== "pending" && action.kind === "cancel") {
+					this.#personaFeedback = undefined;
+					page.close();
+				}
 			}
 			return;
 		}
+		if (this.#detailPage) {
+			if (getKeybindings().matches(data, "tui.select.cancel") || matchesKey(data, DETAILS_KEY)) this.#closeDetails();
+			else if (data.startsWith("\x1b[<")) {
+				routeSgrMouseInput(data, event => {
+					if (event.wheel !== null) this.#detailScroll.scroll(event.wheel);
+					return true;
+				});
+			} else this.#detailScroll.handleScrollKey(data);
+			return;
+		}
+		this.#personaFeedback = undefined;
+		this.#historyFeedback = undefined;
+		if (this.#help.open && this.#help.handleInput(data)) return;
 		// SGR mouse reports (the fullscreen overlay enables tracking).
 		if (data.startsWith("\x1b[<")) {
 			this.#menuKeys.reset();
 			this.#handleMouse(data);
 			return;
 		}
-
-		if (this.#searchList && this.#search.focused) {
+		const activeList = this.#displayList;
+		if (activeList?.hasOpenSubmenu() || activeList?.filterFocused) {
 			this.#menuKeys.reset();
-			this.#handleSearchModeInput(data, this.#searchList);
+			activeList.handleInput(data);
 			return;
 		}
-		// Text-input submenus take every byte: arrow keys must reach the
-		// cursor and Tab must not switch tabs.
-		if (this.#textInputActive) {
-			this.#menuKeys.reset();
-			(this.#searchList ?? this.#currentList)?.handleInput(data);
-			return;
-		}
-
-		const activeList = this.#searchList ?? this.#currentList;
 		if (this.#pluginComponent && (this.#pluginComponent.filterFocused || this.#pluginComponent.hasOpenSubmenu)) {
 			this.#menuKeys.reset();
 			this.#pluginComponent.handleInput(data);
 			return;
 		}
-		if (activeList?.filterFocused) {
-			this.#menuKeys.reset();
-			activeList.handleInput(data);
+		// Full details can be opened from a hover without moving the cursor.
+		if (matchesKey(data, DETAILS_KEY)) {
+			this.#openDetails(this.#inspectedItem(true));
 			return;
 		}
-
-		// An open submenu owns input entirely — Tab/arrows/typing belong to it.
-		if (activeList?.hasOpenSubmenu()) {
+		this.#displayList?.setHoverItem(null);
+		if (this.#scopeSection.handleInput(data)) return;
+		if (!this.#search.focused && this.#help.handleInput(data)) return;
+		if (matchesKey(data, "ctrl+g") && !this.#menuKeys.read(data) && this.#callbacks.onOpenConfigFile) {
+			if (!this.#pendingOperationReason()) {
+				this.#externalEditPending = true;
+				void this.#callbacks.onOpenConfigFile().finally(() => {
+					this.#externalEditPending = false;
+					this.#refreshItems();
+					this.#context.requestRender?.();
+				});
+				this.#context.requestRender?.();
+			}
+			return;
+		}
+		if (this.#searchList && this.#search.focused) {
 			this.#menuKeys.reset();
-			activeList.handleInput(data);
+			this.#handleSearchModeInput(data, this.#searchList);
 			return;
 		}
 		if (matchesKey(data, "f6") && this.#callbacks.onApply) {
-			if (!this.#applyPending) {
+			if (!this.#pendingOperationReason()) {
 				this.#applyPending = true;
 				this.#applyFeedback = t("settings.selector.applying");
 				void this.#callbacks
@@ -2571,7 +3175,7 @@ export class SettingsSelectorComponent implements Component {
 		if (!action && !vimPrefix && matchesKey(data, "backspace") && this.#context.settings.resolve) {
 			const list = this.#displayList;
 			if (list && !list.sectionFocused) {
-				const item = list.getHoveredItem() ?? list.getSelectedItem();
+				const item = list.getSelectedItem();
 				const def = item && getSettingDef(this.#context.settings.entries, item.id);
 				if (def) this.#unsetSetting(def, list);
 			}
@@ -2641,9 +3245,12 @@ export class SettingsSelectorComponent implements Component {
 	}
 
 	get blocksMenuHistory(): boolean {
-		const list = this.#searchList ?? this.#currentList;
+		const list = this.#displayList;
 		return (
+			this.#personaPage !== undefined ||
 			this.#externalEditPending ||
+			this.#applyPending ||
+			this.#detailPage !== undefined ||
 			list?.blocksMenuHistory === true ||
 			this.#pendingPluginWrites > 0 ||
 			this.#pluginComponent?.blocksMenuHistory === true ||
@@ -2651,14 +3258,46 @@ export class SettingsSelectorComponent implements Component {
 		);
 	}
 
+	#pendingOperationReason(): string | undefined {
+		if (this.#applyPending) return t("settings.selector.applying");
+		if (this.#externalEditPending) return t("settings.selector.external_edit_pending");
+	}
+
+	#requestClose(): void {
+		const reason = this.#pendingOperationReason();
+		if (reason) this.onMenuHistoryBlocked(reason);
+		else this.#callbacks.onCancel();
+	}
+
+	onMenuHistoryBlocked(reason: string): void {
+		// Pending operations carry their own live notice, so completion replaces
+		// it rather than leaving an old history failure in the footer.
+		if (!this.#pendingOperationReason()) this.#historyFeedback = reason;
+		this.#context.requestRender?.();
+	}
+
+	menuHistoryBlockedReason(snapshot: unknown): string | undefined {
+		const pending = this.#pendingOperationReason();
+		if (pending) return pending;
+		if (this.blocksMenuHistory) return t("overlaysModel.controller.menu.finish_prompt");
+		if (!this.#displayList?.hasOpenSubmenu()) return;
+		if (
+			snapshot &&
+			typeof snapshot === "object" &&
+			"scope" in snapshot &&
+			snapshot.scope !== this.#context.settings.scope
+		)
+			return t("overlaysModel.controller.menu.finish_prompt");
+	}
 	navigationSnapshot(): unknown {
-		const list = this.#searchList ?? this.#currentList;
+		const list = this.#displayList;
 		let listSnapshot = list?.navigationSnapshot();
 		if (this.#secretSubmenuOpen(list) && typeof listSnapshot === "object" && listSnapshot !== null) {
 			listSnapshot = { ...listSnapshot, submenu: undefined };
 		}
 		return {
 			tab: this.#currentTabId,
+			scope: this.#context.settings.scope,
 			preSearchTab: this.#preSearchTabId,
 			preSearchList: this.#preSearchList,
 			searching: this.#searchList !== null,
@@ -2674,9 +3313,10 @@ export class SettingsSelectorComponent implements Component {
 	}
 
 	leaveMenu(): void {
+		const list = this.#displayList;
 		this.#search.focused = false;
 		if (this.#searchList && this.#search.query !== this.#searchQuery) this.#setSearchQuery(this.#search.query);
-		(this.#searchList ?? this.#currentList)?.leaveMenu();
+		list?.leaveMenu();
 		this.#editingSetting = undefined;
 		if (isMenuHistoryLeaver(this.#pluginComponent)) this.#pluginComponent.leaveMenu();
 	}
@@ -2684,8 +3324,10 @@ export class SettingsSelectorComponent implements Component {
 	restoreNavigation(snapshot: unknown): void {
 		this.#menuKeys.reset();
 		if (typeof snapshot !== "object" || snapshot === null) return;
+		if (this.blocksMenuHistory || this.menuHistoryBlockedReason(snapshot)) return;
 		const state = snapshot as {
 			tab?: string;
+			scope?: SettingsFileScope;
 			preSearchTab?: string;
 			preSearchList?: SettingsListNavigationState;
 			searching?: boolean;
@@ -2698,6 +3340,8 @@ export class SettingsSelectorComponent implements Component {
 		};
 		if (!this.#tabs.some(tab => tab.id === state.tab)) return;
 		this.leaveMenu();
+		const scope = SETTINGS_FILE_SCOPES.find(value => value === state.scope);
+		if (scope !== undefined) this.#context.settings.selectScope?.(scope);
 		this.#restoringNavigation = true;
 		try {
 			const tab = state.tab as SettingTab | "plugins";
@@ -2713,7 +3357,7 @@ export class SettingsSelectorComponent implements Component {
 				if (typeof state.searchCursor === "number") this.#search.input.setCursor(state.searchCursor);
 				if (state.search !== undefined) this.#search.restoreNavigation(state.search);
 			}
-			(this.#searchList ?? this.#currentList)?.restoreNavigation(state.list);
+			this.#displayList?.restoreNavigation(state.list);
 			if (isMenuHistoryParticipant(this.#pluginComponent)) this.#pluginComponent.restoreNavigation(state.plugin);
 		} finally {
 			this.#restoringNavigation = false;
@@ -2721,16 +3365,17 @@ export class SettingsSelectorComponent implements Component {
 	}
 
 	#wireNavigation(): void {
-		const list = this.#searchList ?? this.#currentList;
-		if (list)
+		for (const list of [this.#currentList, this.#searchList]) {
+			if (!list) continue;
 			list.onNavigationVisit = (page, previousList) => {
-				if (list !== (this.#searchList ?? this.#currentList)) return;
+				if (list !== this.#displayList) return;
 				if (!this.#restoringNavigation)
 					this.onNavigationVisit?.(page ? `${this.#currentTabId}:${page}` : "", {
 						...(this.navigationSnapshot() as object),
 						list: previousList,
 					});
 			};
+		}
 		const plugin = this.#pluginComponent;
 		if (isMenuHistoryParticipant(plugin))
 			plugin.onNavigationVisit = (page, previousPlugin) => {

@@ -44,11 +44,11 @@ describe("IRC client", () => {
 		await initTheme();
 	});
 
-	function mount(roomCanSend = true, joined = true) {
+	function mount(roomCanSend = true, joined = true, memberName = "A") {
 		const { bus, source } = fixture();
 		const model = new IrcClientModel(source, { operatorId: "Shayna" });
 		const act = vi.fn((_action: IrcClientAction) => undefined);
-		const member = { id: "A", name: "A", modelSlug: "member-model", status: "idle" } as const;
+		const member = { id: "A", name: memberName, modelSlug: "member-model", status: "idle" } as const;
 		const candidate = { id: "B", name: "B", modelSlug: "candidate-model", status: "idle" } as const;
 		const close = vi.fn(() => client.close());
 		const client = new IrcClientComponent({
@@ -431,6 +431,31 @@ describe("IRC client", () => {
 		}
 		const feedOf = (client: IrcClientComponent) => find(client.describe(cx)!, node => node.key === "feed")!;
 		const isComponent = (child: NativeChild): child is IrcClientComponent => !("k" in child);
+
+		it("bounds the conversation list itself while keeping unread counts and full message content", async () => {
+			const name = "資料-ConversationPeerWithAnExtraordinarilyLongDisplayName";
+			const message = `The build ID is ${"abcdef0123456789".repeat(7)}. Final words stay visible.`;
+			const view = mount(true, true, name);
+			try {
+				for (let index = 0; index < 10; index++) await send(view.bus, "A", "Shayna", `Unread ${index}`);
+				await send(view.bus, "Shayna", "B", message);
+				view.client.open("resume", { conversationId: ircDmId("Shayna", "B") });
+				for (const cols of [120, 80]) {
+					const page = view.client.describe({ ...cx, cols })!;
+					const side = find(page, node => node.key === "side")?.[0];
+					const sidebar = side && find(side, node => node.key === "sidebar")?.[0];
+					if (side?.k !== "col" || sidebar?.k !== "list") throw new Error("Expected the conversation sidebar");
+					// The native list needs its own width bound; the outer column does not constrain it.
+					expect(side.p?.max?.w).toBeDefined();
+					expect(sidebar.p?.max).toMatchObject({ w: side.p?.max?.w });
+					const dm = find(sidebar, node => node.key === `s${stableKey(ircDmId("Shayna", "A"))}`)![0];
+					expect(dm.p).toMatchObject({ label: [{ t: `✉ ${name}` }], value: [{ t: "10" }] });
+					expect(find(page, node => node.k === "md")?.[0].p).toMatchObject({ text: message });
+				}
+			} finally {
+				view.dispose();
+			}
+		});
 
 		async function councilView() {
 			const view = mount();

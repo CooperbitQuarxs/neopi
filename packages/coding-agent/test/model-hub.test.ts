@@ -836,7 +836,7 @@ describe("ModelHub", () => {
 			const { hub } = createHub({ models: [makeModel("github-copilot-enterprise", "phone-model")] });
 			const lines = hub.render(36).map(line => stripVTControlCharacters(line));
 
-			expect(lines[0]).toStartWith("╭─ Models ───────────┬");
+			expect(lines[0]).toStartWith(`╭─ Models ${theme.symbol("provenance.moon")} ─────────┬`);
 			// Body row (not the sidebar's "● github-…" entry) keeps the provider-qualified name.
 			expect(lines.some(line => /│ {2,}github-/.test(line))).toBe(true);
 		});
@@ -3081,7 +3081,7 @@ describe("ModelHub", () => {
 			},
 		);
 
-		test.each(["/(", "re:("])("models reports invalid regex %s while retaining the last valid results", query => {
+		test.each(["/(", "re:("])("models reports invalid regex %s instead of showing stale selectable rows", query => {
 			const { hub, onAssign } = createHub({ models: [makeModel("test", "live")], scoped: true });
 			hub.handleInput("/");
 			for (const ch of query) hub.handleInput(ch);
@@ -3089,7 +3089,7 @@ describe("ModelHub", () => {
 			const rendered = normalize(hub.render(220));
 			expect(rendered).toMatch(/invalid.*(?:regex|pattern)|(?:regex|pattern).*error/i);
 			expect(rendered).not.toContain("No matching models");
-			expect(rendered).toContain("test/live");
+			expect(rendered).not.toContain("test/live");
 			hub.handleInput("\n");
 			expect(onAssign).not.toHaveBeenCalled();
 			expect(hub.navigationSnapshot().strip).toBeNull();
@@ -3133,7 +3133,7 @@ describe("ModelHub", () => {
 			expect(rendered).toContain("custom-provider/glm-5.2");
 		});
 
-		test("a provider scope that loses every match falls back to All models", () => {
+		test("keeps the provider scope and its recovery hint visible at 80 columns", () => {
 			const openrouterGlm = makeModel("openrouter", "z-ai/glm-5.2");
 			const customGlm = makeModel("custom-provider", "glm-5.2");
 			const { hub } = createHub({ models: [openrouterGlm, customGlm] });
@@ -3149,9 +3149,11 @@ describe("ModelHub", () => {
 			for (const ch of "does-not-exist") hub.handleInput(ch);
 			hub.handleInput("\n");
 
-			const rendered = normalize(hub.render(220));
-			expect(rendered).toContain("All available models");
-			expect(rendered).toContain("No matching models");
+			const rows = hub.render(80);
+			expect(rows.every(line => Bun.stringWidth(line) <= 80)).toBe(true);
+			const rendered = normalize(rows.map(line => stripVTControlCharacters(line).split("│")[2] ?? ""));
+			expect(rendered).toContain("No matching models in openrouter");
+			expect(rendered).toContain("switch to All models");
 		});
 
 		test("scope hop skips providers without matches while searching", () => {

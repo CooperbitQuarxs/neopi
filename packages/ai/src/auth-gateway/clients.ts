@@ -33,8 +33,15 @@
  * the old restriction until they finish, and only then is it lifted. A
  * version's requests share that session's account pin.
  */
+import { getEffectiveTokenCost, getModelPricingStatus } from "@oh-my-pi/pi-catalog/models";
 import { isRecord } from "@oh-my-pi/pi-utils";
-import type { SessionRestrictionLease, SessionsApi } from "../auth/types";
+import { resolveCredentialIdentityKey } from "../auth/sqlite-credential-store";
+import {
+	oauthAccountKey,
+	type SessionRestrictionLease,
+	type SessionsApi,
+	type StoredAuthCredential,
+} from "../auth/types";
 import type { GatewayErrorClassification } from "../error/gateway";
 import type { Api, Model } from "../types";
 
@@ -70,16 +77,21 @@ export interface AuthGatewayClient {
 /** An admitted scoped client, as the gateway's routes see it. */
 export interface AuthGatewayClientScope {
 	readonly name: string;
+	/** Private accounting identity, bound to the verified bearer generation and key name. */
+	readonly memberId: string;
+	/** Configured selectors; account restrictions can narrow the resulting catalog further. */
+	readonly modelGrants: readonly string[] | null;
 	/** False when the client may call every served model. */
 	readonly limitsModels: boolean;
 	/** The client's money cap, if any; enforced by the spend ledger keyed on `name`. */
 	readonly spend?: AuthGatewaySpendCap;
 	/** Whether the client may call `model`. */
-	allows(model: Model<Api>): boolean;
+	allows(model: Model<Api>, listCredentials?: (provider: string) => readonly StoredAuthCredential[]): boolean;
+	/** Whether an already-pinned credential still satisfies the current account grant. */
+	allowsCredential(provider: string, row: StoredAuthCredential | undefined): boolean;
 	/**
-	 * The 403 a capped client gets for `model` when the catalog prices neither
-	 * its input nor its output, so its spend could not be counted against the
-	 * cap; `undefined` for a priced model or an uncapped client.
+	 * The 403 a capped client gets for a model without an enforceable USD rate;
+	 * `undefined` for a priced or explicitly free model, or an uncapped key.
 	 */
 	unpricedRefusal(model: Model<Api>): GatewayErrorClassification | undefined;
 	/**
@@ -154,9 +166,20 @@ function validateSpendCap(name: string, spend: unknown): AuthGatewaySpendCap {
 	return cap;
 }
 
-/** Whether the catalog prices `model`: false when both its input and output price are zero. */
+export type AuthGatewayPriceDisposition = "priced" | "free" | "unknown";
+
+/** Dollar-cap semantics, not subscription entitlements or a provider bill. */
+export function authGatewayPriceDisposition(model: Model<Api>): AuthGatewayPriceDisposition {
+	const { input, output, cacheRead, cacheWrite } = getEffectiveTokenCost(model.cost);
+	const rates = [input, output, cacheRead, cacheWrite];
+	if (rates.some(rate => !Number.isFinite(rate) || rate < 0)) return "unknown";
+	if (rates.some(rate => rate > 0)) return "priced";
+	return getModelPricingStatus(model) === "free" ? "free" : "unknown";
+}
+
+/** Whether the catalog gives this model a positive dollar rate. */
 export function isAuthGatewayPricedModel(model: Model<Api>): boolean {
-	return model.cost.input > 0 || model.cost.output > 0;
+	return authGatewayPriceDisposition(model) === "priced";
 }
 
 /**
@@ -242,6 +265,8 @@ type RestrictionSessions = Pick<SessionsApi, "restrict" | "unrestrict">;
 class ClientScope implements AuthGatewayClientScope {
 	readonly name: string;
 	readonly tokenSha256: string;
+	readonly memberId: string;
+	readonly modelGrants: readonly string[] | null;
 	readonly limitsModels: boolean;
 	readonly spend: AuthGatewaySpendCap | undefined;
 	/** Equal for the same entry read again, so a reload that leaves it unchanged keeps the scope and its pin. */
@@ -250,7 +275,7 @@ class ClientScope implements AuthGatewayClientScope {
 	readonly #models = new Set<string>();
 	/** Providers granted with `provider/*`. */
 	readonly #providers = new Set<string>();
-	readonly #accounts = new Map<string, readonly string[]>();
+	readonly #accounts = new Map<string, ReadonlySet<string>>();
 	/** Whether `models` was given; absent allows every served model `accounts` permits. */
 	readonly #grantsModels: boolean;
 	/** Whether `accounts` was given, which makes it a provider allow-list too. */
@@ -270,6 +295,8 @@ class ClientScope implements AuthGatewayClientScope {
 		if (!SHA256_HEX.test(client.tokenSha256)) throw invalid(`${name}.tokenSha256`, "expected 64 hex digits");
 		this.name = name;
 		this.tokenSha256 = client.tokenSha256.toLowerCase();
+		this.memberId = hashAuthGatewayToken(`neopi-proxy-member\0${name}\0${this.tokenSha256}`);
+		this.modelGrants = client.models === undefined ? null : [...client.models];
 		// Validated here too, so `AuthGatewayClientTable.set` refuses a bad programmatic cap.
 		this.spend = client.spend === undefined ? undefined : validateSpendCap(name, client.spend);
 		this.#grantsModels = client.models !== undefined;
@@ -299,7 +326,7 @@ class ClientScope implements AuthGatewayClientScope {
 			if (!keys.every(key => key.length > 0 && key.trim() === key)) {
 				throw invalid(`${name}.accounts`, 'expected identity keys such as "email:you@example.com|org:<org-id>"');
 			}
-			this.#accounts.set(provider, keys);
+			this.#accounts.set(provider, new Set(keys));
 		}
 		if (this.#bindsAccounts) {
 			// A grant `accounts` cannot serve is a typo or a misunderstanding; refusing it at load beats a silent 404.
@@ -318,14 +345,39 @@ class ClientScope implements AuthGatewayClientScope {
 		]);
 	}
 
-	allows(model: Model<Api>): boolean {
-		if (this.#bindsAccounts && !this.#accounts.has(model.provider)) return false;
-		if (!this.#grantsModels) return true;
-		return this.#providers.has(model.provider) || this.#models.has(`${model.provider}/${model.id}`);
+	allows(model: Model<Api>, listCredentials?: (provider: string) => readonly StoredAuthCredential[]): boolean {
+		const accounts = this.#accounts.get(model.provider);
+		if (this.#bindsAccounts && !accounts?.size) return false;
+		if (
+			this.#grantsModels &&
+			!this.#providers.has(model.provider) &&
+			!this.#models.has(`${model.provider}/${model.id}`)
+		)
+			return false;
+		const { accountAccess } = model;
+		if (!accounts || accountAccess === undefined) return true;
+		// Model discovery keys and credential restriction keys are not the
+		// same namespace (e.g. "abc" vs "account:abc"); join via actual rows.
+		return (
+			listCredentials?.(model.provider).some(({ credential, disabledCause }) => {
+				if (disabledCause !== null || credential.type !== "oauth") return false;
+				const account = oauthAccountKey(credential);
+				if (account === undefined || !Object.hasOwn(accountAccess, account)) return false;
+				const identity = resolveCredentialIdentityKey(model.provider, credential);
+				return identity !== null && accounts.has(identity);
+			}) ?? false
+		);
+	}
+
+	allowsCredential(provider: string, row: StoredAuthCredential | undefined): boolean {
+		if (!this.#bindsAccounts) return true;
+		if (row?.provider !== provider || row.disabledCause !== null || row.credential.type !== "oauth") return false;
+		const identity = resolveCredentialIdentityKey(provider, row.credential);
+		return identity !== null && (this.#accounts.get(provider)?.has(identity) ?? false);
 	}
 
 	unpricedRefusal(model: Model<Api>): GatewayErrorClassification | undefined {
-		if (this.spend === undefined || isAuthGatewayPricedModel(model)) return undefined;
+		if (this.spend === undefined || authGatewayPriceDisposition(model) !== "unknown") return undefined;
 		return {
 			status: 403,
 			type: "permission_error",
@@ -357,7 +409,7 @@ class ClientScope implements AuthGatewayClientScope {
 	restrict(sessions: RestrictionSessions): void {
 		this.#sessions = sessions;
 		for (const [provider, keys] of this.#accounts) {
-			this.#leases.push([provider, sessions.restrict(provider, this.#sessionId, keys)]);
+			this.#leases.push([provider, sessions.restrict(provider, this.#sessionId, [...keys])]);
 		}
 	}
 
@@ -434,6 +486,16 @@ export class AuthGatewayClientTable {
 	/** The client `token` authenticates, if any. */
 	authenticate(token: string): AuthGatewayClientScope | undefined {
 		return this.#byDigest.get(hashAuthGatewayToken(token));
+	}
+
+	/** The bearer generations currently admitted, never a caller-supplied identity. */
+	memberIds(): ReadonlySet<string> {
+		return new Set(Array.from(this.#byDigest.values(), scope => scope.memberId));
+	}
+
+	/** The admitted scopes, for safe owner projections of the current roster. */
+	scopes(): Iterable<AuthGatewayClientScope> {
+		return this.#byDigest.values();
 	}
 
 	/** The admitted client named `name`, if any. */

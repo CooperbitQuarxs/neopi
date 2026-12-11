@@ -1198,6 +1198,8 @@ export interface AgentTool<
 	loadMode?: ToolLoadMode;
 	/** Short one-line summary used for tool discovery indexes. */
 	summary?: string;
+	/** Search-only spellings for hosts that expose the tool as a slash command. */
+	slashCommandTags?: readonly string[];
 	/**
 	 * Instructions a same-name extension replacement inherits in its description, because results it
 	 * obtains by delegating to this native tool through `ctx.invokeTool` follow this tool's contract.

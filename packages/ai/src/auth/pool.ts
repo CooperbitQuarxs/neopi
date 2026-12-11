@@ -19,6 +19,7 @@ import type {
 	CredentialsApi,
 	DisabledCredentialSummary,
 	OAuthCredential,
+	PausedCredentialSummary,
 	SnapshotCredential,
 	StoredAuthCredential,
 } from "./types";
@@ -808,6 +809,25 @@ export class CredentialPool implements CredentialsApi {
 	async listDisabled(provider?: string, signal?: AbortSignal): Promise<DisabledCredentialSummary[]> {
 		if (!this.#store.listDisabledCredentials) return [];
 		return this.#store.listDisabledCredentials(provider, signal);
+	}
+
+	async listPaused(provider?: string, signal?: AbortSignal): Promise<PausedCredentialSummary[]> {
+		const remote = await this.#store.listPausedCredentials?.(provider, signal);
+		const paused = new Map(remote?.map(row => [row.id, row]));
+		for (const [name, entries] of this.#loaded) {
+			if ((provider !== undefined && provider !== name) || providerPauseReason(name) === undefined) continue;
+			for (const { id, credential } of entries) {
+				paused.set(id, {
+					id,
+					provider: name,
+					type: credential.type,
+					expiresAt:
+						credential.type === "oauth" && Number.isFinite(credential.expires) ? credential.expires : null,
+					identityKey: resolveCredentialIdentityKey(name, credential),
+				});
+			}
+		}
+		return [...paused.values()];
 	}
 
 	/**

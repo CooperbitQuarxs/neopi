@@ -120,6 +120,51 @@ describe("review overlays under a native surface", () => {
 		expect(findKeyed(overlay.describe(LEGACY), "options")?.node.k).toBe("spinner");
 	});
 
+	it.each(["draft", "chooser"] as const)("plan review: native options cannot take ownership from a %s", child => {
+		const onPick = vi.fn();
+		const onSave = vi.fn();
+		const onFeedbackChange = vi.fn();
+		const overlay = new PlanReviewOverlay(
+			PLAN,
+			{ options: OPTIONS },
+			{ onPick, onCancel: vi.fn(), onSave, onFeedbackChange },
+		);
+		const options = list(overlay.describe(LEGACY), "options");
+		const [approve, stay, save] = options.items;
+		overlay.handleInput("\t"); // Contents
+		overlay.handleInput("a");
+		overlay.handleInput("first note");
+		if (child === "chooser") {
+			overlay.handleInput(ENTER);
+			overlay.handleInput("a");
+			overlay.handleInput("second note");
+			overlay.handleInput(ENTER);
+			overlay.handleInput("e");
+		}
+		const childKey = child === "draft" ? "feedback" : "chooser";
+		const childView = overlay.describe(LEGACY);
+		expect(findKeyed(childView, childKey)).toBeDefined();
+		overlay.handleNativeEvent({ type: "select", key: options.path, item: stay.key! });
+		for (const item of [save, approve, stay]) {
+			overlay.handleNativeEvent({ type: "activate", key: options.path, item: item.key! });
+		}
+		expect(onSave).not.toHaveBeenCalled();
+		expect(onPick).not.toHaveBeenCalled();
+		expect(findKeyed(childView, "options")).toBeUndefined();
+		if (child === "draft") {
+			overlay.handleInput(ENTER);
+			expect(onFeedbackChange.mock.lastCall?.[0]).toContain("first note");
+		} else {
+			overlay.handleInput("\x1b");
+		}
+		expect(list(overlay.describe(LEGACY), "options").selected).toBe(options.selected);
+		overlay.handleInput("a");
+		expect(findKeyed(overlay.describe(LEGACY), "feedback")).toBeDefined();
+		overlay.handleInput("\x1b");
+		overlay.handleNativeEvent({ type: "activate", key: options.path, item: approve.key! });
+		expect(onPick.mock.calls).toEqual([["approve"]]);
+	});
+
 	it("plan review: describe returns the same tree until visible state changes", () => {
 		const overlay = new PlanReviewOverlay(PLAN, { options: OPTIONS }, { onPick: vi.fn(), onCancel: vi.fn() });
 		const first = overlay.describe(LEGACY);

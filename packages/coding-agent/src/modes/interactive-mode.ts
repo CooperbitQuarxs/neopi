@@ -216,7 +216,7 @@ import {
 } from "../session/session-worktree";
 import type { SessionWorktree } from "../worktree/backend";
 import type { ShakeMode } from "../session/shake-types";
-import { BUILTIN_SLASH_COMMAND_RESERVED_NAMES, buildTuiBuiltinSlashCommands } from "../slash-commands/builtin-registry";
+import { buildTuiBuiltinSlashCommands, getTuiBuiltinReservedNames } from "../slash-commands/builtin-registry";
 import { buildStaticInlineHint } from "../slash-commands/builtin-completions";
 import { getToolArgumentCompletions, getToolArgumentInlineHint } from "../slash-commands/tool-arguments";
 import { formatCoarseDuration } from "@oh-my-pi/pi-tui/chrome/format";
@@ -3884,9 +3884,10 @@ export class InteractiveMode implements InteractiveModeContext {
 		}));
 
 		const hookCommands: SlashCommand[] = (
-			this.session.extensionRunner?.getRegisteredCommands(BUILTIN_SLASH_COMMAND_RESERVED_NAMES) ?? []
+			this.session.extensionRunner?.getRegisteredCommands(getTuiBuiltinReservedNames()) ?? []
 		).map(cmd => ({
 			name: cmd.name,
+			tags: cmd.tags,
 			description: cmd.description ?? translate("overlays.interactive_mode.hook_command"),
 			provenance: cmd.provenance,
 			icon: getSlashCommandTypeIcon("extension"),
@@ -3898,11 +3899,15 @@ export class InteractiveMode implements InteractiveModeContext {
 		// Convert custom commands (TypeScript) to SlashCommand format
 		const customCommands: SlashCommand[] = this.session.customCommands.map(loaded => {
 			const complete = loaded.command.getArgumentCompletions?.bind(loaded.command);
+			const isMcp = loaded.path.startsWith("mcp:");
 			return {
 				name: loaded.command.name,
+				tags: loaded.command.tags,
 				description: `${loaded.command.description} (${loaded.source})`,
-				icon: getSlashCommandTypeIcon(loaded.path.startsWith("mcp:") ? "mcp" : "prompt"),
-				iconName: loaded.path.startsWith("mcp:") ? "mcp" : "prompt",
+				provenance:
+					loaded.source === "bundled" && !isMcp ? entryProvenance("commands", loaded.command.name) : undefined,
+				icon: getSlashCommandTypeIcon(isMcp ? "mcp" : "prompt"),
+				iconName: isMcp ? "mcp" : "prompt",
 				getArgumentCompletions:
 					complete &&
 					(prefix => {
@@ -3921,6 +3926,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				this.skillCommands.set(commandName, skill);
 				skillCommandList.push({
 					name: commandName,
+					tags: skill.tags,
 					description: skill.description,
 					icon,
 					iconName: "skill",
@@ -3936,6 +3942,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			},
 			...this.session.getToolCatalogEntries().map(tool => ({
 				name: `tool:${tool.name}`,
+				tags: tool.tags,
 				description: tool.description,
 				provenance: entryProvenance("commands", "tool"),
 				icon: getSlashCommandTypeIcon("tools"),
@@ -3989,7 +3996,9 @@ export class InteractiveMode implements InteractiveModeContext {
 			const argumentHint = cmd.argumentHint ? replaceTabs(cmd.argumentHint).replace(/[\r\n]+/g, " ") : undefined;
 			return {
 				name: cmd.name,
+				tags: cmd.tags,
 				description: cmd.description,
+				provenance: cmd.source === "bundled" ? entryProvenance("commands", cmd.name) : undefined,
 				icon: promptIcon,
 				iconName: "prompt",
 				argumentHint,
@@ -4002,9 +4011,11 @@ export class InteractiveMode implements InteractiveModeContext {
 		// execution resolves aliases before template expansion. Mirror that command
 		// resolution order by skipping templates whose names already appear in any
 		// builtin/hook/custom/skill/file command token.
-		const reservedNames = new Set<string>();
+		const reservedNames = new Set(getTuiBuiltinReservedNames());
+		const localizedNames = new Set<string>();
 		for (const command of this.#pendingSlashCommands) {
 			reservedNames.add(command.name);
+			if (command.displayName) localizedNames.add(command.displayName);
 			for (const alias of command.aliases ?? []) reservedNames.add(alias);
 			for (const alias of command.hiddenAliases ?? []) reservedNames.add(alias);
 		}
@@ -4017,6 +4028,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			.filter(template => !reservedNames.has(template.name))
 			.map(template => ({
 				name: template.name,
+				tags: template.tags,
 				// `PromptTemplate.description` from `loadTemplatesFromDir` already includes the
 				// source suffix (e.g. "Review code (project)"), so pass it through verbatim.
 				description: template.description,
@@ -4025,6 +4037,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			}));
 		const inlinePromptCommands: SlashCommand[] = this.session.promptTemplates.map(template => ({
 			name: `prompts:${template.name}`,
+			tags: reservedNames.has(template.name) ? template.tags : undefined,
 			description: template.description,
 			icon: promptIcon,
 			iconName: "prompt",
@@ -4034,10 +4047,9 @@ export class InteractiveMode implements InteractiveModeContext {
 			...fileSlashCommands,
 			...promptTemplateCommands,
 			...inlinePromptCommands,
-		];
-		this.slashCommandNames = new Set(
-			allCommands.flatMap(command => [command.name, ...(command.aliases ?? []), ...(command.hiddenAliases ?? [])]),
-		);
+		].filter(command => !localizedNames.has(command.name) || command.displayName);
+		for (const command of allCommands) reservedNames.add(command.name);
+		this.slashCommandNames = reservedNames;
 		this.#baseAutocompleteProvider = this.#inputController.createAutocompleteProvider(allCommands, basePath);
 		this.#applyAutocompleteProvider();
 	}
@@ -7354,6 +7366,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			kind: "plan_review",
 			title,
 			schema: { options: options.map(option => option.id) },
+			canSettle: () => overlay.canDecide,
 			answer: value => {
 				if (typeof value !== "string" || !options.some(option => option.id === value)) return false;
 				finish(value);
@@ -7397,7 +7410,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	 * Refine feedback is sent verbatim; it only has to be non-blank. `input.role` moves an
 	 * approval's execution-tier selection before the pick; it is refused when it names no tier
 	 * or accompanies a non-approval choice. `save` writes the plan to its default file name and
-	 * leaves the review open, still answerable.
+	 * leaves the review open. An open annotation editor or chooser blocks these answers.
 	 */
 	resolvePlanReview(
 		reviewId: string,
@@ -7406,7 +7419,9 @@ export class InteractiveMode implements InteractiveModeContext {
 	): boolean {
 		const pending = this.#pendingPlanReview;
 		const pick = this.#planReviewPick;
-		if (!pending || pending.request.reviewId !== reviewId || !pick) return false;
+		if (!pending || pending.request.reviewId !== reviewId || !pick || !this.#planReviewOverlay?.canDecide) {
+			return false;
+		}
 		const option = pending.request.options.find(item => item.id === choice);
 		if (!option || option.disabled) return false;
 		const feedback = input?.feedback;
@@ -8701,7 +8716,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		return opened.promise;
 	}
 
-	/** A plan review is open and can still take a remote answer. */
+	/** A pending plan review is mounted, even while an annotation child owns input. */
 	#hasAnswerablePlanReview(): boolean {
 		return this.#pendingPlanReview !== undefined && this.#planReviewPick !== undefined;
 	}

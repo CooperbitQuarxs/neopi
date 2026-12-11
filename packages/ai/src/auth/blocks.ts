@@ -45,6 +45,10 @@ export function modelAccountPolicyBlockScope(modelId: string | undefined): strin
 	return `${MODEL_ACCOUNT_POLICY_BLOCK_SCOPE_PREFIX}${modelId}`;
 }
 
+export function isModelAccountPolicyBlockScope(scope: string): boolean {
+	return scope.startsWith(MODEL_ACCOUNT_POLICY_BLOCK_SCOPE_PREFIX);
+}
+
 /** Scope keys that a request must check, including model-policy constraints. */
 export function credentialBlockScopesForRequest(
 	strategy: CredentialRankingStrategy | undefined,

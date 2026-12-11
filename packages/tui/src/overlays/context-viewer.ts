@@ -26,6 +26,7 @@ import type {
 } from "../native/node";
 import { actionBar, actionButton, selectList } from "../native/overlay";
 import { styledSpans } from "../native/spans";
+import { provenanceColor, uiProvenance, uiProvenanceSuffix } from "../theme/provenance";
 import { ensureThemeSync, theme } from "../theme/theme";
 import type { Component } from "../tui";
 import { truncateToWidth, visibleWidth, wrapTextWithAnsi } from "../utils";
@@ -216,6 +217,10 @@ export class ContextViewer implements Component {
 					anchor: "center",
 					head: [
 						span(t("settings.tab.context.label"), "strong"),
+						span(
+							uiProvenanceSuffix("features", "context-viewer"),
+							provenanceColor(uiProvenance("features", "context-viewer")),
+						),
 						span(` · ${category ? safeText(category.label) : this.#modelLabel}`, "muted"),
 					],
 				},
@@ -403,9 +408,9 @@ export class ContextViewer implements Component {
 		const terminalRows = Math.max(1, this.#getRows());
 		const summary = this.#layout();
 		this.#panel.title =
-			this.#state === "overview"
+			(this.#state === "overview"
 				? t("overlays.context_viewer.context_model_title", { modelLabel: `${this.#modelLabel}` })
-				: safeText(this.#category!.label);
+				: safeText(this.#category!.label)) + uiProvenanceSuffix("features", "context-viewer", true);
 		this.#header.setHeight(summary.length);
 		this.#header.setLines(summary.map(line => truncateToWidth(theme.fg("dim", line), this.#bodyWidth)));
 		this.#body.setLines(

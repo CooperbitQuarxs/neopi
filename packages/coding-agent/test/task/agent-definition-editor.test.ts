@@ -13,6 +13,10 @@ import {
 } from "@oh-my-pi/pi-coding-agent/task/agent-definition-document";
 import { listAgentDefinitionTools } from "@oh-my-pi/pi-coding-agent/tools/tool-catalog";
 import { isJTDSchema } from "@oh-my-pi/pi-coding-agent/tools/jtd-to-json-schema";
+import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
+import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { Effort } from "@oh-my-pi/pi-catalog/effort";
+import { AuthorOverrideMemory } from "@oh-my-pi/pi-tui/overlays/author-generation";
 
 const tui = { requestRender() {}, stop() {}, start() {}, terminal: { rows: 35 } } as unknown as TUI;
 const cx: DescribeContext = { cols: 120, reduceMotion: false, dark: true, supports: () => true, feature: () => true };
@@ -20,6 +24,26 @@ const ANSI = /\x1b\[[0-9;]*m/g;
 beforeAll(async () => {
 	await initTheme(false);
 });
+
+const roleModel = buildModel({
+	id: "role-model",
+	name: "Role model",
+	provider: "example",
+	api: "openai-completions",
+	baseUrl: "http://127.0.0.1:1/v1",
+	reasoning: true,
+	thinking: { mode: "effort", efforts: [Effort.Low, Effort.High] },
+	input: ["text"],
+	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+	contextWindow: 32768,
+	maxTokens: 1024,
+});
+const alternateModel = { ...roleModel, id: "alternate", name: "Alternate model" };
+const ONCE = { kind: "once", selector: "example/alternate", effort: Effort.High } as const;
+const ENTER = "\r";
+const DOWN = "\x1b[B";
+const UP = "\x1b[A";
+const SAVE_BRIEF = "\x11";
 
 interface SaveCall {
 	draft: AgentDefinitionDraft;
@@ -35,6 +59,7 @@ function setup(
 	let externalValue: string | undefined;
 	const saves: SaveCall[] = [];
 	const requests: Parameters<AgentEditorDeps["generate"]>[0][] = [];
+	const memory = new AuthorOverrideMemory();
 	const editor = new AgentDefinitionEditor(
 		tui,
 		{
@@ -66,6 +91,26 @@ function setup(
 				});
 			},
 			externalEditor: async () => externalValue ?? null,
+			author: {
+				browserSource: {
+					revision: 0,
+					defaultThinkingLevel: "low",
+					modelProviderOrder: [],
+					knownRoleIds: [],
+					mruOrder: [],
+					modelPerf: new Map(),
+					getModelRole: () => undefined,
+					getRoleInfo: name => ({ name, section: "chat", accepts: () => true }),
+					defaultRoleChain: () => [],
+					resolveRoleValue: () => ({ model: undefined, explicitThinkingLevel: false }),
+				},
+				models: () => [roleModel, alternateModel],
+				preview: target =>
+					target.kind === "once"
+						? { selector: target.selector, effort: target.effort, model: alternateModel }
+						: { selector: "example/role-model", effort: ThinkingLevel.Low, model: roleModel },
+				memory,
+			},
 			outputSchemaDialect: schema => (isJTDSchema(schema) ? "jtd" : "json-schema"),
 			...overrides,
 		},
@@ -97,6 +142,10 @@ function setup(
 		editor.handleInput("\r");
 	};
 	const back = () => editor.handleInput("\x1b");
+	/** Keys through the editor's real input path; the mounted author panel receives them as the user's keyboard. */
+	const press = (...keys: string[]) => {
+		for (const key of keys) editor.handleInput(key);
+	};
 	const screen = () => editor.render(140).join("\n").replace(ANSI, "");
 	return {
 		editor,
@@ -110,6 +159,8 @@ function setup(
 		screen,
 		requests,
 		saves,
+		press,
+		memory,
 		closed: () => closed,
 		setExternal: (value: string) => {
 			externalValue = value;
@@ -165,10 +216,10 @@ describe("agent definition editor", () => {
 	});
 
 	test("embedded detail exposes live field sections and respects the parent height", () => {
-		const ui = setup(undefined, { embedded: true });
+		const ui = setup();
 		expect(ui.editor.rosterVisible).toBe(true);
-		expect(ui.editor.render(70, 9)).toHaveLength(9);
-		expect(ui.editor.render(70, 2)).toHaveLength(2);
+		expect(ui.editor.renderEmbedded(70, 9, true)).toHaveLength(9);
+		expect(ui.editor.renderEmbedded(70, 2, true)).toHaveLength(2);
 		const identity = ui.editor.detailSections().find(section => section.id === "identity");
 		expect(identity?.rows.find(row => row.id === "inherit")).toMatchObject({
 			label: "Inherits",
@@ -518,17 +569,17 @@ describe("agent definition editor", () => {
 	test("R adds a comment to field generation, retains the conversation, and never claims text field keys", async () => {
 		const ui = setup();
 		ui.select("name");
-		ui.editor.handleInput("R");
-		ui.setExternal("Make the name specific");
-		ui.editor.handleNativeEvent({ type: "action", key: "", act: "external", mods: [] });
-		await Bun.sleep(0);
-		ui.submit();
+		ui.press("R");
+		expect(ui.requests).toHaveLength(0);
+		ui.press(ENTER, "Make the name specific", SAVE_BRIEF, ENTER);
 		await Bun.sleep(0);
 		expect(ui.requests[0]).toMatchObject({
 			target: "name",
 			comment: "Make the name specific",
 			definition: { name: "draft", description: "A draft" },
+			authorTarget: { kind: "role" },
 		});
+		expect(ui.editor.selectedDetailItem).toBe("name");
 		ui.select("description");
 		ui.editor.handleInput("r");
 		await Bun.sleep(0);
@@ -562,11 +613,8 @@ describe("agent definition editor", () => {
 		ui.activate("inline");
 		ui.activate("reviewMode");
 		ui.select("turn");
-		ui.editor.handleInput("\x12"); // Ctrl-R opens the comment dialog.
-		ui.setExternal("Review once per turn");
-		ui.editor.handleNativeEvent({ type: "action", key: "", act: "external", mods: [] });
-		await Bun.sleep(0);
-		ui.submit();
+		ui.press("\x12"); // Ctrl-R opens the author panel for this field.
+		ui.press(ENTER, "Review once per turn", SAVE_BRIEF, ENTER);
 		await Bun.sleep(0);
 		expect(ui.requests[1]).toMatchObject({
 			target: "advisor",
@@ -579,16 +627,18 @@ describe("agent definition editor", () => {
 	test("generate from existing sends selected definitions and preset fields", async () => {
 		const ui = setup({ name: "preset", description: "", systemPrompt: "", blocking: false, tools: [] });
 		ui.activate("from-existing");
-		ui.activate("item:base:0");
-		ui.activate("generate");
-		ui.submit(); // no extra comment
+		ui.press(DOWN, ENTER);
+		await Bun.sleep(0);
+		ui.press(DOWN, " ", "\x1b", DOWN, ENTER); // no extra comment
 		await Bun.sleep(0);
 		expect(ui.requests[0]).toMatchObject({
 			target: "all",
 			definition: { name: "preset", blocking: false, tools: [] },
 			baseDefinitions: [{ name: "base", systemPrompt: "Base instructions" }],
+			authorTarget: { kind: "role" },
 		});
 		expect(ui.requests[0]?.comment).toBeUndefined();
+		expect(ui.editor.selectedDetailItem).toBe("from-existing");
 		ui.editor.dispose();
 	});
 
@@ -607,32 +657,25 @@ describe("agent definition editor", () => {
 			],
 		});
 		ui.activate("from-existing");
-		await Promise.resolve();
-		expect(ui.rows().map(row => row.label)).toEqual(
-			expect.arrayContaining([
-				"[ ] agent: base",
-				"[ ] advisor: base",
-				"[ ] prompt: example",
-				"[ ] agent: shadow",
-				"[ ] skill: unused",
-			]),
-		);
-		expect(ui.rows().filter(row => row.label === "[ ] agent: shadow")).toHaveLength(1);
-		ui.activate("item:base:0");
-		ui.activate("item:source:0");
-		ui.activate("item:source:1");
-		ui.activate("item:source:2");
-		ui.activate("item:source:3");
-		ui.activate("item:source:3");
-		ui.activate("generate");
+		ui.press(DOWN, ENTER);
+		await Bun.sleep(0);
+		const screen = ui.screen();
+		for (const label of ["agent: base", "advisor: base", "prompt: example", "agent: shadow", "skill: unused"])
+			expect(screen).toContain(label);
+		expect(screen.split("agent: shadow")).toHaveLength(2);
+		expect(screen).not.toContain("Choose a model");
+		ui.press(DOWN, " ", DOWN, " ", DOWN, " ", DOWN, " ", DOWN, " ", " ", "\x1b");
+		ui.press(UP, ENTER);
 		ui.editor.pasteText("Combine the agent and the examples.");
-		ui.submit();
+		ui.press(SAVE_BRIEF, ENTER);
+		await Bun.sleep(0);
 		expect(ui.requests).toHaveLength(1);
 		expect(ui.requests[0]).toMatchObject({
 			target: "all",
 			comment: "Combine the agent and the examples.",
 			baseDefinitions: [{ name: "base" }],
 			sources: sources.slice(0, 3),
+			authorTarget: { kind: "role" },
 		});
 	});
 
@@ -683,19 +726,75 @@ describe("agent definition editor", () => {
 		ui.editor.dispose();
 	});
 
-	test("Ctrl+C cancels generation without applying its late result", async () => {
+	test("cancelling a run returns to the panel, then Esc to the field, without applying the late result", async () => {
 		const pending = Promise.withResolvers<{ fields: Partial<AgentDefinitionDraft> }>();
 		const ui = setup(undefined, { generate: () => pending.promise });
 		ui.select("name");
-		ui.editor.handleInput("r");
+		ui.press("r");
 		expect(ui.editor.busy).toBe(true);
-		ui.editor.handleInput("\x03");
+		ui.press("\x03");
+		expect(ui.requests).toHaveLength(0);
+		expect(ui.screen()).toContain("Generate with");
+		expect(ui.editor.busy).toBe(true);
+		ui.back();
 		expect(ui.editor.busy).toBe(false);
+		expect(ui.editor.selectedDetailItem).toBe("name");
 		pending.resolve({ fields: { name: "late-write" } });
 		await Bun.sleep(0);
 		expect(ui.editor.definition.name).toBe("draft");
 		ui.back();
 		expect(ui.closed()).toBe(true);
+	});
+
+	test("a one-run override reaches the Agent API intact and the generated patch stays unsaved in its scope", async () => {
+		const ui = setup();
+		ui.memory.remember("agent", ONCE);
+		ui.activate("scope"); // manual edits before generation still retarget the save
+		expect(ui.editor.navigationSnapshot()).toMatchObject({ scope: "user" });
+		ui.select("description");
+		ui.press("R", DOWN, DOWN, ENTER, ENTER);
+		expect(ui.screen()).toContain("example/alternate");
+		ui.press(ENTER); // confirms the effort; Generate is now highlighted
+		expect(ui.requests).toHaveLength(0);
+		ui.press(ENTER);
+		await Bun.sleep(0);
+		expect(ui.requests[0]).toMatchObject({ target: "description", authorTarget: ONCE });
+		expect(ui.editor.definition.description).toBe("Generated description");
+		expect(ui.saves).toEqual([]);
+		expect(ui.editor.dirty).toBe(true);
+		expect(ui.editor.navigationSnapshot()).toMatchObject({ scope: "user", reviewing: true });
+		ui.activate("scope");
+		expect(ui.editor.navigationSnapshot()).toMatchObject({ scope: "user" });
+		expect(ui.rows().find(row => row.id === "scope")?.disabled).toBe(true);
+		ui.activate("save");
+		await Bun.sleep(0);
+		expect(ui.saves).toMatchObject([{ scope: "user", draft: { description: "Generated description" } }]);
+	});
+
+	test("root and docked events cannot act behind a mounted author panel", () => {
+		const ui = setup();
+		ui.select("description");
+		ui.press("R");
+		ui.activate("save");
+		ui.editor.handleNativeEvent({ type: "action", key: "", act: "generate", mods: [] });
+		expect(ui.saves).toEqual([]);
+		expect(ui.requests).toEqual([]);
+		expect(ui.editor.busy).toBe(true);
+		ui.editor.dispose();
+	});
+
+	test("without author deps the editor offers no generation path and never opens a model picker", () => {
+		const ui = setup(undefined, { author: undefined });
+		expect(ui.rows().map(row => row.id)).not.toEqual(expect.arrayContaining(["generate", "from-existing"]));
+		const root = ui.editor.describe(cx);
+		if (root.k !== "picker") throw new Error(`Expected a picker, got ${root.k}`);
+		expect(root.p?.actions?.map(action => action.id)).not.toEqual(expect.arrayContaining(["generate", "comment"]));
+		ui.select("name");
+		ui.press("r", "R", "\x12");
+		expect(ui.requests).toEqual([]);
+		expect(ui.editor.busy).toBe(false);
+		expect(ui.screen()).not.toContain("Choose a model");
+		ui.editor.dispose();
 	});
 
 	test("save as copy writes a new definition under a new name", async () => {

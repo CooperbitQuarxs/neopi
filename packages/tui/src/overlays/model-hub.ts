@@ -47,10 +47,11 @@ import {
 } from "../native/picker";
 import type { DescribeContext, NativeChild, NativeNode, NativeUiEvent } from "../native/node";
 import { hintsRow, type NativeHint } from "../native/overlay";
-import { plainText } from "../native/spans";
+import { plainLine, plainText } from "../native/spans";
 import { isNativeRendering } from "../native/state";
 import { compileMenuRegex } from "../menu-search";
 import { Input } from "../components/input";
+import { type ListSourceState, pickerListState, resolveListState } from "../components/list-state";
 import {
 	applyMenuMotion,
 	getMenuSearchVimMode,
@@ -1024,6 +1025,9 @@ export class ModelHubComponent implements Component {
 	// Provider discovery refresh, queued off the input stack, with spinner.
 	#unsubscribeCatalogChanges?: () => void;
 	#refreshingProviders = new Set<string>();
+	#providerRefreshErrors = new Map<string, string>();
+	#catalogError: string | undefined;
+	#catalogRefreshError: string | undefined;
 	#scheduledProviderRefreshes = new Map<string, Timer>();
 	#scheduledCatalogRefresh?: Timer;
 	#refreshingAllProviders = false;
@@ -1148,6 +1152,13 @@ export class ModelHubComponent implements Component {
 
 		this.#browser = new ModelBrowser(settings, {
 			emptyText: () => this.#emptyStateMessage(),
+			listSource: () => this.#modelListSource(this.#activeEntry()),
+			noMatchesText: () => {
+				const entry = this.#activeEntry();
+				return entry.kind === "provider"
+					? t("overlaysModel.hub.empty.providerMatches", { provider: entry.label })
+					: undefined;
+			},
 		});
 		this.#browser.onActivate = item => {
 			this.#filterEditing = false;
@@ -1172,7 +1183,7 @@ export class ModelHubComponent implements Component {
 			if (this.#disposed || this.#refreshingAllProviders || this.#refreshingProviders.size > 0) return;
 			void this.#afterRegistryRefresh()
 				.catch(error => {
-					this.#configError = error instanceof Error ? error.message : String(error);
+					this.#catalogRefreshError = error instanceof Error ? error.message : String(error);
 				})
 				.finally(() => {
 					if (!this.#disposed) this.#requestRender();
@@ -1424,6 +1435,7 @@ export class ModelHubComponent implements Component {
 		const anchor = this.#captureSidebarAnchor();
 		let allModels: ReadonlyArray<Model>;
 		let availableModels: ReadonlyArray<Model>;
+		this.#catalogError = undefined;
 		if (this.#scopedModels.length > 0) {
 			this.#configError = undefined;
 			try {
@@ -1432,18 +1444,23 @@ export class ModelHubComponent implements Component {
 					this.#registry,
 				);
 			} catch (error) {
-				this.#configError = error instanceof Error ? error.message : String(error);
+				this.#catalogError = error instanceof Error ? error.message : String(error);
 				allModels = this.#scopedModels.map(scoped => scoped.model);
 			}
 			availableModels = allModels;
 		} else {
 			const loadError = this.#registry.getError();
-			this.#configError = loadError ? String(loadError) : undefined;
-			allModels = this.#registry.getAll("all");
+			this.#catalogError = loadError ? String(loadError) : undefined;
+			try {
+				allModels = this.#registry.getAll("all");
+			} catch (error) {
+				this.#catalogError ??= error instanceof Error ? error.message : String(error);
+				allModels = [];
+			}
 			try {
 				availableModels = this.#registry.getAvailable("all");
 			} catch (error) {
-				this.#configError = error instanceof Error ? error.message : String(error);
+				this.#catalogError = error instanceof Error ? error.message : String(error);
 				availableModels = [];
 			}
 		}
@@ -1538,9 +1555,9 @@ export class ModelHubComponent implements Component {
 		if (!scoped) {
 			const authStorage = this.#registry.authStorage;
 			for (const provider of catalogCounts.keys()) {
-				if (!unlocked.has(provider) && !disabledProviders.has(provider)) {
-					locked.add(provider);
-				}
+				if (unlocked.has(provider) || disabledProviders.has(provider)) continue;
+				if (authStorage.keys.source(provider) !== undefined) unlocked.add(provider);
+				else locked.add(provider);
 			}
 			for (const provider of this.#registry.getDiscoverableProviders()) {
 				if (unlocked.has(provider) || disabledProviders.has(provider)) continue;
@@ -2008,6 +2025,18 @@ export class ModelHubComponent implements Component {
 		return count;
 	}
 
+	#rolesListState() {
+		const filterError = compileMenuRegex(this.#rolesSearch.value)?.error;
+		if (this.#rolesRows.length > 0 && !filterError) return undefined;
+		return resolveListState({
+			sourceCount: this.#allRolesRowCount() - 2,
+			visibleCount: this.#rolesRows.length,
+			filtered: !!this.#rolesSearch.query.trim(),
+			filterError,
+			empty: t("overlaysModel.hub.empty.roles"),
+		});
+	}
+
 	/** Refresh roles + dependent state after a settings mutation (assign/unassign). */
 	#refreshAfterMutation(): void {
 		this.#syncFromRegistryState();
@@ -2019,12 +2048,7 @@ export class ModelHubComponent implements Component {
 		this.#refreshAfterMutation();
 	}
 
-	/**
-	 * Recompute per-provider match counts for the active query. Providers
-	 * without matches gray out and the scope hop skips them; a provider scope
-	 * that just lost its last match falls back to All models so the results
-	 * never silently vanish.
-	 */
+	/** Recompute match counts without switching away from the user's chosen scope. */
 	#onQueryChanged(query: string): void {
 		this.#nativeVersion++;
 		if (!query.trim()) {
@@ -2043,16 +2067,6 @@ export class ModelHubComponent implements Component {
 		this.#searchTotal = matches.length;
 		this.#searchCounts = counts;
 		this.#composeEntries();
-		const entry = this.#activeEntry();
-		if (
-			this.#assigning === null &&
-			entry.kind === "provider" &&
-			(entry.locked ||
-				((counts.get(entry.providerId ?? "") ?? 0) === 0 &&
-					!this.#pinnedProviders.some(provider => provider.id === entry.providerId)))
-		) {
-			this.#setActiveEntry("all");
-		}
 	}
 
 	/**
@@ -2151,6 +2165,7 @@ export class ModelHubComponent implements Component {
 		) {
 			return;
 		}
+		this.#providerRefreshErrors.delete(providerId);
 		this.#setProviderRefreshing(providerId, true);
 		const timer = setTimeout(() => {
 			// A background cycle may have refreshed this provider while the key's work was queued.
@@ -2171,6 +2186,12 @@ export class ModelHubComponent implements Component {
 		if (this.#disposed || (providerId !== undefined && this.#refreshingAllProviders)) return;
 		const scope = await this.#callbacks.onCatalogRefreshed?.(providerId);
 		if (scope) this.#scopedModels = scope;
+		if (providerId === undefined) {
+			this.#providerRefreshErrors.clear();
+			this.#catalogRefreshError = undefined;
+		} else {
+			this.#providerRefreshErrors.delete(providerId);
+		}
 		if (!this.#disposed) this.#syncFromRegistryState();
 	}
 
@@ -2189,7 +2210,7 @@ export class ModelHubComponent implements Component {
 			// re-reading it here stays purely in-memory.
 			await this.#afterRegistryRefresh(providerId);
 		} catch (error) {
-			this.#configError = error instanceof Error ? error.message : String(error);
+			this.#providerRefreshErrors.set(providerId, error instanceof Error ? error.message : String(error));
 		} finally {
 			if (!this.#refreshingAllProviders) {
 				this.#setProviderRefreshing(providerId, false);
@@ -2209,6 +2230,7 @@ export class ModelHubComponent implements Component {
 				? [entry.providerId ?? ""]
 				: [],
 		);
+		this.#catalogRefreshError = undefined;
 		this.#refreshingAllProviders = true;
 		for (const timer of this.#scheduledProviderRefreshes.values()) clearTimeout(timer);
 		this.#scheduledProviderRefreshes.clear();
@@ -2224,7 +2246,7 @@ export class ModelHubComponent implements Component {
 			await this.#registry.refresh("online", { refreshCommandCredentials: true });
 			await this.#afterRegistryRefresh();
 		} catch (error) {
-			this.#configError = error instanceof Error ? error.message : String(error);
+			this.#catalogRefreshError = error instanceof Error ? error.message : String(error);
 		} finally {
 			this.#refreshingAllProviders = false;
 			for (const providerId of providerIds) {
@@ -2244,48 +2266,105 @@ export class ModelHubComponent implements Component {
 		return t("overlaysModel.hub.empty.ageMinutes", { minutes: Math.round(ageMs / 60_000) });
 	}
 
-	#emptyStateMessage(): string | undefined {
-		if (this.#configError) return `  ${this.#configError}`;
+	#emptyStateMessage(): string {
 		const entry = this.#activeEntry();
-		if (entry.kind === "recent") return t("overlaysModel.hub.empty.recent");
-		if (entry.kind === "newModels" && !this.#browser.query.trim()) {
-			return t("overlaysModel.hub.empty.new");
+		if (this.#modelKindTab !== "all" && this.#candidateItems.length > 0) {
+			return t("overlaysModel.hub.empty.kind", { kind: lowerKindLabel(this.#modelKindTab) });
 		}
-		if (entry.kind === "folder" && !this.#browser.query.trim()) {
-			return entry.folder?.models.length
-				? t("overlaysModel.hub.empty.folderUnavailable")
-				: t("overlaysModel.hub.empty.folder", { key: formatKeyHint(FOLDER_ACTIONS[1].key) });
+		switch (entry.kind) {
+			case "recent":
+				return t("overlaysModel.hub.empty.recent");
+			case "newModels":
+				return t("overlaysModel.hub.empty.new");
+			case "folder":
+				return t("overlaysModel.hub.empty.folder", { key: formatKeyHint(FOLDER_ACTIONS[1].key) });
+			case "provider":
+				return this.#registry.getProviderDiscoveryState(entry.providerId ?? "")?.status === "empty"
+					? t("overlaysModel.hub.empty.zero")
+					: t("overlaysModel.hub.provider.noModels", { provider: entry.label });
+			default:
+				return t(this.#assigning ? "overlaysModel.hub.empty.assignment" : "overlaysModel.hub.empty.noScope");
 		}
-		if (entry.kind !== "provider" || entry.locked) return undefined;
-		if (this.#browser.query.trim()) {
-			return t("overlaysModel.hub.empty.providerMatches", { provider: entry.label });
+	}
+
+	/** Catalog conditions apply only when the scope has no usable snapshot, not when search hides it. */
+	#modelListSource(entry: SidebarEntry): ListSourceState | undefined {
+		if (entry.kind === "provider" && entry.locked) {
+			return { kind: "unavailable", reason: this.#lockedMessage(entry) };
 		}
-		const providerId = entry.providerId ?? "";
-		const state = this.#registry.getProviderDiscoveryState(providerId);
-		if (!state) return undefined;
-		const age = this.#formatDiscoveryAge(state.fetchedAt);
-		switch (state.status) {
-			case "cached":
-				return age ? t("overlaysModel.hub.empty.cachedAge", { age }) : t("overlaysModel.hub.empty.cached");
-			case "unavailable": {
-				const httpMatch = state.error?.match(/^HTTP (\d+) from (.+)$/);
-				if (httpMatch?.[1] === "404") {
-					return t("overlaysModel.hub.empty.discovery404", { endpoint: httpMatch[2] });
-				}
-				if (state.error) return t("overlaysModel.hub.empty.discoveryFailure", { error: state.error });
-				return age
-					? t("overlaysModel.hub.empty.unavailableCached", { age })
-					: t("overlaysModel.hub.empty.unavailable");
+		if (this.#candidateItems.length > 0) return undefined;
+		if (entry.kind === "folder" && entry.folder?.models.length) {
+			return { kind: "unavailable", reason: t("overlaysModel.hub.empty.folderUnavailable") };
+		}
+		if (entry.kind === "recent") {
+			return (
+				this.#blockingCatalogState() ??
+				(this.#settings.mruOrder.length > 0
+					? { kind: "unavailable", reason: t("overlaysModel.hub.empty.recentUnavailable") }
+					: undefined)
+			);
+		}
+		if (entry.kind === "folder" || entry.kind === "newModels") return undefined;
+
+		if (entry.kind === "provider") {
+			const providerId = entry.providerId ?? "";
+			if (this.#refreshingProviders.has(providerId)) {
+				return { kind: "loading", message: t("overlaysModel.hub.status.refreshing", { provider: entry.label }) };
 			}
-			case "unauthenticated":
-				return t("overlaysModel.hub.empty.auth");
-			case "idle":
-				return t("overlaysModel.hub.empty.notRefreshed");
-			case "empty":
-				return t("overlaysModel.hub.empty.zero");
-			case "ok":
-				return undefined;
+			const state = this.#registry.getProviderDiscoveryState(providerId);
+			const error =
+				this.#providerRefreshErrors.get(providerId) ?? (state?.status === "unavailable" ? state.error : undefined);
+			if (error) {
+				const endpoint = error.match(/^HTTP 404 from (.+)$/)?.[1];
+				return {
+					kind: "error",
+					reason: endpoint
+						? t("overlaysModel.hub.empty.discovery404", { endpoint })
+						: t("overlaysModel.hub.empty.discoveryFailure", { error, key: formatKeyHint("alt+r") }),
+				};
+			}
+			const age = this.#formatDiscoveryAge(state?.fetchedAt);
+			switch (state?.status) {
+				case "cached":
+					return {
+						kind: "unavailable",
+						reason: age
+							? t("overlaysModel.hub.empty.cachedAge", { age, key: formatKeyHint("alt+r") })
+							: t("overlaysModel.hub.empty.cached", { key: formatKeyHint("alt+r") }),
+					};
+				case "unavailable":
+					return {
+						kind: "unavailable",
+						reason: t("overlaysModel.hub.empty.unavailable", { key: formatKeyHint("alt+r") }),
+					};
+				case "unauthenticated":
+					return { kind: "unavailable", reason: t("overlaysModel.hub.empty.auth", { provider: entry.label }) };
+				case "idle":
+					return {
+						kind: "unavailable",
+						reason: t("overlaysModel.hub.empty.notRefreshed", { key: formatKeyHint("alt+r") }),
+					};
+				case "ok":
+				case "empty":
+					return undefined;
+			}
+			if ((entry.catalogCount ?? 0) > 0 && !this.#catalogError) {
+				return { kind: "unavailable", reason: t("overlaysModel.hub.empty.unconfigured") };
+			}
 		}
+
+		const blocked = this.#blockingCatalogState();
+		if (blocked || this.#availableItems.length > 0) return blocked;
+		if (this.#catalogModels.length > 0) {
+			return { kind: "unavailable", reason: t("overlaysModel.hub.empty.unconfigured") };
+		}
+	}
+
+	#blockingCatalogState(): ListSourceState | undefined {
+		if (this.#availableItems.length > 0) return undefined;
+		if (this.#refreshingAllProviders) return { kind: "loading", message: t("overlaysModel.hub.empty.refreshingAll") };
+		const error = this.#catalogError ?? this.#catalogRefreshError;
+		if (error) return { kind: "error", reason: t("overlaysModel.browser.error.catalog", { error }) };
 	}
 
 	// ═══════════════════════════════════════════════════════════════════════
@@ -2815,9 +2894,9 @@ export class ModelHubComponent implements Component {
 				this.#focus = "list";
 			return;
 		}
-		this.#syncEffortSelection();
+		const indices = this.#syncEffortSelection();
 		const count = this.#rules().length;
-		if (this.#effortIndex < 0) return;
+		if (this.#effortIndex < 0 || this.#effortListState(indices.length)) return;
 		if (matchesKey(data, "enter") || matchesKey(data, "return") || data === "\n") {
 			this.#filterEditing = false;
 			if (this.#effortIndex === count) {
@@ -2887,6 +2966,18 @@ export class ModelHubComponent implements Component {
 		return this.#effortSelection.visibleItems;
 	}
 
+	#effortListState(visibleCount: number) {
+		const filterError = compileMenuRegex(this.#effortSearch.value)?.error;
+		if (visibleCount > 0 && !filterError) return undefined;
+		return resolveListState({
+			sourceCount: this.#rules().length,
+			visibleCount,
+			filtered: !!this.#effortSearch.query.trim(),
+			filterError,
+			empty: t("overlaysModel.hub.empty.rules"),
+		});
+	}
+
 	#ruleHeaderRows = 3;
 	#renderEffortRules(width: number, rows: number): string[] {
 		const indices = this.#syncEffortSelection();
@@ -2910,9 +3001,14 @@ export class ModelHubComponent implements Component {
 		const lines = [
 			theme.fg("muted", t("overlaysModel.hub.rule.priority")),
 			...description.map(line => theme.fg("muted", ` ${line}`)),
-			this.#effortSearch.render(width, { muted: value => theme.fg("muted", value) }),
+			this.#effortSearch.render(width, { muted: value => theme.fg("muted", value), showRegexError: false }),
 		];
-		if (indices.length === 0) lines.push(theme.fg("muted", t("overlaysModel.hub.rule.noMatch")));
+		const state = this.#effortListState(indices.length);
+		if (state) {
+			this.#effortVisibleCount = 0;
+			lines.push(truncateToWidth(theme.fg(state.kind === "error" ? "error" : "muted", state.text), width));
+			return lines;
+		}
 		const body: string[] = [];
 		for (let row = view.startIndex; row < view.endIndex; row++) {
 			const index = indices[row];
@@ -4549,7 +4645,7 @@ export class ModelHubComponent implements Component {
 
 	/** One Roles-view command on the selected row (keys and action-bar buttons share it). */
 	#runRolesAction(action: RolesAction): void {
-		const row = this.#rolesRows[this.#roleIndex];
+		const row = this.#rolesListState() ? undefined : this.#rolesRows[this.#roleIndex];
 		const role = row?.kind === "role" ? row.role : undefined;
 		switch (action) {
 			case "pick":
@@ -4692,6 +4788,7 @@ export class ModelHubComponent implements Component {
 		}
 
 		if (!event.leftClick) return true;
+		if (overBody && this.#filterEditing) return true;
 
 		if (overSidebar) {
 			const index = this.#sidebarEntryIndexAt(contentLine);
@@ -4892,7 +4989,9 @@ export class ModelHubComponent implements Component {
 				);
 			}
 			const info = this.#settings.getRoleInfo(this.#assigning.role);
-			const label = info.tag ?? info.name ?? this.#assigning.role;
+			const label =
+				theme.bold(info.tag ?? info.name ?? this.#assigning.role) +
+				uiProvenanceSuffix("roles", this.#assigning.role, true);
 			if (this.#assigning.kind === "fallback") {
 				const verb =
 					this.#assigning.index === null
@@ -4903,7 +5002,7 @@ export class ModelHubComponent implements Component {
 						"accent",
 						t("overlaysModel.hub.status.fallbackPicking", {
 							verb,
-							role: theme.bold(label),
+							role: label,
 							enter,
 							cancel,
 						}),
@@ -4915,7 +5014,7 @@ export class ModelHubComponent implements Component {
 				theme.fg(
 					"accent",
 					t("overlaysModel.hub.status.assignTerminal", {
-						role: theme.bold(label),
+						role: label,
 						enter,
 						cancel,
 					}),
@@ -4950,7 +5049,11 @@ export class ModelHubComponent implements Component {
 			case "provider":
 				if (entry.locked) {
 					text = t("overlaysModel.hub.status.notConfigured", { provider: entry.label });
-				} else if (entry.providerId && this.#refreshingProviders.has(entry.providerId)) {
+				} else if (
+					this.#candidateItems.length > 0 &&
+					entry.providerId &&
+					this.#refreshingProviders.has(entry.providerId)
+				) {
 					text = t("overlaysModel.hub.status.refreshing", { provider: entry.label });
 				} else {
 					text = t("overlaysModel.hub.status.modelCount", {
@@ -4972,10 +5075,8 @@ export class ModelHubComponent implements Component {
 				text = t("overlaysModel.hub.status.all", { scopedSuffix });
 				break;
 		}
-		if (this.#configError && entry.kind !== "provider") {
-			text = this.#configError;
-			return truncateToWidth(theme.fg("error", ` ${text}`), width);
-		}
+		const failure = this.#statusError(entry);
+		if (failure) return truncateToWidth(theme.fg("error", ` ${failure}`), width);
 		return truncateToWidth(theme.fg("muted", ` ${text}`), width);
 	}
 
@@ -4993,10 +5094,16 @@ export class ModelHubComponent implements Component {
 	#renderRolesView(width: number, rows: number): string[] {
 		const lines: string[] = [];
 		lines.push(this.#renderRoleTabs(width));
-		lines.push(this.#rolesSearch.render(width, { muted: value => theme.fg("muted", value) }));
+		lines.push(this.#rolesSearch.render(width, { muted: value => theme.fg("muted", value), showRegexError: false }));
 		// First row's offset in bodyLine coordinates: the mouse router's
 		// `bodyLine` has already dropped the status row, leaving the tabs row.
 		this.#rolesRowStart = lines.length;
+		const state = this.#rolesListState();
+		if (state) {
+			this.#rolesVisibleCount = 0;
+			lines.push(truncateToWidth(theme.fg(state.kind === "error" ? "error" : "muted", state.text), width));
+			return lines;
+		}
 
 		let tagWidth = 0;
 		for (const rowDef of this.#rolesRows) {
@@ -5195,29 +5302,9 @@ export class ModelHubComponent implements Component {
 		const lines: string[] = [];
 		this.#lockedLoginLine = null;
 		lines.push("");
-		lines.push(
-			truncateToWidth(
-				theme.fg("warning", t("overlaysModel.hub.provider.noCredentialsTerminal", { provider: entry.label })),
-				width,
-			),
-		);
+		const state = this.#lockedListState(entry);
+		if (state) lines.push(truncateToWidth(theme.fg("warning", `  ${state.text}`), width));
 		lines.push("");
-		const envVars = entry.providerId ? (providerEntry(entry.providerId)?.envVars ?? []) : [];
-		if (envVars.length > 0) {
-			lines.push(
-				truncateToWidth(
-					theme.fg(
-						"muted",
-						t("overlaysModel.hub.provider.envTerminal", {
-							vars: envVars.join(t("overlaysModel.hub.provider.or")),
-						}),
-					),
-					width,
-				),
-			);
-		} else {
-			lines.push(truncateToWidth(theme.fg("muted", t("overlaysModel.hub.provider.apiKeyTerminal")), width));
-		}
 		if (entry.oauth) {
 			this.#lockedLoginLine = lines.length + 1; // +1 for the status row offset handled by caller
 			lines.push(
@@ -5251,6 +5338,10 @@ export class ModelHubComponent implements Component {
 		}
 		while (lines.length < rows) lines.push("");
 		return lines.slice(0, rows);
+	}
+
+	get #titleFeature(): string {
+		return this.#taskMode ? "task-model-picker" : "model-hub";
 	}
 
 	get #title(): string {
@@ -5293,7 +5384,10 @@ export class ModelHubComponent implements Component {
 			this.#strip || this.#filterEditing
 				? ""
 				: this.#availableFolderActions()
-						.map(({ key, label }) => `${formatKeyHint(key)} ${label}`)
+						.map(
+							({ id, key, label }) =>
+								`${formatKeyHint(key)} ${label}${id === "folderNew" ? uiProvenanceSuffix("features", "model-folders", true) : ""}`,
+						)
 						.join(" · ");
 		const prefix = folders ? `${folders} · ` : "";
 		if (
@@ -5378,6 +5472,7 @@ export class ModelHubComponent implements Component {
 			const toggle = this.#taskModeKey
 				? ` · ${formatKeyHint(this.#taskModeKey)} ${this.#taskMode ? t("overlaysModel.hub.footer.taskSession") : t("overlaysModel.hub.title.taskModel")}`
 				: "";
+			if (!this.#browser.pickerSelected) return t("overlaysModel.hub.footer.noModel", { left, cancel }) + toggle;
 			return t("overlaysModel.hub.footer.session", {
 				enter,
 				action: this.#taskMode
@@ -5398,6 +5493,7 @@ export class ModelHubComponent implements Component {
 					cancel,
 				});
 			}
+			if (!this.#browser.pickerSelected) return t("overlaysModel.hub.footer.noModel", { left, cancel });
 			const browse = t("overlaysModel.hub.footer.assignModels", {
 				upDown,
 				left,
@@ -5415,7 +5511,13 @@ export class ModelHubComponent implements Component {
 		}
 		const entry = this.#activeEntry();
 		if (entry.kind === "effort") {
-			return this.#focus === "list" ? t("overlaysModel.hub.footer.rules") : t("overlaysModel.hub.footer.ruleScopes");
+			if (this.#focus !== "list") return t("overlaysModel.hub.footer.ruleScopes");
+			const visible = this.#syncEffortSelection();
+			if (this.#effortListState(visible.length) || this.#effortIndex < 0)
+				return t("overlaysModel.hub.footer.noListTarget", { left, cancel });
+			return t("overlaysModel.hub.footer.rules", {
+				savedActions: this.#rules()[this.#effortIndex] ? t("overlaysModel.hub.footer.savedRuleActions") : "",
+			});
 		}
 		if (entry.kind === "roles") {
 			if (this.#focus !== "list") {
@@ -5431,7 +5533,8 @@ export class ModelHubComponent implements Component {
 					cancel,
 				});
 			}
-			const row = this.#rolesRows[this.#roleIndex];
+			const row = this.#rolesListState() ? undefined : this.#rolesRows[this.#roleIndex];
+			if (!row) return t("overlaysModel.hub.footer.noListTarget", { left, cancel });
 			const copyKeys = getMenuSearchVimMode() ? (["y", "shift+y"] as const) : (["alt+y", "alt+shift+y"] as const);
 			const pasteKey = getMenuSearchVimMode() ? "p" : "alt+p";
 			if (row?.kind === "fallback") {
@@ -5480,11 +5583,15 @@ export class ModelHubComponent implements Component {
 				row?.kind === "role" && (this.#fallbackChains()[row.role]?.length ?? 0) > 0
 					? t("overlaysModel.hub.footer.yankChain")
 					: t("overlaysModel.hub.footer.yankModel");
+			const assignment = row.kind === "role" ? this.#roles[row.role] : undefined;
 			return t("overlaysModel.hub.footer.roleActions", {
 				upDown,
 				enter,
 				fallback: formatKeyHint("f"),
-				clear: formatKeyHint("x"),
+				clear:
+					assignment && !assignment.autoSelected
+						? t("overlaysModel.hub.footer.roleClear", { key: formatKeyHint("x") })
+						: "",
 				cycle: formatKeyHint("c"),
 				newRole: formatKeyHint("n"),
 				copy: formatKeyHint(getMenuSearchVimMode() ? "y" : "alt+y"),
@@ -5518,6 +5625,7 @@ export class ModelHubComponent implements Component {
 				cancel,
 			});
 		}
+		if (!this.#browser.pickerSelected) return t("overlaysModel.hub.footer.noModel", { left, cancel });
 		const compaction = this.#modelCompactionTarget()
 			? t("overlaysModel.hub.footer.roleCompaction", { key: formatKeyHint("m") })
 			: "";
@@ -5698,7 +5806,7 @@ export class ModelHubComponent implements Component {
 		else this.#frame.chipRanges = [];
 		return this.#help.render(
 			this.#frame.render(width, height, this.#entries, footer, {
-				title: this.#title,
+				title: this.#title + uiProvenanceSuffix("features", this.#titleFeature, true),
 				borderColor: this.#taskMode ? "error" : undefined,
 			}),
 			width,
@@ -5739,7 +5847,13 @@ export class ModelHubComponent implements Component {
 		footer.push(hintsRow(this.#footerHints()));
 		const described = describeHubFrame(
 			"omp.overlay.model-hub",
-			this.#taskMode ? t("overlaysModel.hub.status.taskTitle") : this.#title,
+			[
+				span(this.#taskMode ? t("overlaysModel.hub.status.taskTitle") : this.#title),
+				span(
+					uiProvenanceSuffix("features", this.#titleFeature),
+					provenanceColor(uiProvenance("features", this.#titleFeature)),
+				),
+			],
 			describeHubSidebar(this.#entries, this.#activeEntryId, this.#nativeSidebarStyle, "scopes"),
 			this.#describeBody(),
 			node("col", { gap: "xs" }, footer, "footer"),
@@ -5807,6 +5921,7 @@ export class ModelHubComponent implements Component {
 					);
 					break;
 				case "roles": {
+					if (this.#filterEditing) return;
 					if (this.#activeEntry().kind !== "roles" || this.#assigning !== null) return;
 					const index = this.#rolesRows.findIndex((rowDef, i) => rolesRowKey(rowDef, i) === event.item);
 					const rowDef = this.#rolesRows[index];
@@ -5817,6 +5932,7 @@ export class ModelHubComponent implements Component {
 					break;
 				}
 				case "effortRules": {
+					if (this.#filterEditing) return;
 					if (this.#activeEntry().kind !== "effort" || this.#assigning !== null) return;
 					const index = Number(event.item);
 					if (!Number.isInteger(index) || !this.#syncEffortSelection().includes(index)) return;
@@ -5885,17 +6001,17 @@ export class ModelHubComponent implements Component {
 			children.push(...this.#describeRolesView());
 		} else if (entry.kind === "effort" && this.#assigning === null) {
 			const indices = this.#syncEffortSelection();
-			const items = indices.map(index =>
-				node("item", { label: this.#effortRowText(index) }, undefined, String(index)),
-			);
+			const state = this.#effortListState(indices.length);
+			const items = state
+				? []
+				: indices.map(index => node("item", { label: this.#effortRowText(index) }, undefined, String(index)));
 			children.push(this.#effortSearch.input);
-			const queryError = compileMenuRegex(this.#effortSearch.value)?.error;
-			if (queryError) children.push(text([span(queryError, "error")]));
 			children.push(
 				node(
 					"list",
 					{
-						selected: this.#effortIndex < 0 ? null : String(this.#effortIndex),
+						selected: state || this.#effortIndex < 0 ? null : String(this.#effortIndex),
+						empty: state ? [span(state.text, state.kind === "error" ? "error" : "muted")] : undefined,
 						virtual: true,
 						grow: 1,
 						aria: this.#contextRulesView()
@@ -5971,8 +6087,9 @@ export class ModelHubComponent implements Component {
 			return node("text", { spans, truncate: "end" }, undefined, "status");
 		}
 		const entry = this.#activeEntry();
-		if (this.#configError && entry.kind !== "provider") {
-			return node("text", { spans: [span(this.#configError, "error")], wrap: "word" }, undefined, "status");
+		const failure = this.#statusError(entry);
+		if (failure) {
+			return node("text", { spans: [span(failure, "error")], wrap: "word" }, undefined, "status");
 		}
 		const scopedSuffix = this.#scopedModels.length > 0 ? t("overlaysModel.hub.status.scopedSuffix") : "";
 		switch (entry.kind) {
@@ -5989,7 +6106,11 @@ export class ModelHubComponent implements Component {
 			case "provider":
 				if (entry.locked) {
 					spans = [span(t("overlaysModel.hub.status.notConfigured", { provider: entry.label }), "muted")];
-				} else if (entry.providerId && this.#refreshingProviders.has(entry.providerId)) {
+				} else if (
+					this.#candidateItems.length > 0 &&
+					entry.providerId &&
+					this.#refreshingProviders.has(entry.providerId)
+				) {
 					return node(
 						"spinner",
 						{ label: [span(t("overlaysModel.hub.status.refreshing", { provider: entry.label }), "muted")] },
@@ -6056,12 +6177,16 @@ export class ModelHubComponent implements Component {
 			"roleTabsRow",
 		);
 		const cycleOrder = this.#cycleOrder();
-		const items = this.#rolesRows.map((rowDef, index) => this.#describeRolesRow(rowDef, index, cycleOrder));
-		const selectedRow = this.#rolesRows[this.#roleIndex];
+		const state = this.#rolesListState();
+		const items = state
+			? []
+			: this.#rolesRows.map((rowDef, index) => this.#describeRolesRow(rowDef, index, cycleOrder));
+		const selectedRow = state ? undefined : this.#rolesRows[this.#roleIndex];
 		const list = node(
 			"list",
 			{
 				selected: selectedRow ? rolesRowKey(selectedRow, this.#roleIndex) : null,
+				empty: state ? [span(state.text, state.kind === "error" ? "error" : "muted")] : undefined,
 				virtual: true,
 				grow: 1,
 				tone: this.#focus === "list" ? "accent" : undefined,
@@ -6070,14 +6195,7 @@ export class ModelHubComponent implements Component {
 			items,
 			"roles",
 		);
-		const queryError = compileMenuRegex(this.#rolesSearch.value)?.error;
-		return [
-			tabs,
-			this.#rolesSearch.input,
-			...(queryError ? [text([span(queryError, "error")])] : []),
-			list,
-			this.#describeCycle(cycleOrder),
-		];
+		return [tabs, this.#rolesSearch.input, list, this.#describeCycle(cycleOrder)];
 	}
 
 	#describeRolesRow(rowDef: RolesRow, index: number, cycleOrder: readonly string[]): NativeNode {
@@ -6201,25 +6319,8 @@ export class ModelHubComponent implements Component {
 	}
 
 	#describeLockedView(entry: SidebarEntry): NativeNode {
-		const children: NativeChild[] = [
-			text([span(t("overlaysModel.hub.provider.noCredentials", { provider: entry.label }), "warning")], {
-				wrap: "word",
-			}),
-		];
-		const envVars = entry.providerId ? (providerEntry(entry.providerId)?.envVars ?? []) : [];
-		children.push(
-			text(
-				[
-					span(
-						envVars.length > 0
-							? t("overlaysModel.hub.provider.env", { vars: envVars.join(t("overlaysModel.hub.provider.or")) })
-							: t("overlaysModel.hub.provider.apiKey"),
-						"muted",
-					),
-				],
-				{ wrap: "word" },
-			),
-		);
+		const state = this.#lockedListState(entry);
+		const children: NativeChild[] = state ? [text([span(state.text, "warning")], { wrap: "word" })] : [];
 		if (entry.oauth) {
 			children.push(
 				node(
@@ -6269,20 +6370,10 @@ export class ModelHubComponent implements Component {
 					)
 				: undefined;
 		const actions = compact([cycleScope, ...this.#pickerActions(entry, rolesView, lockedView)]);
-		const queryError = compileMenuRegex(
-			entry.kind === "effort" && this.#assigning === null
-				? this.#effortSearch.value
-				: rolesView
-					? this.#rolesSearch.value
-					: this.#browser.query,
-		)?.error;
 		const props: TspProps<"picker"> = {
 			tone: this.#taskMode ? "error" : undefined,
-			title: this.#title,
-			subtitle: [
-				...(queryError ? [span(queryError, "error")] : []),
-				...(typeof subtitle === "string" ? [span(subtitle)] : (subtitle ?? [])),
-			],
+			title: this.#title + uiProvenanceSuffix("features", this.#titleFeature),
+			subtitle: typeof subtitle === "string" ? [span(subtitle)] : subtitle,
 			icon: "cpu",
 			noun: rolesView ? t("overlaysModel.hub.noun.roles") : t("overlaysModel.hub.noun.models"),
 			size: "lg",
@@ -6304,6 +6395,7 @@ export class ModelHubComponent implements Component {
 		if (entry.kind === "effort" && this.#assigning === null) {
 			const rules = this.#rules();
 			const indices = this.#syncEffortSelection();
+			const state = this.#effortListState(indices.length);
 			const items: TspPickerItem[] = rules.map((rule, index) => ({
 				id: `effort:${index}`,
 				label: rule.selector,
@@ -6324,8 +6416,9 @@ export class ModelHubComponent implements Component {
 						? t("overlaysModel.hub.search.contextRules")
 						: t("overlaysModel.hub.search.effortRules"),
 					items,
-					order: indices.map(index => `effort:${index}`),
-					selected: this.#effortIndex < 0 ? null : `effort:${this.#effortIndex}`,
+					order: state ? [] : indices.map(index => `effort:${index}`),
+					selected: state || this.#effortIndex < 0 ? null : `effort:${this.#effortIndex}`,
+					...pickerListState(state),
 					total: rules.length,
 					actions:
 						this.#strip || this.#filterEditing
@@ -6333,12 +6426,12 @@ export class ModelHubComponent implements Component {
 							: fitPickerActions(
 									compact([
 										cycleScope,
-										this.#effortIndex >= 0
+										!state && this.#effortIndex >= 0
 											? pickerAction("effort:edit", t("overlaysModel.hub.action.editAdd"), "enter", {
 													primary: true,
 												})
 											: undefined,
-										this.#effortIndex >= 0 && this.#effortIndex < rules.length
+										!state && this.#effortIndex >= 0 && this.#effortIndex < rules.length
 											? pickerAction("effort:remove", t("overlaysModel.hub.action.remove"), "x")
 											: undefined,
 										this.#effortSearch.value
@@ -6353,7 +6446,8 @@ export class ModelHubComponent implements Component {
 			);
 		}
 		if (rolesView) {
-			const row = this.#rolesRows[this.#roleIndex];
+			const state = this.#rolesListState();
+			const row = state ? undefined : this.#rolesRows[this.#roleIndex];
 			return picker(
 				{
 					...props,
@@ -6372,7 +6466,8 @@ export class ModelHubComponent implements Component {
 					tab: this.#roleTab,
 					columns: this.#localizedPickerColumns.roles,
 					items: this.#rolePickerItems(),
-					order: this.#rolePickerOrder(),
+					order: state ? [] : this.#rolePickerOrder(),
+					...pickerListState(state),
 					selected: row && row.kind !== "separator" ? rolesRowKey(row, this.#roleIndex) : null,
 					total: this.#allRolesRowCount(),
 				},
@@ -6393,7 +6488,7 @@ export class ModelHubComponent implements Component {
 					order: [],
 					selected: null,
 					total: entry.catalogCount ?? 0,
-					empty: this.#lockedMessage(entry),
+					...pickerListState(this.#lockedListState(entry)),
 					...(current ? { current } : {}),
 				},
 				this.#lockedPreview(entry),
@@ -6413,15 +6508,6 @@ export class ModelHubComponent implements Component {
 							? t("overlaysModel.hub.search.matches")
 							: t("overlaysModel.hub.sidebar.allModels"),
 		});
-		const refreshing = entry.kind === "provider" && this.#refreshingProviders.has(entry.providerId ?? "");
-		const state =
-			view.count > 0 || query
-				? "ready"
-				: refreshing
-					? "loading"
-					: this.#configError && !this.#assigning
-						? "error"
-						: "ready";
 		return picker(
 			{
 				...props,
@@ -6429,13 +6515,6 @@ export class ModelHubComponent implements Component {
 				tab: this.#modelKindTab,
 				...this.#browser.pickerRows(catalogue, view, currentSelector),
 				...(entry.kind === "newModels" ? { columns: this.#localizedPickerColumns.newModels } : {}),
-				state,
-				...(state === "error" && this.#configError ? { message: this.#configError } : {}),
-				empty:
-					this.#emptyStateMessage()?.trim() ??
-					(entry.kind === "provider"
-						? t("overlaysModel.hub.provider.noModels", { provider: entry.label })
-						: t("overlaysModel.hub.empty.noScope")),
 			},
 			this.#browser.pickerPreview("full", currentSelector),
 		);
@@ -6465,10 +6544,23 @@ export class ModelHubComponent implements Component {
 					: assigning.index === null
 						? t("overlaysModel.hub.status.addFallback")
 						: t("overlaysModel.hub.status.replaceFallback");
-			return [span(`${verb} `), span(label, "strong")];
+			const suffix = uiProvenanceSuffix("roles", assigning.role);
+			return suffix
+				? [
+						span(`${verb} `),
+						span(label, "strong"),
+						span(suffix, provenanceColor(uiProvenance("roles", assigning.role))),
+					]
+				: [span(`${verb} `), span(label, "strong")];
 		}
-		if (this.#configError && entry.kind !== "provider") return [span(this.#configError, "error")];
-		if (entry.kind === "provider" && entry.providerId && this.#refreshingProviders.has(entry.providerId)) {
+		const failure = this.#statusError(entry);
+		if (failure) return [span(failure, "error")];
+		if (
+			entry.kind === "provider" &&
+			this.#candidateItems.length > 0 &&
+			entry.providerId &&
+			this.#refreshingProviders.has(entry.providerId)
+		) {
 			return t("overlaysModel.hub.status.refreshing", { provider: entry.label });
 		}
 		if (entry.kind === "effort")
@@ -6565,8 +6657,9 @@ export class ModelHubComponent implements Component {
 						label:
 							entry.kind === "newModels"
 								? [
+										span(entry.label),
 										span(
-											entry.label + uiProvenanceSuffix("features", "new-models"),
+											uiProvenanceSuffix("features", "new-models"),
 											provenanceColor(uiProvenance("features", "new-models")),
 										),
 									]
@@ -6747,7 +6840,9 @@ export class ModelHubComponent implements Component {
 			this.#scopedModels.length > 0
 				? undefined
 				: pickerAction("refreshAll", t("overlaysModel.hub.action.refreshAll"), "ctrl+r");
-		const folderActions = this.#availableFolderActions().map(({ id, label, key }) => pickerAction(id, label, key));
+		const folderActions = this.#availableFolderActions().map(({ id, label, key }) =>
+			pickerAction(id, label + (id === "folderNew" ? uiProvenanceSuffix("features", "model-folders") : ""), key),
+		);
 		if (this.#assigning !== null) {
 			const label =
 				this.#assigning.kind === "fallback"
@@ -6758,7 +6853,7 @@ export class ModelHubComponent implements Component {
 							? t("overlaysModel.hub.action.pickRule")
 							: t("overlaysModel.hub.action.assign");
 			return compact([
-				pickerAction("assign", label, "enter", { primary: true }),
+				this.#browser.pickerSelected ? pickerAction("assign", label, "enter", { primary: true }) : undefined,
 				...folderActions,
 				refresh,
 				refreshAll,
@@ -6856,18 +6951,18 @@ export class ModelHubComponent implements Component {
 			]);
 		}
 		return compact([
-			pickerAction(
-				"assign",
-				this.#sessionOnly
-					? this.#taskMode
-						? t("overlaysModel.hub.action.useTask")
-						: t("overlaysModel.hub.action.useSession")
-					: t("overlaysModel.hub.action.assignRole"),
-				"enter",
-				this.#browser.pickerSelected
-					? { primary: true }
-					: { primary: true, disabled: t("overlaysModel.hub.action.noModel") },
-			),
+			this.#browser.pickerSelected
+				? pickerAction(
+						"assign",
+						this.#sessionOnly
+							? this.#taskMode
+								? t("overlaysModel.hub.action.useTask")
+								: t("overlaysModel.hub.action.useSession")
+							: t("overlaysModel.hub.action.assignRole"),
+						"enter",
+						{ primary: true },
+					)
+				: undefined,
 			...folderActions,
 			this.#taskModeKey
 				? pickerAction(
@@ -7072,7 +7167,8 @@ export class ModelHubComponent implements Component {
 					break;
 			}
 			const info = this.#settings.getRoleInfo(row.role);
-			const tag = (info.tag ?? info.name ?? row.role) + uiProvenanceSuffix("roles", row.role);
+			const tag = info.tag ?? info.name ?? row.role;
+			const suffix = uiProvenanceSuffix("roles", row.role);
 			const assignment = this.#roles[row.role];
 			const facts: Record<string, string> = {};
 			const budget = this.#settings.getRoleTokenBudget?.(row.role);
@@ -7091,7 +7187,7 @@ export class ModelHubComponent implements Component {
 			const cycleIndex = cycleOrder.indexOf(row.role);
 			items.push({
 				id,
-				label: tag,
+				label: suffix ? [span(tag), span(suffix, provenanceColor(uiProvenance("roles", row.role)))] : tag,
 				detail: [
 					info.name && info.name !== (info.tag ?? info.name ?? row.role) ? info.name : "",
 					this.#settings.getRoleScopeNote?.(row.role) ?? "",
@@ -7205,7 +7301,7 @@ export class ModelHubComponent implements Component {
 					);
 				} else {
 					children.push(
-						text(info.name, { role: "omp.picker.title" }),
+						text(info.name + uiProvenanceSuffix("roles", row.role), { role: "omp.picker.title" }),
 						text([span(t("overlaysModel.hub.role.unassignedNoFit"), "muted")], { wrap: "word" }),
 					);
 				}
@@ -7256,12 +7352,28 @@ export class ModelHubComponent implements Component {
 		return t("overlaysModel.hub.provider.lockedDetails", { provider: entry.label, how });
 	}
 
-	/** A signed-out provider's preview: how to sign in and what its catalog holds. */
+	#lockedListState(entry: SidebarEntry) {
+		return resolveListState({ sourceCount: 0, visibleCount: 0, source: this.#modelListSource(entry) });
+	}
+
+	/** A refresh failure with a usable snapshot is a notice, not a blocking list state. */
+	#statusError(entry: SidebarEntry): string | undefined {
+		if (entry.kind !== "provider") {
+			const error =
+				this.#configError ??
+				(this.#availableItems.length > 0 ? (this.#catalogError ?? this.#catalogRefreshError) : undefined);
+			return error ? plainLine(error) : undefined;
+		}
+		const providerId = entry.providerId ?? "";
+		if (this.#candidateItems.length === 0 || this.#refreshingProviders.has(providerId)) return undefined;
+		const error =
+			this.#providerRefreshErrors.get(providerId) ?? this.#registry.getProviderDiscoveryState(providerId)?.error;
+		return error ? plainLine(error) : undefined;
+	}
+
+	/** A signed-out provider's preview of its known catalog. */
 	#lockedPreview(entry: SidebarEntry): readonly NativeChild[] {
-		const children: NativeChild[] = [
-			text(entry.label, { role: "omp.picker.title" }),
-			text([span(this.#lockedMessage(entry), "muted")], { wrap: "word" }),
-		];
+		const children: NativeChild[] = [text(entry.label, { role: "omp.picker.title" })];
 		const catalogCount = entry.catalogCount ?? 0;
 		if (catalogCount > 0 && this.#scopedModels.length === 0) {
 			const ids: string[] = [];

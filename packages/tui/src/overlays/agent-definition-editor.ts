@@ -25,13 +25,13 @@ import {
 } from "../index";
 import { Checklist, type ChecklistOptions as ChecklistSelectionOptions } from "../components/checklist";
 import { MenuKeyReader } from "../components/menu-navigation";
+import type { SelectListNavigationState } from "../components/select-list";
 import { isLayoutMouseRoutable } from "../components/layout/geometry";
 import { SplitPane } from "../components/layout/split-pane";
 import { Stack } from "../components/layout/stack";
 import { bottomBorder, divider, dividerSplit, PanelRows, row, topBorder, topBorderSplit } from "../chrome/overlay-box";
 import { extractPrintableText } from "../keys";
-import { interruptKey } from "../chrome/keybinding-hints";
-import { matchesAppInterrupt } from "../keybinding-matchers";
+import { shortenPath } from "../render/render-utils";
 import { col, node, span, text } from "../native/describe";
 import type { DescribeContext, NativeChild, NativeNode, NativeUiEvent } from "../native/node";
 import {
@@ -54,10 +54,12 @@ import {
 	type AgentDefinitionField,
 	type AgentDefinitionInspection,
 	type AgentEditorDeps,
+	type AgentGenerationResult,
 	type AgentGenerationSource,
 	type DefinitionField,
 	type InlineAgentAdvisor,
 } from "./agent-definition-fields";
+import { AuthorGeneration } from "./author-generation";
 import { sanitizeDisplaySingleLine } from "./extensions/display-text";
 import { HookEditorComponent } from "./hook-editor";
 import { buildBrowserItems, ModelBrowser, sortModelItems } from "./model-browser";
@@ -162,7 +164,7 @@ type Screen =
 	| "input"
 	| "text"
 	| "confirm"
-	| "generating";
+	| "author";
 
 interface FormRow {
 	id: string;
@@ -190,7 +192,10 @@ interface ChecklistOptions extends Omit<ChecklistSelectionOptions, "selected"> {
 	custom?: string;
 	apply: (selected: string[] | undefined) => void;
 }
-type GenerationReferences = Pick<Parameters<AgentEditorDeps["generate"]>[0], "baseDefinitions" | "sources">;
+interface GenerationCatalogue {
+	bases: readonly AgentDefinitionDraft[];
+	sources: readonly AgentGenerationSource[];
+}
 type PreviewBlock =
 	| { kind: "title"; text: string; sub?: string }
 	| { kind: "section"; text: string }
@@ -233,6 +238,20 @@ function splitList(value: string): string[] | undefined {
 	return items.length ? items : undefined;
 }
 
+const FRAME_EDGE_LEFT = () => `${theme.fg("border", theme.boxRound.vertical)} `;
+const FRAME_SPLIT_DIVIDER = () => ` ${theme.fg("border", theme.boxRound.vertical)} `;
+const FRAME_EDGE_RIGHT = () => ` ${theme.fg("border", theme.boxRound.vertical)}`;
+
+/** State owned by a definition draft, separate from its backing agent. */
+export interface AgentDefinitionNavigationState {
+	definition: AgentDefinitionDraft;
+	saved: string;
+	scope: "project" | "user";
+	detail?: SelectListNavigationState;
+	/** Set once a generated patch lands; pins the save scope until Save or discard. */
+	reviewing?: boolean;
+}
+
 export class AgentDefinitionEditor implements Component {
 	#draft: AgentDefinitionDraft;
 	#deps: AgentEditorDeps;
@@ -240,6 +259,7 @@ export class AgentDefinitionEditor implements Component {
 	#close: () => void;
 	#scope: "project" | "user";
 	#saved: string;
+	readonly #savedName: string;
 	#title: string;
 	#screen: Screen = "detail";
 	#active: Component;
@@ -256,19 +276,21 @@ export class AgentDefinitionEditor implements Component {
 	#formBack: (() => void) | undefined;
 	#keys = new MenuKeyReader();
 	#busy = false;
-	#controller: AbortController | undefined;
 	#conversationId: string | undefined;
+	#reviewing: boolean;
 	#closed = false;
 	#inspection: { key: string; value: AgentDefinitionInspection | undefined } | undefined;
 	#previewScroll = 0;
 	#bodyRows = 3;
+	#embeddedHeaderRows: number | undefined;
+	#showSelection = true;
 	readonly #split = new SplitPane({
 		left: (width, height) => this.#renderActive(width, height),
 		right: (width, height) => this.#renderPreview(width, height),
 		leftSize: { ratio: 0.46, min: 34, max: 72 },
-		prefix: () => `${theme.fg("border", theme.boxRound.vertical)} `,
-		divider: () => ` ${theme.fg("border", theme.boxRound.vertical)} `,
-		suffix: () => ` ${theme.fg("border", theme.boxRound.vertical)}`,
+		prefix: FRAME_EDGE_LEFT,
+		divider: FRAME_SPLIT_DIVIDER,
+		suffix: FRAME_EDGE_RIGHT,
 	});
 	readonly #frameTop = new PanelRows();
 	readonly #frameDivider = new PanelRows();
@@ -290,32 +312,63 @@ export class AgentDefinitionEditor implements Component {
 		definition: AgentDefinitionDraft,
 		close: () => void,
 		scope: "project" | "user" = "project",
+		// History can restore a draft whose name differs from the saved removal target.
+		savedName = definition.name,
+		navigation?: AgentDefinitionNavigationState,
 	) {
 		this.#tui = tui;
 		this.#deps = deps;
-		this.#draft = structuredClone(definition);
+		this.#draft = structuredClone(navigation?.definition ?? definition);
 		this.#close = close;
-		this.#scope = scope;
-		this.#saved = deps.serialize(this.#draft);
-		if (deps.embedded) this.#split.setLeftSize({ ratio: 0.46, min: 22, max: 72 });
+		this.#scope = navigation?.scope ?? scope;
+		this.#saved = navigation?.saved ?? deps.serialize(this.#draft);
+		this.#reviewing = navigation?.reviewing ?? false;
+		this.#savedName = savedName;
 		this.#title = definition.name
 			? t("overlays.agent_definition_editor.edit_title", { name: `${definition.name}` })
 			: t("overlays.agent_definition_editor.new_title");
 		this.#active = new SelectList([], 1, getSelectListTheme());
 		this.#showDetail();
+		if (navigation?.detail && this.#active instanceof SelectList) {
+			this.#active.restoreNavigationState(navigation.detail);
+		}
 	}
 
 	get definition(): AgentDefinitionDraft {
 		return structuredClone(this.#draft);
 	}
+	navigationSnapshot(): AgentDefinitionNavigationState {
+		return {
+			definition: this.definition,
+			saved: this.#saved,
+			scope: this.#scope,
+			reviewing: this.#reviewing,
+			detail: this.rosterVisible && this.#active instanceof SelectList ? this.#active.navigationState() : undefined,
+		};
+	}
+	/** True while saving or while the author panel is mounted: scope, history and retargeting stay blocked. */
 	get busy(): boolean {
-		return this.#busy;
+		return this.#busy || this.#active instanceof AuthorGeneration;
+	}
+	/** A generated patch is under review: its save destination stays pinned until Save or discard. */
+	get reviewing(): boolean {
+		return this.#reviewing;
 	}
 	get dirty(): boolean {
 		return this.#deps.serialize(this.#draft) !== this.#saved;
 	}
 	get rosterVisible(): boolean {
 		return !this.#closed && this.#screen === "detail";
+	}
+	/** The hub can switch panes only while the definition list owns navigation. */
+	get atNavigationRoot(): boolean {
+		return this.rosterVisible && !this.#busy && !this.#textFocused();
+	}
+	get title(): string {
+		return this.#frameTitle();
+	}
+	resetNavigationKeys(): void {
+		this.#keys.reset();
 	}
 	get selectedDetailItem(): string | undefined {
 		return this.rosterVisible && this.#active instanceof SelectList
@@ -330,7 +383,11 @@ export class AgentDefinitionEditor implements Component {
 		const sections: { id: string; title: string; rows: TspPrefsRow[] }[] = [];
 		const selected = this.selectedDetailItem;
 		let section: (typeof sections)[number] | undefined;
-		for (const item of this.#active.pickerView().items) {
+		const items = this.#active.items;
+		const matches = this.#active.pickerView().items;
+		const visible = items === matches ? undefined : new Set(matches);
+		// Section markers structure the preferences view even when they don't match the query.
+		for (const item of items) {
 			if (item.value.startsWith("group:")) {
 				const group = item.value.slice("group:".length);
 				section = {
@@ -338,15 +395,16 @@ export class AgentDefinitionEditor implements Component {
 					title: group === "actions" ? t("overlays.agent_definition_editor.author_file_section") : group,
 					rows: [],
 				};
-				sections.push(section);
 				continue;
 			}
+			if (!section || (visible && !visible.has(item))) continue;
+			if (section.rows.length === 0) sections.push(section);
 			const field = FIELD_BY_KEY.get(item.value as AgentDefinitionField);
 			const value = item.description || t("overlays.agent_definition_editor.open");
 			// A prefs `action` button draws its label whole; a long value (a prompt, a tool list) would run past the sheet.
 			const label = truncateToWidth(value, PREFS_VALUE_WIDTH);
 			const focused = item.value === selected;
-			section?.rows.push({
+			section.rows.push({
 				id: item.value,
 				label: item.label.trim(),
 				hint: focused
@@ -365,7 +423,6 @@ export class AgentDefinitionEditor implements Component {
 	}
 	dispose(): void {
 		this.#closed = true;
-		this.#controller?.abort();
 		this.#active.dispose?.();
 	}
 
@@ -575,18 +632,19 @@ export class AgentDefinitionEditor implements Component {
 			label: theme.fg("dim", t("overlays.agent_definition_editor.author_file_heading")),
 			disabled: true,
 		});
-		items.push(
-			{
-				value: "generate",
-				label: t("overlays.agent_definition_editor.generate_author"),
-				description: t("overlays.agent_definition_editor.generate_author_hint"),
-			},
-			{
-				value: "from-existing",
-				label: t("overlays.agent_definition_editor.generate_sources"),
-				description: t("overlays.agent_definition_editor.generate_sources_hint"),
-			},
-		);
+		if (this.#deps.author)
+			items.push(
+				{
+					value: "generate",
+					label: t("overlays.agent_definition_editor.generate_author"),
+					description: t("overlays.agent_definition_editor.generate_author_hint"),
+				},
+				{
+					value: "from-existing",
+					label: t("overlays.agent_definition_editor.generate_sources"),
+					description: t("overlays.agent_definition_editor.generate_sources_hint"),
+				},
+			);
 		for (const missing of this.#missingSpawnTargets())
 			if (this.#deps.createMissing)
 				items.push({
@@ -614,6 +672,7 @@ export class AgentDefinitionEditor implements Component {
 						? t("overlays.agent_definition_editor.file_scope_in_place")
 						: t("overlays.agent_definition_editor.save_scope"),
 				description: this.#scope,
+				disabled: this.#reviewing,
 			},
 			{
 				value: "save",
@@ -656,15 +715,10 @@ export class AgentDefinitionEditor implements Component {
 		}
 		switch (value) {
 			case "generate":
-				this.#showText(
-					t("overlays.agent_definition_editor.describe_agent"),
-					"",
-					comment => void this.#generate("all", comment.trim() || undefined),
-					() => this.#showDetail("generate"),
-				);
+				this.#openAuthor("all");
 				return;
 			case "from-existing":
-				void this.#generationSourcePicker();
+				this.#openAuthor("all", { sources: true });
 				return;
 			case "open-file":
 				void this.#openDefinitionFile();
@@ -680,7 +734,9 @@ export class AgentDefinitionEditor implements Component {
 				);
 				return;
 			case "scope":
-				if (this.#deps.saveScopeEditable !== false) this.#scope = this.#scope === "project" ? "user" : "project";
+				// A generated patch stays bound to the destination it was written for until Save or discard.
+				if (this.#deps.saveScopeEditable !== false && !this.#reviewing)
+					this.#scope = this.#scope === "project" ? "user" : "project";
 				return;
 			case "save":
 				void this.#save();
@@ -2135,140 +2191,99 @@ export class AgentDefinitionEditor implements Component {
 
 	// ───────────────────────────── generation, save, delete ─────────────────────────────
 
-	async #generationSourcePicker(): Promise<void> {
-		if (this.#busy) return;
-		this.#busy = true;
-		this.#render();
-		let sources: readonly AgentGenerationSource[];
-		try {
-			sources = this.#deps.listGenerationSources ? await this.#deps.listGenerationSources() : [];
-		} catch (error) {
-			if (!this.#closed) this.#notice = error instanceof Error ? error.message : String(error);
-			return;
-		} finally {
-			this.#busy = false;
-			this.#render();
-		}
-		if (this.#closed) return;
+	/** What From Sources can reference: definitions not shadowed by a host source, then every host source. */
+	async #generationCatalogue(): Promise<GenerationCatalogue> {
+		const sources = this.#deps.listGenerationSources ? await this.#deps.listGenerationSources() : [];
 		const knownAgents = new Set(sources.filter(source => source.kind === "agent").map(source => source.name));
-		const bases = this.#deps.existing.filter(definition => !knownAgents.has(definition.name));
-		const entries: SelectItem[] = [
-			...bases.map((definition, index) => ({
-				value: `base:${index}`,
-				label: t("overlays.agent_definition_editor.agent_source", {
-					name: `${sanitizeDisplaySingleLine(definition.name)}`,
-				}),
-				description: sanitizeDisplaySingleLine(firstLine(definition.description, "")),
-			})),
-			...sources.map((source, index) => ({
-				value: `source:${index}`,
-				label: `${sanitizeDisplaySingleLine(source.kind)}: ${sanitizeDisplaySingleLine(source.name)}`,
-				description: sanitizeDisplaySingleLine(firstLine(source.description ?? "", "")),
-			})),
-		];
-		const checklist = new Checklist({ entries, selected: [] });
-		const next = { value: "generate", label: t("overlays.agent_definition_editor.continue_instructions") };
-		const build = (cursor: string | undefined): void => {
-			const list = this.#list([next, ...checklist.items()], cursor);
-			list.onSelect = item =>
-				this.#run(() => {
-					if (item.value !== "generate") {
-						checklist.toggle(item.value);
-						list.setItems([next, ...checklist.items()]);
-						if (this.#sheet) this.#sheet = { ...this.#sheet, current: checklist.current };
-						return;
-					}
-					const selected = new Set(checklist.selected);
-					const baseDefinitions = bases.filter((_, index) => selected.has(`base:${index}`));
-					const pickedSources = sources.filter((_, index) => selected.has(`source:${index}`));
-					this.#showText(
-						t("overlays.agent_definition_editor.new_agent_prompt"),
-						"",
-						comment => {
-							const instructions = comment.trim();
-							if (!instructions && !selected.size)
-								throw new Error("Describe the agent or select at least one source.");
-							void this.#generate("all", instructions || undefined, {
-								...(baseDefinitions.length ? { baseDefinitions } : {}),
-								...(pickedSources.length ? { sources: pickedSources } : {}),
-							});
-						},
-						() => build("generate"),
-						undefined,
-						t("overlays.agent_definition_editor.source_instructions_help"),
-					);
-				});
-			list.onCancel = () => this.#showDetail("from-existing");
-			this.#setScreen("checklist", list, t("overlays.agent_definition_editor.sources_navigation"), {
-				sheet: {
-					title: t("overlays.agent_definition_editor.generation_sources"),
-					subtitle: t("overlays.agent_definition_editor.sources_help"),
-					noun: "sources",
-					current: checklist.current,
-					confirm: t("tui.picker.select"),
-				},
-			});
-		};
-		build(undefined);
+		return { bases: this.#deps.existing.filter(definition => !knownAgents.has(definition.name)), sources };
 	}
 
-	async #generate(
-		target: AgentDefinitionField | "all",
-		comment?: string,
-		references?: GenerationReferences,
-	): Promise<void> {
-		if (this.#busy) return;
-		this.#busy = true;
-		this.#notice = "";
-		const controller = new AbortController();
-		this.#controller = controller;
-		const returnTo = target === "all" ? (references ? "from-existing" : "generate") : target;
-		const cancel = this.#list(
-			[{ value: "cancel", label: t("overlays.agent_definition_editor.author_writing") }],
-			"cancel",
-		);
-		cancel.onSelect = cancel.onCancel = () => {
-			controller.abort();
-			this.#busy = false;
-			this.#showDetail(returnTo);
-		};
-		this.#setScreen(
-			"generating",
-			cancel,
-			t("overlays.agent_definition_editor.generating", { interruptKey: `${interruptKey()}` }),
-			{
-				preview: true,
-				field: target === "all" ? undefined : target,
-			},
-		);
-		try {
-			const result = await this.#deps.generate({
-				definition: this.definition,
-				target,
-				comment,
-				...references,
-				conversationId: this.#conversationId,
-				signal: controller.signal,
-			});
-			if (this.#closed || controller.signal.aborted) return;
-			Object.assign(this.#draft, result.fields);
-			this.#conversationId = result.conversationId;
-			this.#notice =
+	/** Mounts the shared author panel; `quick` dispatches at once on the configured route. */
+	#openAuthor(target: AgentDefinitionField | "all", options: { quick?: boolean; sources?: boolean } = {}): void {
+		const author = this.#deps.author;
+		if (!author) return;
+		const returnTo = target === "all" ? (options.sources ? "from-existing" : "generate") : target;
+		let catalogue: Promise<GenerationCatalogue> | undefined;
+		const panel = new AuthorGeneration<AgentGenerationResult>(this.#tui, {
+			kind: "agent",
+			deps: author,
+			// The panel names what it writes and where Save will put it, so references cannot obscure it.
+			destination: `${
 				target === "all"
-					? t("overlays.agent_definition_editor.generated_notice")
-					: t("overlays.agent_definition_editor.regenerated_notice", {
-							label: `${FIELD_BY_KEY.get(target)?.label}`,
+					? sanitizeDisplaySingleLine(this.#draft.name) || t("overlays.agent_definition_editor.new_title")
+					: `${FIELD_BY_KEY.get(target)?.label}`
+			} · ${
+				this.#deps.definitionPath
+					? sanitizeDisplaySingleLine(shortenPath(this.#deps.definitionPath))
+					: t(this.#scope === "user" ? "overlays.agents_hub.source_user" : "overlays.agents_hub.source_project")
+			}`,
+			references: options.sources
+				? async () => {
+						// One catalogue per panel: reference ids are indexes, so a reopened loader must not reorder them.
+						catalogue ??= this.#generationCatalogue().catch(error => {
+							catalogue = undefined;
+							throw error;
 						});
-		} catch (error) {
-			if (!controller.signal.aborted) this.#notice = error instanceof Error ? error.message : String(error);
-		} finally {
-			if (this.#controller === controller) {
-				this.#busy = false;
-				this.#controller = undefined;
-				if (!this.#closed && !controller.signal.aborted) this.#showDetail(returnTo);
-			}
-			this.#render();
-		}
+						const loaded = await catalogue;
+						return [
+							...loaded.bases.map((definition, index) => ({
+								id: `base:${index}`,
+								label: t("overlays.agent_definition_editor.agent_source", {
+									name: `${sanitizeDisplaySingleLine(definition.name)}`,
+								}),
+								description: sanitizeDisplaySingleLine(firstLine(definition.description, "")),
+							})),
+							...loaded.sources.map((source, index) => ({
+								id: `source:${index}`,
+								label: `${sanitizeDisplaySingleLine(source.kind)}: ${sanitizeDisplaySingleLine(source.name)}`,
+								description: sanitizeDisplaySingleLine(firstLine(source.description ?? "", "")),
+							})),
+						];
+					}
+				: undefined,
+			requirement: options.sources ? "brief-or-reference" : undefined,
+			externalEditor: this.#deps.externalEditor,
+			run: async request => {
+				const picked = new Set(request.references);
+				const loaded = picked.size && catalogue ? await catalogue : undefined;
+				const baseDefinitions = loaded?.bases.filter((_, index) => picked.has(`base:${index}`)) ?? [];
+				const sources = loaded?.sources.filter((_, index) => picked.has(`source:${index}`)) ?? [];
+				return this.#deps.generate({
+					definition: this.definition,
+					target,
+					comment: request.description.trim() || undefined,
+					...(baseDefinitions.length ? { baseDefinitions } : {}),
+					...(sources.length ? { sources } : {}),
+					conversationId: this.#conversationId,
+					authorTarget: request.target,
+					signal: request.signal,
+				});
+			},
+			onResult: result => {
+				if (this.#closed) return;
+				this.#applyGenerated(target, result);
+				this.#showDetail(returnTo);
+			},
+			onCancel: () => {
+				if (!this.#closed) this.#showDetail(returnTo);
+			},
+			requestRender: () => this.#render(),
+		});
+		this.#notice = "";
+		this.#setScreen("author", panel, "", { field: target === "all" ? undefined : target });
+		if (options.quick) panel.start();
+	}
+
+	#applyGenerated(target: AgentDefinitionField | "all", result: AgentGenerationResult): void {
+		Object.assign(this.#draft, result.fields);
+		this.#conversationId = result.conversationId;
+		this.#reviewing = true;
+		this.#notice =
+			target === "all"
+				? t("overlays.agent_definition_editor.generated_notice")
+				: t("overlays.agent_definition_editor.regenerated_notice", {
+						label: `${FIELD_BY_KEY.get(target)?.label}`,
+					});
 	}
 
 	async #openDefinitionFile(): Promise<void> {
@@ -2333,6 +2348,7 @@ export class AgentDefinitionEditor implements Component {
 	#confirmDelete(): void {
 		const remove = this.#deps.remove;
 		if (!remove) return;
+		const name = this.#savedName;
 		const list = this.#list(
 			[
 				{
@@ -2343,7 +2359,7 @@ export class AgentDefinitionEditor implements Component {
 				{
 					value: "confirm",
 					label: t("overlays.agent_definition_editor.delete_definition"),
-					description: this.#draft.name,
+					description: name,
 				},
 			],
 			"cancel",
@@ -2367,18 +2383,13 @@ export class AgentDefinitionEditor implements Component {
 				},
 			);
 		};
-		this.#setScreen(
-			"confirm",
-			list,
-			t("overlays.agent_definition_editor.delete_navigation", { name: `${this.#draft.name}` }),
-			{
-				sheet: {
-					title: t("overlays.agent_definition_editor.delete_title", { name: `${this.#draft.name}` }),
-					subtitle: t("overlays.agent_definition_editor.delete_help"),
-					noun: "options",
-				},
+		this.#setScreen("confirm", list, t("overlays.agent_definition_editor.delete_navigation", { name }), {
+			sheet: {
+				title: t("overlays.agent_definition_editor.delete_title", { name }),
+				subtitle: t("overlays.agent_definition_editor.delete_help"),
+				noun: "options",
 			},
-		);
+		});
 	}
 
 	/** Leaving with unsaved changes asks first; a clean draft closes at once. */
@@ -2559,7 +2570,11 @@ export class AgentDefinitionEditor implements Component {
 		const rows = Math.max(0, Math.floor(height ?? this.#bodyRows));
 		if (this.#active instanceof SelectList) this.#active.setMaxVisible(Math.max(1, rows - 1));
 		else if (this.#active instanceof ModelBrowser) this.#active.setMaxVisible(Math.max(1, rows - 5));
-		const lines = [...this.#active.render(width)];
+		else if (this.#active instanceof AuthorGeneration) this.#active.setHeight(Math.max(1, rows));
+		const lines =
+			this.#active instanceof SelectList
+				? [...this.#active.render(width, this.#showSelection)]
+				: [...this.#active.render(width)];
 		while (lines.length < rows) lines.push("");
 		return lines.slice(0, rows);
 	}
@@ -2593,17 +2608,36 @@ export class AgentDefinitionEditor implements Component {
 		return `${sanitizeDisplaySingleLine(this.#title)}${uiProvenanceSuffix("features", "agent-definition-editor", true)}${state}`;
 	}
 
-	render(width: number, availableHeight?: number): readonly string[] {
-		const height =
-			this.#deps.embedded && availableHeight !== undefined
-				? Math.max(0, Math.floor(availableHeight))
-				: Math.max(14, this.#tui.terminal?.rows ?? process.stdout.rows ?? 40);
-		const bodyRows = Math.max(0, height - 4);
+	#layoutSplit(bodyRows: number, embedded: boolean): void {
 		this.#bodyRows = bodyRows;
-		const title = this.#frameTitle();
-		this.#split.setNarrowPane(!this.#preview || this.#deps.embedded ? "left" : undefined);
-		this.#split.setSplitAt(this.#preview ? (this.#deps.embedded ? 54 : 0) : Number.MAX_SAFE_INTEGER);
+		this.#split.setDecorations(
+			embedded ? undefined : FRAME_EDGE_LEFT,
+			FRAME_SPLIT_DIVIDER,
+			embedded ? undefined : FRAME_EDGE_RIGHT,
+		);
+		this.#split.setLeftSize({ ratio: 0.46, min: embedded ? 22 : 34, max: 72 });
+		this.#split.setNarrowPane("left");
+		this.#split.setSplitAt(this.#preview ? (embedded ? 54 : 0) : Number.MAX_SAFE_INTEGER);
 		this.#split.setHeight(bodyRows);
+	}
+
+	/** Paint a hub pane, leaving its enclosing frame and action footer to the hub. */
+	renderEmbedded(width: number, height: number, focused: boolean): readonly string[] {
+		this.#showSelection = focused;
+		const lines = [truncateToWidth(theme.fg(focused ? "accent" : "muted", this.#frameTitle()), width)];
+		if (this.#notice)
+			lines.push(truncateToWidth(theme.fg("warning", sanitizeDisplaySingleLine(this.#notice)), width));
+		this.#embeddedHeaderRows = lines.length;
+		this.#layoutSplit(Math.max(0, height - lines.length), true);
+		return [...lines, ...this.#split.render(width)];
+	}
+
+	render(width: number): readonly string[] {
+		this.#embeddedHeaderRows = undefined;
+		this.#showSelection = true;
+		const height = Math.max(14, this.#tui.terminal?.rows ?? process.stdout.rows ?? 40);
+		this.#layoutSplit(height - 4, false);
+		const title = this.#frameTitle();
 		const geometry = this.#split.measure(width);
 		const isSplit = geometry.mode === "split";
 		const leftWidth = geometry.left?.width ?? 0;
@@ -2633,17 +2667,18 @@ export class AgentDefinitionEditor implements Component {
 	}
 
 	handleInput(data: string): void {
-		if (this.rosterVisible && this.#deps.openDefinitionFile && matchesKey(data, "ctrl+g")) {
-			this.#keys.reset();
-			void this.#openDefinitionFile();
-			return;
-		}
 		if (data.startsWith("\x1b[<")) {
 			this.#keys.reset();
 			routeSgrMouseInput(data, event => this.routeMouse(event));
 			return;
 		}
 		const active = this.#active;
+		// The author panel owns every key while mounted, including its brief editor and Esc.
+		if (active instanceof AuthorGeneration) {
+			this.#keys.reset();
+			active.handleInput(data);
+			return;
+		}
 		if (this.#textFocused()) {
 			this.#keys.reset();
 			const printable = active instanceof Input ? extractPrintableText(data) : undefined;
@@ -2652,31 +2687,22 @@ export class AgentDefinitionEditor implements Component {
 			this.#render();
 			return;
 		}
-		if (this.#screen === "generating" && active instanceof SelectList) {
-			if (matchesAppInterrupt(data)) active.onCancel?.();
-			else if (matchesKey(data, "enter")) active.handleInput(data);
+		if (this.rosterVisible && this.#deps.openDefinitionFile && matchesKey(data, "ctrl+g")) {
+			this.#keys.reset();
+			void this.#openDefinitionFile();
 			return;
 		}
 		if (this.#busy) return;
 		if (this.#screen === "detail" && active instanceof SelectList) {
 			const value = active.getSelectedItem()?.value;
-			if (data === "r" || data === "R" || matchesKey(data, "ctrl+r")) {
+			if (this.#deps.author && (data === "r" || data === "R" || matchesKey(data, "ctrl+r"))) {
 				const target =
 					value && FIELD_KEYS.has(value)
 						? (value as AgentDefinitionField)
 						: value === "generate"
 							? "all"
 							: undefined;
-				if (target) {
-					if (data === "r") void this.#generate(target);
-					else
-						this.#showText(
-							t("overlays.agent_definition_editor.change_prompt"),
-							"",
-							comment => void this.#generate(target, comment),
-							() => this.#showDetail(value),
-						);
-				}
+				if (target) this.#openAuthor(target, { quick: data === "r" });
 				return;
 			}
 			if (data === "c") {
@@ -2688,6 +2714,7 @@ export class AgentDefinitionEditor implements Component {
 				return;
 			}
 		} else if (
+			this.#deps.author &&
 			this.#helpField &&
 			active instanceof SelectList &&
 			(this.#screen === "form" ||
@@ -2697,15 +2724,7 @@ export class AgentDefinitionEditor implements Component {
 			(data === "r" || data === "R" || matchesKey(data, "ctrl+r"))
 		) {
 			// A field's own screens regenerate that field, as its detail row does.
-			const target = this.#helpField;
-			if (data === "r") void this.#generate(target);
-			else
-				this.#showText(
-					t("overlays.agent_definition_editor.change_prompt_field"),
-					"",
-					comment => void this.#generate(target, comment),
-					() => this.#showDetail(target),
-				);
+			this.#openAuthor(this.#helpField, { quick: data === "r" });
 			return;
 		}
 		const action = this.#keys.read(data);
@@ -2733,14 +2752,28 @@ export class AgentDefinitionEditor implements Component {
 	}
 
 	pasteText(value: string): void {
-		if (this.#active instanceof HookEditorComponent) this.#active.pasteText(value);
+		if (this.#active instanceof HookEditorComponent || this.#active instanceof AuthorGeneration)
+			this.#active.pasteText(value);
 	}
 
 	routeMouse(event: SgrMouseEvent): boolean {
-		const hit = this.#frame.locate(event.row, event.col);
-		if (!hit || hit.index !== 1) return false;
-		if (this.#busy && this.#screen !== "generating") return true;
-		const pane = this.#split.locate(hit.line, hit.col);
+		let pane;
+		if (this.#embeddedHeaderRows !== undefined) {
+			pane = this.#split.locate(event.row - this.#embeddedHeaderRows, event.col);
+		} else {
+			const hit = this.#frame.locate(event.row, event.col);
+			if (!hit || hit.index !== 1) return false;
+			pane = this.#split.locate(hit.line, hit.col);
+		}
+		// The mounted author panel owns its pane; don't pass outside hits to the editor behind it.
+		if (this.#active instanceof AuthorGeneration) {
+			if (pane?.pane === "left") {
+				this.#active.routeMouse(event, pane.line, pane.col);
+				this.#render();
+			}
+			return true;
+		}
+		if (this.#busy) return true;
 		if (pane?.pane === "right") {
 			if (event.wheel !== null) {
 				this.#previewScroll = Math.max(0, this.#previewScroll + event.wheel);
@@ -2798,25 +2831,33 @@ export class AgentDefinitionEditor implements Component {
 			);
 		}
 		if (active instanceof SelectList) {
-			const props = selectListPicker(
-				active,
-				this.#sheet ?? {
+			const props = selectListPicker(active, {
+				...(this.#sheet ?? {
 					title: `${this.#title}${uiProvenanceSuffix("features", "agent-definition-editor")}${this.dirty ? t("overlays.agent_definition_editor.unsaved_suffix") : ""}`,
 					noun: "fields",
-				},
-			);
+				}),
+				...(active.filterFocused ? { confirm: t("tui.picker.keep_filter") } : {}),
+			});
 			const actions =
-				this.#screen === "detail"
+				this.#screen === "detail" && !active.filterFocused
 					? [
 							pickerAction("confirm", t("overlays.agent_definition_editor.edit_action"), "enter", {
 								primary: true,
 							}),
-							{ id: "generate", label: t("overlays.agent_definition_editor.regenerate_field"), keys: ["r"] },
-							{
-								id: "comment",
-								label: t("overlays.agent_definition_editor.regenerate_comment"),
-								keys: ["shift", "r"],
-							},
+							...(this.#deps.author
+								? [
+										{
+											id: "generate",
+											label: t("overlays.agent_definition_editor.regenerate_field"),
+											keys: ["r"],
+										},
+										{
+											id: "comment",
+											label: t("overlays.agent_definition_editor.regenerate_comment"),
+											keys: ["shift", "r"],
+										},
+									]
+								: []),
 							...(this.#deps.openDefinitionFile && !this.dirty
 								? [pickerAction("open-file", t("overlays.agent_definition_editor.open_file"), "ctrl+g")]
 								: []),
@@ -2830,6 +2871,8 @@ export class AgentDefinitionEditor implements Component {
 
 	handleNativeEvent(event: NativeUiEvent): void {
 		const active = this.#active;
+		// The panel's own controls address it directly; stale root/docked events must not act behind it.
+		if (active instanceof AuthorGeneration) return;
 		if (!(active instanceof SelectList) && !(active instanceof ModelBrowser)) {
 			active.handleNativeEvent?.(event);
 			this.#render();
@@ -2837,7 +2880,17 @@ export class AgentDefinitionEditor implements Component {
 		}
 		const picked = pickerEvent(event);
 		if (!picked) return;
-		if (this.#busy && this.#screen !== "generating" && !(picked.kind === "action" && picked.act === "close")) return;
+		if (this.#busy && !(picked.kind === "action" && picked.act === "close")) return;
+		if (active instanceof SelectList && active.filterFocused) {
+			if (picked.kind === "action" && picked.act === "confirm") active.handleInput("\r");
+			else if (
+				picked.kind === "select" ||
+				(picked.kind === "action" && (picked.act === "close" || picked.act === "cancel"))
+			)
+				routeSelectListPicker(active, event);
+			this.#render();
+			return;
+		}
 		if (picked.kind === "action" && picked.act === "open-file") {
 			void this.#openDefinitionFile();
 			return;
@@ -2847,7 +2900,7 @@ export class AgentDefinitionEditor implements Component {
 			else if (picked.act === "close") active.handleCancel();
 			else if (picked.act === "use" && active.pickerSelected) active.routePickerItem(active.pickerSelected, true);
 		} else if (picked.kind === "action" && (picked.act === "generate" || picked.act === "comment")) {
-			this.handleInput(picked.act === "generate" ? "r" : "R");
+			if (this.#deps.author) this.handleInput(picked.act === "generate" ? "r" : "R");
 			return;
 		} else routeSelectListPicker(active, event);
 		this.#render();

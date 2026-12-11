@@ -763,6 +763,8 @@ export class StatusLineComponent<TSession extends StatusLineSession = StatusLine
 	#ircUnreadTracked = false;
 	/** The effective layout is an unapplied preview, so it must not stop applied tracking. */
 	#ircUnreadPreviewing = false;
+	/** A save is publishing provisional settings; tracking follows the applied layout until it settles. */
+	#ircUnreadTrackingHeld = false;
 	/** The applied (non-preview) layout shows an `irc_unread*` segment. */
 	#ircUnreadAppliedShows = false;
 	/** What the last segment context or change probe read; undefined before either. */
@@ -1083,6 +1085,30 @@ export class StatusLineComponent<TSession extends StatusLineSession = StatusLine
 		this.#invalidateStatusLineRenderCache();
 	}
 
+	/**
+	 * Hold IRC unread tracking at the applied layout while a save publishes
+	 * provisional settings through live listeners. The returned release
+	 * re-syncs against whatever layout is then in effect (the saved layout
+	 * on success, the rolled-back layout on failure), so a failed save
+	 * never tells the source to discard its count or fresh flag.
+	 */
+	holdIrcUnreadTracking(): () => void {
+		if (!this.#ircUnreadPreviewing && !this.#ircUnreadTrackingHeld) {
+			const { leftSegments, rightSegments } = this.#resolveSettings();
+			this.#ircUnreadAppliedShows =
+				leftSegments.some(isIrcUnreadSegmentId) || rightSegments.some(isIrcUnreadSegmentId);
+		}
+		this.#ircUnreadTrackingHeld = true;
+		let released = false;
+		return () => {
+			if (released) return;
+			released = true;
+			this.#ircUnreadTrackingHeld = false;
+			this.#syncIrcUnreadTracking();
+			this.#invalidateStatusLineRenderCache();
+		};
+	}
+
 	/** The host's IRC traffic or read state moved. True when a configured segment now shows something else. */
 	ircUnreadChanged(): boolean {
 		if (!this.#ircUnreadTracked) return false;
@@ -1102,8 +1128,9 @@ export class StatusLineComponent<TSession extends StatusLineSession = StatusLine
 	#syncIrcUnreadTracking(): void {
 		const { leftSegments, rightSegments } = this.#resolveSettings();
 		const shows = leftSegments.some(isIrcUnreadSegmentId) || rightSegments.some(isIrcUnreadSegmentId);
-		if (!this.#ircUnreadPreviewing) this.#ircUnreadAppliedShows = shows;
-		const tracked = this.#ircUnreadPreviewing ? this.#ircUnreadAppliedShows || shows : shows;
+		const provisional = this.#ircUnreadPreviewing || this.#ircUnreadTrackingHeld;
+		if (!provisional) this.#ircUnreadAppliedShows = shows;
+		const tracked = provisional ? this.#ircUnreadAppliedShows || shows : shows;
 		if (tracked === this.#ircUnreadTracked) return;
 		this.#ircUnreadTracked = tracked;
 		this.#ircUnreadShown = undefined;

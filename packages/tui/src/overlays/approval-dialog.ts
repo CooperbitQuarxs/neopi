@@ -38,6 +38,7 @@ import { col, item, node, span } from "../native/describe";
 import { leafKey, type NativeNode, type NativeScroll, type NativeUiEvent } from "../native/node";
 import { actionBar, actionButton } from "../native/overlay";
 import { PREVIEW_LIMITS, sanitizeDisplayLines } from "../render/render-utils";
+import { provenanceColor, uiProvenance, uiProvenanceSuffix } from "../theme/provenance";
 import { theme } from "../theme/theme";
 import { CountdownTimer } from "../chrome/countdown-timer";
 
@@ -209,7 +210,10 @@ export class ApprovalDialogComponent implements Component {
 		}
 		this.#choices = this.#buildChoices();
 		this.#choice = this.#choices.findIndex(choice => choice.answer === "once");
-		this.#panel = new OverlayPanel(title, "omp.overlay.approval");
+		this.#panel = new OverlayPanel(
+			title + uiProvenanceSuffix("features", "approval-dialog", true),
+			"omp.overlay.approval",
+		);
 		this.#footer.setHeight(1);
 		this.#panel.addChild(this.#body);
 		this.#panel.addChild(this.#choiceRows);
@@ -221,7 +225,7 @@ export class ApprovalDialogComponent implements Component {
 				options.timeout,
 				options.tui,
 				seconds => {
-					this.#panel.title = `${title} (${seconds}s)`;
+					this.#panel.title = `${title}${uiProvenanceSuffix("features", "approval-dialog", true)} (${seconds}s)`;
 				},
 				() => {
 					options.onTimeout?.();
@@ -420,7 +424,21 @@ export class ApprovalDialogComponent implements Component {
 				]
 			: [];
 		const children: NativeNode[] = [
-			node("text", { text: this.#title, role: "omp.approval.title", tone: "accent" }, undefined, "title"),
+			node(
+				"text",
+				{
+					spans: [
+						span(this.#title, "accent"),
+						span(
+							uiProvenanceSuffix("features", "approval-dialog"),
+							provenanceColor(uiProvenance("features", "approval-dialog")),
+						),
+					],
+					role: "omp.approval.title",
+				},
+				undefined,
+				"title",
+			),
 		];
 		if (this.#details.length > 0) {
 			// One clipped row per detail like the text view; expanded details wrap. A `list` capped at the

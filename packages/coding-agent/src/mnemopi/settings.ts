@@ -42,7 +42,7 @@ export const cfgMnemopiScoping = register({
 		group: "Mnemopi",
 		label: "Mnemopi Scoping",
 		description:
-			"global = one shared bank; per-project = isolated bank per cwd; per-project-tagged = project-local writes plus global recall visibility",
+			"Global uses one shared bank. Per project uses a bank keyed by the full working path. Per project + shared also searches the shared bank.",
 		options: [
 			{
 				value: "global",
@@ -52,12 +52,12 @@ export const cfgMnemopiScoping = register({
 			{
 				value: "per-project",
 				label: "Per project",
-				description: "Project-local Mnemopi bank per cwd basename",
+				description: "Use a project bank keyed by the full working path.",
 			},
 			{
 				value: "per-project-tagged",
-				label: "Per project (tagged)",
-				description: "Write to a project-local bank but merge project + shared recall results",
+				label: "Per project + shared",
+				description: "Save to the project bank by default and search both the project and shared banks.",
 			},
 		],
 		condition: "mnemopiActive",
@@ -155,7 +155,7 @@ export const cfgMnemopiPolyphonicRecall = register({
 		group: "Mnemopi",
 		label: "Mnemopi Polyphonic Recall",
 		description:
-			"Fuse recall with graph, fact, vector and temporal voices so linked memories surface without a keyword match",
+			"Look for related memories using links, recorded facts, similar meanings and dates, not just the words you entered.",
 		condition: "mnemopiActive",
 	},
 });
@@ -196,7 +196,8 @@ export const cfgMnemopiNoEmbeddings = register({
 		tab: "memory",
 		group: "Mnemopi",
 		label: "Mnemopi Disable Embeddings",
-		description: "Force deterministic FTS-only recall instead of vector embeddings",
+		description:
+			"Skip embedding model work without deleting stored embeddings. This does not turn off separate model requests for memory extraction.",
 		condition: "mnemopiActive",
 	},
 });
@@ -225,7 +226,8 @@ export const cfgMnemopiEmbeddingApiUrl = register({
 		tab: "memory",
 		group: "Mnemopi",
 		label: "Mnemopi Embedding API URL",
-		description: "Optional OpenAI-compatible embedding endpoint passed to Mnemopi",
+		description:
+			"A custom URL outside OpenRouter can send memory text and search queries to that server for embeddings, even when your embedding model usually runs locally.",
 		condition: "mnemopiActive",
 	},
 });
@@ -239,7 +241,8 @@ export const cfgMnemopiEmbeddingApiKey = register({
 		tab: "memory",
 		group: "Mnemopi",
 		label: "Mnemopi Embedding API Key",
-		description: "Optional embedding API key passed to Mnemopi",
+		description:
+			"Optional Bearer key. If unset, custom URLs can receive environment keys. A URL set only in the environment can also receive a saved OpenRouter key.",
 		condition: "mnemopiActive",
 	},
 });
@@ -284,16 +287,20 @@ export const cfgMnemopiLlmMode = register({
 		group: "Mnemopi",
 		label: "Mnemopi LLM Mode",
 		description:
-			"Use no LLM, the online tiny model (the TINY role from /roles, else @smol), or a remote OpenAI-compatible endpoint",
+			"None skips LLM extraction and summaries. Memory role uses memory, usually with tiny or smol as fallbacks. Remote can send memory text to the configured endpoint.",
 		condition: "mnemopiActive",
 		options: [
-			{ value: "none", label: "None", description: "Disable Mnemopi LLM-backed extraction" },
+			{
+				value: "none",
+				label: "None",
+				description: "Skip LLM extraction and summarization, not storage or embeddings.",
+			},
 			{
 				value: "smol",
-				label: "Online (tiny)",
-				description: "Use the online tiny model (the TINY role from /roles, else @smol)",
+				label: "Memory role",
+				description: "Use the memory role. It can select a local or hosted model.",
 			},
-			{ value: "remote", label: "Remote", description: "Use the Mnemopi remote LLM settings below" },
+			{ value: "remote", label: "Remote", description: "Use the configured LLM endpoint or MNEMOPI_LLM_BASE_URL." },
 		],
 	},
 });

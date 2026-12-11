@@ -151,7 +151,7 @@ describe("BTW session boundaries", () => {
 		const listed = [selected];
 		vi.spyOn(SessionManager, "listForPicker").mockResolvedValue({
 			sessions: listed,
-			complete: Promise.resolve(listed),
+			complete: Promise.resolve({ sessions: listed }),
 		});
 		await new SelectorController(mode).showSessionSelector();
 		const component = vi.spyOn(mode.ui, "showOverlay").mock.calls.at(-1)?.[0];

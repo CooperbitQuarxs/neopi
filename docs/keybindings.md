@@ -123,6 +123,8 @@ The prompt-history search (`Ctrl+H` by default) and move-path chooser are search
 
 With Vim mode enabled, advisor, chain, and persona roots use `h`/`l` to switch between their list and preview; the preview accepts viewer motions, and Enter on the list opens a detail page. Existing radio-with-editor rows keep Space activation and Enter editing in either mode. Inside nested configuration pages, Vim `h` returns to the parent and `l` opens a navigable child, never an action; ordinary arrow/context keys and Esc remain available without Vim mode.
 
+In `/agents`, Tab and Shift+Tab switch between the roster and the definition without closing the draft or moving the selected field. Enter on an agent focuses its definition; Enter on a field edits it. Press `n` from navigation to start a new agent. Search and edit fields keep Tab and printable keys for text entry.
+
 In model Roles, Vim `y`/`Y`/`p` copy an entry, copy its fallback chain, or append copied entries. `Alt+Y`, `Alt+Shift+Y` and `Alt+P` provide the same actions in either mode.
 
 Ask choices use ordinary list paging unless the selected answer's preview is taller than the viewport. For that oversized preview, PageUp/PageDown keep reading its content; row motions still change the choice. With Vim mode enabled, half-page motions also change the choice, and `Ctrl+E`/`Ctrl+Y` scroll the viewport without selecting or submitting an answer.

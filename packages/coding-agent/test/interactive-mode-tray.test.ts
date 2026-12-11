@@ -28,6 +28,7 @@ import type { DescribeContext, NativeNode } from "@oh-my-pi/pi-tui/native/node";
 import { setNativeRendering } from "@oh-my-pi/pi-tui/native/state";
 import { JobsSheet } from "@oh-my-pi/pi-tui/overlays/jobs-panel";
 import { initTheme } from "@oh-my-pi/pi-tui/theme";
+import { provenanceGlyph } from "@oh-my-pi/pi-tui/theme/provenance";
 import type { JobWidgetView } from "@oh-my-pi/pi-tui/tools/job-widget";
 import type { AgentProgress } from "@oh-my-pi/pi-tui/tools/task";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -283,7 +284,9 @@ describe("InteractiveMode tray", () => {
 		expect(pill?.node?.p?.hidden).toBe(true);
 		// Idle main agent: the caption stands in for the status rows.
 		const caption = children(described[activity]!.node!).find(node => role(node) === "omp.tray.caption");
-		expect(caption?.p).toMatchObject({ text: "1 agent, 2 jobs in the background" });
+		expect(caption?.p).toMatchObject({
+			spans: [{ t: "1 agent, 2 jobs in the background" }, { t: ` ${provenanceGlyph("gold")}`, s: "provenanceGold" }],
+		});
 
 		const cards = children(described[activity + 1]!.node!);
 		expect(cards.map(card => [card.p && Reflect.get(card.p, "item"), card.p && Reflect.get(card.p, "ref")])).toEqual([

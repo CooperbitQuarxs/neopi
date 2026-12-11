@@ -69,7 +69,8 @@ export const cfgSettingsDefaultScope = register({
 		tab: "interaction",
 		group: "Settings",
 		label: "Default Settings Scope",
-		description: "Scope edited by /settings without an explicit scope. Ctrl+S cycles scopes in the menu.",
+		description:
+			"Choose where Settings starts editing when you open it without specifying a scope. This changes the starting view, not which settings apply.",
 	},
 });
 
@@ -82,7 +83,7 @@ export const cfgAutoResume = register({
 		group: "Startup & Updates",
 		label: "Auto Resume",
 		description:
-			"Automatically resume the most recent session in the current directory. If its model cannot be restored and model fallback is disabled, interactive startup warns and starts a new session without the saved history",
+			"Resume the last local session unless you choose one explicitly, use --new-session, set a startup goal, or use a protocol mode. On model restore failure, the TUI warns and starts fresh.",
 	},
 });
 
@@ -164,7 +165,7 @@ export const cfgSymbolBrandGlyph = register({
 		tab: "appearance",
 		group: "Theme",
 		label: "Brand Glyph",
-		description: "Temporary override for the status-line brand icon; superseded by glyph sets",
+		description: "Change the idle brand glyph in the ANSI status line. Theme uses the theme and symbol preset.",
 		options: [
 			{ value: "theme", label: "Theme", description: "Use the theme and symbol preset (default)" },
 			{ value: "pi", label: "π", description: "Plain Unicode pi" },
@@ -202,7 +203,8 @@ export const cfgSymbolEffortGlyphs = register({
 		tab: "appearance",
 		group: "Theme",
 		label: "Effort Glyphs",
-		description: "Temporary override for thinking-level glyphs; superseded by glyph sets",
+		description:
+			"Change the theme’s reasoning-level glyphs in ANSI views. Theme uses the theme and symbol preset. Tern draws its native effort icons separately.",
 		options: [
 			{ value: "theme", label: "Theme", description: "Use the theme and symbol preset (default)" },
 			{ value: "poimandres", label: "Poimandres", description: "∘ ◌ ◍ ◎ ◉ ●" },
@@ -249,7 +251,7 @@ export const cfgComposerTokenRate = register({
 		group: "Composer",
 		label: "Generation Rate",
 		description:
-			"Show a live generation tok/s readout: on the working row next to the session title, or in the native composer bar right after the thinking level, where the last reading stays between turns. Estimated from streamed deltas and corrected by the provider's billed output count as each message completes.",
+			"Show estimated output tokens per second, including reasoning and tool-call arguments. A positive final count from the provider corrects the estimate.",
 	},
 });
 
@@ -350,7 +352,7 @@ export const cfgStatusLineTransparent = register({
 		group: "Status Line",
 		label: "Transparent Status Line",
 		description:
-			"Use the terminal's default background for the status line instead of the theme's `statusLineBg`. Powerline end caps are dropped because they need a contrasting fill to bridge into the surrounding terminal.",
+			"Use the terminal’s background for the status line. Decorative end caps disappear because they need a contrasting background.",
 	},
 });
 
@@ -363,7 +365,7 @@ export const cfgStatusLineCompactThinkingLevel = register({
 		group: "Status Line",
 		label: "Compact Thinking Level",
 		description:
-			"Show the thinking level as a single icon on the model name instead of a separate ` · <level>` suffix; in Tern's composer, as the model chip's icon instead of a separate chip (click the icon to cycle it).",
+			"Replace the reasoning-level label with an icon beside the model name when supported. In Tern, click that icon to cycle levels.",
 	},
 });
 
@@ -499,17 +501,18 @@ export const cfgTuiResizeScrollback = register({
 		tab: "appearance",
 		group: "Display",
 		label: "Resize Scrollback",
-		description: "How a settled terminal resize refreshes transcript rows retained in terminal scrollback",
+		description:
+			"Append adds rewrapped history; Preserve keeps it. Rebuild can erase all terminal scrollback, even on some height-only shrinks. Some resizes only repaint the viewport.",
 		options: [
 			{
 				value: "append",
 				label: "Append",
-				description: "Replay the transcript at the new width below retained history",
+				description: "When replay runs, add the rewrapped transcript below the retained history.",
 			},
 			{
 				value: "rebuild",
 				label: "Rebuild",
-				description: "Erase all terminal scrollback, then replay one current-width transcript",
+				description: "When replay runs, erase all terminal scrollback and redraw the transcript.",
 			},
 			{
 				value: "preserve",
@@ -529,7 +532,7 @@ export const cfgTuiCompleteScrollback = register({
 		group: "Display",
 		label: "Complete Scrollback",
 		description:
-			"Send transcript rows pushed off screen by a growing HUD or dialog straight to scrollback; when it shrinks, blank rows sit between the transcript and the input until new output fills them",
+			"Send transcript lines to terminal scrollback when a growing prompt, dialog, or activity row pushes them off screen. Shrinking can leave gaps until new output arrives.",
 	},
 });
 
@@ -542,7 +545,7 @@ export const cfgTerminalShowProgress = register({
 		group: "Display",
 		label: "Native Terminal Progress",
 		description:
-			"Emit OSC 9;4 indeterminate progress while the agent or context maintenance is running (always on in Tern)",
+			"Show a working indicator in compatible terminals while the agent works or shortens its context. Tern shows it regardless.",
 	},
 });
 
@@ -555,7 +558,7 @@ export const cfgTerminalProgramStatus = register({
 		group: "Display",
 		label: "Program Status (OSC 7501)",
 		description:
-			"Report whether the agent is working, waiting on you, done, or failed over OSC 7501, for terminal tab indicators and agent inboxes",
+			"Send run status and short blocker or error messages to the terminal. Supporting terminals use them for tab or inbox indicators.",
 	},
 });
 
@@ -568,7 +571,7 @@ export const cfgTuiTextSizing = register({
 		group: "Display",
 		label: "Large Headings (Kitty)",
 		description:
-			"Render Markdown H1 headings at 2x scale using Kitty's OSC 66 text-sizing protocol. Only takes effect on Kitty terminals; ignored everywhere else. Off by default.",
+			"On Kitty, double the size of top-level Markdown headings when they fit and have no extension links.",
 	},
 });
 
@@ -691,7 +694,7 @@ export const cfgTuiTitleState = register({
 		group: "Display",
 		label: "Terminal Title Run State",
 		description:
-			"Show the agent run state in the terminal title's separator — an animated spinner while working (a static ':' under WSL), '>' when it's your turn, '!' when the agent is waiting on you",
+			"Show in the terminal title when the agent is working, when it is waiting for you, or when it is your turn.",
 	},
 });
 
@@ -775,7 +778,7 @@ export const cfgTuiHyperlinks = register({
 		group: "Display",
 		label: "Terminal Hyperlinks",
 		description:
-			"Wrap paths and URLs in OSC 8 hyperlinks for terminal-native click-to-open (auto: detect support; off: never; always: unconditional)",
+			"Make file paths and web addresses clickable. Auto detects terminal support; Always sends links regardless; Off never sends them.",
 	},
 });
 // Also re-applied when a project-scoped reload (`/move`, cross-project resume, rollback) changes the
@@ -904,11 +907,12 @@ export const cfgSidebarView = register({
 		tab: "appearance",
 		group: "Side Panel",
 		label: "View",
-		description: "What the panel shows; Alt+T opens it, then t, a or i switches views",
+		description:
+			"Choose what to show in the side panel: to-do list, agent roster or IRC traffic. Press Tab while the panel is focused to switch views.",
 		options: [
 			{ value: "todo", label: "Todo", description: "The todo list" },
 			{ value: "agents", label: "Agents", description: "This session's subagents and advisors" },
-			{ value: "irc", label: "IRC", description: "Agent-to-agent messages" },
+			{ value: "irc", label: "IRC", description: "This session’s IRC traffic, including operator messages" },
 		],
 	},
 });
@@ -971,7 +975,8 @@ export const cfgSidebarWidthRatio = register({
 		tab: "appearance",
 		group: "Side Panel",
 		label: "Width Ratio",
-		description: "Panel share of terminal columns before bounds",
+		description:
+			"Share of terminal width for the docked panel before its limits apply. A width set in columns takes precedence.",
 		options: [
 			{ value: "0.2", label: "20%" },
 			{ value: "0.25", label: "25%" },
@@ -1211,7 +1216,7 @@ export const cfgShowHardwareCursor = register({
 		tab: "appearance",
 		group: "Display",
 		label: "Show Hardware Cursor",
-		description: "Show terminal cursor for IME support",
+		description: "Show the terminal’s text cursor. Use this if an input method needs it to position suggestions.",
 	},
 });
 
@@ -1223,7 +1228,8 @@ export const cfgTuiImeSafeCursor = register({
 		tab: "appearance",
 		group: "Display",
 		label: "IME-Safe Prompt Layout",
-		description: "Move the prompt's bottom border to a separate row so macOS IME preedit cannot displace it",
+		description:
+			"At the end of a bordered prompt, leave room after the terminal cursor for input methods such as macOS IME. The boxed style can move its bottom border to a new line.",
 	},
 });
 
@@ -1241,7 +1247,7 @@ export const cfgSteeringMode = register({
 		tab: "interaction",
 		group: "Input",
 		label: "Steering Mode",
-		description: "How to process queued messages while agent is working",
+		description: "When several steering messages are waiting mid-task, give the agent one at a time or all together.",
 	},
 });
 
@@ -1254,7 +1260,8 @@ export const cfgFollowUpMode = register({
 		tab: "interaction",
 		group: "Input",
 		label: "Follow-Up Mode",
-		description: "How to drain follow-up messages after a turn completes",
+		description:
+			"Deliver queued follow-ups one at a time or all together once the agent is ready to stop or is already idle.",
 	},
 });
 
@@ -1267,7 +1274,8 @@ export const cfgInterruptMode = register({
 		tab: "interaction",
 		group: "Input",
 		label: "Interrupt Mode",
-		description: "When steering messages interrupt tool execution",
+		description:
+			"Wait lets tools finish after a steer. Immediate cuts short interruptible waits and lets other tools detach if they support it; it does not force them to stop.",
 	},
 });
 
@@ -1280,7 +1288,7 @@ export const cfgBtwInject = register({
 		group: "Input",
 		label: "/btw Steering Inject",
 		description:
-			"When you ask /btw for a steering prompt, it drafts one in <inject> tags, highlighted in the answer; Alt+I (app.btw.inject) sends it to the main session",
+			"Let /btw draft a highlighted message while viewing the main agent (not as a guest). The shortcut sends it as a steer during a run or starts a turn when idle.",
 	},
 });
 
@@ -1417,7 +1425,7 @@ export const cfgBareSlashCommands = register({
 		group: "Input",
 		label: "Bare Slash Commands",
 		description:
-			"Submitting exactly a command name without the leading `/` (e.g. `model`, `compact`) runs that slash command; once the session has messages, press Enter twice to confirm",
+			"Run a command when you submit just its name, such as model or compact, without a slash. In a session that is not empty, submit it again to confirm.",
 	},
 });
 
@@ -1569,7 +1577,7 @@ export const cfgPasteLargeMenuThreshold = register({
 		group: "Input",
 		label: "Large Paste Menu",
 		description:
-			"When a paste reaches this many lines, offer a menu to wrap it in a code block, wrap it in XML tags, or save it to a file. 0 disables the menu (large pastes still collapse to a [Paste] marker).",
+			"For a paste over 10 lines or 1,000 characters, offer paste options once it reaches this many lines. Zero skips the menu, not attachment staging for large pastes.",
 		options: [
 			{ value: "0", label: "Off" },
 			{ value: "100", label: "100 lines" },
@@ -1627,7 +1635,7 @@ export const cfgUpdateChannel = register({
 		group: "Startup & Updates",
 		label: "Update Channel",
 		description:
-			"Only a persisted Global change to a different channel or a successful `npi update stable|nightly` releases the rollback hold. Project, Session and process overrides do not.",
+			"Follow stable releases or nightly prereleases. A new saved Global channel or a successful npi update stable or npi update nightly releases a rollback hold.",
 		options: [
 			{ value: "stable", label: "Stable", description: "Latest stable NeoPi release" },
 			{ value: "nightly", label: "Nightly", description: "Latest NeoPi prerelease" },
@@ -1644,7 +1652,8 @@ export const cfgUpdateAuto = register({
 		tab: "interaction",
 		group: "Startup & Updates",
 		label: "NeoPi Auto-Update",
-		description: "Check the selected NeoPi channel after interactive startup",
+		description:
+			"At interactive startup, skip checks, notify, or install verified updates for the next launch. Uses saved Global settings; compiled builds only, subject to rollback holds and cooldown.",
 		options: [
 			{ value: "off", label: "Off", description: "Don't check for NeoPi updates" },
 			{ value: "notify", label: "Notify", description: "Notify when a NeoPi update is available" },
@@ -1662,10 +1671,15 @@ export const cfgMarketplaceAutoUpdate = register({
 		tab: "interaction",
 		group: "Startup & Updates",
 		label: "Marketplace Auto-Update",
-		description: "Check for plugin updates on startup",
+		description:
+			"At startup, skip plugin checks, check without installing, or install available updates. Notify currently reports updates only in debug logs.",
 		options: [
 			{ value: "off", label: "Off", description: "Don't check for plugin updates" },
-			{ value: "notify", label: "Notify", description: "Check on startup and notify when updates are available" },
+			{
+				value: "notify",
+				label: "Notify",
+				description: "Check at startup and log available updates at debug level. Do not install them.",
+			},
 			{ value: "auto", label: "Auto", description: "Check on startup and auto-install updates" },
 		],
 	},
@@ -1766,7 +1780,7 @@ export const cfgAskTimeout = register({
 		group: "Notifications",
 		label: "Ask Timeout",
 		description:
-			"Submit an ask form's current values (your preselected answers) after this many seconds (0 disables). Also bounds cfg:// approval prompts; an unanswered approval denies the write instead of auto-submitting",
+			"Seconds before ask submits current answers (not in Plan Mode). If a cfg:// approval expires, deny the write; typing resets its timer. Zero disables both timers.",
 		options: [
 			{ value: "0", label: "Disabled" },
 			{ value: "15", label: "15 seconds" },

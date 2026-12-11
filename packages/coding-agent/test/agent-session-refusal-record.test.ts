@@ -2,7 +2,10 @@ import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
 import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import type { Context } from "@oh-my-pi/pi-ai";
+import { startAuthGateway } from "@oh-my-pi/pi-ai/auth-gateway";
 import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
+import { streamSimple } from "@oh-my-pi/pi-ai/stream";
+import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -51,7 +54,7 @@ describe("AgentSession reasoning_extraction refusals", () => {
 		session = undefined;
 	});
 
-	async function run(responses: MockResponse[]) {
+	async function run(responses: MockResponse[], streamFn?: Agent["streamFn"]) {
 		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
 		if (!model) throw new Error("Expected bundled test model to exist");
 		const mock = createMockModel({ responses });
@@ -61,7 +64,7 @@ describe("AgentSession reasoning_extraction refusals", () => {
 			initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] },
 			streamFn: (streamModel, context, options) => {
 				contexts.push(structuredClone(context));
-				return mock.stream(streamModel, context, options);
+				return streamFn ? streamFn(streamModel, context, options) : mock.stream(streamModel, context, options);
 			},
 		});
 		const settings = Settings.isolated({
@@ -111,5 +114,78 @@ describe("AgentSession reasoning_extraction refusals", () => {
 
 		expect(contexts).toHaveLength(1);
 		expect(records).toHaveLength(1);
+	});
+
+	it("does not resample a zero-content Claude classifier refusal through Chat", async () => {
+		const upstreamModel = getBundledModel("anthropic", "claude-sonnet-4-5");
+		if (!upstreamModel) throw new Error("Expected bundled Claude test model");
+		const token = "test-gateway-bearer";
+		let attempts = 0;
+		const gateway = startAuthGateway({
+			storage: authStorage,
+			bind: "127.0.0.1:0",
+			bearerTokens: [token],
+			version: "test",
+			resolveModel: () => upstreamModel,
+			fetch: async () => {
+				attempts++;
+				return new Response(
+					[
+						{
+							type: "message_start",
+							message: {
+								id: "msg_refusal",
+								model: upstreamModel.id,
+								role: "assistant",
+								content: [],
+								usage: { input_tokens: 9, output_tokens: 0 },
+							},
+						},
+						{
+							type: "message_delta",
+							delta: {
+								stop_reason: "refusal",
+								stop_details: { type: "refusal", category: "reasoning_extraction", explanation: "Blocked." },
+							},
+							usage: { output_tokens: 0 },
+						},
+						{ type: "message_stop" },
+					]
+						.map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`)
+						.join(""),
+					{ headers: { "content-type": "text/event-stream" } },
+				);
+			},
+		});
+		try {
+			const chat = buildModel({
+				id: upstreamModel.id,
+				name: "Test Claude gateway",
+				api: "openai-completions",
+				provider: "openai",
+				baseUrl: `${gateway.url}/v1`,
+				reasoning: false,
+				input: ["text"],
+				maxTokens: 1024,
+				contextWindow: 8192,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			});
+			const { contexts, records } = await run([], (_model, ctx, options) =>
+				streamSimple(chat, ctx, {
+					signal: options?.signal,
+					apiKey: token,
+				}),
+			);
+			expect(attempts).toBe(1);
+			expect(contexts).toHaveLength(1);
+			expect(records).toHaveLength(1);
+			expect(records[0]?.data).toMatchObject({
+				category: "reasoning_extraction",
+				explanation: "Blocked.",
+				content: [],
+			});
+		} finally {
+			await gateway.close();
+		}
 	});
 });

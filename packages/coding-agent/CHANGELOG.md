@@ -17,8 +17,15 @@
 
 ### Added
 
+- Settings → Tools now lists this session's tools and how the agent can call them, with links to their settings. Tasks → Messaging explains how to opt in to messages from other NeoPi sessions.
 - New portable installs boot the entire system into RAM, load optional tools on demand, and save whole-system snapshots to encrypted storage only on request ([#49](https://github.com/PsychedelicShayna/neopi/issues/49)).
+- Draft personas, live personas, personalities, agents, and advisors with the model and effort saved for Agent author, or choose a one-run override. Drafts stay in their original destination until you save or discard them; menu history cannot reopen retired drafts.
 - Manage per-person gateway keys with `npi auth-gateway key create|list|set|revoke`: model grants, combined or separate input/output dollar caps (`--cap-usd`, `--input-cap-usd`, `--output-cap-usd`, `--period`), token shown once; `auth-gateway serve` loads them from the default clients file, keeps spend across restarts, serves the owner `/admin` page, and measures per-key account drain without enforcing it ([#735](https://github.com/PsychedelicShayna/neopi/issues/735)).
+- `npi proxy` and `/proxy` start and stop the profile's broker-backed loopback proxy, report live listener and broker status, and manage scoped keys without tying the service to a terminal session ([#735](https://github.com/PsychedelicShayna/neopi/issues/735)).
+- Connect to the NeoPi gateway with `npi login proxy --url <url>` and select granted `proxy/<provider>/<model>` entries with the gateway's own capabilities, limits, and prices, alongside an existing NeoProxy connection ([#735](https://github.com/PsychedelicShayna/neopi/issues/735)).
+- The built-in proxy keeps recent request outcomes across restarts. Scoped keys can see only their own activity and spend, while owners can query activity across keys ([#735](https://github.com/PsychedelicShayna/neopi/issues/735)).
+- Proxy operators can declare comparable account capacity classes in `auth.accountPolicies` and explicitly opt into salvaging expiring Codex reset credits with `auth.proxy.redeemCodexResetCredits` ([#735](https://github.com/PsychedelicShayna/neopi/issues/735)).
+- `npi proxy status --json` shows the profile path and live catalog size. The operator guide covers tailnet-only deployment and rollback alongside NeoProxy ([#735](https://github.com/PsychedelicShayna/neopi/issues/735)).
 - MoA Studio (`/moa web`) has a distinct Agent card. Add it with **Agent** or `A`, and select it to see **Its context**. Agents retain their own completed exchanges in memory between runs of the same mixture in the same conversation; Model cards remain stateless. Oldest exchanges are dropped when they no longer fit. Agent contexts are not checkpointed.
 - Type `@` in the main composer to mention an Agent Hub agent: the first ten agents are listed ahead of files with their model and current activity, matching is fuzzy over name, model and activity, and the agent appears as a chip in its Hub colour. Sending DMs the whole message to each mentioned agent over IRC from your handle and wakes it, while the prompt still goes to the agent you are talking to ([#933](https://github.com/PsychedelicShayna/neopi/issues/933)).
 - IRC viewer (Alt+I): the message list has its own normal mode. With Vim navigation on, `j`/`k`, `Ctrl+D`/`Ctrl+U` and `g`/`G` move a highlighted selection in joined and watched rooms alike (arrows and Home/End otherwise), PgUp/PgDn move it a page at a time (they only scroll a sidebar preview), and none of them touch the draft. `i` or Enter writes, Esc returns to the messages without closing the viewer, and `q` closes it. Consecutive messages from one sender share a header, day changes get a rule, the header shows Watching/Joined, the mode and the members, and a footer line shows the position and how many messages are below.
@@ -225,6 +232,13 @@
 - Eval `completion()` accepts `provider/model[:effort]` and `@role[:effort]` selectors in addition to the `smol`, `default` and `slow` tiers; bad selectors fail before any request ([#230](https://github.com/PsychedelicShayna/neopi/issues/230)).
 ### Fixed
 
+- Settings opens the full Personality and Live Persona editors at the selected scope. Use **Inherit** to clear only that layer's selection, and Esc to return to the same Settings tab, search and scroll position. The rows stay up to date with the effective selection, and renaming an inherited Live Persona does not mark the renamed persona active.
+- Pressing `/` in Model Facts no longer activates the highlighted row or saves settings.
+- The language command appears as `/language` in English and `/idioma` in Spanish. Alternate spellings find the current name in autocomplete, or suggest it with the original arguments if submitted as an unknown command.
+- Projects can no longer authorize automatic spending of saved Codex or Claude resets. Set consent in user settings or answer the spend prompt.
+- Only user settings can authorize the proxy to redeem saved Codex reset credits; overlays, projects, and session overrides cannot opt in ([#735](https://github.com/PsychedelicShayna/neopi/issues/735)).
+- In Tern, long IRC conversation names are shortened and unread counts stay in the sidebar instead of spilling into the message pane.
+- A failed `/statusline` save no longer clears the unread IRC count or its new-message highlight ([#932](https://github.com/PsychedelicShayna/neopi/issues/932)).
 - Model selection suggests the correct provider-qualified ID when a typo prevents an exact match.
 - RPC and control slash-command lists no longer expose internal Tab completion providers.
 - `npi prompts check` accepts the bundled project context, IRC invitation and incoming DM, and telemetry templates.
@@ -390,6 +404,8 @@
 
 ### Changed
 
+- Settings shows scope and effective values separately from help. Use Ctrl+S or Ctrl+Shift+S to cycle editable scopes, and F2 to read full details. On long native Preferences pages, the selected row shows its write scope and effective source.
+- Settings help uses clearer English and Spanish and explains what each revised control does, including when early file reads help and when they do extra work.
 - The Alt+I IRC client separates messages with a blank line and marks each with a rail and name in the sender's Agent Hub colour, its body faintly tinted toward that colour.
 - The Alt+I IRC client and Traffic viewer mark the focused pane or popup with a heading marker and accent-colored borders.
 - The Alt+T side panel is usable from the keyboard: `Alt+T` opens it with focus and then switches focus between it and the transcript, arrows select agents or IRC messages, `→` opens the selection, `←`/`Esc` return to the transcript, `Tab` switches views, and `q` closes it. The `Alt+T` `t`/`a`/`i` chords are gone.

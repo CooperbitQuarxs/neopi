@@ -403,9 +403,11 @@ class Upstream {
 				}
 				await answer.hold;
 				// Non-zero tokens: zero-token usage is a pre-flight failure and never charges. A total
-				// without priced components is what the upstream billed, enforced over the estimate.
+				// is explicitly reported as billed and enforced over the estimate.
 				const usage =
-					answer.costUsd > 0 ? { input: 1_000, output: 100, cost: { total: answer.costUsd } } : undefined;
+					answer.costUsd > 0
+						? { input: 1_000, output: 100, billedUsd: answer.costUsd, cost: { total: answer.costUsd } }
+						: undefined;
 				if (answer.fail) return { stopReason: "error", errorMessage: "upstream failed mid-turn", usage };
 				return { content: ["ok"], usage };
 			},

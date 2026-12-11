@@ -32,9 +32,13 @@ When session persistence is enabled, the owning session saves named groups, `eve
 
 ## Direct messages between sessions
 
-On Linux, two running interactive NeoPi sessions in the same canonical project directory can opt in with `task.crossInstance`. Both sessions must have the setting enabled; the sending agent also needs the `irc` tool. Use `irc` with `op: "sessions"` to see available peers, then send with `op: "send"`, the peer's exact `session` ID, and `message`. To reply, use the originating session ID in the received message, not `to: "Main"` or `write agent://Main`. A reply goes to that session's primary agent even if a subagent sent the original. An unavailable peer produces an error, never a local send.
+On Linux, two running interactive NeoPi sessions in the same canonical project directory and under the same OS account can opt in with **Settings → Tasks → Messaging → Other NeoPi Sessions** (`task.crossInstance`). Both sessions must enable it; the sending agent also needs the `irc` tool. This route does not need the project daemon. Use `irc` with `op: "sessions"` to see available peers, then send with `op: "send"`, the peer's exact `session` ID, and `message`. To reply, use the originating session ID in the received message, not `to: "Main"` or `write agent://Main`. A reply goes to that session's primary agent even if a subagent sent the original. An unavailable peer produces an error, never a local send.
 
 An intersession DM arrives as agent-authored IRC, not a user prompt, operator notice, or control command. It does not grant `ctl` access or a tracked wait, and stopping the turn does not send an automatic reply. Rooms, broadcasts, `write agent://…`, and operator `/irc` keep their existing routes.
+
+The same setting separately opts the instance into the project daemon's agent mesh. When the daemon provides that mesh, `agent://peers` lists participating instances and `agent://<pid>/<id>` addresses an agent or reads its output. These messages can wake agents. The mesh does not extend IRC group delivery and is not required for exact-session DMs.
+
+The IRC Client setting controls whether you can open the operator's viewer. It does not grant the agent `irc` or change which sessions can send or receive messages. To check whether `irc` is available to this agent, see **Settings → Tools**.
 
 ## Operator `/irc`
 

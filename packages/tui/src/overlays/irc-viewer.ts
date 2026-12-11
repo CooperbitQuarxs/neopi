@@ -13,6 +13,7 @@ import { compileMenuRegex } from "../menu-search";
 import { getKeybindings } from "../keybindings";
 import { extractPrintableText, matchesKey } from "../keys";
 import { routeSgrMouseInput } from "../mouse";
+import { uiProvenanceSuffix } from "../theme/provenance";
 import { theme } from "../theme/theme";
 import { type IrcLogEntry, type IrcLogSource, ircRemotePartyLabel } from "../tools/irc";
 import type { Component } from "../tui";
@@ -333,7 +334,7 @@ export class IrcViewerComponent implements Component {
 						: theme.fg("dim", counts);
 
 		const frame = [
-			topBorder(width, "IRC"),
+			topBorder(width, `IRC${uiProvenanceSuffix("features", "irc-viewer", true)}`),
 			row(status, width),
 			divider(width),
 			...body.map(line => row(truncateToWidth(line, inner, Ellipsis.Unicode), width)),

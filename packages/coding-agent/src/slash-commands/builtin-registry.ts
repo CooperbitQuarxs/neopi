@@ -1,4 +1,5 @@
-import { t } from "@oh-my-pi/pi-utils/i18n";
+import type { SlashCommand } from "@oh-my-pi/pi-tui";
+import { COMMAND_TOKEN_CATALOGS, foldCommandToken, getLocale, LOCALES, t } from "@oh-my-pi/pi-utils/i18n";
 import { entryProvenance } from "../config/entry-provenance";
 import type { Settings } from "../config/settings";
 import { type ControlActor, runAsControlCommand } from "../control/actor";
@@ -45,6 +46,7 @@ export type { BuiltinSlashCommand, SubcommandDef } from "./types";
 export type BuiltinSlashCommandRuntime = TuiSlashCommandRuntime;
 
 export interface TuiBuiltinSlashCommand extends BuiltinSlashCommand {
+	displayName?: SlashCommand["displayName"];
 	getArgumentCompletions?: (
 		prefix: string,
 		session?: AgentSession,
@@ -78,13 +80,86 @@ for (const command of BUILTIN_SLASH_COMMAND_REGISTRY) {
 
 export const BUILTIN_SLASH_COMMAND_RESERVED_NAMES: ReadonlySet<string> = new Set(BUILTIN_SLASH_COMMAND_LOOKUP.keys());
 
+const commandNamesById = new Map<string, Set<string>>();
+for (const catalog of Object.values(COMMAND_TOKEN_CATALOGS)) {
+	for (const [id, name] of Object.entries(catalog?.commandNames ?? {})) {
+		const names = commandNamesById.get(id) ?? new Set();
+		names.add(name);
+		commandNamesById.set(id, names);
+	}
+}
+
+const BUILTIN_TUI_TOKENS = new Map(
+	LOCALES.map(locale => {
+		const catalog = COMMAND_TOKEN_CATALOGS[locale];
+		const presentations = new Map<string, Pick<SlashCommand, "displayName" | "tags">>();
+		const localized = new Map<string, SlashCommandSpec>();
+		const reserved = new Set(BUILTIN_SLASH_COMMAND_RESERVED_NAMES);
+		const catalogTags = new Map<string, string>();
+		for (const command of BUILTIN_SLASH_COMMAND_REGISTRY) {
+			const name = catalog?.commandNames?.[command.name] ?? command.name;
+			const authoredTags = catalog?.commandTags?.[command.name];
+			const otherNames = commandNamesById.get(command.name);
+			if (!authoredTags && !otherNames) continue;
+			let displayName: string | undefined;
+			if (name !== command.name) {
+				const owner = BUILTIN_SLASH_COMMAND_LOOKUP.get(name) ?? localized.get(name);
+				if (owner && owner !== command) {
+					throw new Error(`Slash command ${command.name} has a conflicting name in ${locale}: ${name}`);
+				}
+				displayName = name;
+				localized.set(name, command);
+				reserved.add(name);
+			}
+			const searchNames = new Set(authoredTags);
+			for (const otherName of otherNames ?? []) {
+				if (otherName !== name) searchNames.add(otherName);
+			}
+			for (const tag of searchNames) {
+				const folded = foldCommandToken(tag);
+				if (folded && !catalogTags.has(folded)) catalogTags.set(folded, name);
+			}
+			const tags = new Set(command.tags);
+			for (const tag of searchNames) tags.add(tag);
+			if (tags.size > 0 || displayName) {
+				presentations.set(command.name, { displayName, tags: [...tags] });
+			}
+		}
+		return [locale, { presentations, localized, reserved, catalogTags }] as const;
+	}),
+);
+
+/** Accepted TUI tokens: canonical names, real aliases, and the active locale's names. */
+export function getTuiBuiltinReservedNames(): ReadonlySet<string> {
+	return BUILTIN_TUI_TOKENS.get(getLocale())!.reserved;
+}
+
+/** Local spelling for TUI help and diagnostics; the ID itself remains runnable. */
+export function getTuiBuiltinDisplayName(id: string): string {
+	return BUILTIN_TUI_TOKENS.get(getLocale())!.presentations.get(id)?.displayName ?? id;
+}
+
+/** Resolve an invocable TUI token, without admitting search tags into dispatch. */
+export function resolveTuiBuiltinName(name: string): SlashCommandSpec | undefined {
+	return lookupBuiltinSlashCommand(name) ?? BUILTIN_TUI_TOKENS.get(getLocale())!.localized.get(name);
+}
+
+/** Exact, case-folded catalog tag lookup for diagnostics only. */
+export function getTuiBuiltinTagSuggestion(tag: string): string | undefined {
+	return BUILTIN_TUI_TOKENS.get(getLocale())!.catalogTags.get(foldCommandToken(tag));
+}
+
+function lookupBuiltinAliasProvenance(alias: string) {
+	return entryProvenance("commands", alias);
+}
+
 /** Builtin command metadata used for slash-command autocomplete and help text. */
 export const BUILTIN_SLASH_COMMAND_DEFS: ReadonlyArray<BuiltinSlashCommand> = BUILTIN_SLASH_COMMAND_REGISTRY.map(
 	command => ({
 		name: command.name,
 		aliases: command.aliases,
 		hiddenAliases: command.hiddenAliases,
-		getAutocompleteName: command.getAutocompleteName,
+		tags: command.tags,
 		allowArgs: command.allowArgs === true,
 		// Getter: some descriptions name keys, formatted at read time (theme/preset may change).
 		get description() {
@@ -92,6 +167,7 @@ export const BUILTIN_SLASH_COMMAND_DEFS: ReadonlyArray<BuiltinSlashCommand> = BU
 		},
 		icon: command.icon,
 		provenance: entryProvenance("commands", command.name),
+		getAliasProvenance: command.aliases || command.hiddenAliases ? lookupBuiltinAliasProvenance : undefined,
 		subcommands: command.subcommands,
 		subcommandOptional: command.subcommandOptional,
 		get inlineHint() {
@@ -159,8 +235,12 @@ export const BUILTIN_SLASH_COMMANDS: ReadonlyArray<TuiBuiltinSlashCommand> = BUI
 	materializeTuiBuiltinSlashCommand(cmd),
 );
 
-export function buildTuiBuiltinSlashCommands(runtime: TuiSlashCommandRuntime): ReadonlyArray<TuiBuiltinSlashCommand> {
-	return BUILTIN_SLASH_COMMAND_DEFS.map(cmd => materializeTuiBuiltinSlashCommand(cmd, runtime));
+export function buildTuiBuiltinSlashCommands(runtime?: TuiSlashCommandRuntime): ReadonlyArray<TuiBuiltinSlashCommand> {
+	const { presentations } = BUILTIN_TUI_TOKENS.get(getLocale())!;
+	return BUILTIN_SLASH_COMMAND_DEFS.map(cmd => {
+		const command = materializeTuiBuiltinSlashCommand(cmd, runtime);
+		return Object.assign(command, presentations.get(cmd.name));
+	});
 }
 
 /**
@@ -207,7 +287,7 @@ export async function executeBuiltinSlashCommand(
 	const parsed = parseSlashCommand(text);
 	if (!parsed) return false;
 
-	const command = BUILTIN_SLASH_COMMAND_LOOKUP.get(parsed.name);
+	const command = resolveTuiBuiltinName(parsed.name);
 	if (!command) return false;
 	if (parsed.args.length > 0 && !command.allowArgs) {
 		return false;

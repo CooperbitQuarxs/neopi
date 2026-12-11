@@ -6,7 +6,7 @@ import { buildFileSlashArgumentCompletions } from "@oh-my-pi/pi-coding-agent/ext
 import { loadSlashCommands } from "@oh-my-pi/pi-coding-agent/extensibility/slash-commands";
 
 describe("loadSlashCommands argument-hint", () => {
-	test("parses argument-hint frontmatter into FileSlashCommand.argumentHint", async () => {
+	test("loads argument hints and search tags from authored frontmatter", async () => {
 		const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "omp-arg-hint-"));
 		try {
 			const commandsDir = path.join(cwd, ".agent", "commands");
@@ -17,6 +17,7 @@ describe("loadSlashCommands argument-hint", () => {
 					"---",
 					"description: Rebase current branch",
 					'argument-hint: "[base-branch]"',
+					"command-tags: [ancestry, retarget]",
 					"---",
 					"Rebase onto $ARGUMENTS",
 					"",
@@ -32,6 +33,7 @@ describe("loadSlashCommands argument-hint", () => {
 			const withoutHint = commands.find(command => command.name === "plain");
 
 			expect(withHint?.argumentHint).toBe("[base-branch]");
+			expect(withHint?.tags).toEqual(["ancestry", "retarget"]);
 			expect(withoutHint?.argumentHint).toBeUndefined();
 		} finally {
 			await fs.rm(cwd, { recursive: true, force: true });

@@ -60,7 +60,7 @@ export const TAB_LEADS: Record<SettingTab, string> = {
 	chronicler: "Capture session history, build the Chronicle index, and recall past events.",
 	files: "How files are read, summarized and edited, and the language servers.",
 	shell: "The bash tool and the eval runtimes.",
-	tools: "Which tools the model has, their limits and the external integrations.",
+	tools: t("en", "settings.tab.tools.lead"),
 	tasks: "Modes, subagents, isolation and custom commands.",
 	providers: "Services, provider protocols, timeouts and privacy.",
 };
@@ -132,6 +132,8 @@ export type SubmenuOption<V extends string = string> = {
 	value: V;
 	label: string;
 	description?: string;
+	/** Display-only origin; never part of the label or accepted value. */
+	provenance?: EntryProvenance;
 };
 
 export interface UiBase {
@@ -175,6 +177,15 @@ export interface SettingsDisplayEntry {
 	condition?: () => boolean;
 }
 
+/** Read-only session facts; `setting` points to the sole editable owner. */
+export interface SettingsToolEntry {
+	name: string;
+	available: boolean;
+	status: string;
+	description: string;
+	setting: string;
+}
+
 /** Settings file layers the panel can edit, broadest first. A future scope is inserted here. */
 export const SETTINGS_FILE_SCOPES = ["global", "project", "session"] as const;
 /** A settings file layer the panel can edit. */
@@ -192,11 +203,23 @@ export interface SettingsResolution {
 	source?: SettingsFileScope;
 }
 
+/** Redacted, display-ready value. Long values can also carry a compact summary for the header. */
+export interface SettingsValueDetail {
+	value: string;
+	summary?: string;
+}
+
+export interface SettingsValueDetails extends Record<SettingsFileScope, SettingsValueDetail> {
+	effective: SettingsValueDetail;
+	winner: string;
+	shadowed: boolean;
+}
+
 export interface SettingsHost {
 	entries: readonly SettingsDisplayEntry[];
 	readonly scope?: SettingsFileScope;
-	cycleScope?(): void;
-	details?(path: string): { shadowed: boolean; description: string };
+	selectScope?(scope: SettingsFileScope): void;
+	details?(path: string): SettingsValueDetails;
 	/** Adopted durable layers changed, including values hidden by a higher scope. */
 	onReload?(listener: () => void): () => void;
 	/** The resolved value at the selected scope: `resolve(path).value` for scoped hosts. */
