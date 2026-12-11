@@ -113,15 +113,11 @@ export interface LiveTransportCallbacks {
 /**
  * Event-delivery changes worth showing:
  * - `gap`: reception moved to another connection, so server events between `since` (epoch ms, the
- *   last frame the old sideband delivered) and now may be missing. `failover` marks the move to the
- *   data channel, where copies of events the sideband already delivered may still be in flight;
+ *   last frame the old sideband delivered) and now may be missing;
  * - `failed`: the sideband is proven dead and could not be reconnected;
  * - `restored`: transcripts or delegations arrive again after `failed`.
  */
-export type LiveDeliveryNotice =
-	| { kind: "gap"; since: number; failover: boolean }
-	| { kind: "failed" }
-	| { kind: "restored" };
+export type LiveDeliveryNotice = { kind: "gap"; since: number } | { kind: "failed" } | { kind: "restored" };
 
 /** A channel that carries the call's server events. */
 type EventChannel = "sideband" | "data";
@@ -259,12 +255,13 @@ function abortReason(signal: AbortSignal | undefined): Error {
  * - Custom endpoints: likewise informational, with no client-side termination or failover, since
  *   no bidirectional data-channel contract is verified for them.
  *
- * Nothing is replayed across a switch; the gap is reported instead. Copies of events already
- * delivered by the sideband may still be in flight on the data channel at the switch and are then
- * delivered again. Downstream, delegations are deduplicated by id, and the controller drops a
- * re-created operator turn that exactly repeats accepted speech within 3 s of the failover; a copy
- * arriving later is processed again. Heartbeats carry a per-ping payload, and only a pong echoing
- * it counts as an answer.
+ * Nothing is replayed across a switch; the gap is reported instead. Accepted risk: after a proven
+ * direct Codex failover and a failed reconnect, copies of events the sideband already delivered may
+ * still be in flight on the data channel and are delivered again. Delegations are deduplicated by
+ * id downstream, but turns carry no identity, so a delayed copy of an accepted operator request can
+ * reappear in the next handoff; text and arrival time cannot tell it from a genuine repeat. The gap
+ * notice asks the voice model to have the operator confirm before re-delegating. Heartbeats carry a
+ * per-ping payload, and only a pong echoing it counts as an answer.
  */
 export class LiveTransport {
 	readonly #options: LiveTransportOptions;
@@ -833,7 +830,7 @@ export class LiveTransport {
 		this.#dropSideband();
 		this.#receiver = "data";
 		logger.info("Live events and sends now use the data channel", { route: this.#route, reason });
-		this.#notify({ kind: "gap", since, failover: true });
+		this.#notify({ kind: "gap", since });
 	}
 
 	#startRecovery(reason: string, since: number): void {
@@ -850,7 +847,7 @@ export class LiveTransport {
 				() => {
 					if (this.#state !== "connected") return;
 					logger.info("Live sideband reconnected", { route: this.#route, reason });
-					this.#notify({ kind: "gap", since, failover: false });
+					this.#notify({ kind: "gap", since });
 				},
 				cause => {
 					if (abort.signal.aborted || this.#state !== "connected") return;

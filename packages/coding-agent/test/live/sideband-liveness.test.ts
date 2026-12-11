@@ -362,7 +362,7 @@ describe("live calls whose sideband goes half-open", () => {
 		await elapse(1_000);
 		expect(call.sideband.terminated).toBe(true);
 		const replacement = FakeSideband.instances[1]!;
-		expect(call.notices).toEqual([{ kind: "gap", since: lastFrame, failover: false }]);
+		expect(call.notices).toEqual([{ kind: "gap", since: lastFrame }]);
 
 		replacement.emit(userDelta);
 		const reply = buildSessionContextAppend("The suites passed.");
@@ -399,7 +399,7 @@ describe("live calls whose sideband goes half-open", () => {
 });
 
 describe("events in flight when a direct Codex call switches channels", () => {
-	test("delayed copies crossing the switch never reach the next handoff, and later repeats are heard", async () => {
+	test("a delayed copy of an accepted request can reappear in the next handoff (accepted risk)", async () => {
 		vi.useFakeTimers();
 		installFakes();
 		const h = liveHarness();
@@ -417,12 +417,11 @@ describe("events in flight when a direct Codex call switches channels", () => {
 			const peer = FakePeer.instances[0]!;
 			for (const event of [userDelta, userDone, delegation]) peer.emit(event);
 			await settle();
-			// The delegation carries an id, so it is never dispatched twice; the re-created turn is dropped
-			// because it exactly repeats accepted speech within the in-flight window.
+			// The delegation carries an id, so it is never dispatched twice.
 			expect(h.deliveries).toHaveLength(1);
 			expect(h.notices.map(notice => notice.kind)).toEqual(["gap", "failed", "restored"]);
 
-			// The next, distinct handoff carries only the new request.
+			// Accepted risk: the copied operator turn has no identity, so the next handoff carries it again.
 			const next = "Now open the pull request.";
 			peer.emit({ type: "input_transcript.added", item: { text: next } });
 			peer.emit({ type: "turn.done", turn: { role: "user", transcript: next } });
@@ -430,16 +429,7 @@ describe("events in flight when a direct Codex call switches channels", () => {
 			await settle();
 			expect(h.deliveries).toHaveLength(2);
 			expect(h.deliveries[1]).toContain(next);
-			expect(h.deliveries[1]).not.toContain(REQUEST);
-
-			// Outside the window, an operator who repeats themselves is heard.
-			await elapse(3_000);
-			peer.emit(userDelta);
-			peer.emit(userDone);
-			peer.emit({ ...delegation, item: { ...delegation.item, id: "dlg-again" } });
-			await settle();
-			expect(h.deliveries).toHaveLength(3);
-			expect(h.deliveries[2]).toContain(REQUEST);
+			expect(h.deliveries[1]).toContain(REQUEST);
 		} finally {
 			await h.controller.stop();
 		}

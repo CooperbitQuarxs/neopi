@@ -64,8 +64,6 @@ const DEFAULT_THINKING_FLUSH_MS = 3_000;
 /** Voice-triggering items retained while the operator is active. Thinking and progress collapse to one slot each. */
 const HELD_CONTEXT_CAP = 8;
 const ALWAYS_DELIVER = (): boolean => true;
-/** After a failover to the data channel, how long a repeat of accepted operator speech counts as a copy in flight. */
-const FAILOVER_COPY_WINDOW_MS = 3_000;
 
 function truncateToChunk(text: string): string {
 	const chunks = chunkLiveContext(text);
@@ -308,13 +306,6 @@ export class LiveSessionController {
 	#lastKeywordSubmission: string | undefined;
 	readonly #captureComposerExcludingTurns: ((turns: readonly number[]) => LiveComposerSubmission) | undefined;
 	#suppressedResponse = false;
-	/** Until this time, just after a failover, user turns matching accepted speech are copies in flight. */
-	#failoverWindowUntil = 0;
-	#failoverWindowTimer: NodeJS.Timeout | undefined;
-	/** User transcript deltas held in the failover window until their final shows whether they are a copy. */
-	#heldFailoverDeltas: LiveServerEvent[] = [];
-	/** Text of every operator turn the agent accepted in this call. */
-	readonly #acceptedTurnTexts = new Set<string>();
 	readonly #sdpOffer: string | undefined;
 
 	readonly #createTransport: (options: ConstructorParameters<typeof LiveTransport>[0]) => LiveTransportLike;
@@ -688,9 +679,6 @@ export class LiveSessionController {
 		this.#voiceFloorTimer = undefined;
 		clearTimeout(this.#transcriptKeywordTimer);
 		this.#transcriptKeywordTimer = undefined;
-		clearTimeout(this.#failoverWindowTimer);
-		this.#failoverWindowTimer = undefined;
-		this.#heldFailoverDeltas = [];
 		this.#deferredVoiceDelegation = undefined;
 		this.#completedResponse = undefined;
 		this.#coConsumedDelegationIds.length = 0;
@@ -769,44 +757,6 @@ export class LiveSessionController {
 	}
 
 	#handleLiveEvent(event: LiveServerEvent, serverCreated = true): void {
-		if (serverCreated && this.#holdsFailoverCopy(event)) return;
-		this.#applyLiveEvent(event, serverCreated);
-	}
-
-	/**
-	 * Just after a failover to the data channel, copies of operator turns the sideband already
-	 * delivered may still arrive there, and a re-created turn would be handed to the agent again by
-	 * the next delegation. For {@link FAILOVER_COPY_WINDOW_MS} after the switch, user transcript deltas
-	 * are held until their final: a final whose text exactly matches a turn the agent accepted this
-	 * call is dropped with them; anything else is released in order. Outside the window nothing is
-	 * filtered, so an operator who repeats "yes" later is never swallowed. Residual risk: a copy that
-	 * arrives after the window, or of a turn not yet accepted at the switch, is processed again.
-	 */
-	#holdsFailoverCopy(event: LiveServerEvent): boolean {
-		if (Date.now() >= this.#failoverWindowUntil) return false;
-		if (event.type === "input_transcript.added") {
-			this.#heldFailoverDeltas.push(event);
-			return true;
-		}
-		if (event.type !== "turn.done" || event.turn.role !== "user") return false;
-		const held = this.#heldFailoverDeltas;
-		this.#heldFailoverDeltas = [];
-		if (this.#acceptedTurnTexts.has(event.turn.transcript.trim())) {
-			logger.info("Live dropped an in-flight copy of an accepted operator turn after failover");
-			return true;
-		}
-		for (const delta of held) this.#applyLiveEvent(delta, true);
-		return false;
-	}
-
-	#releaseFailoverDeltas(): void {
-		this.#failoverWindowTimer = undefined;
-		const held = this.#heldFailoverDeltas;
-		this.#heldFailoverDeltas = [];
-		for (const delta of held) this.#guardEvent(() => this.#applyLiveEvent(delta, true));
-	}
-
-	#applyLiveEvent(event: LiveServerEvent, serverCreated: boolean): void {
 		if (event.type === "delegation.created" && serverCreated) this.#serverDelegationIds.add(event.item.id);
 		// A handoff prompted by dictated speech carries only earlier pending turns: the voice model's
 		// paraphrase of the dictated words never rides along as a note, held or not.
@@ -877,11 +827,6 @@ export class LiveSessionController {
 			this.#callbacks.onDeliveryNotice?.(notice);
 		} catch {}
 		if (notice.kind !== "gap") return;
-		if (notice.failover) {
-			this.#failoverWindowUntil = Date.now() + FAILOVER_COPY_WINDOW_MS;
-			clearTimeout(this.#failoverWindowTimer);
-			this.#failoverWindowTimer = setTimeout(() => this.#releaseFailoverDeltas(), FAILOVER_COPY_WINDOW_MS);
-		}
 		const text = renderPromptAsset(
 			"live/event-gap.md",
 			eventGapTemplate,
@@ -1181,7 +1126,6 @@ export class LiveSessionController {
 		const ids: number[] = [];
 		let receipts: number[] | undefined;
 		for (const turn of turns) {
-			this.#acceptedTurnTexts.add(turn.text.trim());
 			if (turn.composerReceipt) {
 				ids.push(...turn.composerReceipt.turns);
 				(receipts ??= []).push(turn.composerReceipt.id);
