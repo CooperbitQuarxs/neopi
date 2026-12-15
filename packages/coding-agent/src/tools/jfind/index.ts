@@ -44,7 +44,7 @@ import { cfgFindEnabled, cfgFindHitThreshold } from "../settings";
 
 const findSchema = type({
 	query: "string",
-	grep_keywords: "string[]",
+	grep_keywords: type("string[]").describe("Likely verbatim terms for lexical ranking; [] if unsure."),
 	"path?": "string",
 });
 
@@ -52,6 +52,7 @@ export type FindToolInput = typeof findSchema.infer;
 
 /** Line ranges shown per hit in the model-facing text, strongest first. */
 const RANGES_SHOWN = 3;
+const LEXICAL_GUIDANCE = "Use `grep` for lexical search with likely identifiers or literals.";
 
 /** Wall-clock budget for one `find` call; a stalled judge ends it with the hits verified so far instead of blocking the turn. */
 export const FIND_TIMEOUT_MS = 20_000;
@@ -121,10 +122,10 @@ export class FindTool implements AgentTool<typeof findSchema, FindToolDetails> {
 				? undefined
 				: formatPathRelativeToCwd(root.path, cwd, { trailingSlash: root.type === "directory" });
 		const registry = this.session.modelRegistry;
-		if (!registry) throw new ToolError("find has no model registry to resolve a judge from");
+		if (!registry) throw new ToolError(`find judge unavailable: no model registry. ${LEXICAL_GUIDANCE}`);
 		const sessionModel = this.session.getActiveModel?.();
 		const rejected = nativeJudgeRejection(this.session.settings, registry, sessionModel);
-		if (rejected) throw new ToolError(`find is disabled for this session: judge ${rejected}. Use grep.`);
+		if (rejected) throw new ToolError(`find judge unavailable: ${rejected}. ${LEXICAL_GUIDANCE}`);
 		const judgeDeps: JudgeDeps = {
 			settings: this.session.settings,
 			registry,
@@ -169,7 +170,7 @@ export class FindTool implements AgentTool<typeof findSchema, FindToolDetails> {
 		}
 		if (!result) {
 			throw new ToolError(
-				`find timed out after ${formatDuration(FIND_TIMEOUT_MS)} at "${phase}", before any file was judged. Narrow \`path\` to a smaller tree, or use grep.`,
+				`find timed out after ${formatDuration(FIND_TIMEOUT_MS)} at "${phase}", before any file was judged. Narrow \`path\`. ${LEXICAL_GUIDANCE}`,
 			);
 		}
 		const elapsedMs = performance.now() - started;
@@ -218,17 +219,13 @@ export class FindTool implements AgentTool<typeof findSchema, FindToolDetails> {
 		const disabled =
 			coverage === "unavailable" ? nativeJudgeRejection(this.session.settings, registry, sessionModel) : undefined;
 		if (disabled) {
-			out.push(
-				`find is disabled for this session: judge ${disabled}. Nothing was judged for "${query}"${where}; use grep.`,
-			);
+			out.push(`find judge unavailable: ${disabled}. Nothing was judged for "${query}"${where}.`);
 		} else if (coverage === "unavailable") {
 			out.push(
-				`find unavailable for "${query}"${where}: all ${stats.requests} judge requests failed, nothing was judged. This is not evidence of absence; use grep.`,
+				`find unavailable for "${query}"${where}: all ${stats.requests} judge requests failed, nothing was judged. This is not evidence of absence.`,
 			);
-		} else if (timeout?.passages === 0) {
-			out.push(
-				`find timed out after ${formatDuration(FIND_TIMEOUT_MS)} at "${phase}", before any passage was verified. This is not evidence of absence; narrow \`path\`, or use grep.`,
-			);
+		} else if (timeout && hits.length === 0) {
+			out.push(`No verified hits yet for "${query}"${where}. This is not evidence of absence.`);
 		} else if (stats.listed === 0) {
 			out.push(
 				`no eligible files${where || " in the workspace"}: find skips gitignored, hidden, binary and credential files and build/vendor dirs (dist, build, out, target, node_modules, …). grep with \`gitignore: false\` searches them.`,
@@ -238,7 +235,11 @@ export class FindTool implements AgentTool<typeof findSchema, FindToolDetails> {
 		} else {
 			out.push(`${hits.length} hit(s) for "${query}"${where} (τ ${threshold.toFixed(2)}), strongest first`);
 		}
-		if (timeout && timeout.passages > 0) {
+		if (timeout?.passages === 0) {
+			out.push(
+				`find timed out after ${formatDuration(FIND_TIMEOUT_MS)} at "${phase}", before any passage was verified. Narrow \`path\`.`,
+			);
+		} else if (timeout) {
 			out.push(
 				`partial: timed out after ${formatDuration(FIND_TIMEOUT_MS)} with ${timeout.verified} of ${timeout.passages} passages verified; unverified files may still match. Narrow \`path\` for a complete search.`,
 			);
@@ -248,6 +249,7 @@ export class FindTool implements AgentTool<typeof findSchema, FindToolDetails> {
 				`partial: ${stats.failed} of ${stats.requests} judge requests failed; unjudged files may still match`,
 			);
 		}
+		if (timeout || coverage === "unavailable") out.push(LEXICAL_GUIDANCE);
 		if (hits.length > 0) out.push("");
 		for (const hit of hits) {
 			const seen = hit.truncated ? `${hit.linesSeen} lines judged, partial` : `${hit.linesSeen} lines judged`;

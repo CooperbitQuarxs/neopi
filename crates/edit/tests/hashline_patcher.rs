@@ -113,6 +113,10 @@ async fn tag_from_a_mismatch_reply_covers_only_the_rows_it_displayed() {
 		.expect_err("line 20 was never displayed")
 		.to_string();
 	assert!(error.contains("never displayed"), "{error}");
+	assert!(
+		error.starts_with(&format!("Check the rows below. If correct, retry with [a.txt#{tag}]"))
+	);
+	assert!(error.contains("20:line 20"));
 	assert!(writer.requests.lock().is_empty());
 	assert_eq!(workspace.read("a.txt").as_deref(), Some(text.as_str()));
 
@@ -468,6 +472,18 @@ async fn header_only_reply_records_nothing_so_the_resend_meets_the_unread_guard(
 		.expect_err("a wide line no read showed whole")
 		.to_string();
 	assert!(error.contains("no retained read shows them in full"), "{error}");
+	assert!(error.starts_with("Read `a.txt:2:raw`"), "{error}");
+	let (_, patch) = error
+		.split_once("`1:hello`:\n")
+		.expect("observed example row");
+	workspace.write("demo.txt", "hello\n");
+	let demo_tag = workspace.snapshot("demo.txt", "hello\n", Some(&[1]));
+	assert!(patch.contains(&format!("[demo.txt#{demo_tag}]")));
+	workspace
+		.apply_raw(patch, &common::DiskWriter::default())
+		.await
+		.expect("the example applies verbatim after the shown read");
+	assert_eq!(workspace.read("demo.txt").as_deref(), Some("Hello\n"));
 	assert!(writer.requests.lock().is_empty());
 	workspace
 		.apply_json(&json!({ "input": format!("[a.txt#{current}]\nPUT 1.=1:\n+ALPHA\n") }), &writer)

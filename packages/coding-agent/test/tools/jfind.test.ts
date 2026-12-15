@@ -418,6 +418,7 @@ describe("jfind cascade", () => {
 			expect(result.details?.stats.failed).toBe(result.details?.stats.requests);
 			const text = result.content[0]?.type === "text" ? result.content[0].text : "";
 			expect(text).toStartWith('find unavailable for "token refresh"');
+			expect(text).toContain("Use `grep` for lexical search");
 			expect(text).not.toContain("no hits");
 			expect(result.details?.lexicalFallback).toEqual([
 				{ rel: "auth.ts", line: 1, snippet: "export function refreshToken() { return 1; }" },
@@ -470,6 +471,23 @@ describe("jfind cascade", () => {
 			});
 			expect(result.hits).toEqual([]);
 			expect(result.coverage).toBe("complete");
+		} finally {
+			await removeWithRetries(dir);
+		}
+	});
+
+	it("does not report a timeout or unavailable judge for a completed miss", async () => {
+		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "jfind-miss-"));
+		try {
+			await Bun.write(path.join(dir, "a.ts"), "export const unrelated = 1;\n");
+			const answers = new FakeJudge(() => 0.05);
+			vi.spyOn(ChainJudge.prototype, "judge").mockImplementation(request => answers.judge(request));
+			const result = await findTool(dir).execute("miss", { query: "token parsing", grep_keywords: [] });
+			expect(result.details?.coverage).toBe("complete");
+			expect(result.isError).not.toBe(true);
+			const text = result.content[0]?.type === "text" ? result.content[0].text : "";
+			expect(text).toStartWith("no hits");
+			expect(text).not.toContain("lexical search");
 		} finally {
 			await removeWithRetries(dir);
 		}
@@ -629,6 +647,9 @@ describe("jfind cascade", () => {
 			await expect(
 				tool.execute("x", { query: "anything", grep_keywords: [], path: "omp://tools/read.md:1-10" }),
 			).rejects.toThrow("line-range selectors are not supported");
+			await expect(tool.execute("x", { query: "anything", grep_keywords: [] })).rejects.toThrow(
+				"find judge unavailable: no model registry. Use `grep` for lexical search",
+			);
 		} finally {
 			await removeWithRetries(dir);
 		}
@@ -717,6 +738,7 @@ describe("jfind cascade", () => {
 			const text = result.content[0]?.type === "text" ? result.content[0].text : "";
 			expect(text).toContain("1 of 3 passages verified");
 			expect(text).toContain("Narrow `path`");
+			expect(text).toContain("Use `grep` for lexical search");
 			const stats = structuredClone(result.details?.stats);
 			late.resolve();
 			await macrotask();
@@ -742,6 +764,8 @@ describe("jfind cascade", () => {
 			]);
 			const text = result.content[0]?.type === "text" ? result.content[0].text : "";
 			expect(text).toContain('at "filename ranking 0/1", before any passage was verified');
+			expect(text).toContain("Use `grep` for lexical search");
+			expect(text).not.toContain("no hits for");
 			expect(text).toContain("unranked literal keyword matches (not semantically judged):");
 		} finally {
 			await removeWithRetries(dir);

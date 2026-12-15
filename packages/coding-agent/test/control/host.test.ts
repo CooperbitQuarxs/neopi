@@ -11,6 +11,7 @@ import * as net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Agent, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
+import { toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
 import { createMockModel, isMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { AgentRegistry } from "../../src/registry/agent-registry";
@@ -28,7 +29,7 @@ import { untilAborted } from "@oh-my-pi/pi-utils/abortable";
 import { ModelRegistry } from "../../src/config/model-registry";
 import { Settings } from "../../src/config/settings";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
-import { ctlList, ctlState, withCtlCaller, withCtlIo } from "../../src/cli/ctl-cli";
+import * as ctlCli from "../../src/cli/ctl-cli";
 import { runAsControlCommand } from "../../src/control/actor";
 import { ControlClient } from "../../src/control/client";
 import type { ControlPresenter } from "../../src/control/presenter";
@@ -1292,6 +1293,54 @@ describe("control host", () => {
 		expect(seen.injected).toHaveLength(1);
 	});
 
+	test("ctl describes operation fields and defaults on the wire", () => {
+		const schema = toolWireSchema(new CtlTool()) as { properties: Record<string, { description?: string }> };
+		expect(schema.properties).toMatchObject({
+			op: { description: expect.stringContaining("list") },
+			target: { description: expect.stringContaining("self") },
+			text: { description: expect.stringContaining("keys") },
+			rpcType: { description: expect.stringContaining("get_state") },
+			params: { description: expect.stringContaining("{}") },
+			actionId: { description: expect.stringContaining("action") },
+			dialogId: { description: expect.stringContaining("dialogs") },
+			answer: { description: expect.stringContaining("dialog_answer") },
+		});
+	});
+
+	test("ctl retains successful JSON and a stderr diagnostic without treating it as failure or dispatch", async () => {
+		await start();
+		const tool = new CtlTool(() => session!.sessionId);
+		const run = ctlCli.withCtlIo;
+		vi.spyOn(ctlCli, "withCtlIo").mockImplementation((sink, fn) => {
+			sink.stderr("warning: dispatched\n");
+			return run(sink, fn);
+		});
+		const result = await tool.execute("settings", { op: "settings" });
+		expect(result.isError).not.toBe(true);
+		expect(result.details).toEqual({ status: "completed", exitCode: 0 });
+		const data = result.content[0];
+		expect(JSON.parse(data?.type === "text" ? data.text : "")).toMatchObject({
+			success: true,
+			data: { approvals: expect.any(Boolean) },
+		});
+		expect(result.content[1]).toMatchObject({ text: "warning: dispatched\n" });
+		expect(result.content[2]).toMatchObject({ text: "ctl: completed" });
+	});
+
+	test("ctl reports a rejected command as a failure and preserves the target response", async () => {
+		await start();
+		const tool = new CtlTool(() => session!.sessionId);
+		const result = await tool.execute("bad-setting", { op: "settings", text: "unknown.nonexistentSetting" });
+		expect(result.isError).toBe(true);
+		expect(result.details).toEqual({ status: "failed", exitCode: 1 });
+		const data = result.content[0];
+		expect(JSON.parse(data?.type === "text" ? data.text : "")).toMatchObject({
+			success: false,
+			code: "unknown_setting",
+		});
+		expect(result.content.at(-1)).toMatchObject({ text: "ctl: failed" });
+	});
+
 	test("ctl state and transcript RPCs report the target without shelling out", async () => {
 		const manager = SessionManager.create(tempDir.path(), tempDir.join("ctl-state-journal"));
 		await manager.ensureOnDisk();
@@ -1314,6 +1363,7 @@ describe("control host", () => {
 			const target = host.instanceId;
 			const tool = new CtlTool(() => "a different session");
 			const state = await tool.execute("state", { op: "state", target });
+			expect(state.details).toEqual({ status: "completed", exitCode: 0 });
 			expect(JSON.parse(state.content[0]!.type === "text" ? state.content[0]!.text : "")).toMatchObject({
 				session: {
 					model: { provider: model.provider, id: model.id },
@@ -1330,7 +1380,9 @@ describe("control host", () => {
 				data: { text: "Latest visible reply" },
 			});
 			const lines: string[] = [];
-			await withCtlIo({ stdout: line => lines.push(line), stderr: () => {} }, () => ctlState(target, false));
+			await ctlCli.withCtlIo({ stdout: line => lines.push(line), stderr: () => {} }, () =>
+				ctlCli.ctlState(target, false),
+			);
 			expect(lines.join("")).toContain(`model=${model.provider}/${model.id}  effort=low  fast=off`);
 			expect(lines.join("")).toContain(`sessionName="Named target"\nsessionFile=${manager.getSessionFile()}\n`);
 		} finally {
@@ -1382,9 +1434,10 @@ describe("control host", () => {
 		);
 
 		const unpublished = new CtlTool(() => "unpublished-session");
-		await expect(unpublished.execute("unpublished", { op: "state" })).rejects.toMatchObject({
-			code: "no_caller",
-		});
+		const failure = await unpublished.execute("unpublished", { op: "state" });
+		expect(failure.isError).toBe(true);
+		expect(failure.details).toEqual({ status: "failed", exitCode: 1 });
+		expect(failure.content[0]).toMatchObject({ text: expect.stringContaining("no_caller") });
 	});
 
 	test.each(["default target", "raw RPC"] as const)("ctl self abort unwinds its own turn (%s)", async mode => {
@@ -1409,6 +1462,7 @@ describe("control host", () => {
 							mode === "raw RPC" ? { op: "rpc", target: "self", rpcType: "abort" } : { op: "abort" },
 							signal,
 						);
+						expect(result.details).toEqual({ status: "dispatched", exitCode: 0 });
 						const content = result.content[0];
 						toolFinished.resolve(content?.type === "text" ? content.text : "");
 						// Keep the turn alive until the actual abort arrives, without deadlocking teardown on failure.
@@ -1452,6 +1506,8 @@ describe("control host", () => {
 		};
 		try {
 			const result = await ctl.execute("submit", { op, text: "/test" }, AbortSignal.timeout(2_000));
+			expect(result.details).toEqual({ status: "dispatched", exitCode: 0 });
+			expect(result.content.at(-1)).toMatchObject({ text: "ctl: dispatched" });
 			const content = result.content[0];
 			expect(JSON.parse(content?.type === "text" ? content.text : "")).toMatchObject({
 				command: op,
@@ -1519,7 +1575,9 @@ describe("control host", () => {
 					releaseTool.resolve();
 				} else {
 					releaseTool.resolve();
-					const content = (await untilAborted(deadline, result)).content[0];
+					const completed = await untilAborted(deadline, result);
+					expect(completed.details).toEqual({ status: "completed", exitCode: 0 });
+					const content = completed.content[0];
 					expect(JSON.parse(content?.type === "text" ? content.text : "")).toMatchObject({
 						type: "response",
 						command: "abort",
@@ -1545,10 +1603,12 @@ describe("control host", () => {
 		process.env.PI_CONTROL_DIR = dir;
 		try {
 			const caller = currentControlCaller(session!.sessionId);
-			const quick = withCtlCaller(caller, async () => {});
-			const slow = withCtlCaller(caller, async () => {
+			const quick = ctlCli.withCtlCaller(caller, async () => {});
+			const slow = ctlCli.withCtlCaller(caller, async () => {
 				await Bun.sleep(20);
-				return withCtlIo({ stdout: () => {}, stderr: () => {} }, () => ctlState(host.instanceId, true));
+				return ctlCli.withCtlIo({ stdout: () => {}, stderr: () => {} }, () =>
+					ctlCli.ctlState(host.instanceId, true),
+				);
 			});
 			await quick;
 			// Bound to this host's own publication, the target is itself: self-target is refused.
@@ -1604,10 +1664,10 @@ describe("ctl tool request scope", () => {
 		try {
 			let a = "";
 			let b = "";
-			const first = withCtlIo({ stdout: text => (a += text), stderr: () => {} }, async () => {});
-			const second = withCtlIo({ stdout: text => (b += text), stderr: () => {} }, async () => {
+			const first = ctlCli.withCtlIo({ stdout: text => (a += text), stderr: () => {} }, async () => {});
+			const second = ctlCli.withCtlIo({ stdout: text => (b += text), stderr: () => {} }, async () => {
 				await Bun.sleep(20);
-				await ctlList(true);
+				await ctlCli.ctlList(true);
 			});
 			await Promise.all([first, second]);
 			expect(a).toBe("");

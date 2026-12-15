@@ -27,6 +27,15 @@ import { throwIfAborted } from "./tool-errors";
 import { cfgLaunchEnabled } from "./settings";
 
 const waitSchema = type({});
+
+type IdleReason = "no-work" | "waiting-on-caller" | "stalled" | "waiting-on-user" | "stopped";
+
+interface WaitDetails extends CoordinationDetails {
+	status?: "idle" | "timeout";
+	idleReason?: IdleReason;
+	eligibleSources?: string[];
+}
+
 /**
  * Windows (ms) a blocking wait gives its first wake before it returns with
  * nothing new. The first idle wait hands the agent its turn back early while
@@ -238,21 +247,49 @@ function waitingOnCaller(blocked: readonly BlockedOnCaller[]): string {
 		.join("; ");
 }
 
-/** Why a reply wait cannot (or can no longer) get its answer. */
-function noReplyText(replies: PendingReplies): string {
+/** A refused or no-longer-possible wait is not an elapsed wait window. */
+function idleResult(
+	idleReason: IdleReason,
+	reason: string,
+	jobs: CoordinationDetails["jobs"] = [],
+): AgentToolResult<WaitDetails> {
+	return {
+		content: [{ type: "text", text: `Idle — Nothing to wait for: ${reason}\nEligible wait sources: none.` }],
+		details: { op: "wait", jobs, status: "idle", idleReason, eligibleSources: [] },
+	};
+}
+
+function noReplyResult(replies: PendingReplies, gone = ""): AgentToolResult<WaitDetails> {
+	const idle = (reason: IdleReason, text: string) =>
+		idleResult(reason, gone ? `${text}\nFinished earlier:${gone}` : text);
 	if (replies.blocked.length > 0) {
-		return `${waitingOnCaller(replies.blocked)}, so it cannot reply before you act. Answer it first, or finish without its reply.`;
+		return idle(
+			"waiting-on-caller",
+			`${waitingOnCaller(replies.blocked)}, so it cannot reply before you act. Answer it first, or finish without its reply.`,
+		);
 	}
 	if (replies.stalled.length > 0) {
-		return `${idList(replies.stalled)} is idle and nothing will wake it: message it (that wakes it), or finish with this item marked pending.`;
+		return idle(
+			"stalled",
+			`${idList(replies.stalled)} is idle and nothing will wake it: message it (that wakes it), or finish with this item marked pending.`,
+		);
 	}
 	if (replies.onUser.length > 0) {
-		return `${idList(replies.onUser)} is waiting on the user and cannot reply until they answer. Go on without the answer; its reply, if it comes, arrives as a message.`;
+		return idle(
+			"waiting-on-user",
+			`${idList(replies.onUser)} is waiting on the user and cannot reply until they answer. Go on without the answer; its reply, if it comes, arrives as a message.`,
+		);
 	}
 	if (replies.stopped.length > 0) {
-		return `${idList(replies.stopped)} finished its turn without replying. Ask again, or finish without the answer.`;
+		return idle(
+			"stopped",
+			`${idList(replies.stopped)} finished its turn without replying. Ask again, or finish without the answer.`,
+		);
 	}
-	return "no background job or service you started is running, and no agent you messaged this run owes a reply. Other agents' results and messages arrive on their own.";
+	return idle(
+		"no-work",
+		"no background job or service you started is running, and no agent you messaged this run owes a reply. Other agents' results and messages arrive on their own.",
+	);
 }
 
 /**
@@ -306,7 +343,7 @@ export function hasWaitTool(session: ToolSession): boolean {
  * question (see `IrcBus.unansweredSends`). A progress note leaves its sender's
  * reply owed, so the reply wait goes on.
  */
-export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetails> {
+export class WaitTool implements AgentTool<typeof waitSchema, WaitDetails> {
 	readonly name = "wait";
 	readonly label = "Wait";
 	readonly summary = "Wait for the next result of a background job or service you started, or a reply you asked for";
@@ -343,7 +380,7 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 		_params: typeof waitSchema.infer,
 		signal?: AbortSignal,
 		onUpdate?: AgentToolUpdateCallback<CoordinationDetails>,
-	): Promise<AgentToolResult<CoordinationDetails>> {
+	): Promise<AgentToolResult<WaitDetails>> {
 		// Any wait ends the idle streak unless its window elapses too (`#elapsed`).
 		const idle = this.#idle;
 		this.#idle = undefined;
@@ -392,15 +429,11 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 		const serviceRunning = hasLiveOwnedService(this.session);
 		const cycle = messaging && !serviceRunning ? watchedAgentBlockedOnCaller(messaging, jobs) : undefined;
 		if (cycle) {
-			return {
-				content: [
-					{
-						type: "text",
-						text: `${waitingOnCaller([cycle])}, so its job cannot finish before you act. Answer it first, or go on without its result.`,
-					},
-				],
-				details: { op: "wait", jobs: snapshotJobs(this.session, jobs) },
-			};
+			return idleResult(
+				"waiting-on-caller",
+				`${waitingOnCaller([cycle])}, so its job cannot finish before you act. Answer it first, or go on without its result.`,
+				snapshotJobs(this.session, jobs),
+			);
 		}
 		if (jobs.length === 0 && !serviceRunning) {
 			const replies: PendingReplies = messaging
@@ -421,16 +454,7 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 					.slice(0, RECENTLY_EVICTED_SHOWN)
 					.map(record => `\n- ${describeEvictedJob(record, callStartedAt)}`)
 					.join("");
-				return {
-					content: [
-						{
-							type: "text",
-							text: `Nothing to wait for: ${noReplyText(replies)}${gone ? `\nFinished earlier:${gone}` : ""}`,
-						},
-					],
-					details: { op: "wait", jobs: [] },
-					...(news ? {} : { useless: true }),
-				};
+				return { ...noReplyResult(replies, gone), ...(news ? {} : { useless: true }) };
 			}
 		}
 		return this.#blockUntilWake({
@@ -462,7 +486,7 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 		startedAtMs: number;
 		/** Jobs already settled when this call started; see {@link JobResultOptions.settledAtEntry}. */
 		settledAtEntry: ReadonlySet<string> | undefined;
-	}): Promise<AgentToolResult<CoordinationDetails>> {
+	}): Promise<AgentToolResult<WaitDetails>> {
 		const { jobs, manager, messaging, serviceRunning, idle, signal, onUpdate, startedAtMs, settledAtEntry } = args;
 		const streak = idle && Date.now() - idle.endedAt < WAIT_LADDER_RESET_MS ? idle : undefined;
 		const rung = streak ? WAIT_TOP_RUNG : 0;
@@ -599,7 +623,9 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 					const report = result.content.find(block => block.type === "text")?.text ?? "";
 					const blocking = this.#blockedOnIdleCaller(messaging, jobs, serviceRunning);
 					const text = `${report}\n\n${elapsedReport("No job finished", span, this.#endTurn, blocking)}`;
-					return this.#elapsed({ ...result, content: [{ type: "text", text }] }, rung, span.ms, streak);
+					const sources = jobs.filter(job => job.status === "running").map(job => `job \`${job.id}\``);
+					if (serviceRunning) sources.push("owned service");
+					return this.#elapsed(result, text, sources, rung, span.ms, streak);
 				}
 				// A finished service is news even while every watched job still runs.
 				if (wake !== "service") return result;
@@ -616,24 +642,22 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 							blocking,
 						)
 					: `${elapsedReport("No service finished", span, this.#endTurn, blocking)} Read proc:// for status.`;
-				// A wait that ran out with nothing to report is an idle poll.
-				const result: AgentToolResult<CoordinationDetails> = {
-					content: [{ type: "text", text }],
-					details: { op: "wait", jobs: [] },
-					useless: true,
-				};
-				return this.#elapsed(result, rung, span.ms, streak);
+				const replies = replyWait ? pendingReplies(messaging) : undefined;
+				const sources = replies
+					? replies.from.map(id => `${id === replies.parent ? "parent" : "reply from"} \`${id}\``)
+					: ["owned service"];
+				return this.#elapsed(
+					{ content: [], details: { op: "wait", jobs: [] }, useless: true },
+					text,
+					sources,
+					rung,
+					span.ms,
+					streak,
+				);
 			}
+			if (wake === "unanswerable" && noReply) return noReplyResult(noReply);
 			return {
-				content: [
-					{
-						type: "text",
-						text:
-							wake === "unanswerable" && noReply
-								? noReplyText(noReply)
-								: "A service finished. Read proc:// for its status and output.",
-					},
-				],
+				content: [{ type: "text", text: "A service finished. Read proc:// for its status and output." }],
 				details: { op: "wait", jobs: [] },
 			};
 		} finally {
@@ -667,19 +691,27 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 	 */
 	#elapsed(
 		result: AgentToolResult<CoordinationDetails>,
+		report: string,
+		eligibleSources: string[],
 		rung: number,
 		windowMs: number,
 		streak: IdleStreak | undefined,
-	): AgentToolResult<CoordinationDetails> {
+	): AgentToolResult<WaitDetails> {
 		const waitedMs = (streak?.waitedMs ?? 0) + windowMs;
 		this.#idle = { rung, endedAt: Date.now(), waitedMs };
-		if (rung < WAIT_NOTICE_RUNG) return result;
+		const text = `Timeout — ${report}\nEligible wait sources: ${eligibleSources.join(", ") || "none"}.`;
+		const elapsed: AgentToolResult<WaitDetails> = {
+			...result,
+			content: [{ type: "text", text }],
+			details: { op: "wait", ...result.details, status: "timeout", eligibleSources },
+		};
+		if (rung < WAIT_NOTICE_RUNG) return elapsed;
 		const notice = renderPromptAsset(
 			"tools/wait-idle.md",
 			waitIdleTemplate,
 			{ waited: formatDuration(waitedMs) },
 			{ cwd: this.session.cwd },
 		);
-		return { ...result, content: [...result.content, { type: "text", text: notice }] };
+		return { ...elapsed, content: [...elapsed.content, { type: "text", text: notice }] };
 	}
 }

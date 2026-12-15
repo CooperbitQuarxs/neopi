@@ -23,7 +23,7 @@ import type {
 	AgentToolUpdateCallback,
 	ToolSpeculationPolicy,
 } from "@oh-my-pi/pi-agent-core";
-import type { Usage } from "@oh-my-pi/pi-ai";
+import type { ToolCallExample, Usage } from "@oh-my-pi/pi-ai";
 import { $env, isRecord, logger } from "@oh-my-pi/pi-utils";
 import { renderPromptAsset } from "@oh-my-pi/pi-utils/prompt-assets";
 import type { ToolSession } from "..";
@@ -990,17 +990,57 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		},
 	};
 
+	#callShape() {
+		return { batchEnabled: this.#isBatchEnabled(), steps: cfgTaskSteps.get(this.session.settings) };
+	}
+
+	// Keep the registration stable between requests; the append-only prompt cache keys examples by identity.
+	#example?: {
+		batchEnabled: boolean;
+		steps: boolean;
+		scout: boolean;
+		plain: readonly [ToolCallExample];
+	};
+
+	get examples(): readonly [ToolCallExample] {
+		const { batchEnabled, steps } = this.#callShape();
+		const scout =
+			this.#blockedAgent !== "scout" &&
+			this.#defaultAgent() !== "scout" &&
+			isScoutSpawnable(cfgTaskDisabledAgents.get(this.session.settings), this.session.getSessionSpawns()) &&
+			advertisedDiscoveredAgents(this.session).some(agent => agent.name === "scout");
+		const cached = this.#example;
+		if (cached && cached.batchEnabled === batchEnabled && cached.steps === steps && cached.scout === scout) {
+			return cached.plain;
+		}
+		const item = {
+			...(steps
+				? { steps: ["Locate the parser entry point.", "Cite its callers with file and line."] }
+				: { task: "Locate the parser entry point and cite its callers." }),
+			solutionSpace: "One fixed lookup.",
+			...(scout && { agent: "scout" }),
+		};
+		const call = batchEnabled ? { context: "Read-only inspection.", tasks: [item] } : item;
+		const plain = [{ call }] as const;
+		this.#example = { batchEnabled, steps, scout, plain };
+		return plain;
+	}
+
+	examplesForIntent(intentField?: string): readonly [ToolCallExample] {
+		const examples = this.examples;
+		return intentField ? [{ call: { [intentField]: "Mapping parser ownership", ...examples[0].call } }] : examples;
+	}
+
 	get parameters(): TaskToolSchemaInstance {
 		const planMode = this.session.getPlanModeState?.()?.enabled === true;
 		const isolationEnabled = !planMode && cfgTaskIsolationEnabled.get(this.session.settings);
 		return getTaskSchema({
 			isolationEnabled,
-			batchEnabled: this.#isBatchEnabled(),
+			...this.#callShape(),
 			effortEnabled: cfgTaskEnableEffort.get(this.session.settings),
 			effortMode: cfgEffortPolicyMode.get(this.session.settings),
 			evalToolsEnabled: evalToolsEnabled(this.session),
 			structured: this.#isStructured(),
-			steps: cfgTaskSteps.get(this.session.settings),
 			perCallModel: perCallModelEnabled(this.session.settings, "task"),
 			defaultAgent: this.#defaultAgent(),
 		});
@@ -1061,14 +1101,13 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			isolationEnabled: !planMode && isolationEnabled,
 			applyIsolatedChanges: cfgTaskIsolationApply.get(this.session.settings),
 			disabledAgents,
-			batchEnabled: this.#isBatchEnabled(),
+			...this.#callShape(),
 			effortEnabled: cfgTaskEnableEffort.get(this.session.settings),
 			effortMode: cfgEffortPolicyMode.get(this.session.settings),
 			perCallModelEnabled: perCallModel,
 			perCallModelAdvertisement,
 			evalToolsEnabled: evalToolsEnabled(this.session),
 			structured: this.#isStructured(),
-			steps: cfgTaskSteps.get(this.session.settings),
 			asyncEnabled: cfgAsyncEnabled.get(this.session.settings),
 			ircEnabled: isIrcEnabled(this.session.settings, this.session.taskDepth ?? 0),
 			asyncGuidance: this.delegationGuidance,

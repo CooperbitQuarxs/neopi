@@ -14,7 +14,7 @@
  *    runtime for internal callers.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
-import { Agent, type AgentTool, validateAgentToolArguments } from "@oh-my-pi/pi-agent-core";
+import { Agent, type AgentTool, normalizeTools, validateAgentToolArguments } from "@oh-my-pi/pi-agent-core";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
@@ -29,7 +29,15 @@ import type { SingleResult, TaskParams } from "@oh-my-pi/pi-tui/tools/task";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { isRecord } from "@oh-my-pi/pi-utils";
 
-import { cfgTaskEnableEffort } from "@oh-my-pi/pi-coding-agent/task/settings";
+import {
+	cfgTaskBatch,
+	cfgTaskDisabledAgents,
+	cfgTaskEnableEffort,
+	cfgTaskSteps,
+} from "@oh-my-pi/pi-coding-agent/task/settings";
+import { cfgToolsIntentTracing } from "@oh-my-pi/pi-coding-agent/tools/settings";
+import { toolCatalogDocs } from "@oh-my-pi/pi-coding-agent/tools/tool-catalog";
+import { projectSystemPromptToolMetadata } from "../../src/system-prompt";
 
 const taskAgent: AgentDefinition = {
 	name: "task",
@@ -103,6 +111,114 @@ function mockDiscovery(agent: AgentDefinition | AgentDefinition[] = taskAgent): 
 describe("task.batch schema gating", () => {
 	afterEach(() => {
 		vi.restoreAllMocks();
+	});
+
+	it("registers one runnable example for each live shape, including only injected intent", async () => {
+		mockDiscovery([taskAgent, { ...taskAgent, name: "scout" }]);
+		const session = createSession();
+		const tool = await TaskTool.create(session);
+		const registered = tool as unknown as AgentTool;
+		const tools = new Map([[tool.name, registered]]);
+		session.toolRegistry = tools;
+		session.isToolActive = name => name === tool.name;
+		for (const batch of [true, false]) {
+			cfgTaskBatch.override(session.settings, batch);
+			for (const steps of [false, true]) {
+				cfgTaskSteps.override(session.settings, steps);
+				const work = steps ? "steps" : "task";
+				const itemShape = `{${work}, solutionSpace?, agent?}`;
+				const shape = batch ? `{context, tasks:[${itemShape}]}` : itemShape;
+				expect(tool.description.startsWith(`\`${shape}\``)).toBe(true);
+				expect(tool.description).toContain("Auto uses the task text if omitted or blank");
+				expect(tool.examples).toHaveLength(1);
+				const example = tool.examples[0];
+				expect(example.call).not.toHaveProperty("i");
+				const item = batch ? parsedBatchExample(example.call) : example.call;
+				expect(Object.keys(item).sort()).toEqual(["agent", "solutionSpace", work]);
+				expect(item.agent).toBe("scout");
+				expect(tool.parameters(example.call)).toMatchObject(example.call);
+
+				for (const injectIntent of [false, true]) {
+					cfgToolsIntentTracing.override(session.settings, injectIntent);
+					const wire = normalizeTools([registered], { injectIntent })?.[0];
+					if (!wire) throw new Error("Missing normalized task tool");
+					const traced = injectIntent && Bun.env.PI_NO_INTENT !== "1";
+					expect(wire.description.includes("task(i=")).toBe(traced);
+					expect(wire.description).toContain("<example>");
+					const expected = traced ? { i: expect.any(String), ...example.call } : example.call;
+					expect(wire.examples).toEqual([{ call: expected }]);
+					const metadata = projectSystemPromptToolMetadata(tools, {
+						mode: "full",
+						intentField: traced ? "i" : undefined,
+					});
+					expect(metadata.get(tool.name)?.examples).toEqual(wire.examples);
+					const docs = toolCatalogDocs(session, tool.name);
+					expect(docs).toContain(JSON.stringify(wire.examples, null, 2));
+					expect(docs).toContain(JSON.stringify(toolWireSchema(wire), null, 2));
+				}
+			}
+		}
+		session.isToolActive = () => false;
+		session.getEnabledToolNames = () => [tool.name];
+		const mounted = toolCatalogDocs(session, tool.name);
+		expect(mounted).toContain(JSON.stringify(tool.examples, null, 2));
+		expect(mounted).toContain(JSON.stringify(toolWireSchema(tool), null, 2));
+		cfgTaskDisabledAgents.override(session.settings, ["scout"]);
+		expect(tool.examples[0]).not.toHaveProperty("call.agent");
+	});
+
+	function parsedBatchExample(call: Record<string, unknown>): Record<string, unknown> {
+		expect(Object.keys(call).sort()).toEqual(["context", "tasks"]);
+		if (!Array.isArray(call.tasks) || call.tasks.length !== 1 || !isRecord(call.tasks[0])) {
+			throw new Error("Expected one worker in batch example");
+		}
+		return call.tasks[0];
+	}
+
+	it.each([true, false])("describes all exposed fields and keeps worker options optional (batch=%s)", async batch => {
+		mockDiscovery();
+		const tool = await TaskTool.create(
+			createSession({
+				settings: {
+					"task.batch": batch,
+					"task.steps": true,
+					"task.enableEffort": true,
+					"task.isolation.enabled": true,
+					"task.perCallModel": "on",
+					"task.structured": true,
+					"eval.tools.enabled": true,
+				},
+			}),
+		);
+		const wire = toolWireSchema(tool);
+		const root = getSchemaProperties(tool);
+		const item = batch && isRecord(root.tasks) ? root.tasks.items : wire;
+		if (!isRecord(item) || !isRecord(item.properties)) throw new Error("Missing worker schema");
+		expect(wire.additionalProperties).toBe(false);
+		expect(item.additionalProperties).toBe(false);
+		expect(item.required).toEqual(["steps"]);
+		expect(item.properties.steps).toMatchObject({ minItems: 1 });
+		if (batch) expect(root.tasks).toMatchObject({ minItems: 1 });
+		for (const field of Object.values({ ...root, ...item.properties })) {
+			expect(isRecord(field) ? field.description : undefined).toMatch(/\S/);
+		}
+		expect(isRecord(item.properties.solutionSpace) ? item.properties.solutionSpace.description : undefined).toContain(
+			"Auto",
+		);
+	});
+
+	it("keeps conflicting work keys for preflight when an item omits solutionSpace", async () => {
+		mockDiscovery();
+		const tool = await TaskTool.create(createSession({ settings: { "task.batch": true } }));
+		const args = validateAgentToolArguments(tool as unknown as AgentTool, {
+			type: "toolCall",
+			id: "mixed-work",
+			name: tool.name,
+			arguments: { context: "Read only.", tasks: [{ task: "Find parser.", steps: ["Edit parser."] }] },
+		});
+		const result = await tool.execute("mixed-work", args as TaskParams);
+		expect(result.isError).toBe(true);
+		expect(getFirstText(result)).toContain("takes `task` or `steps`, not both");
 	});
 
 	it("swaps between the flat and batch wire shapes", async () => {
@@ -327,7 +443,7 @@ describe("task.batch validation", () => {
 		expect(text).not.toContain("was missing");
 	});
 
-	it("advertises solutionSpace as required but still spawns a model call that omits it", async () => {
+	it("allows a model call to omit the advisory solutionSpace and still spawns its task", async () => {
 		mockDiscovery();
 		const spawned: Array<string | undefined> = [];
 		vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
@@ -336,7 +452,7 @@ describe("task.batch validation", () => {
 		});
 		const tool = await TaskTool.create(createSession({ settings: { "async.enabled": false, "task.batch": true } }));
 		const items = getSchemaProperties(tool).tasks;
-		expect(isRecord(items) && isRecord(items.items) ? items.items.required : undefined).toContain("solutionSpace");
+		expect(isRecord(items) && isRecord(items.items) ? items.items.required : undefined).toEqual(["task"]);
 
 		const mock = createMockModel({
 			responses: [
@@ -997,7 +1113,7 @@ describe("batch model placement", () => {
 				createSession({ settings: { "task.batch": batch, "async.enabled": false, "task.perCallModel": mode } }),
 			);
 			// A role alias is not an exact selector, but the disabled gate is what the caller must hear first.
-			const work = { task: "Do work", solutionSpace: "c", model: "@smol" };
+			const work = { task: "Do work", model: "@smol" };
 			// Through shared argument validation, as a model's tool call arrives: `model` must reach preflight in both shapes.
 			const args = validateAgentToolArguments(tool as unknown as AgentTool, {
 				type: "toolCall",

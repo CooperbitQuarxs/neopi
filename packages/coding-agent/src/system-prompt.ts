@@ -516,6 +516,7 @@ export type SystemPromptToolMetadataProjection =
 	  }
 	| {
 			mode: "full";
+			intentField?: string;
 			overrides?: Partial<Record<string, Partial<SystemPromptToolMetadata>>>;
 	  };
 
@@ -559,7 +560,7 @@ export function projectSystemPromptToolMetadata(
 			const descriptionValue = override?.description ?? tool.description;
 			metadataEntry.description = typeof descriptionValue === "string" ? descriptionValue : "";
 			metadataEntry.parameters = tool.parameters;
-			metadataEntry.examples = tool.examples;
+			metadataEntry.examples = tool.examplesForIntent?.(projection.intentField) ?? tool.examples;
 		}
 		if ((override?.readsSkillUris ?? toolReadsSkillUris(tool)) === true) metadataEntry.readsSkillUris = true;
 

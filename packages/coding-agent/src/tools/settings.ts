@@ -1,4 +1,5 @@
-import { PRODUCT_NAME } from "@oh-my-pi/pi-utils";
+import { isInteractiveHost, PRODUCT_NAME } from "@oh-my-pi/pi-utils";
+import type { Settings } from "../config/settings";
 import { combine, register } from "../config/registry";
 import { cfgAutolearnEnabled } from "../autolearn/settings";
 import { cfgChroniclerRecallEnabled } from "../chronicler/settings";
@@ -990,6 +991,11 @@ export const cfgToolsIntentTracing = register({
 			"Ask the agent to describe the intent of each tool call before executing it. Unset: on in the interactive TUI, off in print, RPC, ACP, and SDK sessions",
 	},
 });
+
+/** Explicit settings win; otherwise only interactive sessions request tool intents. */
+export function intentTracingActive(settings: Settings): boolean {
+	return cfgToolsIntentTracing.isConfigured(settings) ? cfgToolsIntentTracing.get(settings) : isInteractiveHost();
+}
 
 export const cfgToolsAbortOnFabricatedResult = register({
 	id: "tools.abortOnFabricatedResult",
