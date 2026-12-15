@@ -8,24 +8,21 @@ import {
 	createLivePersonaFeature,
 	defaultLiveInstructions,
 	type LivePersonaFeature,
-	LivePersonaStore,
-	resolveActiveCodexLivePersona,
-	resolveCodexLivePersona,
 	resolveLiveInstructions,
 } from "@oh-my-pi/pi-coding-agent/live/personas";
-import { cfgLivePersona } from "@oh-my-pi/pi-coding-agent/live/settings";
+import { cfgLivePersona, cfgLivePersonaDefinitions } from "@oh-my-pi/pi-coding-agent/live/settings";
+import { resolveLiveCallProfile } from "../src/live/call-profile";
+import { resolveLiveIngestSettings, normalizeLiveIngestSettings } from "../src/live/ingest-settings";
 
 describe("live personas", () => {
 	let dir: string;
-	let statePath: string;
 	let settings: Settings;
 	let personas: LivePersonaFeature;
 
 	beforeEach(async () => {
 		dir = await fs.mkdtemp(path.join(os.tmpdir(), "live-personas-"));
-		statePath = path.join(dir, "neopi-live-personas.json");
 		settings = Settings.isolated();
-		personas = createLivePersonaFeature(new LivePersonaStore(statePath), settings);
+		personas = createLivePersonaFeature(settings);
 	});
 
 	afterEach(async () => {
@@ -33,28 +30,31 @@ describe("live personas", () => {
 		await fs.rm(dir, { recursive: true, force: true });
 	});
 
-	const resolve = () => resolveLiveInstructions(statePath, undefined, settings);
+	const resolve = () => resolveLiveInstructions(settings);
 
 	test("keeps a permanent editable Codex profile that drives the call only when selected", async () => {
-		const baseline = await resolveCodexLivePersona(statePath);
+		const baseline = (await personas.data()).items.find(item => item.name === "Codex")!;
 		expect(baseline.instructions).toContain("You are Codex");
 		expect(baseline.model).toBe("gpt-live-1.1-codex");
 		expect((await personas.data()).active).toBe("default");
-		expect(await resolveActiveCodexLivePersona(statePath, settings)).toBeUndefined();
+		expect((await resolveLiveCallProfile(settings)).codex).toBeUndefined();
 		await personas.clone("default", "iris");
 		await personas.use("iris");
 		const data = await personas.data();
 		expect(data.items.find(item => item.name === "Codex")?.editableBuiltin).toBe(true);
-		await personas.saveAll({ iris: { instructions: "Regular live prompt" } }, undefined, {
-			instructions: "Edited Codex prompt",
-			model: "gpt-live-1-codex",
-			voice: "sol",
+		await personas.saveAll("global", {
+			personas: { iris: { instructions: "Regular live prompt" } },
+			codex: {
+				instructions: "Edited Codex prompt",
+				model: "gpt-live-1-codex",
+				voice: "sol",
+			},
 		});
 		expect(await resolve()).toBe("Regular live prompt");
 		const codex = { instructions: "Edited Codex prompt", model: "gpt-live-1-codex", voice: "sol" };
-		expect(await resolveCodexLivePersona(statePath)).toEqual(codex);
+		expect((await personas.data()).items.find(item => item.name === "Codex")).toMatchObject(codex);
 		await personas.use("Codex");
-		expect(await resolveActiveCodexLivePersona(statePath, settings)).toEqual(codex);
+		expect((await resolveLiveCallProfile(settings)).codex).toEqual(codex);
 		expect(await resolve()).toBe("Edited Codex prompt");
 		await expect(personas.delete("Codex")).rejects.toThrow(/permanent/);
 	});
@@ -83,78 +83,56 @@ describe("live personas", () => {
 		expect(await resolve()).toBe("proj instructions");
 	});
 
-	test("moves a legacy active selection into the user scope once and drops it from the store", async () => {
-		await Bun.write(
-			statePath,
-			JSON.stringify({ schemaVersion: 1, personas: { iris: { instructions: "Legacy Iris." } }, active: "iris" }),
-		);
-		expect(await resolve()).toBe("Legacy Iris.");
-		expect(settings.readScopeValue(cfgLivePersona, "global")).toBe("iris");
-		expect((await Bun.file(statePath).json()).active).toBeUndefined();
-		// A later legacy field never overrides an explicit user-scope choice.
-		await personas.use("default");
-		await Bun.write(
-			statePath,
-			JSON.stringify({ schemaVersion: 1, personas: { iris: { instructions: "Legacy Iris." } }, active: "iris" }),
-		);
+	test("resolves whole definitions independently from inherited selection and reveals wider layers on delete", async () => {
+		await personas.saveAll("global", {
+			personas: { iris: { instructions: "user", model: "user-model" }, other: { instructions: "other" } },
+		});
 		await personas.use("iris");
-		await Bun.write(
-			statePath,
-			JSON.stringify({
-				schemaVersion: 1,
-				personas: { iris: { instructions: "Legacy Iris." }, other: { instructions: "Other." } },
-				active: "other",
-			}),
-		);
-		expect(await resolve()).toBe("Legacy Iris.");
-		expect((await Bun.file(statePath).json()).active).toBeUndefined();
+		await personas.saveAll("project", { personas: { iris: { instructions: "project", voice: "maple" } } });
+		await personas.saveAll("session", {
+			personas: { iris: { instructions: "session", ingest: normalizeLiveIngestSettings({ ircPeers: false }) } },
+		});
+		expect((await personas.data("project")).items.map(item => item.name)).toEqual(["default", "Codex", "iris"]);
+		expect((await personas.data()).items.map(item => item.name)).toContain("other");
+		expect(await resolve()).toBe("session");
+		expect((await resolveLiveIngestSettings(settings)).ircPeers).toBe(false);
+		expect((await resolveLiveCallProfile(settings)).model).not.toBe("user-model");
+		await personas.delete("iris", "session");
+		expect(await resolve()).toBe("project");
+		expect((await resolveLiveCallProfile(settings)).voice).toBe("maple");
+		await personas.delete("iris", "project");
+		expect(await resolve()).toBe("user");
+		expect(settings.readScopeValue(cfgLivePersona, "global")).toBe("iris");
+		expect(settings.readScopeValue(cfgLivePersona, "session")).toBeUndefined();
 	});
 
-	test("Project Inherit leaves an unmigrated legacy selection and file untouched", async () => {
-		const legacyPath = path.join(dir, "omomp-live-personas.json");
-		const original = JSON.stringify({ schemaVersion: 1, personas: {}, active: "Codex" });
-		await Bun.write(legacyPath, original);
+	test("reloads generated names in the owning project and transcript only", async () => {
+		const agentDir = path.join(dir, "agent");
+		const open = async (project: string, session: string) => {
+			const cwd = path.join(dir, project);
+			await fs.mkdir(cwd, { recursive: true });
+			const local = await Settings.loadIsolated({ agentDir, cwd });
+			await local.attachSessionFile(path.join(dir, session + ".jsonl"));
+			return local;
+		};
+		const local = await open("a", "first");
+		const feature = createLivePersonaFeature(local);
+		const name = "iris.test (migrated) (copy) 2";
+		await feature.saveAll("global", { personas: { [name]: { instructions: "user" } } });
+		await feature.use(name);
+		await feature.saveAll("project", { personas: { [name]: { instructions: "project" } } });
+		await feature.saveAll("session", { personas: { [name]: { instructions: "session" } } });
+		expect(await resolveLiveInstructions(await open("a", "first"))).toBe("session");
+		expect(await resolveLiveInstructions(await open("a", "second"))).toBe("project");
+		expect(await resolveLiveInstructions(await open("b", "third"))).toBe("user");
+	});
+
+	test("Project Inherit clears only the requested selection", async () => {
 		settings.writeScopeValue(cfgLivePersona, "Codex", "project");
 		settings.writeScopeValue(cfgLivePersona, "Codex", "session");
-
 		expect(await personas.inherit("project")).toBe("default");
-		expect(settings.readScopeValue(cfgLivePersona, "global")).toBeUndefined();
 		expect(settings.readScopeValue(cfgLivePersona, "project")).toBeUndefined();
 		expect(settings.readScopeValue(cfgLivePersona, "session")).toBe("Codex");
-		expect(await Bun.file(legacyPath).text()).toBe(original);
-		expect(await Bun.file(statePath).exists()).toBe(false);
-	});
-
-	test("adopts legacy persona state without losing the selected instructions", async () => {
-		const legacyPath = path.join(dir, "omomp-live-personas.json");
-		await Bun.write(
-			legacyPath,
-			JSON.stringify({
-				schemaVersion: 1,
-				personas: { iris: { instructions: "Legacy Iris instructions." } },
-				active: "iris",
-			}),
-		);
-
-		expect(await resolve()).toBe("Legacy Iris instructions.");
-		expect(await Bun.file(statePath).exists()).toBe(true);
-		expect(await Bun.file(legacyPath).exists()).toBe(false);
-	});
-
-	test("inspects legacy state without adopting its filename or moving its selection into Settings", async () => {
-		const legacyPath = path.join(dir, "omomp-live-personas.json");
-		const content = JSON.stringify({
-			schemaVersion: 1,
-			personas: { iris: { instructions: "Legacy Iris instructions." } },
-			active: "iris",
-		});
-		await Bun.write(legacyPath, content);
-		const state = await new LivePersonaStore(statePath).peek();
-		expect(state.personas.iris?.instructions).toBe("Legacy Iris instructions.");
-		expect(state.active).toBe("iris");
-		expect(await Bun.file(legacyPath).text()).toBe(content);
-		expect(await Bun.file(statePath).exists()).toBe(false);
-		expect(settings.readScopeValue(cfgLivePersona, "global")).toBeUndefined();
 	});
 
 	test("default is immutable: edit, delete, and clone-over are rejected loudly", async () => {
@@ -191,25 +169,20 @@ describe("live personas", () => {
 		await expect(personas.use("ghost")).rejects.toThrow(/Unknown live persona/);
 	});
 
-	test("deleting the selected persona clears that selection in every scope", async () => {
+	test("deleting a definition does not clear a selection owned by another scope", async () => {
 		await personas.clone("default", "iris");
 		await personas.edit("iris", "Short-lived instructions.");
 		await personas.use("iris", "project");
 		expect(await resolve()).toBe("Short-lived instructions.");
 		await personas.delete("iris");
-		expect(settings.readScopeValue(cfgLivePersona, "project")).toBeUndefined();
+		expect(settings.readScopeValue(cfgLivePersona, "project")).toBe("iris");
 		expect(await resolve()).toBe(defaultLiveInstructions);
 	});
 
-	test("resolver degrades to the bundled template on missing, corrupt, or dangling state", async () => {
+	test("rejects invalid definitions and degrades dangling selections to the bundled template", async () => {
 		const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
 		expect(await resolve()).toBe(defaultLiveInstructions);
-		await fs.writeFile(statePath, "{ not json", "utf8");
-		expect(await resolve()).toBe(defaultLiveInstructions);
-		await fs.writeFile(statePath, JSON.stringify({ schemaVersion: 99 }), "utf8");
-		expect(await resolve()).toBe(defaultLiveInstructions);
-		// Dangling selection: the setting names a persona the store does not have.
-		await fs.writeFile(statePath, JSON.stringify({ schemaVersion: 1, personas: {} }), "utf8");
+		expect(() => settings.writeScopeValue(cfgLivePersonaDefinitions, { personas: 99 }, "session")).toThrow();
 		settings.writeScopeValue(cfgLivePersona, "ghost", "session");
 		warn.mockClear();
 		expect(await resolve()).toBe(defaultLiveInstructions);

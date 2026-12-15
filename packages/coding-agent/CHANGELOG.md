@@ -4,6 +4,7 @@
 
 ### Breaking Changes
 
+- Persona and live persona definitions migrate once to their owning scopes. After migration, updates and rollback refuse builds that cannot read the new layout ([#1051](https://github.com/PsychedelicShayna/neopi/issues/1051)).
 - Ctrl+C cancels active work without clearing drafts or quitting (including pending asks, [#303](https://github.com/PsychedelicShayna/neopi/issues/303)); Esc navigates, Ctrl+D opens the Agent Menu from an empty startup or main composer, forward-deletes in a draft, or force-exits during committed teardown (including final process cleanup). Delete forward-deletes, and Alt+U redoes in Vim Normal mode ([#629](https://github.com/PsychedelicShayna/neopi/issues/629)). Ctrl+D still moves half a page down in Vim menus and pickers and forward-deletes in ordinary text fields.
 - Renamed the fork to NeoPi and its executable to `npi`; existing `.omp` configuration and provider compatibility remain unchanged.
 - Vim navigation across menus, pickers and viewers is now opt-in through the existing `tui.vimMode` setting (off by default), alongside modal prompt and search editing; enable **Vim Navigation and Editing** in `/settings`.
@@ -22,7 +23,7 @@
 - Settings → Tools now lists this session's tools and how the agent can call them, with links to their settings. Tasks → Messaging explains how to opt in to messages from other NeoPi sessions.
 - `/agents`, `/persona`, and `/personality` use the same User / Project / Session strip: Ctrl+S switches scopes, while Tab moves between panes. `/agents` lists and edits definitions in the selected scope, including project agents in `.omp/agents`.
 - Sessions with saved agents or personas remain available in `/resume` and `--continue` even if you never send a turn. Deleting the last definition lets an otherwise empty session be cleaned up without removing your own files.
-- Persona menus leave legacy store files untouched until you save. A shared User/Project store archives both originals, reports name conflicts, and keeps file-backed personas pointing at their original files. A broken legacy file doesn't block other personas, turns, or edits. Drafts refuse repointed stores, and Session Persona stores and backups must be regular files.
+- Persona drafts refuse repointed stores, and Session Persona stores and backups must be regular files.
 - RPC agent records can now report `agentSource: "session"`. Update older SDK clients that validate this field against a closed enum before reading session-agent records.
 - New portable installs boot the entire system into RAM, load optional tools on demand, and save whole-system snapshots to encrypted storage only on request ([#49](https://github.com/PsychedelicShayna/neopi/issues/49)).
 - Draft personas, live personas, personalities, agents, and advisors with the model and effort saved for Agent author, or choose a one-run override. Drafts stay in their original destination until you save or discard them; menu history cannot reopen retired drafts.

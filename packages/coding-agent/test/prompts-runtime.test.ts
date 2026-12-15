@@ -199,9 +199,9 @@ describe("built-in prompt runtime boundaries", () => {
 	});
 
 	it("keeps live identity dynamic in the raw selected template", async () => {
-		await withPromptHome(async (cwd, agentDir) => {
+		await withPromptHome(async cwd => {
 			await Bun.write(override(cwd, "live/live-instructions.md"), "Hello {{firstName}} / {{username}}");
-			const raw = await resolveLiveInstructions(path.join(agentDir, "live-personas.json"), cwd);
+			const raw = await resolveLiveInstructions(Settings.isolated(), cwd);
 			expect(raw).toBe("Hello {{firstName}} / {{username}}");
 			expect(prompt.render(raw, buildLivePromptContext("alexandra", "Alexandra"))).toBe(
 				"Hello Alexandra / alexandra",

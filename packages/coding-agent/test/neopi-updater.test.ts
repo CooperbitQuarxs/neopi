@@ -65,6 +65,56 @@ async function fixture(tags = Array.from({ length: 7 }, (_, i) => `v18.18.8-nigh
 	return { root, agentDir, executablePath, initial, requests, bodies, ancestry, releases, options, state };
 }
 
+test.skipIf(process.platform !== "linux")(
+	"the installed rollback helper refuses an incompatible image and swaps a compatible one",
+	async () => {
+		const f = await fixture();
+		const dir = join(f.root, ".local/lib/npi-nightly");
+		await mkdir(dir, { recursive: true });
+		const current = join(dir, "npi");
+		const previous = join(dir, "npi.previous");
+		const cli = join(import.meta.dir, "../src/cli.ts");
+		const helper = join(import.meta.dir, "../../../scripts/npi-nightly-rollback");
+		const launch = '#!/bin/sh\nexec "$BUN_EXE" "$CLI_ENTRY" "$@"\n';
+		await writeFile(current, launch, { mode: 0o755 });
+		await writeFile(previous, f.initial, { mode: 0o755 });
+		await writeFile(join(f.agentDir, "definition-layout-version"), "1\n");
+		const run = () =>
+			Bun.spawnSync(["bash", helper], {
+				env: {
+					PATH: process.env.PATH,
+					HOME: f.root,
+					PI_CODING_AGENT_DIR: f.agentDir,
+					BUN_EXE: process.execPath,
+					CLI_ENTRY: cli,
+				},
+				cwd: f.root,
+			});
+		const rejected = run();
+		expect(rejected.exitCode).toBe(1);
+		expect(rejected.stderr.toString()).toContain("requires definition layout 1");
+		expect(await readFile(current, "utf8")).toBe(launch);
+		const compatible = "#!/bin/sh\necho 1\n";
+		await writeFile(previous, compatible);
+		expect(run().exitCode).toBe(0);
+		expect(await readFile(current, "utf8")).toBe(compatible);
+		expect(await readFile(join(dir, "npi.rolled-back"), "utf8")).toBe(launch);
+	},
+);
+
+test("a migrated profile refuses a same-version rollback before replacing either binary or advancing the cursor", async () => {
+	const f = await fixture();
+	await runNeoPiUpdate(["nightly"], f.options);
+	const original = await readFile(f.executablePath);
+	const previous = await readFile(`${f.executablePath}.previous`);
+	const state = await f.state();
+	await writeFile(join(f.agentDir, "definition-layout-version"), "1\n");
+	await expect(runNeoPiUpdate(["rollback"], f.options)).rejects.toThrow("requires definition layout 1");
+	expect(await readFile(f.executablePath)).toEqual(original);
+	expect(await readFile(`${f.executablePath}.previous`)).toEqual(previous);
+	expect(await f.state()).toEqual(state);
+});
+
 test("rollback 2 twice advances four releases from a publication-ordered cursor and holds every profile", async () => {
 	const f = await fixture();
 	// Deliberately scramble the release API's creation order.

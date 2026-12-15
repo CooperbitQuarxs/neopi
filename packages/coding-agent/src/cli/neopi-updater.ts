@@ -1,3 +1,6 @@
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
 import { readFile, realpath, rename, stat, unlink, writeFile } from "node:fs/promises";
 import { basename } from "node:path";
 import { createInterface } from "node:readline/promises";
@@ -10,7 +13,20 @@ import {
 	readUpdatePreferences,
 	VERSION,
 } from "./update-config";
-import { installRelease, recoverPendingUpdate, type ReleaseAsset, withUpdateLock } from "./update-install";
+import {
+	checkDefinitionLayout,
+	installRelease,
+	recoverPendingUpdate,
+	type ReleaseAsset,
+	withUpdateLock,
+} from "./update-install";
+
+/** Shared by the source installer and the standalone nightly rollback helper. */
+export async function checkLocalDefinitionLayout(candidate: string): Promise<void> {
+	const agentDir = getAgentDir();
+	await using isolated = await fs.mkdtempDisposable(path.join(os.tmpdir(), "npi-layout-probe-"));
+	await checkDefinitionLayout(path.resolve(candidate), agentDir, isolated.path);
+}
 
 export type UpdateChannel = "stable" | "nightly";
 export type UpdateMode = "off" | "notify" | "auto";
@@ -257,6 +273,7 @@ async function applyRelease(
 	const beforeHash = beforeInstalled?.sha256 ?? (await executableHash(executable));
 	await installRelease(target, {
 		executablePath: executable,
+		agentDir: options.agentDir ?? getAgentDir(),
 		fetcher: options.fetcher,
 		onInstalled: async result => {
 			const info = await stat(executable);

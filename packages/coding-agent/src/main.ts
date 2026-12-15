@@ -32,6 +32,7 @@ import { fuzzyFilter } from "@oh-my-pi/pi-tui/fuzzy";
 import chalk from "@oh-my-pi/pi-utils/chalk";
 import { reset as resetCapabilities } from "./capability";
 import { readChatModeEntry, resolveChatMode } from "./chat/chat-mode";
+import { migrateDefinitions } from "./neopi/definition-migration";
 import { consumeDeferredInput, isDeferredSubmissionActive } from "./neopi/defer";
 import { loadLaunchProfileMemory } from "./neopi/launch-profile";
 import {
@@ -2644,6 +2645,13 @@ export async function runRootCommand(
 			if (isInteractive) notifs.push({ kind: "warn", message: warning });
 			else writeStartupWarning(warning);
 		};
+		if (!deps.settings) {
+			const notice = await migrateDefinitions(settingsInstance, cwd, sessionManager?.getArtifactsDir() ?? undefined);
+			if (notice) {
+				if (isInteractive) notifs.push({ kind: "info", message: notice });
+				else process.stderr.write(`${notice}\n`);
+			}
+		}
 		// The CLI moved SQLite onto OFD locks before any store opened; without them a
 		// read of a live store elsewhere in this process can corrupt it (issue #15586).
 		if (process.platform === "linux" && !ensureSqliteLockShim()) {

@@ -16,11 +16,7 @@ import {
 	personaFeature,
 	sessionPersonaLocation,
 } from "@oh-my-pi/pi-coding-agent/neopi/persona";
-import {
-	loadPersonaConfigDoc,
-	runPersonaCommand,
-	savePersonaConfigDoc,
-} from "@oh-my-pi/pi-coding-agent/neopi/persona-config";
+import { loadPersonaConfigDoc, savePersonaConfigDoc } from "@oh-my-pi/pi-coding-agent/neopi/persona-config";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -124,19 +120,6 @@ describe("NeoPi personas", () => {
 		// s2 never had a shadowing definition, so the User deletion clears it once it applies.
 		expect(await personas.apply(BASE, host("s2"))).toBeUndefined();
 		expect((await new PersonaStore(statePath).read()).sessionPersonas).toEqual({ s1: "old", s3: "new" });
-	});
-
-	it("reads the pre-rename omomp-persona.json state", async () => {
-		await Bun.write(
-			path.join(dir, "omomp-persona.json"),
-			JSON.stringify({
-				schemaVersion: 1,
-				personas: { legacy: inline("LEGACY") },
-				sessionPersonas: { s1: "legacy" },
-			}),
-		);
-		const personas = createPersonaFeature(new PersonaStore(path.join(dir, "neopi-persona.json")), () => dir);
-		expect(await personas.apply(BASE, host("s1"))).toEqual(["LEGACY"]);
 	});
 
 	describe("scoped definitions", () => {
@@ -250,162 +233,6 @@ describe("NeoPi personas", () => {
 			);
 			expect(await Promise.all([Bun.file(user).text(), Bun.file(original).text()])).toEqual(before);
 		});
-
-		it.each(["User", "Project", "both"])(
-			"adopts the %s legacy definitions of a shared store on write",
-			async origin => {
-				const cwd = path.join(dir, "repo");
-				const h = scoped("editor", { cwd });
-				const projectRoot = path.join(cwd, ".omp");
-				const destination = path.join(dir, "shared", "personas.json");
-				await fs.mkdir(path.dirname(destination), { recursive: true });
-				for (const base of [dir, projectRoot]) {
-					await fs.mkdir(base, { recursive: true });
-					await fs.symlink(destination, path.join(base, "neopi-persona.json"));
-				}
-				const roots = origin === "both" ? [dir, projectRoot] : [origin === "User" ? dir : projectRoot];
-				for (const root of roots) {
-					await new PersonaStore(path.join(root, "omomp-persona.json")).write({
-						schemaVersion: 1,
-						personas: { [root === dir ? "user" : "project"]: inline("Legacy content") },
-						sessionPersonas: {},
-					});
-				}
-				const doc = await loadPersonaConfigDoc("persona", h.sessionId, undefined, { ...h, scope: "project" });
-				const names = roots.map(root => (root === dir ? "user" : "project")).sort();
-				expect(doc.entries.map(entry => entry.name)).toEqual(names);
-				expect(await Bun.file(destination).exists()).toBe(false);
-				for (const root of roots) expect(await Bun.file(path.join(root, "omomp-persona.json")).exists()).toBe(true);
-				await savePersonaConfigDoc("persona", doc, h, undefined, undefined, "project");
-				expect(Object.keys((await new PersonaStore(destination).peek()).personas).sort()).toEqual(names);
-				for (const root of roots)
-					expect(await Bun.file(path.join(root, "omomp-persona.json")).exists()).toBe(false);
-			},
-		);
-
-		it("preserves conflicting shared legacy stores byte for byte and reports their archive on /persona off", async () => {
-			const cwd = path.join(dir, "repo");
-			const h = scoped("editor", { cwd });
-			const project = path.join(cwd, ".omp");
-			const primary = path.join(dir, "neopi-persona.json");
-			const userLegacy = path.join(dir, "omomp-persona.json");
-			const projectLegacy = path.join(project, "omomp-persona.json");
-			const userRaw = `${JSON.stringify({ schemaVersion: 1, personas: { review: inline("User review") }, sessionPersonas: { editor: "review" } }, null, 4)}\n`;
-			const projectRaw = `${JSON.stringify({ schemaVersion: 1, personas: { review: inline("Project review") }, sessionPersonas: {} })}\n\n`;
-			await Bun.write(userLegacy, userRaw);
-			await Bun.write(projectLegacy, projectRaw);
-			await fs.symlink(primary, path.join(project, "neopi-persona.json"));
-			await Bun.write(`${projectLegacy}.migrated`, "previous archive, leave untouched");
-			const archivedProject = `${projectLegacy}.migrated.1`;
-
-			const notice = await runPersonaCommand({ verb: "off", args: [] }, h);
-			expect(notice).toContain("Persona off.");
-			expect(notice).toContain("'review'");
-			expect(notice).toContain(archivedProject);
-			expect(await Bun.file(`${userLegacy}.migrated`).text()).toBe(userRaw);
-			expect(await Bun.file(archivedProject).text()).toBe(projectRaw);
-			expect(await Bun.file(`${projectLegacy}.migrated`).text()).toBe("previous archive, leave untouched");
-			expect(await Bun.file(userLegacy).exists()).toBe(false);
-			expect(await Bun.file(projectLegacy).exists()).toBe(false);
-			expect(await new PersonaStore(primary).peek()).toEqual({
-				schemaVersion: 1,
-				personas: { review: inline("User review") },
-				sessionPersonas: {},
-			});
-		});
-
-		it("keeps a recoverable archive when one legacy store links to the other", async () => {
-			const cwd = path.join(dir, "repo");
-			const h = scoped("editor", { cwd });
-			const project = path.join(cwd, ".omp");
-			const primary = path.join(dir, "neopi-persona.json");
-			const userLegacy = path.join(dir, "omomp-persona.json");
-			const projectLegacy = path.join(project, "omomp-persona.json");
-			const raw = `${JSON.stringify({ schemaVersion: 1, personas: { review: inline("Shared review") }, sessionPersonas: {} })}\n`;
-			await Bun.write(userLegacy, raw);
-			await fs.mkdir(project, { recursive: true });
-			await fs.symlink(userLegacy, projectLegacy);
-			await fs.symlink(primary, path.join(project, "neopi-persona.json"));
-
-			expect(await runPersonaCommand({ verb: "off", args: [] }, h)).toBe("Persona off.");
-			expect(await Bun.file(`${userLegacy}.migrated`).text()).toBe(raw);
-			expect(await Bun.file(`${projectLegacy}.migrated`).text()).toBe(raw);
-			expect(await new PersonaStore(primary).peek()).toMatchObject({
-				personas: { review: inline("Shared review") },
-			});
-		});
-
-		it.each(["global", "project"] as const)(
-			"pins a shared %s legacy file source to the original file",
-			async legacyScope => {
-				await using workspace = await fs.mkdtempDisposable(path.join(os.tmpdir(), "persona-legacy-project-"));
-				const cwd = workspace.path;
-				const h = scoped("editor", { cwd });
-				const project = path.join(cwd, ".omp");
-				const user = path.join(dir, "neopi-persona.json");
-				const primary = path.join(legacyScope === "global" ? project : dir, "neopi-persona.json");
-				const legacyRoot = legacyScope === "global" ? dir : project;
-				const original = path.join(legacyRoot, "review.md");
-				await Bun.write(path.join(dir, "review.md"), "Profile instructions");
-				await Bun.write(path.join(project, "review.md"), "Project instructions");
-				const expectedText = await Bun.file(original).text();
-				await fs.symlink(primary, path.join(legacyScope === "global" ? dir : project, "neopi-persona.json"));
-				await new PersonaStore(path.join(legacyRoot, "omomp-persona.json")).write({
-					schemaVersion: 1,
-					personas: { review: { mode: "replace", source: { kind: "file", path: "review.md" } } },
-					sessionPersonas: {},
-				});
-
-				expect(await personaFeature().instructions("review", h)).toBe(expectedText);
-				const doc = await loadPersonaConfigDoc("persona", h.sessionId, undefined, { ...h, scope: "project" });
-				expect(doc.entries[0]?.path).toBe(original);
-				await savePersonaConfigDoc("persona", doc, h, undefined, undefined, "project");
-				expect((await new PersonaStore(user).peek()).personas.review?.source).toMatchObject({
-					kind: "file",
-					path: original,
-				});
-				await runPersonaCommand({ verb: "set", args: ["review"] }, h);
-				expect(await personaFeature().apply(BASE, h)).toEqual([expectedText]);
-				const elsewhere = { ...h, cwd: path.join(dir, "different-project") };
-				expect(await personaFeature().apply(BASE, elsewhere)).toEqual([expectedText]);
-				if (legacyScope === "project") {
-					const unrelated = path.join(project, "unrelated.md");
-					await Bun.write(unrelated, "Not imported");
-					await expect(personaFeature().fileInstructions(unrelated, "global", elsewhere)).rejects.toThrow(
-						/escapes profile agent root/,
-					);
-				}
-			},
-		);
-
-		it.each(["set", "clone", "delete"] as const)(
-			"includes archive conflicts in the non-TUI /persona %s result",
-			async verb => {
-				const cwd = path.join(dir, "repo");
-				const h = { ...scoped("editor", { cwd }), ui: undefined };
-				const project = path.join(cwd, ".omp");
-				const primary = path.join(dir, "neopi-persona.json");
-				for (const root of [dir, project]) {
-					await new PersonaStore(path.join(root, "omomp-persona.json")).write({
-						schemaVersion: 1,
-						personas: {
-							review: inline(`Review from ${root}`),
-							audit: inline(`Audit from ${root}`),
-							work: inline("Work"),
-						},
-						sessionPersonas: {},
-					});
-				}
-				await fs.symlink(primary, path.join(project, "neopi-persona.json"));
-				const result = await runPersonaCommand({ verb, args: verb === "clone" ? ["work", "copy"] : ["work"] }, h);
-				expect(result).toContain(
-					{ set: "active for this session", clone: "Cloned persona", delete: "Deleted persona" }[verb],
-				);
-				expect(result).toContain("'audit'");
-				expect(result).toContain("'review'");
-				expect(result).toContain(path.join(project, "omomp-persona.json.migrated"));
-			},
-		);
 
 		it("marks a shared Project row active and Space turns the persona off", async () => {
 			const cwd = path.join(dir, "repo");
@@ -540,21 +367,6 @@ describe("NeoPi personas", () => {
 				}
 			},
 		);
-
-		it("browses User Persona without migrating a legacy Project store until a write", async () => {
-			const cwd = path.join(dir, "repo");
-			const project = path.join(cwd, ".omp", "neopi-persona.json");
-			const legacy = path.join(cwd, ".omp", "omomp-persona.json");
-			const content = JSON.stringify({ schemaVersion: 1, personas: { old: inline("Legacy") }, sessionPersonas: {} });
-			await Bun.write(legacy, content);
-			const doc = await loadPersonaConfigDoc("persona", "s1", undefined, { cwd, scope: "global" });
-			expect(doc.entries).toEqual([]);
-			expect(await Bun.file(legacy).text()).toBe(content);
-			expect(await Bun.file(project).exists()).toBe(false);
-			await personaFeature().edit("old", inline("Edited"), { cwd, scope: "project" });
-			expect(await Bun.file(legacy).exists()).toBe(false);
-			expect((await new PersonaStore(project).peek()).personas.old).toEqual(inline("Edited"));
-		});
 
 		it("creates, lists and edits transcript-less Session definitions without leaking across scopes", async () => {
 			const cwd = path.join(dir, "repo");
@@ -1285,133 +1097,63 @@ describe("NeoPi personas", () => {
 		});
 	});
 
-	it.each(["ordinary", "loop", "escape", "missing"] as const)(
-		"starts the provider prompt with ordinary or legacy Persona stores (%s)",
-		async kind => {
-			const model: Model<"openai-responses"> = buildModel({
-				id: "mock",
-				name: "mock",
-				api: "openai-responses",
-				provider: "openai",
-				baseUrl: "https://example.invalid",
-				reasoning: false,
-				input: ["text"],
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-				contextWindow: 8192,
-				maxTokens: 2048,
-			});
-			const mock = createMockModel({ handler: { content: ["Done"] } });
-			const sent: string[][] = [];
-			const seenByExtension: string[][] = [];
-			const agent = new Agent({
-				getApiKey: () => "test-key",
-				initialState: { model, systemPrompt: BASE, tools: [], messages: [] },
-				convertToLlm,
-				streamFn: (m, context, options) => {
-					sent.push([...(context.systemPrompt ?? [])]);
-					return mock.stream(m, context, options);
+	it("starts the provider prompt with the selected Project persona", async () => {
+		const model: Model<"openai-responses"> = buildModel({
+			id: "mock",
+			name: "mock",
+			api: "openai-responses",
+			provider: "openai",
+			baseUrl: "https://example.invalid",
+			reasoning: false,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 8192,
+			maxTokens: 2048,
+		});
+		const mock = createMockModel({ handler: { content: ["Done"] } });
+		const sent: string[][] = [];
+		const seenByExtension: string[][] = [];
+		const agent = new Agent({
+			getApiKey: () => "test-key",
+			initialState: { model, systemPrompt: BASE, tools: [], messages: [] },
+			convertToLlm,
+			streamFn: (m, context, options) => {
+				sent.push([...(context.systemPrompt ?? [])]);
+				return mock.stream(m, context, options);
+			},
+		});
+		await fs.mkdir(path.join(dir, "project"), { recursive: true });
+		const sessionManager = SessionManager.inMemory(path.join(dir, "project"));
+		const session = new AgentSession({
+			agent,
+			sessionManager,
+			settings: Settings.isolated({ "compaction.enabled": false, "todo.enabled": false }),
+			modelRegistry: { getApiKey: async () => "test-key", getAvailable: () => [model] } as never,
+			extensionRunner: {
+				emitBeforeAgentStart: async (_prompt: string, _images: unknown, systemPrompt: string[]) => {
+					seenByExtension.push(systemPrompt);
+					return undefined;
 				},
-			});
-			await fs.mkdir(path.join(dir, "project"), { recursive: true });
-			const sessionManager = SessionManager.inMemory(path.join(dir, "project"));
-			const session = new AgentSession({
-				agent,
-				sessionManager,
-				settings: Settings.isolated({ "compaction.enabled": false, "todo.enabled": false }),
-				modelRegistry: { getApiKey: async () => "test-key", getAvailable: () => [model] } as never,
-				extensionRunner: {
-					emitBeforeAgentStart: async (_prompt: string, _images: unknown, systemPrompt: string[]) => {
-						seenByExtension.push(systemPrompt);
-						return undefined;
-					},
-					emit: async () => undefined,
-					getUIContext: () => ({ setStatus: () => {}, setWidget: () => {} }),
-				} as unknown as ExtensionRunner,
-				rebuildSystemPrompt: async () => ({ systemPrompt: BASE }),
-			});
-			try {
-				// The session reads the default store in the active agent dir.
-				const personas = createPersonaFeature(new PersonaStore(), () => dir);
-				// Defined only in the session's project scope; the runtime host must locate it.
-				const location = { cwd: sessionManager.getCwd() };
-				if (kind !== "ordinary") {
-					const h = { ...host(sessionManager.getSessionId()), ...location };
-					const project = path.join(location.cwd, ".omp");
-					const primary = path.join(dir, "neopi-persona.json");
-					const userLegacy = path.join(dir, "omomp-persona.json");
-					const projectLegacy = path.join(project, "omomp-persona.json");
-					await fs.mkdir(project, { recursive: true });
-					await fs.symlink(primary, path.join(project, "neopi-persona.json"));
-					const bad = path.join(project, "bad.md");
-					// A same-named valid profile file must never replace a bad original Project source.
-					await Bun.write(path.join(dir, "bad.md"), "Wrong profile instructions");
-					if (kind === "loop") await fs.symlink(bad, bad);
-					if (kind === "escape") await fs.symlink(path.join(dir, "bad.md"), bad);
-					const raw = `${JSON.stringify({
-						schemaVersion: 1,
-						personas: { bad: { mode: "replace", source: { kind: "file", path: "bad.md" } } },
-						sessionPersonas: {},
-					})}\n`;
-					await Bun.write(projectLegacy, raw);
+				emit: async () => undefined,
+				getUIContext: () => ({ setStatus: () => {}, setWidget: () => {} }),
+			} as unknown as ExtensionRunner,
+			rebuildSystemPrompt: async () => ({ systemPrompt: BASE }),
+		});
+		try {
+			// The session reads the default store in the active agent dir.
+			const personas = createPersonaFeature(new PersonaStore(), () => dir);
+			// Defined only in the session's project scope; the runtime host must locate it.
+			const location = { cwd: sessionManager.getCwd() };
+			await personas.create("pirate", inline("Talk like a pirate.", "append"), { ...location, scope: "project" });
+			await personas.use("pirate", { ...host(sessionManager.getSessionId()), ...location });
 
-					await session.prompt("personas off");
-					await session.waitForIdle();
-					expect(sent.at(-1)).toEqual(BASE);
-					await new PersonaStore(userLegacy).write({
-						schemaVersion: 1,
-						personas: { healthy: inline("Healthy instructions") },
-						sessionPersonas: { [h.sessionId]: "healthy" },
-					});
-					await session.prompt("an unrelated persona is selected");
-					await session.waitForIdle();
-					expect(sent.at(-1)).toEqual(["Healthy instructions"]);
-					expect(await Bun.file(primary).exists()).toBe(false);
-					expect(
-						(await loadPersonaConfigDoc("persona", h.sessionId, undefined, h)).entries.map(entry => entry.name),
-					).toEqual(["bad", "healthy"]);
-					const previous = new PersonaStore(userLegacy);
-					const selectedLegacy = await previous.peek();
-					selectedLegacy.sessionPersonas[h.sessionId] = "bad";
-					await previous.write(selectedLegacy);
-					await session.prompt("selected legacy persona falls back before adoption");
-					await session.waitForIdle();
-					expect(sent.at(-1)).toEqual(BASE);
-					expect((await personaFeature().data(h.sessionId, h)).warning).toBeTruthy();
-					expect(await Bun.file(primary).exists()).toBe(false);
-					expect(await runPersonaCommand({ verb: "off", args: [] }, h)).toContain(
-						"could not anchor legacy Persona files for 'bad'",
-					);
-					expect(await Bun.file(`${projectLegacy}.migrated`).text()).toBe(raw);
-					expect((await new PersonaStore(primary).peek()).personas.bad?.source).toMatchObject({
-						kind: "file",
-						path: "bad.md",
-					});
-					expect(await runPersonaCommand({ verb: "set", args: ["bad"] }, h)).toContain("active for this session");
-					await session.prompt("broken persona falls back");
-					await session.waitForIdle();
-					expect(sent.at(-1)).toEqual(BASE);
-					expect((await personaFeature().data(h.sessionId, h)).warning).toBeTruthy();
+			await session.prompt("hello");
+			await session.waitForIdle();
 
-					const doc = await loadPersonaConfigDoc("persona", h.sessionId, undefined, h);
-					await savePersonaConfigDoc("persona", doc, h); // unchanged bad paths don't prevent other edits
-					doc.entries = doc.entries.filter(entry => entry.name !== "bad");
-					await savePersonaConfigDoc("persona", doc, h);
-					expect((await personaFeature().data(h.sessionId, h)).items.map(entry => entry.name)).toEqual([
-						"healthy",
-					]);
-					return;
-				}
-				await personas.create("pirate", inline("Talk like a pirate.", "append"), { ...location, scope: "project" });
-				await personas.use("pirate", { ...host(sessionManager.getSessionId()), ...location });
-
-				await session.prompt("hello");
-				await session.waitForIdle();
-
-				expect(seenByExtension).toEqual([[...BASE, "Talk like a pirate."]]);
-				expect(sent).toEqual([[...BASE, "Talk like a pirate."]]);
-			} finally {
-				await session.dispose();
-			}
-		},
-	);
+			expect(seenByExtension).toEqual([[...BASE, "Talk like a pirate."]]);
+			expect(sent).toEqual([[...BASE, "Talk like a pirate."]]);
+		} finally {
+			await session.dispose();
+		}
+	});
 });

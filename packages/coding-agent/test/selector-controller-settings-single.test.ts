@@ -11,12 +11,8 @@ import { AgentsHubComponent } from "@oh-my-pi/pi-tui/overlays/agents-hub";
 import type { ModelPickerRegistry } from "@oh-my-pi/pi-tui/overlays/model-picker";
 import type { DescribeContext } from "@oh-my-pi/pi-tui/native/node";
 import type { PersonaConfigDoc } from "@oh-my-pi/pi-tui/overlays/persona-config";
-import { cfgLivePersona } from "@oh-my-pi/pi-coding-agent/live/settings";
-import {
-	createLivePersonaFeature,
-	LivePersonaStore,
-	type LivePersonaState,
-} from "@oh-my-pi/pi-coding-agent/live/personas";
+import { cfgLivePersona, cfgLivePersonaDefinitions } from "@oh-my-pi/pi-coding-agent/live/settings";
+import { createLivePersonaFeature } from "@oh-my-pi/pi-coding-agent/live/personas";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
 import { CustomEditor } from "@oh-my-pi/pi-tui/prompt/custom-editor";
 import { TspHarness } from "../../tui/test/native/tsp-harness";
@@ -62,21 +58,6 @@ const prefsContext: DescribeContext = {
 	supports: kind => kind === "prefs",
 	feature: feature => feature === "aside",
 };
-
-/** Isolate definition I/O so these controller tests exercise only their temporary Settings files. */
-function stubLivePersonaStore(personas: LivePersonaState["personas"] = {}, afterRead?: () => Promise<void>) {
-	let saved: LivePersonaState = { schemaVersion: 1, personas };
-	const peek = spyOn(LivePersonaStore.prototype, "peek").mockImplementation(async () => structuredClone(saved));
-	spyOn(LivePersonaStore.prototype, "read").mockImplementation(async () => {
-		const state = structuredClone(saved);
-		await afterRead?.();
-		return state;
-	});
-	spyOn(LivePersonaStore.prototype, "write").mockImplementation(async value => {
-		saved = structuredClone(value);
-	});
-	return { peek, savedPersonas: () => saved.personas };
-}
 
 async function openSettingsChildFixture(
 	settings = Settings.isolated(),
@@ -670,21 +651,14 @@ describe("single-instance menus", () => {
 		press(component, ESC);
 	});
 
-	it.each(["before save", "during the final read"] as const)(
+	it.each(["before save", "during save"] as const)(
 		"refuses a live selection write after the session sidecar is rebound %s",
 		async when => {
 			const dir = await fs.mkdtemp(path.join(os.tmpdir(), "persona-save-target-"));
 			const releaseRead = Promise.withResolvers<void>();
 			try {
 				const settings = await Settings.loadIsolated({ agentDir: dir, cwd: dir });
-				let saveReads: number | undefined;
 				const paused = Promise.withResolvers<void>();
-				stubLivePersonaStore({}, async () => {
-					if (saveReads !== undefined && ++saveReads === 3) {
-						paused.resolve();
-						await releaseRead.promise;
-					}
-				});
 				await settings.attachSessionFile(path.join(dir, "guest.jsonl"));
 				const restoredTranscript = path.join(dir, "restored.jsonl");
 				const restoredSidecar = path.join(dir, "restored/settings.yml");
@@ -699,7 +673,12 @@ describe("single-instance menus", () => {
 					await settings.attachSessionFile(restoredTranscript);
 					press(component, "s");
 				} else {
-					saveReads = 0;
+					const save = personaConfig.savePersonaConfigDoc;
+					spyOn(personaConfig, "savePersonaConfigDoc").mockImplementationOnce(async (...args) => {
+						paused.resolve();
+						await releaseRead.promise;
+						return save(...args);
+					});
 					press(component, "s");
 					await paused.promise;
 					await settings.attachSessionFile(restoredTranscript);
@@ -708,6 +687,7 @@ describe("single-instance menus", () => {
 				await waitForFrame("The project or session changed");
 				expect(await Bun.file(restoredSidecar).text()).toBe(original);
 				expect(settings.readScopeValue(cfgLivePersona, "session")).toBeUndefined();
+				expect(settings.readScopeValue(cfgLivePersonaDefinitions, "session")).toBeUndefined();
 				press(component, ESC, ESC);
 				expect(frame()).toContain("[ Session ]");
 				press(component, ESC);
@@ -838,8 +818,12 @@ describe("single-instance menus", () => {
 
 	it("preserves a held Live Persona search result alongside a matching tool until the query changes", async () => {
 		const name = "xyzzyjqa";
-		stubLivePersonaStore({ [name]: { instructions: "Test instructions." } });
 		const settings = Settings.isolated();
+		settings.writeScopeValue(
+			cfgLivePersonaDefinitions,
+			{ personas: { [name]: { instructions: "Test instructions." } } },
+			"project",
+		);
 		settings.writeScopeValue(cfgLivePersona, name, "project");
 		const tool = `${name}_tool`;
 		const { component, action, frame, waitForFrame } = await openSettingsChildFixture(settings, "project", [
@@ -863,7 +847,6 @@ describe("single-instance menus", () => {
 	});
 
 	it("drops held User-only search matches when Settings switches to Project", async () => {
-		stubLivePersonaStore();
 		const settings = Settings.isolated();
 		settings.writeScopeValue(cfgCodexResetsAutoRedeem5h, "no", "global");
 		const { component, action, change, frame, waitForFrame } = await openSettingsChildFixture(settings, "global");
@@ -885,22 +868,26 @@ describe("single-instance menus", () => {
 	});
 
 	it("saves a Live Persona draft deletion after Inherit without writing a selection", async () => {
-		const store = stubLivePersonaStore({ iris: { instructions: "Iris instructions." } });
 		const settings = Settings.isolated();
+		settings.writeScopeValue(
+			cfgLivePersonaDefinitions,
+			{ personas: { iris: { instructions: "Project Iris" } } },
+			"project",
+		);
 		settings.writeScopeValue(cfgLivePersona, "iris", "global");
 		settings.writeScopeValue(cfgLivePersona, "Codex", "project");
 		const { component, action, frame, waitForFrame } = await openSettingsChildFixture(settings);
 		action("page", "providers");
 		action("edit", "live.persona");
 		await waitForFrame("Save & apply");
-		press(component, DOWN, DOWN, "\x1b[3~", "\x1b[3~"); // Delete the inherited definition in the draft.
+		press(component, DOWN, DOWN, "\x1b[3~", "\x1b[3~"); // Delete the Project definition in the draft.
 		expect(frame()).not.toContain("iris");
 		press(component, "\x1b[F", "\x1b[A", "\r"); // End, Up, Enter: Inherit.
 		await waitForFrame("This scope now inherits.");
-		expect(frame()).not.toContain("iris");
+		expect(frame()).not.toContain("● iris"); // The inherited name may appear in the title, never as an owned row.
 		press(component, "s");
 		await waitForFrame("Saved 0 live personas.");
-		expect(store.savedPersonas()).toEqual({});
+		expect(settings.readScopeValue(cfgLivePersonaDefinitions, "project")).toBeUndefined();
 		expect(settings.readScopeValue(cfgLivePersona, "project")).toBeUndefined();
 		expect(settings.readScopeValue(cfgLivePersona, "global")).toBe("iris");
 
@@ -911,8 +898,12 @@ describe("single-instance menus", () => {
 	});
 
 	it("keeps a renamed inherited Live Persona inactive until explicitly selected", async () => {
-		stubLivePersonaStore({ iris: { instructions: "Iris instructions." } });
 		const settings = Settings.isolated();
+		settings.writeScopeValue(
+			cfgLivePersonaDefinitions,
+			{ personas: { iris: { instructions: "Project Iris" } } },
+			"project",
+		);
 		settings.writeScopeValue(cfgLivePersona, "iris", "global");
 		settings.writeScopeValue(cfgLivePersona, "Codex", "project");
 		const { component, action, waitForFrame, frame } = await openSettingsChildFixture(settings);
@@ -945,8 +936,12 @@ describe("single-instance menus", () => {
 	it.each(["escape", "history"] as const)(
 		"refreshes the Live Persona link until Settings leaves via %s",
 		async via => {
-			const store = stubLivePersonaStore({ iris: { instructions: "Iris instructions." } });
 			const settings = Settings.isolated();
+			settings.writeScopeValue(
+				cfgLivePersonaDefinitions,
+				{ personas: { iris: { instructions: "Iris instructions." } } },
+				"project",
+			);
 			settings.writeScopeValue(cfgLivePersona, "iris", "project");
 			const { controller, component, action, frame, waitForFrame, overlayStack } =
 				await openSettingsChildFixture(settings);
@@ -954,23 +949,22 @@ describe("single-instance menus", () => {
 			component.handleNativeEvent({ type: "select", key: "", item: "live.persona" });
 			expect(frame()).toContain("iris (project) →");
 
-			const feature = createLivePersonaFeature(undefined, settings);
-			await feature.saveAll({});
+			const feature = createLivePersonaFeature(settings);
+			await feature.saveAll("project", { personas: {} });
 			await waitForFrame("iris (missing, project) → default in effect");
-			await feature.saveAll({ iris: { instructions: "Iris is available again." } });
+			await feature.saveAll("project", { personas: { iris: { instructions: "Iris is available again." } } });
 			await waitForFrame("iris (project) →");
 
 			if (via === "escape") press(component, ESC);
 			else expect(controller.navigateMenuHistory(-1)).toBe(true);
 			expect(overlayStack).toHaveLength(0);
-			const inspections = store.peek.mock.calls.length;
-			await feature.saveAll({});
-			expect(store.peek).toHaveBeenCalledTimes(inspections);
+			const refresh = spyOn(component, "refreshValues");
+			await feature.saveAll("project", { personas: {} });
+			expect(refresh).not.toHaveBeenCalled();
 		},
 	);
 
 	it("names a dangling Live Persona setting separately from its actual fallback", async () => {
-		stubLivePersonaStore();
 		const settings = Settings.isolated();
 		settings.writeScopeValue(cfgLivePersona, "Codex", "project");
 		settings.writeScopeValue(cfgLivePersona, "deleted-name", "session");

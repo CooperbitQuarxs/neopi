@@ -81,6 +81,8 @@ smoke() {
 	[[ $reported == "npi/$version" ]] || die "$1 reports '$reported', expected npi/$version"
 	run_isolated "$1" --smoke-test >/dev/null || die "$1 --smoke-test failed"
 }
+# Resolve the invoking profile before smoke checks substitute an isolated HOME.
+bun -e 'import { checkLocalDefinitionLayout } from "./packages/coding-agent/src/cli/neopi-updater"; await checkLocalDefinitionLayout(process.argv[1])' "$staged" || die "definition layout check failed"
 smoke "$staged"
 if [[ -e $dest ]]; then
 	previous=$(mktemp -u "$dest.old.XXXXXX")
@@ -91,6 +93,9 @@ moved=1
 say "installed $dest"
 
 smoke "$dest"
+if ((!staging)) && [[ $dest == "$HOME/.local/lib/npi-nightly/npi" ]]; then
+ install -Dm755 -- scripts/npi-nightly-rollback "$HOME/.local/bin/npi-nightly-rollback"
+fi
 installed=1
 say "smoke test passed: $("$dest" --version)"
 

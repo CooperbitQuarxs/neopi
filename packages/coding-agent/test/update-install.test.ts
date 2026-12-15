@@ -87,6 +87,30 @@ describe.skipIf(process.platform === "win32")("release executable installation",
 		return (await fs.readdir(directory)).filter(name => name.startsWith("npi.update-transaction-"));
 	}
 
+	it.each(["1", "2", "0", "bogus"])(
+		"checks layout capability %s independently of the package version",
+		async support => {
+			await Bun.write(path.join(directory, "definition-layout-version"), "1\n");
+			const binary = `#!/bin/sh\nif [ "$1" = --definition-layout-version ]; then echo ${support}; else echo ${VERSION}; fi\n`;
+			const { release, fetcher } = fixture("npi-linux-x64", binary);
+			const result = installRelease(release, {
+				executablePath: target,
+				agentDir: directory,
+				fetcher,
+				platform: "linux",
+				arch: "x64",
+				libc: "glibc",
+			});
+			if (support === "1" || support === "2") {
+				await result;
+				expect(await Bun.file(target).text()).toBe(binary);
+			} else {
+				await expect(result).rejects.toThrow("definition layout");
+				await unchanged();
+			}
+		},
+	);
+
 	it.each([
 		["linux", "x64", "glibc", "npi-linux-x64"],
 		["linux", "arm64", "glibc", "npi-linux-arm64"],

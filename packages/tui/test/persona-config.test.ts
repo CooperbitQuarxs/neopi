@@ -102,6 +102,12 @@ describe("PersonaConfigOverlayComponent", () => {
 		expect(saved.at(-1)?.selectionChanged).toBe(true);
 	});
 
+	it.each(["persona", "live"] as const)("accepts generated names when saving a %s draft", variant => {
+		const { press, saved } = makeOverlay({ entries: [entry("iris (migrated) 2 (copy) 3")] }, variant);
+		press(SPACE, "s");
+		expect(saved[0]).toMatchObject({ active: "iris (migrated) 2 (copy) 3", selectionChanged: true });
+	});
+
 	it("deletes a persona only on the second Delete, and any other key cancels", async () => {
 		const { press, saved } = makeOverlay({ entries: [entry("alpha"), entry("beta")], active: "alpha" });
 		press(DELETE, DOWN);
@@ -664,7 +670,7 @@ describe("persona generation through the author panel", () => {
 				}),
 			});
 			h.press(DOWN, DOWN, ENTER);
-			expect(h.frame()).toContain(t("overlaysModel.personaConfig.destinationLive"));
+			expect(h.frame()).toContain(t("overlaysModel.personaConfig.destinationLive", { scope: t("tui.scope.user") }));
 			expect(h.frame()).toContain("test/author");
 			await markReferences(h.press, rows);
 			writeBrief(h.press, "A witty navigator");
@@ -866,11 +872,13 @@ describe("persona generation through the author panel", () => {
 		await Bun.sleep(0);
 		expect(cycles).toBe(0);
 		h.overlay.restoreNavigation(list);
-		expect(h.frame()).toContain(t("overlaysModel.personaConfig.destinationLive"));
+		expect(h.frame()).toContain(t("overlaysModel.personaConfig.destinationLive", { scope: t("tui.scope.project") }));
 		h.press(ESC);
 		expect(visits).toEqual([]);
 		expect(h.overlay.blocksMenuHistory).toBe(false);
-		expect(h.frame()).not.toContain(t("overlaysModel.personaConfig.destinationLive"));
+		expect(h.frame()).not.toContain(
+			t("overlaysModel.personaConfig.destinationLive", { scope: t("tui.scope.project") }),
+		);
 		h.press("\x13");
 		await Bun.sleep(0);
 		expect(cycles).toBe(1);

@@ -3,6 +3,7 @@
 import type { Stats } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { definitionLayoutFloor } from "./definition-layout";
 import { WINDOWS_RECOVERY_HELPER } from "./update-recovery-helper";
 
 export interface ReleaseAsset {
@@ -22,6 +23,7 @@ interface InstalledRelease {
 }
 
 interface InstallOptions {
+	agentDir?: string;
 	executablePath?: string;
 	fetcher?: typeof fetch;
 	platform?: NodeJS.Platform;
@@ -233,10 +235,8 @@ function baseVersion(value: string): string | undefined {
 	return /^(?:npi[ /])?v?(\d+\.\d+\.\d+)(?:[-+][0-9A-Za-z.+-]+)?$/.exec(value.trim())?.[1];
 }
 
-async function probeVersion(executable: string, release: InstallRelease, home: string): Promise<void> {
-	const expected = baseVersion(release.tag_name);
-	if (!expected) throw new Error(`Release tag has no supported version: ${release.tag_name}`);
-	const child = Bun.spawn([executable, "--version"], {
+async function probe(executable: string, flag: string, home: string): Promise<string> {
+	const child = Bun.spawn([executable, flag], {
 		cwd: home,
 		stdin: "ignore",
 		stdout: "pipe",
@@ -269,14 +269,31 @@ async function probeVersion(executable: string, release: InstallRelease, home: s
 	}, PROBE_TIMEOUT_MS);
 	try {
 		const [exitCode, output] = await Promise.all([child.exited, boundedText(child.stdout, 4096)]);
-		if (timedOut || exitCode !== 0 || baseVersion(output.text) !== expected) {
-			throw new Error(`NeoPi --version startup check failed for ${executable}${timedOut ? " (timed out)" : ""}`);
-		}
+		if (timedOut || exitCode !== 0)
+			throw new Error(`NeoPi ${flag} startup check failed for ${executable}${timedOut ? " (timed out)" : ""}`);
+		return output.text.trim();
 	} finally {
 		clearTimeout(timer);
 		if (child.exitCode === null) child.kill("SIGKILL");
 		await child.exited;
 	}
+}
+
+async function probeVersion(executable: string, release: InstallRelease, home: string): Promise<void> {
+	const expected = baseVersion(release.tag_name);
+	if (!expected) throw new Error(`Release tag has no supported version: ${release.tag_name}`);
+	if (baseVersion(await probe(executable, "--version", home)) !== expected)
+		throw new Error(`NeoPi --version startup check failed for ${executable}`);
+}
+
+export async function checkDefinitionLayout(executable: string, agentDir: string, home: string): Promise<void> {
+	const floor = await definitionLayoutFloor(agentDir);
+	if (!floor) return;
+	const support = await probe(executable, "--definition-layout-version", home).catch(() => "");
+	if (!/^[1-9]\d*$/.test(support) || !Number.isSafeInteger(Number(support)) || Number(support) < floor)
+		throw new Error(
+			`Refusing update or rollback: this profile requires definition layout ${floor}. Choose a newer NeoPi build; the existing binary was not replaced.`,
+		);
 }
 
 async function saveTransaction(directory: string, transaction: Transaction): Promise<void> {
@@ -655,6 +672,7 @@ export async function installRelease(release: InstallRelease, options: InstallOp
 		const home = path.join(directory, "home");
 		await fs.mkdir(home, { mode: 0o700 });
 		await probeVersion(staged, release, home);
+		if (options.agentDir) await checkDefinitionLayout(staged, options.agentDir, home);
 		if (
 			(await canonicalTarget(target)) !== target ||
 			!sameFile(originalStat, await regularFile(target)) ||

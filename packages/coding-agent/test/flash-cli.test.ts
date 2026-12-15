@@ -236,7 +236,6 @@ describe("portable payload", () => {
 			"agent/models.yml",
 			"agent/neopi-persona.json",
 			"agent/neopi-loadout.json",
-			"agent/neopi-live-personas.json",
 			"agent/sessions",
 			"agent/blobs",
 			"omp/install-id",

@@ -89,7 +89,6 @@ export const PORTABLE_AGENT_MANIFEST: readonly PortableAgentEntry[] = [
 	{ root: "agent", source: "models.toml", scopes: ["seed", "ram"] },
 	{ root: "agent", source: "neopi-persona.json", scopes: ["seed", "ram"] },
 	{ root: "agent", source: "neopi-loadout.json", scopes: ["seed", "ram"] },
-	{ root: "agent", source: "neopi-live-personas.json", scopes: ["seed", "ram"] },
 	{ root: "agent", source: "last-changelog-version", scopes: ["seed", "ram"] },
 	{ root: "agent", source: "agents", scopes: ["seed", "ram"] },
 	{ root: "agent", source: "commands", scopes: ["seed", "ram"] },

@@ -1,5 +1,6 @@
 #!/usr/bin/env bun
 /** Recovery entry: do not import the ordinary CLI graph here. */
+import { DEFINITION_LAYOUT } from "./cli/definition-layout";
 import type * as OrdinaryCli from "./cli-main";
 import type * as Updater from "./cli/neopi-updater";
 
@@ -48,7 +49,18 @@ const isProcessEntry = import.meta.main || process.env.PI_COMPILED === "true";
 if (isProcessEntry || !Bun.isMainThread) {
 	const argv = process.argv.slice(2);
 	const updateArgv = recoveryArgv(argv);
-	if (updateArgv && Bun.isMainThread) {
+	if (Bun.isMainThread && argv.length === 1 && argv[0] === "--definition-layout-version") {
+		process.stdout.write(`${DEFINITION_LAYOUT}\n`);
+	} else if (Bun.isMainThread && argv.length === 2 && argv[0] === "--check-definition-layout") {
+		const updater: typeof Updater = require("./cli/neopi-updater");
+		updater.checkLocalDefinitionLayout(argv[1]!).then(
+			() => process.stdout.write("compatible\n"),
+			error => {
+				process.stderr.write(`Error: ${error instanceof Error ? error.message : String(error)}\n`);
+				process.exitCode = 1;
+			},
+		);
+	} else if (updateArgv && Bun.isMainThread) {
 		runCli(argv).catch(error => {
 			process.stderr.write(`Error: ${error instanceof Error ? error.message : String(error)}\n`);
 			process.exitCode = 1;
