@@ -22,6 +22,7 @@
 - Settings → Tools now lists this session's tools and how the agent can call them, with links to their settings. Tasks → Messaging explains how to opt in to messages from other NeoPi sessions.
 - `/agents`, `/persona`, and `/personality` use the same User / Project / Session strip: Ctrl+S switches scopes, while Tab moves between panes. `/agents` lists and edits definitions in the selected scope, including project agents in `.omp/agents`.
 - Sessions with saved agents or personas remain available in `/resume` and `--continue` even if you never send a turn. Deleting the last definition lets an otherwise empty session be cleaned up without removing your own files.
+- Persona menus leave legacy store files untouched until you save. Scoped agent and persona lists do not load another conversation's private definitions through links.
 - RPC agent records can now report `agentSource: "session"`. Update older SDK clients that validate this field against a closed enum before reading session-agent records.
 - New portable installs boot the entire system into RAM, load optional tools on demand, and save whole-system snapshots to encrypted storage only on request ([#49](https://github.com/PsychedelicShayna/neopi/issues/49)).
 - Draft personas, live personas, personalities, agents, and advisors with the model and effort saved for Agent author, or choose a one-run override. Drafts stay in their original destination until you save or discard them; menu history cannot reopen retired drafts.

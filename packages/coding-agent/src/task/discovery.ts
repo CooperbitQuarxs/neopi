@@ -20,7 +20,7 @@
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { frontmatterSidecarPath, logger } from "@oh-my-pi/pi-utils";
+import { isEnoent, isEnotdir, logger } from "@oh-my-pi/pi-utils";
 import { isProviderEnabled, isUserSourceEnabled } from "../capability";
 import type { EffectiveExtensionRoots } from "../capability/types";
 import { findAllNearestProjectConfigDirs, getConfigDirs } from "../config";
@@ -28,6 +28,7 @@ import { pluginUsesClaudeModelDialect } from "../discovery/agent-plugin-format";
 import { listClaudePluginRoots } from "../discovery/helpers";
 import { listOmpExtensionRoots } from "../discovery/omp-extension-roots";
 import {
+	agentDefinitionPaths,
 	createSessionPathGuard,
 	readSessionDefinitionDirectory,
 	realTarget,
@@ -90,11 +91,17 @@ async function loadAgentsFromDir({
 			const filePath = path.join(dir, file.name);
 			const readPath = readDir === dir ? filePath : path.join(readDir, file.name);
 			try {
-				const real = foreignSessionPath ? await fs.realpath(readPath) : readPath;
+				let real = readPath;
 				if (foreignSessionPath) {
-					if (await foreignSessionPath(real)) return null;
-					const sidecar = frontmatterSidecarPath(readPath);
-					if (sidecar && (await foreignSessionPath(await realTarget(sidecar)))) return null;
+					for (const target of agentDefinitionPaths(readPath)) {
+						try {
+							const candidate = await fs.realpath(target);
+							if (await foreignSessionPath(candidate)) return null;
+							if (target === readPath) real = candidate;
+						} catch (error) {
+							if (target === readPath || (!isEnoent(error) && !isEnotdir(error))) throw error;
+						}
+					}
 				}
 				const agent = parseAgent(readPath, await fs.readFile(real, "utf-8"), source, "warn");
 				agent.filePath = filePath;
@@ -145,17 +152,21 @@ export async function discoverAgents(
 	const orderedDirs: AgentDirectory[] = [];
 	const sessionDir = options.sessionDir ? sessionAgentsDir(options.sessionDir) : null;
 	const owned = options.sessionDir ? await readSessionDefinitionDirectory(options.sessionDir) : undefined;
-	if (sessionDir && owned) {
-		const ownAgents = sessionAgentsDir(owned);
-		const readDir = await realTarget(ownAgents);
-		const foreignSessionPath = await createSessionPathGuard(ownAgents);
-		if (!(await foreignSessionPath(readDir, true)))
-			orderedDirs.push({ dir: sessionDir, readDir, source: "session", foreignSessionPath });
+	const foreign = await createSessionPathGuard();
+	async function addScope(dir: string, source: "session" | "project" | "user", ownAgents?: string) {
+		try {
+			const readDir = await realTarget(ownAgents ?? dir);
+			const foreignSessionPath = ownAgents ? await createSessionPathGuard(ownAgents) : foreign;
+			if (!(await foreignSessionPath(readDir, true))) orderedDirs.push({ dir, readDir, source, foreignSessionPath });
+		} catch (error) {
+			logger.warn("Skipping unavailable agent directory", { dir, error });
+		}
 	}
+	if (sessionDir && owned) await addScope(sessionDir, "session", sessionAgentsDir(owned));
 	const project = projectDirs[0];
-	if (project) orderedDirs.push({ dir: project.path, source: "project" });
+	if (project) await addScope(project.path, "project");
 	const user = userDirs[0];
-	if (user) orderedDirs.push({ dir: user.path, source: "user" });
+	if (user) await addScope(user.path, "user");
 
 	// Extension-package agents use the same effective root set as sibling
 	// skills/hooks/tools, threaded whole so explicit roots and mode survive.

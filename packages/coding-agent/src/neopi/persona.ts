@@ -31,7 +31,7 @@
  */
 import * as fs from "node:fs/promises";
 import * as nodePath from "node:path";
-import { getAgentDir, getProjectAgentDir, getProjectDir, withFileLock } from "@oh-my-pi/pi-utils";
+import { getAgentDir, getProjectAgentDir, getProjectDir, isEnoent, withFileLock } from "@oh-my-pi/pi-utils";
 import type { AgentSessionManagerHandle } from "../session/agent-session-handle";
 import {
 	artifactsDirectoryFor,
@@ -225,36 +225,95 @@ export function createPersonaFeature(
 
 	const projectRoot = (location: PersonaLocation | undefined) => getProjectAgentDir(location?.cwd ?? getProjectDir());
 
-	const projectStore = (location: PersonaLocation | undefined) =>
-		new PersonaStore(nodePath.join(projectRoot(location), PERSONA_STATE_FILE));
-
-	async function sessionPersonaFiles(
-		root: string,
-		writing = false,
-	): Promise<{ destination: string; source?: string } | undefined> {
-		const foreign = await createSessionPathGuard(root);
-		const destination = await realTarget(nodePath.join(root, PERSONA_STATE_FILE));
-		if (await foreign(destination)) return;
-		if (writing && (await foreign(await realTarget(`${destination}.bak`)))) return;
-		if (await Bun.file(destination).exists()) return { destination, source: destination };
-		const legacy = await realTarget(nodePath.join(root, LEGACY_PERSONA_STATE_FILE));
-		if (await foreign(legacy)) return;
-		return { destination, source: (await Bun.file(legacy).exists()) ? legacy : undefined };
+	function scopePath(scope: PersonaDefinitionScope, location?: PersonaLocation): string | undefined {
+		if (scope === "global") return store.path;
+		if (scope === "project") return nodePath.join(projectRoot(location), PERSONA_STATE_FILE);
+		return location?.sessionDir ? nodePath.join(location.sessionDir, PERSONA_STATE_FILE) : undefined;
 	}
 
-	const readPersonaFile = async (file?: string): Promise<PersonaState> =>
-		file ? validatePersonaState(await Bun.file(file).json()) : emptyPersonaState();
+	const legacyPath = (target: string) => nodePath.join(nodePath.dirname(target), LEGACY_PERSONA_STATE_FILE);
+
+	// Preserve the scope's declared directory and leaf names while normalizing its containing directory.
+	// This distinguishes the actual owner from a different scope that links to it.
+	async function declaredPath(file: string): Promise<string> {
+		const dir = nodePath.dirname(file);
+		return nodePath.join(await realTarget(nodePath.dirname(dir)), nodePath.basename(dir), nodePath.basename(file));
+	}
+
+	interface PersonaFiles {
+		destination: string;
+		source: string;
+		legacy?: string;
+	}
+
+	async function scopeFiles(
+		scope: PersonaDefinitionScope,
+		location: PersonaLocation | undefined,
+		ownSession?: string,
+		writing = false,
+	): Promise<PersonaFiles | undefined> {
+		const requested = scopePath(scope, location);
+		if (!requested || (scope === "session" && !ownSession)) return;
+		const target = ownSession ? nodePath.join(ownSession, nodePath.basename(requested)) : nodePath.resolve(requested);
+		const foreignSession = await createSessionPathGuard(ownSession);
+		const others = PERSONA_DEFINITION_SCOPES.flatMap(other => {
+			const requested = other !== scope ? scopePath(other, location) : undefined;
+			if (!requested) return [];
+			const path = nodePath.resolve(requested);
+			return [path, legacyPath(path)];
+		});
+		const authorized = async (path: string, real: string): Promise<boolean> => {
+			if (await foreignSession(real)) return false;
+			const aliased = real !== (await declaredPath(path));
+			for (const other of others) {
+				const declared = await declaredPath(other);
+				if (real === declared || real === `${declared}.bak`) return false;
+				if (aliased) {
+					const peer = await realTarget(other);
+					if (real === peer || real === `${peer}.bak`) return false;
+				}
+			}
+			return true;
+		};
+		const destination = await realTarget(target);
+		if (!(await authorized(target, destination))) return;
+		if (writing && !(await authorized(`${target}.bak`, await realTarget(`${destination}.bak`)))) return;
+		if (await Bun.file(destination).exists()) return { destination, source: destination };
+		const legacy = legacyPath(target);
+		const source = await realTarget(legacy);
+		if (!(await authorized(legacy, source))) return;
+		return (await Bun.file(source).exists()) ? { destination, source, legacy } : { destination, source: destination };
+	}
+
+	const peekState = (files?: PersonaFiles): Promise<PersonaState> =>
+		files ? new PersonaStore(files.source).peek(false) : Promise.resolve(emptyPersonaState());
+
+	async function saveState(files: PersonaFiles, state: PersonaState) {
+		await new PersonaStore(files.destination).write(state);
+		if (files.legacy) {
+			await fs.unlink(files.legacy).catch(error => {
+				if (!isEnoent(error)) throw error;
+			});
+			files.legacy = undefined;
+		}
+	}
+
+	const invalidStore = (scope: PersonaDefinitionScope) =>
+		new Error(
+			`The ${scope === "global" ? "User" : scope === "project" ? "Project" : "Session"} persona store resolves into another session's storage or another scope's persona store.`,
+		);
+
+	const readUserState = async (location?: PersonaLocation) => peekState(await scopeFiles("global", location));
 
 	async function readScope(
 		scope: PersonaDefinitionScope,
 		location: PersonaLocation | undefined,
 	): Promise<Record<string, PersonaDefinition>> {
-		if (scope === "global") return (await store.read()).personas;
-		if (scope === "project") return (await projectStore(location).read()).personas;
+		if (scope === "global") return (await readUserState(location)).personas;
+		if (scope === "project") return (await peekState(await scopeFiles(scope, location))).personas;
 		if (location?.sessionDir) {
-			const owned = await readSessionDefinitionDirectory(location.sessionDir);
-			const files = owned ? await sessionPersonaFiles(owned) : undefined;
-			return (await readPersonaFile(files?.source)).personas;
+			const own = await readSessionDefinitionDirectory(location.sessionDir);
+			return (await peekState(await scopeFiles(scope, location, own))).personas;
 		}
 		return { ...(memory.get(location?.sessionId ?? "") ?? {}) };
 	}
@@ -265,24 +324,17 @@ export function createPersonaFeature(
 		personas: Record<string, PersonaDefinition>,
 		location: PersonaLocation | undefined,
 	): Promise<void> {
-		if (scope === "project") {
-			const scoped = projectStore(location);
-			const state = await scoped.read();
+		const write = async (root?: string) => {
+			const files = await scopeFiles(scope, location, root, true);
+			if (!files) throw invalidStore(scope);
+			const state = await peekState(files);
 			state.personas = personas;
-			await scoped.write(state);
-		} else if (location?.sessionDir) {
-			await writeSessionDefinition(
-				location.sessionDir,
-				async root => {
-					const files = await sessionPersonaFiles(root, true);
-					if (!files) throw new Error("The Session persona store resolves into another session's storage.");
-					const state = await readPersonaFile(files.source);
-					state.personas = personas;
-					await new PersonaStore(files.destination).write(state);
-				},
-				location.ensureSessionTranscript,
-			);
-		} else {
+			await saveState(files, state);
+		};
+		if (scope === "project") await write();
+		else if (location?.sessionDir)
+			await writeSessionDefinition(location.sessionDir, write, location.ensureSessionTranscript);
+		else {
 			memory.set(location?.sessionId ?? "", personas);
 		}
 	}
@@ -359,7 +411,7 @@ export function createPersonaFeature(
 
 	async function data(id: string, options?: PersonaScopeOptions): Promise<PersonaData> {
 		const location = { ...options, sessionId: id };
-		const state = await store.read();
+		const state = await readUserState(location);
 		const { name: active } = await selected(state, location);
 		const all = await layers(location);
 		const effective = new Map<string, Resolved>();
@@ -402,9 +454,19 @@ export function createPersonaFeature(
 	 * settling its redirect never overwrites another session's selection or
 	 * definitions. Not reentrant: `fn` must not take it again.
 	 */
-	async function withUserState<T>(fn: (state: PersonaState) => Promise<T>): Promise<T> {
-		await fs.mkdir(nodePath.dirname(store.path), { recursive: true });
-		return withFileLock(store.path, async () => fn(await store.read()));
+	async function withUserState<T>(
+		location: PersonaLocation | undefined,
+		fn: (state: PersonaState, save: () => Promise<void>) => Promise<T>,
+	): Promise<T> {
+		const initial = await scopeFiles("global", location, undefined, true);
+		if (!initial) throw invalidStore("global");
+		await fs.mkdir(nodePath.dirname(initial.destination), { recursive: true });
+		return withFileLock(initial.destination, async () => {
+			const files = await scopeFiles("global", location, undefined, true);
+			if (!files || files.destination !== initial.destination) throw invalidStore("global");
+			const state = await peekState(files);
+			return fn(state, () => saveState(files, state));
+		});
 	}
 
 	async function updateScope(
@@ -413,9 +475,9 @@ export function createPersonaFeature(
 		update: (personas: Record<string, PersonaDefinition>) => void,
 	): Promise<void> {
 		if (scope === "global") {
-			await withUserState(async state => {
+			await withUserState(location, async (state, save) => {
 				update(state.personas);
-				await store.write(state);
+				await save();
 			});
 			return;
 		}
@@ -549,6 +611,7 @@ export function createPersonaFeature(
 	 * from User only, below a deleted Project definition.
 	 */
 	async function persistSelection(
+		save: () => Promise<void>,
 		state: PersonaState,
 		location: SessionPersonaLocation,
 		selection: string | undefined,
@@ -571,7 +634,7 @@ export function createPersonaFeature(
 		)
 			return;
 		select(state, id, selection, source, projectRoot(location));
-		await store.write(state);
+		await save();
 	}
 
 	/**
@@ -758,12 +821,12 @@ export function createPersonaFeature(
 	 */
 	async function settleSelection(state: PersonaState, location: SessionPersonaLocation): Promise<string | undefined> {
 		if (pendingHere(state, location).length === 0) return state.sessionPersonas[location.sessionId];
-		return withUserState(async current => {
+		return withUserState(location, async (current, save) => {
 			const pinned =
 				belowProjectRedirect(current, location) !== undefined ||
 				pinnedAt(current.sessionSources?.[location.sessionId], location);
 			const { name, followedUserRename } = await selected(current, location);
-			await persistSelection(current, location, name, pinned, followedUserRename);
+			await persistSelection(save, current, location, name, pinned, followedUserRename);
 			return name;
 		});
 	}
@@ -772,7 +835,7 @@ export function createPersonaFeature(
 	async function settleBeforeEdit(location: PersonaLocation | undefined): Promise<void> {
 		const sessionId = location?.sessionId;
 		if (!sessionId) return;
-		const state = await store.read();
+		const state = await readUserState(location);
 		if (pendingHere(state, { ...location, sessionId }).length === 0) return;
 		await settleSelection(state, { ...location, sessionId });
 	}
@@ -809,11 +872,11 @@ export function createPersonaFeature(
 		},
 		async use(name, host) {
 			const id = host.sessionId;
-			const definition = await withUserState(async state => {
+			const definition = await withUserState(host, async (state, save) => {
 				const resolved = await required(name, host);
 				await source(resolved.definition, resolved.scope, host);
 				select(state, id, name, sourceOf(resolved, host));
-				await store.write(state);
+				await save();
 				return resolved.definition;
 			});
 			warnings.delete(id);
@@ -825,9 +888,9 @@ export function createPersonaFeature(
 		},
 		async off(host) {
 			const id = host.sessionId;
-			await withUserState(async state => {
+			await withUserState(host, async (state, save) => {
 				select(state, id, undefined, undefined);
-				await store.write(state);
+				await save();
 			});
 			warnings.delete(id);
 			host.invalidatePromptCache();
@@ -836,7 +899,7 @@ export function createPersonaFeature(
 		},
 		async delete(name, host, explicitScope) {
 			const currentId = host.sessionId;
-			const { selection, before, after } = await withUserState(async state => {
+			const { selection, before, after } = await withUserState(host, async (state, save) => {
 				const scope = explicitScope ?? (await required(name, host)).scope;
 				const remaining = scope === "global" ? { ...state.personas } : await readScope(scope, host);
 				if (!Object.hasOwn(remaining, name)) throw new Error(`Unknown persona: ${name}`);
@@ -867,15 +930,15 @@ export function createPersonaFeature(
 						sourceAt(state, host, selection, after, pinned, carryPin),
 						projectRoot(host),
 					);
-					await store.write(state);
+					await save();
 				} else {
 					await writeScope(scope, remaining, host);
 					if (
 						scope === "project" &&
 						redirectProjectDeletions(state, currentId, new Set([name]), projectRoot(host))
 					)
-						await store.write(state);
-					await persistSelection(state, host, selection, pinned, carryPin);
+						await save();
+					await persistSelection(save, state, host, selection, pinned, carryPin);
 				}
 				return { selection, before, after };
 			});
@@ -935,7 +998,7 @@ export function createPersonaFeature(
 			if (!keepSelection && active !== undefined && !Object.hasOwn(personas, active))
 				throw new Error(`Unknown persona: ${active}`);
 			const id = host.sessionId;
-			const { selection, previous, next } = await withUserState(async state => {
+			const { selection, previous, next } = await withUserState(host, async (state, save) => {
 				const { name: previousName, followedUserRename } = await selected(state, host);
 				const wasPinned =
 					pinnedAt(state.sessionSources?.[id], host) || belowProjectRedirect(state, host) !== undefined;
@@ -961,7 +1024,15 @@ export function createPersonaFeature(
 							previous?.scope === "project" &&
 							selection === previousName &&
 							!Object.hasOwn(personas, selection)));
-				const next = await resolveSelection(selection, host, fallback, override);
+				const resolvedNext = await resolveSelection(selection, host, fallback, override);
+				const next =
+					keepSelection &&
+					scope === "project" &&
+					previous?.scope === "project" &&
+					selection !== previousName &&
+					resolvedNext?.scope === "session"
+						? undefined
+						: resolvedNext;
 				// A kept selection that resolved nowhere here was not this save's to clear.
 				if (!next && !(keepSelection && !previous && selection === previousName)) selection = undefined;
 
@@ -984,7 +1055,7 @@ export function createPersonaFeature(
 						sourceAt(state, host, selection, next, pinned, carryPin),
 						projectRoot(host),
 					);
-					await store.write(state);
+					await save();
 				} else {
 					await writeScope(scope, personas, host);
 					if (scope === "project") {
@@ -993,9 +1064,9 @@ export function createPersonaFeature(
 						const deleted = new Set([...removed].filter(([, to]) => to === null).map(([from]) => from));
 						redirectSelections(state, id, renamed, { scope: "project", project });
 						const below = redirectProjectDeletions(state, id, deleted, project);
-						if ((renamed.size > 0 && state.redirects) || below) await store.write(state);
+						if ((renamed.size > 0 && state.redirects) || below) await save();
 					}
-					await persistSelection(state, host, selection, pinned, carryPin);
+					await persistSelection(save, state, host, selection, pinned, carryPin);
 				}
 				return { selection, previous, next };
 			});
@@ -1013,7 +1084,7 @@ export function createPersonaFeature(
 		},
 		async apply(systemPrompt, host) {
 			const id = host.sessionId;
-			const state = await store.read();
+			const state = await readUserState(host);
 			const stored = state.sessionPersonas[id];
 			if (!stored) return undefined;
 			let name = stored;
@@ -1027,7 +1098,7 @@ export function createPersonaFeature(
 					return undefined;
 				}
 				name = settled;
-				const recorded = (settling ? await store.read() : state).sessionSources?.[id];
+				const recorded = (settling ? await readUserState(host) : state).sessionSources?.[id];
 				const pinned = pinnedAt(recorded, host);
 				const resolved = await resolveSelection(name, host, pinned);
 				if (!resolved) throw new Error("selected persona no longer exists");
@@ -1035,9 +1106,9 @@ export function createPersonaFeature(
 				const keepPin = recorded?.pinned === true && !pinned;
 				if (!keepPin && !sameSource(sourceOf(resolved, host, pinned), recorded))
 					// Record where the selection resolves now, so later redirects know what this session used.
-					await withUserState(async current => {
+					await withUserState(host, async (current, save) => {
 						if (current.sessionPersonas[id] === name && pendingHere(current, host).length === 0)
-							await persistSelection(current, host, name, pinnedAt(current.sessionSources?.[id], host));
+							await persistSelection(save, current, host, name, pinnedAt(current.sessionSources?.[id], host));
 					});
 				const { definition } = resolved;
 				const text = await source(definition, resolved.scope, host);

@@ -68,6 +68,8 @@ Each store is schema-v1 JSON written atomically with a `.bak` of the previous fi
 
 Only definitions owned by the selected scope are listed; use `y`, switch scope, then use `p` to copy a definition. A file-backed definition copied to another scope becomes inline text so the copy keeps its original instructions. Each layer has its own `neopi-persona.json`: the user agent directory, the project's `.omp` directory, or the session's own artifacts directory. Saving a Session persona before the first turn creates its transcript first. Relative file sources resolve in that layer's directory. A session configured not to save a transcript can keep inline Session definitions in memory but has no directory for file sources. A same-name definition resolves Session, then Project, then User.
 
+Persona stores cannot point into another scope's store or another conversation's artifacts. Links to unrelated dotfiles are allowed. Browsing leaves legacy `omomp-persona.json` files in place; writing that scope adopts `neopi-persona.json`.
+
 Enter edits, Space selects a persona for the current session (again to turn it off), Delete twice removes the highlighted definition, `s` saves, and Esc closes (confirming unsaved changes). A definition-only save leaves the selection alone; seeing the active name in the editor isn't a new selection. A persona has a mode (replace, prepend, append, or literal-substitute), inline text or a file source, and an inherit-to-tasks flag.
 
 When a User or Project persona is renamed, other sessions resolve their selection at their live location the next time they apply it. Project renames don't change selections in a different project, and a Session definition that shadows the old name stays selected.

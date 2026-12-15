@@ -267,11 +267,13 @@ export function createAgentsHubDeps(
 			const discovery = await discover();
 			lastDirs = scopeDirs(discovery);
 			lastRealDirs = Object.fromEntries(
-				await Promise.all(
-					SCOPES.flatMap(scope =>
-						lastDirs[scope] ? [realTarget(lastDirs[scope]!).then(real => [scope, real] as const)] : [],
-					),
-				),
+				(
+					await Promise.allSettled(
+						SCOPES.flatMap(scope =>
+							lastDirs[scope] ? [realTarget(lastDirs[scope]!).then(real => [scope, real] as const)] : [],
+						),
+					)
+				).flatMap(result => (result.status === "fulfilled" ? [result.value] : [])),
 			);
 			const effective = new Map(discovery.agents.map(agent => [agent.name, agent]));
 			// Every candidate in precedence order, then bundled definitions, so a hidden definition stays editable.

@@ -172,6 +172,72 @@ describe("NeoPi personas", () => {
 			expect(await personas.apply(BASE, h)).toEqual(["PROJECT"]);
 		});
 
+		it.each([
+			["session", "project"],
+			["project", "session"],
+			["global", "project"],
+			["project", "global"],
+		] as const)("refuses the %s persona alias but preserves the owning %s store", async (scope, owner) => {
+			const cwd = path.join(dir, "repo");
+			const h = await savedScope("owner", cwd);
+			const user = path.join(dir, "neopi-persona.json");
+			const project = path.join(cwd, ".omp", "neopi-persona.json");
+			const foreign = await savedScope("foreign", path.join(dir, "elsewhere"));
+			const target =
+				owner === "session"
+					? path.join(foreign.sessionDir, "neopi-persona.json")
+					: owner === "global"
+						? user
+						: project;
+			await new PersonaStore(target).write({
+				schemaVersion: 1,
+				personas: { private: inline("Private") },
+				sessionPersonas: {},
+			});
+			if (scope === "project" && owner === "session") {
+				await fs.mkdir(cwd);
+				await fs.symlink(foreign.sessionDir, path.dirname(project));
+			} else {
+				const link =
+					scope === "global"
+						? user
+						: scope === "project"
+							? project
+							: path.join(h.sessionDir, "neopi-persona.json");
+				await fs.mkdir(path.dirname(link), { recursive: true });
+				await fs.symlink(target, link);
+			}
+			const personas = createPersonaFeature(new PersonaStore(user), () => dir);
+			expect((await personas.data(h.sessionId, { ...h, scope })).items).toEqual([]);
+			await expect(personas.create("edit", inline("New"), { ...h, scope })).rejects.toThrow(
+				/another session|another scope/,
+			);
+			expect((await new PersonaStore(target).peek()).personas).toEqual({ private: inline("Private") });
+			const ownerLocation = owner === "session" ? foreign : h;
+			expect(
+				(await personas.data(ownerLocation.sessionId, { ...ownerLocation, scope: owner })).items.map(
+					item => item.name,
+				),
+			).toEqual(["private"]);
+			await personas.edit("private", inline("Owner edit"), { ...ownerLocation, scope: owner });
+			expect((await new PersonaStore(target).peek()).personas).toEqual({ private: inline("Owner edit") });
+		});
+
+		it("browses User Persona without migrating a legacy Project store until a write", async () => {
+			const cwd = path.join(dir, "repo");
+			const project = path.join(cwd, ".omp", "neopi-persona.json");
+			const legacy = path.join(cwd, ".omp", "omomp-persona.json");
+			const content = JSON.stringify({ schemaVersion: 1, personas: { old: inline("Legacy") }, sessionPersonas: {} });
+			await Bun.write(legacy, content);
+			const doc = await loadPersonaConfigDoc("persona", "s1", undefined, { cwd, scope: "global" });
+			expect(doc.entries).toEqual([]);
+			expect(await Bun.file(legacy).text()).toBe(content);
+			expect(await Bun.file(project).exists()).toBe(false);
+			await personaFeature().edit("old", inline("Edited"), { cwd, scope: "project" });
+			expect(await Bun.file(legacy).exists()).toBe(false);
+			expect((await new PersonaStore(project).peek()).personas.old).toEqual(inline("Edited"));
+		});
+
 		it("creates, lists and edits transcript-less Session definitions without leaking across scopes", async () => {
 			const cwd = path.join(dir, "repo");
 			const manager = SessionManager.inMemory(cwd);
@@ -489,6 +555,21 @@ describe("NeoPi personas", () => {
 				await other.saveAll({ u: inline("USER") }, new Map([["old", "u"]]), undefined, host("a"));
 
 				expect(await personas.apply(BASE, b)).toBeUndefined();
+				expect((await stored()).sessionPersonas).toEqual({});
+			});
+
+			it("clears the editing session's selected Project rename when Session shadows its new name", async () => {
+				const cwd = path.join(dir, "repo");
+				const h = await savedScope("editor", cwd);
+				const personas = createPersonaFeature(new PersonaStore(statePath()), () => dir);
+				await personas.create("old", inline("PROJECT"), { ...h, scope: "project" });
+				await personas.use("old", h);
+				await personas.create("p", inline("SESSION P"), { ...h, scope: "session" });
+				await personas.saveAll({ p: inline("PROJECT") }, new Map([["old", "p"]]), undefined, h, {
+					scope: "project",
+					keepSelection: true,
+				});
+				expect(await personas.apply(BASE, h)).toBeUndefined();
 				expect((await stored()).sessionPersonas).toEqual({});
 			});
 

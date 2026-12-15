@@ -1,7 +1,14 @@
 import * as syncFs from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { getSessionsDir, isEnoent, isEnotdir, resolveEquivalentPath, withFileLock } from "@oh-my-pi/pi-utils";
+import {
+	frontmatterSidecarPath,
+	getSessionsDir,
+	isEnoent,
+	isEnotdir,
+	resolveEquivalentPath,
+	withFileLock,
+} from "@oh-my-pi/pi-utils";
 import { LEGACY_PERSONA_STATE_FILE, PERSONA_STATE_FILE, validatePersonaState } from "../neopi/persona-state";
 import { readSessionHeaderIdSync } from "./session-header-id";
 import { readSessionHeaderId } from "./session-loader";
@@ -93,6 +100,26 @@ function isForeignSessionPathSync(real: string, ownRoot: string, sessionsRoot: s
 	return false;
 }
 
+/** Files whose contents can contribute to one agent definition. */
+export function* agentDefinitionPaths(file: string): Iterable<string> {
+	yield file;
+	const sidecar = frontmatterSidecarPath(file);
+	if (sidecar) yield sidecar;
+}
+
+function isOwnedAgentDefinition(file: string, ownRoot: string, sessionsRoot: string): boolean {
+	for (const target of agentDefinitionPaths(file)) {
+		try {
+			const real = syncFs.realpathSync(target);
+			if (isForeignSessionPathSync(real, ownRoot, sessionsRoot)) return false;
+			if (target === file && !syncFs.statSync(real).isFile()) return false;
+		} catch (error) {
+			if (target === file || !isAbsent(error)) return false;
+		}
+	}
+	return true;
+}
+
 /** Explicit definitions count as content for both draft cleanup and resume. */
 export function hasSessionDefinitions(sessionFile: string): boolean {
 	const artifacts = artifactsDirectoryFor(sessionFile);
@@ -115,23 +142,22 @@ export function hasSessionDefinitions(sessionFile: string): boolean {
 	}
 	const sessionsRoot = resolveEquivalentPath(getSessionsDir(), { throughMissing: true });
 	try {
-		const agents = syncFs.realpathSync(path.join(root, "agents"));
+		const ownAgents = path.join(root, "agents");
+		const agents = syncFs.realpathSync(ownAgents);
 		if (
-			!isForeignSessionPathSync(agents, root, sessionsRoot, true) &&
-			syncFs.readdirSync(agents, { withFileTypes: true }).some(entry => {
-				if (!entry.name.endsWith(".md")) return false;
-				if (entry.isFile()) return true;
-				if (!entry.isSymbolicLink()) return false;
-				const file = path.join(agents, entry.name);
-				return (
-					syncFs.statSync(file, { throwIfNoEntry: false })?.isFile() &&
-					!isForeignSessionPathSync(syncFs.realpathSync(file), root, sessionsRoot)
-				);
-			})
+			!isForeignSessionPathSync(agents, ownAgents, sessionsRoot, true) &&
+			syncFs
+				.readdirSync(agents, { withFileTypes: true })
+				.some(
+					entry =>
+						entry.name.endsWith(".md") &&
+						(entry.isFile() || entry.isSymbolicLink()) &&
+						isOwnedAgentDefinition(path.join(agents, entry.name), ownAgents, sessionsRoot),
+				)
 		)
 			return true;
 	} catch (error) {
-		if (!isAbsent(error)) throw error;
+		if (!isAbsent(error) && (error as NodeJS.ErrnoException).code !== "ELOOP") throw error;
 	}
 	for (const name of [PERSONA_STATE_FILE, LEGACY_PERSONA_STATE_FILE]) {
 		try {

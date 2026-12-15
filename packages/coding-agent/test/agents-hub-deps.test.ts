@@ -2,11 +2,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { getAgentDir, getSessionsDir, setAgentDir } from "@oh-my-pi/pi-utils";
+import { frontmatterSidecarPath, getAgentDir, getSessionsDir, setAgentDir } from "@oh-my-pi/pi-utils";
 import { ModelRegistry } from "../src/config/model-registry";
 import { Settings } from "../src/config/settings";
 import { createAgentsHubDeps } from "../src/modes/agents-hub-deps";
-import { listSessionsForPicker } from "../src/session/session-listing";
+import { findMostRecentNonEmptySession, listSessionsForPicker } from "../src/session/session-listing";
 import { SessionManager } from "../src/session/session-manager";
 import { FileSessionStorage } from "../src/session/session-storage";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
@@ -301,9 +301,11 @@ describe("agents hub scoped definitions", () => {
 			const theirs = path.join(otherAgents, "dev.md");
 			await Bun.write(theirs, definition("dev"));
 			const link = path.join(f.projectAgents, "dev.md");
-			await fs.symlink(theirs, link);
+			await Bun.write(link, definition("dev"));
 			const dev = (await f.deps.loadAgents()).find(agent => agent.name === "dev")!;
-			expect(dev.scope).toBe("project");
+			await fs.unlink(link);
+			await fs.symlink(theirs, link);
+			expect((await f.deps.loadAgents()).some(agent => agent.filePath === link)).toBe(false);
 			await expect(f.deps.saveDefinition("project", { ...dev, systemPrompt: "Changed." }, dev)).rejects.toThrow(
 				/another session's storage/,
 			);
@@ -351,9 +353,17 @@ describe("agents hub scoped definitions", () => {
 		const original = await Bun.file(saved).text();
 
 		const link = path.join(a.projectAgents, "dev.md");
-		await fs.symlink(saved, link);
+		await Bun.write(link, definition("dev"));
 		const dev = (await a.deps.loadAgents()).find(agent => agent.name === "dev")!;
-		expect(dev.scope).toBe("project");
+		await fs.unlink(link);
+		await fs.symlink(saved, link);
+		const userLink = path.join(getAgentDir(), "agents", `foreign-${Bun.randomUUIDv7()}.md`);
+		cleanup.push(userLink);
+		await fs.mkdir(path.dirname(userLink), { recursive: true });
+		await fs.symlink(saved, userLink);
+		expect((await a.deps.loadAgents()).some(agent => agent.filePath === link || agent.filePath === userLink)).toBe(
+			false,
+		);
 		await expect(a.deps.saveDefinition("project", { ...dev, systemPrompt: "Changed." }, dev)).rejects.toThrow(
 			/another session's storage/,
 		);
@@ -361,6 +371,46 @@ describe("agents hub scoped definitions", () => {
 		await expect(a.deps.assertDefinitionWritable(link)).rejects.toThrow(/another session's storage/);
 		expect(await exists(`${a.artifacts}.jsonl`)).toBe(false);
 		expect(await Bun.file(saved).text()).toBe(original);
+		a.deps.dispose?.();
+		b.deps.dispose?.();
+	});
+
+	it("keeps Project, User and bundled discovery when the Session agents link is broken", async () => {
+		const f = await fixture();
+		await f.owner!.ensureOnDisk();
+		await fs.mkdir(f.artifacts, { recursive: true });
+		await fs.symlink(f.sessionAgents, f.sessionAgents);
+		const userDir = path.join(getAgentDir(), "agents");
+		const userFile = path.join(userDir, `scope-user-${Bun.randomUUIDv7()}.md`);
+		cleanup.push(userFile);
+		await Bun.write(userFile, definition("scope-user"));
+		await Bun.write(path.join(f.projectAgents, "project-only.md"), definition("project-only"));
+		const agents = await f.deps.loadAgents();
+		expect(agents.some(agent => agent.scope === "session")).toBe(false);
+		expect(agents.some(agent => agent.name === "project-only" && agent.scope === "project")).toBe(true);
+		expect(agents.some(agent => agent.name === "scope-user" && agent.scope === "user")).toBe(true);
+		expect(agents.some(agent => agent.source === "bundled")).toBe(true);
+		f.deps.dispose?.();
+	});
+
+	it("excludes foreign agent sidecars from scoped discovery and definition-only resume", async () => {
+		const a = await fixture();
+		const b = await fixture({ root: a.root, sessionsDir: path.join(a.root, "sessions-b") });
+		const file = a.owner!.getSessionFile()!;
+		await a.owner!.ensureOnDisk();
+		await b.owner!.ensureOnDisk();
+		const foreign = path.join(b.artifacts, "foreign.toml");
+		await Bun.write(foreign, 'name = "foreign"\ndescription = "Private"\n');
+		const userFile = path.join(getAgentDir(), "agents", `sidecar-${Bun.randomUUIDv7()}.md`);
+		const files = [path.join(a.sessionAgents, "sidecar.md"), path.join(a.projectAgents, "sidecar.md"), userFile];
+		cleanup.push(userFile, frontmatterSidecarPath(userFile)!);
+		for (const target of files) {
+			await Bun.write(target, definition("sidecar"));
+			await fs.symlink(foreign, frontmatterSidecarPath(target)!);
+		}
+		expect((await a.deps.loadAgents()).some(agent => agent.filePath && files.includes(agent.filePath))).toBe(false);
+		await a.owner!.close();
+		expect(await findMostRecentNonEmptySession(path.dirname(file))).toBeNull();
 		a.deps.dispose?.();
 		b.deps.dispose?.();
 	});
@@ -794,9 +844,10 @@ describe("agents hub scoped definitions", () => {
 		await fs.symlink(dotfile, path.join(otherAgents, "dot.md"));
 		await fs.rm(f.projectAgents, { recursive: true });
 		await fs.symlink(otherAgents, f.projectAgents);
-		const dot = (await f.deps.loadAgents()).find(agent => agent.name === "dot")!;
-		expect(dot.scope).toBe("project");
-		await expect(f.deps.deleteDefinition!(dot)).rejects.toThrow(/another session's storage/);
+		expect((await f.deps.loadAgents()).some(agent => agent.name === "dot")).toBe(false);
+		await expect(f.deps.assertDefinitionWritable(path.join(f.projectAgents, "dot.md"))).rejects.toThrow(
+			/another session's storage/,
+		);
 		expect(await exists(path.join(otherAgents, "dot.md"))).toBe(true);
 		f.deps.dispose?.();
 	});
