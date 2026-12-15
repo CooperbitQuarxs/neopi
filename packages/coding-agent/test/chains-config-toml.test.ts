@@ -231,6 +231,10 @@ describe("CHAINS.toml sibling", () => {
 
 	it("reserves active .yml names during sibling fallback and restores the selected chain on repair", async () => {
 		const preferred = path.join(project, "CHAINS.yml");
+		await Bun.write(
+			path.join(agentDir, "CHAINS.toml"),
+			'[[chains]]\nname="Polish"\nsteps=[{name="s",prompt="wrong owner"}]\n',
+		);
 		const good =
 			"chains:\n  - name: Polish\n    steps: [{name: s, prompt: active}]\n  - name: Polish (migrated)\n    steps: [{name: s, prompt: reserved}]\n";
 		const broken = good + "  - name: Broken\n";
@@ -248,6 +252,11 @@ describe("CHAINS.toml sibling", () => {
 		const partial = await discoverChains(project, agentDir);
 		expect(partial.chains.find(chain => chain.name === selected)).toBeUndefined();
 		expect(partial.chains.find(chain => chain.name === "Other")?.steps[0]?.prompt).toBe("usable");
+		expect(await migrateChains(project, agentDir)).toContain("no valid steps");
+		expect((await discoverChains(project, agentDir)).chains.find(chain => chain.name === selected)).toBeUndefined();
+		expect(
+			(await discoverChains(root, agentDir)).chains.find(chain => chain.name === selected)?.steps[0]?.prompt,
+		).toBe("wrong owner");
 		await Bun.write(preferred, good);
 		await migrateChains(project, agentDir);
 		const repaired = await discoverChains(project, agentDir);
@@ -256,6 +265,44 @@ describe("CHAINS.toml sibling", () => {
 		expect(repaired.chains.find(chain => chain.name === "Polish (migrated) 2")?.steps[0]?.prompt).toBe("sibling");
 		expect(await migrateChains(project, agentDir)).toBeUndefined();
 	});
+
+	it.each([false, true])(
+		"keeps canonical edits on preferred recovery (broken secondary: %s)",
+		async brokenSecondary => {
+			const file = path.join(project, "CHAINS.toml");
+			const legacy = path.join(project, "CHAINS.yml");
+			await Bun.write(
+				path.join(agentDir, "CHAINS.toml"),
+				'[[chains]]\nname="Polish"\nsteps=[{name="s",prompt="wrong owner"}]\n',
+			);
+			const good = "chains:\n  - name: Polish\n    steps: [{name: s, prompt: preferred}]\n";
+			await Bun.write(legacy, good + "  - name: Broken\n");
+			expect(await migrateChains(project, agentDir)).toContain("no valid steps");
+			expect((await discoverChains(project, agentDir)).chains).toEqual([]);
+			expect(await Bun.file(file).exists()).toBe(false);
+			await saveChainsConfigFile(file, { chains: [{ name: "Polish", steps: [{ name: "s", prompt: "edited" }] }] });
+			expect((await discoverChains(project, agentDir)).chains[0]?.steps[0]?.prompt).toBe("edited");
+			const secondary = path.join(project, "CHAINS.yaml");
+			if (brokenSecondary) await Bun.write(secondary, "chains: [");
+			await Bun.write(legacy, good);
+			await migrateChains(project, agentDir);
+			const recovered = await discoverChains(project, agentDir);
+			expect(recovered.chains.map(c => [c.name, c.steps[0]?.prompt])).toEqual([
+				["Polish", "edited"],
+				["Polish (migrated)", "preferred"],
+			]);
+			if (brokenSecondary) expect(await migrateChains(project, agentDir)).toContain("import failed");
+			else expect(await migrateChains(project, agentDir)).toBeUndefined();
+			await saveChainsConfigFile(file, { chains: [] });
+			expect((await discoverChains(project, agentDir)).chains[0]?.steps[0]?.prompt).toBe("wrong owner");
+			if (brokenSecondary) {
+				await Bun.write(secondary, "chains: [{name: Other, steps: [{name: s, prompt: fixed}]}]\n");
+				await migrateChains(project, agentDir);
+				expect(await migrateChains(project, agentDir)).toBeUndefined();
+				expect((await discoverChains(project, agentDir)).chains.map(c => c.name)).toEqual(["Polish", "Other"]);
+			}
+		},
+	);
 
 	it.each([false, true])("imports unknown tools losslessly with an existing TOML sibling: %s", async existing => {
 		const file = path.join(project, "CHAINS.toml");

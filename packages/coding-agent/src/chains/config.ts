@@ -171,6 +171,18 @@ export async function discoverChains(cwd: string, agentDir?: string, sessionDir?
 	const chains = new Map<string, ChainConfig>();
 	const warnings: string[] = [];
 	for (const file of paths) {
+		// Only canonical migration metadata participates in discovery. A pending Project
+		// selection must not fall through to a lower owner while its source awaits repair.
+		if (file !== sessionFile) {
+			try {
+				const marker = await readFile(`${file}.imported`, true);
+				if (marker && marker !== IMPORTED) {
+					for (const name of pendingImportNames(marker, file)) chains.delete(name);
+				}
+			} catch (error) {
+				warnings.push(`${file}.imported: ${String(error)}`);
+			}
+		}
 		let doc: ChainsConfigDoc;
 		try {
 			const source = await readFile(file, file !== sessionFile);
@@ -355,6 +367,15 @@ interface ChainImport {
 }
 
 const IMPORTED = "chains-v1\n";
+const PENDING = "chains-v1-pending\n";
+
+function pendingImportNames(marker: string, file: string): string[] {
+	if (marker.startsWith(PENDING)) {
+		const names: unknown = JSON.parse(marker.slice(PENDING.length));
+		if (Array.isArray(names) && names.every(name => typeof name === "string")) return names;
+	}
+	throw new Error(`Unexpected chain import record: ${file}.imported`);
+}
 
 /** A rejected .yml may still have supplied running chains. Protect those names until repair,
  * without importing a lossy projection or treating the failed source as complete. */
@@ -376,11 +397,31 @@ async function pendingPreferredNames(directory: string): Promise<Set<string>> {
 	return names;
 }
 
+/** Publish a retryable mask, not a completion record. Canonical rows at this owner
+ * and narrower owners still win. Never overwrite a completed or unrecognized record. */
+async function maskPendingPreferred(file: string): Promise<void> {
+	const target = await checkOwner(file);
+	await withFileLock(target, async () => {
+		if ((await checkOwner(file)) !== target) throw new Error(`Chain import directory changed: ${file}`);
+		const markerFile = `${target}.imported`;
+		const marker = await readFile(markerFile, true);
+		if (marker === IMPORTED) return;
+		if (marker !== undefined) pendingImportNames(marker, target);
+		// Before migration, even a malformed TOML owner already shadowed its YAML.
+		// Only an existing pending record proves that TOML was created during fallback.
+		if (marker === undefined && (await readFile(target)) !== undefined) return;
+		const names = await pendingPreferredNames(path.dirname(target));
+		if (!names.size) return;
+		const content = PENDING + JSON.stringify([...names]);
+		if (marker !== content) await writeFileAtomically(markerFile, content, { noReplace: marker === undefined });
+	});
+}
+
 /** A completion record survives intentional deletion of the last chain or the entire TOML file. */
 async function planImport(file: string, filenames: readonly string[]): Promise<ChainImport | undefined> {
 	const marker = await readFile(`${file}.imported`, true);
 	if (marker === IMPORTED) return;
-	if (marker !== undefined) throw new Error(`Unexpected chain import record: ${file}.imported`);
+	if (marker !== undefined) pendingImportNames(marker, file);
 	const directory = path.dirname(file);
 	const inputs: Record<string, unknown>[] = [];
 	for (const filename of filenames) {
@@ -471,7 +512,22 @@ export async function migrateChains(cwd: string, agentDir: string): Promise<stri
 				throw new Error(`${file} changed during chain migration. Restart to retry.`);
 			if (content !== source) await writeFileAtomically(target, content, { noReplace: source === undefined });
 			const marker = filenames.length === 1 ? path.join(path.dirname(target), filenames[0]!) : target;
-			await writeFileAtomically(`${marker}.imported`, IMPORTED, { noReplace: true });
+			const record = `${marker}.imported`;
+			const previous = await readFile(record, true);
+			if (previous !== undefined) {
+				if (marker !== target) throw new Error(`Unexpected chain import record: ${record}`);
+				pendingImportNames(previous, target);
+			}
+			await writeFileAtomically(record, IMPORTED, { noReplace: previous === undefined });
+			if (filenames.length === 1 && filenames[0] === "CHAINS.yml") {
+				// The preferred file recovered while the other sibling is still broken.
+				// Release its mask without marking the whole directory complete.
+				const ownerRecord = `${target}.imported`;
+				const pending = await readFile(ownerRecord, true);
+				if (pending !== undefined && pendingImportNames(pending, target).length) {
+					await writeFileAtomically(ownerRecord, PENDING + "[]");
+				}
+			}
 			notices.push(`${target}: ${count} imported${renamed.length ? ` (renamed: ${renamed.join(", ")})` : ""}`);
 		});
 	}
@@ -487,6 +543,13 @@ export async function migrateChains(cwd: string, agentDir: string): Promise<stri
 					if (single) await publish(file, [filename], single);
 				} catch (error) {
 					failures.push(`${path.join(path.dirname(file), filename)}: ${String(error)}`);
+					if (filename === "CHAINS.yml") {
+						try {
+							await maskPendingPreferred(file);
+						} catch (maskError) {
+							failures.push(`${file}: ${String(maskError)}`);
+						}
+					}
 				}
 			}
 			continue;
