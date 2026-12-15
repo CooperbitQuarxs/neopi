@@ -51,10 +51,10 @@ if (isProcessEntry || !Bun.isMainThread) {
 	const updateArgv = recoveryArgv(argv);
 	if (Bun.isMainThread && argv.length === 1 && argv[0] === "--definition-layout-version") {
 		process.stdout.write(`${DEFINITION_LAYOUT}\n`);
-	} else if (Bun.isMainThread && argv.length === 2 && argv[0] === "--check-definition-layout") {
+	} else if (Bun.isMainThread && argv.length === 1 && argv[0] === "--rollback-nightly") {
 		const updater: typeof Updater = require("./cli/neopi-updater");
-		updater.checkLocalDefinitionLayout(argv[1]!).then(
-			() => process.stdout.write("compatible\n"),
+		updater.rollbackNightly().then(
+			() => process.stdout.write("restored\n"),
 			error => {
 				process.stderr.write(`Error: ${error instanceof Error ? error.message : String(error)}\n`);
 				process.exitCode = 1;

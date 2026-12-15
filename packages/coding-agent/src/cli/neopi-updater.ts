@@ -15,17 +15,41 @@ import {
 } from "./update-config";
 import {
 	checkDefinitionLayout,
+	claimDefinitionLayout,
 	installRelease,
 	recoverPendingUpdate,
 	type ReleaseAsset,
 	withUpdateLock,
 } from "./update-install";
 
-/** Shared by the source installer and the standalone nightly rollback helper. */
-export async function checkLocalDefinitionLayout(candidate: string): Promise<void> {
+/** The compatibility decision must not escape the floor publication guard. */
+export async function replaceLocalBinary(candidate: string, target: string, backup?: string): Promise<void> {
 	const agentDir = getAgentDir();
+	const base = getBaseConfigRoot();
 	await using isolated = await fs.mkdtempDisposable(path.join(os.tmpdir(), "npi-layout-probe-"));
-	await checkDefinitionLayout(path.resolve(candidate), agentDir, isolated.path, getBaseConfigRoot());
+	await using _publication = await claimDefinitionLayout(agentDir, base);
+	await checkDefinitionLayout(path.resolve(candidate), agentDir, isolated.path, base);
+	if (backup) {
+		const pinned = path.join(path.dirname(candidate), "current");
+		await fs.link(target, pinned);
+		await fs.rename(pinned, backup);
+	}
+	await fs.rename(candidate, target);
+}
+
+/** Pin the previous inode beside the nightly so an install cannot change the
+ * candidate between the probe and the rename. Never accept a caller's path. */
+export async function rollbackNightly(): Promise<void> {
+	const target = path.join(os.homedir(), ".local/lib/npi-nightly/npi");
+	await using slot = await fs.mkdtempDisposable(`${target}.rollback-`);
+	const candidate = path.join(slot.path, "candidate");
+	await fs.link(`${target}.previous`, candidate);
+	const [previous, current] = await Promise.all([fs.lstat(candidate), fs.lstat(target)]);
+	if (!previous.isFile() || !current.isFile() || !(previous.mode & 0o111))
+		throw new Error("Nightly rollback requires regular executable images.");
+	if (previous.dev === current.dev && previous.ino === current.ino)
+		throw new Error("Already running the previous build.");
+	await replaceLocalBinary(candidate, target, `${target}.rolled-back`);
 }
 
 export type UpdateChannel = "stable" | "nightly";

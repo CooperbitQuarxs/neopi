@@ -537,8 +537,8 @@ async function recoverTransactions(target: string): Promise<string[]> {
 	return messages;
 }
 
-async function claimUpdateLock(target: string): Promise<() => Promise<void>> {
-	const directory = `${target}.update-lock`;
+// Native-free owner protocol shared by recovery and definition-floor publication.
+async function claimDirectory(directory: string, purpose: string): Promise<() => Promise<void>> {
 	for (;;) {
 		try {
 			await fs.mkdir(directory, { mode: 0o700 });
@@ -547,19 +547,21 @@ async function claimUpdateLock(target: string): Promise<() => Promise<void>> {
 			if (!hasCode(error, "EEXIST")) throw error;
 		}
 		const stat = await fs.lstat(directory);
-		if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error(`Unsafe updater lock: ${directory}`);
+		if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error(`Unsafe ${purpose} lock: ${directory}`);
 		const entries = await fs.readdir(directory);
 		const owner = entries.length === 1 ? /^(\d+)-[a-f0-9-]+\.owner$/.exec(entries[0]!) : null;
 		// Never infer staleness from age. PID reuse/EPERM means busy. An empty or
 		// malformed lock (e.g. death between mkdir and owner creation) needs manual
 		// removal only after confirming no updater is running; guessing is unsafe.
 		if (!owner)
-			throw new Error(`Incomplete updater lock ${directory}; remove it only after confirming no updater is running`);
+			throw new Error(
+				`Incomplete ${purpose} lock ${directory}; remove it only after confirming no owner is running`,
+			);
 		const pid = Number(owner[1]);
-		if (!Number.isSafeInteger(pid) || pid <= 0) throw new Error(`Invalid updater lock owner: ${directory}`);
+		if (!Number.isSafeInteger(pid) || pid <= 0) throw new Error(`Invalid ${purpose} lock owner: ${directory}`);
 		try {
 			process.kill(pid, 0);
-			throw new Error(`Another updater (PID ${pid}) owns ${directory}`);
+			throw new Error(`Another ${purpose} operation (PID ${pid}) owns ${directory}; retry after it finishes`);
 		} catch (error) {
 			if (!hasCode(error, "ESRCH")) throw error;
 		}
@@ -571,7 +573,7 @@ async function claimUpdateLock(target: string): Promise<() => Promise<void>> {
 			await fs.rmdir(directory);
 		} catch (error) {
 			if (!hasCode(error, "ENOENT")) throw error;
-			throw new Error(`Updater lock changed while reclaiming it; retry: ${directory}`, { cause: error });
+			throw new Error(`${purpose} lock changed while reclaiming it; retry: ${directory}`, { cause: error });
 		}
 	}
 	const owner = path.join(directory, `${process.pid}-${crypto.randomUUID()}.owner`);
@@ -590,6 +592,37 @@ async function claimUpdateLock(target: string): Promise<() => Promise<void>> {
 		await fs.unlink(owner);
 		await fs.rmdir(directory);
 	};
+}
+
+/** One namespace for the default and all named profiles, including ones not
+ * created yet. An explicit external agent directory also guards its own floor.
+ * Only first publication and the final compatibility check/swap participate. */
+export async function claimDefinitionLayout(agentDir: string, baseConfigRoot?: string): Promise<AsyncDisposable> {
+	const agent = path.resolve(agentDir);
+	const parent = path.dirname(agent);
+	const profiles = path.dirname(parent);
+	const root =
+		path.basename(agent) !== "agent"
+			? agent
+			: path.basename(profiles) === "profiles"
+				? path.dirname(profiles)
+				: parent;
+	const roots = new Set([root]);
+	if (baseConfigRoot) roots.add(path.resolve(baseConfigRoot));
+	const releases: Array<() => Promise<void>> = [];
+	const release = async () => {
+		await Promise.all(releases.map(unlock => unlock()));
+	};
+	try {
+		for (const dir of roots) {
+			await fs.mkdir(dir, { recursive: true, mode: 0o700 });
+			releases.push(await claimDirectory(path.join(dir, ".definition-layout-lock"), "definition layout"));
+		}
+		return { [Symbol.asyncDispose]: release };
+	} catch (error) {
+		await release();
+		throw error;
+	}
 }
 
 /** Lightweight recovery entry: target may be missing between Windows renames. */
@@ -615,7 +648,7 @@ export async function withUpdateLock<T>(
 	onRecovered?: (messages: string[]) => void,
 ): Promise<T> {
 	const target = await canonicalTarget(executablePath);
-	const releaseDirectoryLock = await claimUpdateLock(target);
+	const releaseDirectoryLock = await claimDirectory(`${target}.update-lock`, "updater");
 	try {
 		const recovered = await recoverTransactions(target);
 		onRecovered?.(recovered);
@@ -663,6 +696,7 @@ export async function installRelease(release: InstallRelease, options: InstallOp
 				}
 			: {}),
 	};
+	let publication: AsyncDisposable | undefined;
 	try {
 		await saveTransaction(directory, transaction);
 		if (transaction.windows) {
@@ -692,7 +726,10 @@ export async function installRelease(release: InstallRelease, options: InstallOp
 		const home = path.join(directory, "home");
 		await fs.mkdir(home, { mode: 0o700 });
 		await probeVersion(staged, release, home);
-		if (options.agentDir) await checkDefinitionLayout(staged, options.agentDir, home, options.baseConfigRoot);
+		if (options.agentDir) {
+			publication = await claimDefinitionLayout(options.agentDir, options.baseConfigRoot);
+			await checkDefinitionLayout(staged, options.agentDir, home, options.baseConfigRoot);
+		}
 		if (
 			(await canonicalTarget(target)) !== target ||
 			!sameFile(originalStat, await regularFile(target)) ||
@@ -749,5 +786,7 @@ export async function installRelease(release: InstallRelease, options: InstallOp
 			);
 		}
 		throw error;
+	} finally {
+		await publication?.[Symbol.asyncDispose]();
 	}
 }

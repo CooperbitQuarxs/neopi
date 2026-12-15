@@ -430,8 +430,15 @@ export function createPersonaFeature(
 		const scopeRoot = fileRoot(scope, location);
 		const root = scope === "session" ? await readSessionDefinitionDirectory(scopeRoot) : await fs.realpath(scopeRoot);
 		if (!root) throw new Error("Session persona files need their own saved transcript and artifact directory");
-		const candidate = await fs.realpath(nodePath.resolve(root, filePath));
-		if (candidate === root || !isWithin(candidate, root))
+		const requested = nodePath.resolve(root, filePath);
+		const candidate = await fs.realpath(requested);
+		// An out-of-scope link cannot authorize a retained broken Markdown
+		// reference just because it now points back into the new scope.
+		if (
+			candidate === root ||
+			!isWithin(candidate, root) ||
+			(!isWithin(requested, root) && !isWithin(requested, scopeRoot))
+		)
 			throw new Error(
 				scope === "project"
 					? "persona file escapes the project config directory"
@@ -1080,14 +1087,7 @@ export function createPersonaFeature(
 			};
 			const scope = await locate();
 			const keepSelection = options?.keepSelection === true;
-			for (const [name, definition] of Object.entries(personas)) {
-				validName(name);
-				try {
-					await source(definition, scope, host, true);
-				} catch (error) {
-					throw new Error(`${name}: ${error instanceof Error ? error.message : String(error)}`);
-				}
-			}
+			for (const name of Object.keys(personas)) validName(name);
 			if (!keepSelection && active !== undefined && !Object.hasOwn(personas, active))
 				throw new Error(`Unknown persona: ${active}`);
 			const id = host.sessionId;
@@ -1099,6 +1099,25 @@ export function createPersonaFeature(
 						pinnedAt(state.sessionSources?.[id], host) || belowProjectRedirect(state, host) !== undefined;
 					const previous = await resolveSelection(previousName, host, wasPinned);
 					const before = scope === "global" ? state.personas : await readScope(scope, host);
+					for (const [name, definition] of Object.entries(personas)) {
+						const stored = before[name];
+						// Keep an unchanged broken file editable, but never accept a new
+						// invalid row, edit or selection on the strength of an old path.
+						if (
+							definition.source.kind === "file" &&
+							(keepSelection || active !== name) &&
+							stored?.mode === definition.mode &&
+							(stored.literal ?? "") === (definition.literal ?? "") &&
+							(stored.inheritToTasks ?? false) === (definition.inheritToTasks ?? false) &&
+							Bun.deepEquals(stored.source, definition.source)
+						)
+							continue;
+						try {
+							await source(definition, scope, host, true);
+						} catch (error) {
+							throw new Error(`${name}: ${error instanceof Error ? error.message : String(error)}`);
+						}
+					}
 					const removed = removedNames(before, personas, renames);
 					const override: Override = { scope, personas };
 					let selection = keepSelection ? previousName : active;

@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { checkForAutomaticUpdate, runNeoPiUpdate, type UpdateOptions } from "../src/cli/neopi-updater";
 import { persistUpdateChannel } from "../src/cli/update-config";
+import { claimDefinitionLayout } from "../src/cli/update-install";
 
 const roots: string[] = [];
 afterEach(async () => {
@@ -98,6 +99,13 @@ test.skipIf(process.platform !== "linux")(
 		expect(await readFile(current, "utf8")).toBe(launch);
 		const compatible = "#!/bin/sh\necho 1\n";
 		await writeFile(previous, compatible);
+		{
+			await using _publication = await claimDefinitionLayout(named);
+			const busy = run();
+			expect(busy.exitCode).toBe(1);
+			expect(busy.stderr.toString()).toContain("definition layout");
+			expect(await readFile(current, "utf8")).toBe(launch);
+		}
 		expect(run().exitCode).toBe(0);
 		expect(await readFile(current, "utf8")).toBe(compatible);
 		expect(await readFile(join(dir, "npi.rolled-back"), "utf8")).toBe(launch);

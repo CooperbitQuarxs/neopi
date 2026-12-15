@@ -2,7 +2,13 @@ import { afterEach, beforeEach, describe, expect, it, spyOn, vi } from "bun:test
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { type InstallRelease, installRelease, recoverPendingUpdate, withUpdateLock } from "../src/cli/update-install";
+import {
+	claimDefinitionLayout,
+	type InstallRelease,
+	installRelease,
+	recoverPendingUpdate,
+	withUpdateLock,
+} from "../src/cli/update-install";
 import { WINDOWS_RECOVERY_HELPER } from "../src/cli/update-recovery-helper";
 
 const VERSION = "18.18.8";
@@ -86,6 +92,31 @@ describe.skipIf(process.platform === "win32")("release executable installation",
 	async function transactions(): Promise<string[]> {
 		return (await fs.readdir(directory)).filter(name => name.startsWith("npi.update-transaction-"));
 	}
+
+	it("excludes a first named-profile publication through the final rename even with no prior floor", async () => {
+		const { release, fetcher } = fixture();
+		const named = path.join(directory, "profiles", "later", "agent");
+		const rename = fs.rename;
+		let attempted = false;
+		spyOn(fs, "rename").mockImplementation(async (from, to) => {
+			if (to === target && path.basename(String(from)) === "staged") {
+				attempted = true;
+				await expect(claimDefinitionLayout(named)).rejects.toThrow("definition layout");
+			}
+			await rename(from, to);
+		});
+		await installRelease(release, {
+			executablePath: target,
+			agentDir: path.join(directory, "custom"),
+			baseConfigRoot: directory,
+			fetcher,
+			platform: "linux",
+			arch: "x64",
+			libc: "glibc",
+		});
+		expect(attempted).toBe(true);
+		await using _published = await claimDefinitionLayout(named);
+	});
 
 	it.each(["1", "2", "0", "bogus"])(
 		"checks layout capability %s independently of the package version",
