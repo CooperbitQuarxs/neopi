@@ -262,8 +262,8 @@ type AgentStripNavigationState =
 	| { kind: "chips"; agentName: string; property?: PropertyKind; index: number; start: number }
 	| { kind: "pattern"; agentName: string; property: PropertyKind; value: string; cursor: number };
 
-/** Concrete directory of each writable scope; a draft pins these when it starts. */
-export type AgentDefinitionDestinations = Readonly<Partial<Record<AgentDefinitionScope, string>>>;
+/** Concrete directories pinned when a draft starts; null means the scope could not be resolved. */
+export type AgentDefinitionDestinations = Readonly<Partial<Record<AgentDefinitionScope, string | null>>>;
 
 interface AgentsHubNavigationSnapshot {
 	scope: SettingsFileScope;

@@ -1,7 +1,7 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { Model, ServiceTier } from "@oh-my-pi/pi-ai";
-import type { AgentsHubDeps } from "@oh-my-pi/pi-tui/overlays/agents-hub";
+import type { AgentDefinitionDestinations, AgentsHubDeps } from "@oh-my-pi/pi-tui/overlays/agents-hub";
 import type { AuthorGenerationDeps } from "@oh-my-pi/pi-tui/overlays/author-generation";
 import type {
 	AgentDefinitionDraft,
@@ -53,8 +53,9 @@ import { isJTDSchema } from "../tools/jtd-to-json-schema";
 
 const SCOPES: readonly AgentDefinitionScope[] = ["user", "project", "session"];
 
-/** Real scope directories captured when a draft starts; Save refuses once the destination's has moved. */
-export type AgentDefinitionDestinations = Readonly<Partial<Record<AgentDefinitionScope, string>>>;
+const reachable = (dir: string) => realTarget(dir).catch(() => undefined);
+const unavailablePin = (scope: AgentDefinitionScope) =>
+	new Error(`The ${scope} agents directory was unavailable when this draft started; reopen /agents and try again.`);
 
 export type ScopedAgentsHubDeps = Omit<AgentsHubDeps, "saveDefinition"> & {
 	/** The real scope directories of the last roster load, for a draft to pin when it starts. */
@@ -155,6 +156,7 @@ export function createAgentsHubDeps(
 				`Plugin, extension and bundled definitions are read-only; save a copy in a scope instead: ${shortenPath(filePath)}`,
 			);
 		const ownDir = path.resolve(dirs[scope]!);
+		if (destinations[scope] === null) throw unavailablePin(scope);
 		const ownRoot = await realTarget(ownDir);
 		const pinned = destinations[scope];
 		if (pinned !== undefined && pinned !== ownRoot)
@@ -164,12 +166,15 @@ export function createAgentsHubDeps(
 		// Foreign roots are chosen by their listed path, before canonicalizing: a scope directory that is itself
 		// a link to another scope's directory must still count as that other scope.
 		const foreignRoots = new Set<string>();
-		for (const dir of [...(discovery.searchedDirs ?? []), ...SCOPES.map(candidate => dirs[candidate])])
-			if (dir && path.resolve(dir) !== ownDir) foreignRoots.add(await realTarget(dir));
+		for (const dir of [...(discovery.searchedDirs ?? []), ...SCOPES.map(candidate => dirs[candidate])]) {
+			if (!dir || path.resolve(dir) === ownDir) continue;
+			const root = await reachable(dir);
+			if (root) foreignRoots.add(root);
+		}
 		// The active conversation owns its artifact directory's `agents` by name, never by where links there lead:
 		// an artifact or agents directory linked into another conversation grants no authority over that one.
 		const artifacts = dirs.session ? path.dirname(path.resolve(dirs.session)) : undefined;
-		const container = artifacts ? await realTarget(path.dirname(artifacts)) : undefined;
+		const container = artifacts ? await reachable(path.dirname(artifacts)) : undefined;
 		const activeSessionAgents =
 			container && artifacts && dirs.session
 				? path.join(container, path.basename(artifacts), path.basename(dirs.session))
@@ -182,8 +187,10 @@ export function createAgentsHubDeps(
 		const shared = new Set<string>();
 		for (const agent of discovery.candidates ?? discovery.agents) {
 			if (!agent.filePath || !path.isAbsolute(agent.filePath) || path.resolve(agent.filePath) === resolved) continue;
-			for (const target of [agent.filePath, frontmatterSidecarPath(agent.filePath)])
-				if (target) shared.add(await realTarget(target));
+			for (const target of [agent.filePath, frontmatterSidecarPath(agent.filePath)]) {
+				const real = target ? await reachable(target) : undefined;
+				if (real) shared.add(real);
+			}
 		}
 		for (const target of [resolved, frontmatterSidecarPath(resolved)]) {
 			if (!target) continue;
@@ -267,13 +274,12 @@ export function createAgentsHubDeps(
 			const discovery = await discover();
 			lastDirs = scopeDirs(discovery);
 			lastRealDirs = Object.fromEntries(
-				(
-					await Promise.allSettled(
-						SCOPES.flatMap(scope =>
-							lastDirs[scope] ? [realTarget(lastDirs[scope]!).then(real => [scope, real] as const)] : [],
-						),
-					)
-				).flatMap(result => (result.status === "fulfilled" ? [result.value] : [])),
+				await Promise.all(
+					SCOPES.map(async scope => {
+						const dir = lastDirs[scope];
+						return [scope, dir ? ((await reachable(dir)) ?? null) : null] as const;
+					}),
+				),
 			);
 			const effective = new Map(discovery.agents.map(agent => [agent.name, agent]));
 			// Every candidate in precedence order, then bundled definitions, so a hidden definition stays editable.
@@ -423,6 +429,7 @@ export function createAgentsHubDeps(
 		},
 		dispose: () => generator.dispose(),
 		saveDefinition: async (scope, definition, original, destinations = lastRealDirs) => {
+			if (destinations[scope] === null) throw unavailablePin(scope);
 			if (/[\\/\0]/.test(definition.name))
 				throw new Error("Agent names cannot contain path separators or NUL characters.");
 			const raw = serializeAgentDefinitionDocument(definition);

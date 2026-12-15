@@ -38,6 +38,7 @@ import {
 	createSessionPathGuard,
 	readSessionDefinitionDirectory,
 	realTarget,
+	sessionPersonaPeerGuard,
 	writeSessionDefinition,
 } from "../session/definition-artifacts";
 import type { SessionManager } from "../session/session-manager";
@@ -233,13 +234,6 @@ export function createPersonaFeature(
 
 	const legacyPath = (target: string) => nodePath.join(nodePath.dirname(target), LEGACY_PERSONA_STATE_FILE);
 
-	// Preserve the scope's declared directory and leaf names while normalizing its containing directory.
-	// This distinguishes the actual owner from a different scope that links to it.
-	async function declaredPath(file: string): Promise<string> {
-		const dir = nodePath.dirname(file);
-		return nodePath.join(await realTarget(nodePath.dirname(dir)), nodePath.basename(dir), nodePath.basename(file));
-	}
-
 	interface PersonaFiles {
 		destination: string;
 		source: string;
@@ -256,32 +250,17 @@ export function createPersonaFeature(
 		if (!requested || (scope === "session" && !ownSession)) return;
 		const target = ownSession ? nodePath.join(ownSession, nodePath.basename(requested)) : nodePath.resolve(requested);
 		const foreignSession = await createSessionPathGuard(ownSession);
-		const others = PERSONA_DEFINITION_SCOPES.flatMap(other => {
-			const requested = other !== scope ? scopePath(other, location) : undefined;
-			if (!requested) return [];
-			const path = nodePath.resolve(requested);
-			return [path, legacyPath(path)];
-		});
-		const authorized = async (path: string, real: string): Promise<boolean> => {
-			if (await foreignSession(real)) return false;
-			const aliased = real !== (await declaredPath(path));
-			for (const other of others) {
-				const declared = await declaredPath(other);
-				if (real === declared || real === `${declared}.bak`) return false;
-				if (aliased) {
-					const peer = await realTarget(other);
-					if (real === peer || real === `${peer}.bak`) return false;
-				}
-			}
-			return true;
-		};
+		const peer = ownSession
+			? sessionPersonaPeerGuard(ownSession, location?.cwd ?? getProjectDir(), store.path)
+			: undefined;
+		const authorized = async (real: string) => !peer?.(real) && !(await foreignSession(real));
 		const destination = await realTarget(target);
-		if (!(await authorized(target, destination))) return;
-		if (writing && !(await authorized(`${target}.bak`, await realTarget(`${destination}.bak`)))) return;
+		if (!(await authorized(destination))) return;
+		if (writing && !(await authorized(await realTarget(`${destination}.bak`)))) return;
 		if (await Bun.file(destination).exists()) return { destination, source: destination };
 		const legacy = legacyPath(target);
 		const source = await realTarget(legacy);
-		if (!(await authorized(legacy, source))) return;
+		if (!(await authorized(source))) return;
 		return (await Bun.file(source).exists()) ? { destination, source, legacy } : { destination, source: destination };
 	}
 
@@ -300,10 +279,27 @@ export function createPersonaFeature(
 
 	const invalidStore = (scope: PersonaDefinitionScope) =>
 		new Error(
-			`The ${scope === "global" ? "User" : scope === "project" ? "Project" : "Session"} persona store resolves into another session's storage or another scope's persona store.`,
+			`The ${scope === "global" ? "User" : scope === "project" ? "Project" : "Session"} persona store resolves into another session's storage${scope === "session" ? " or a User or Project persona store" : ""}.`,
 		);
 
-	const readUserState = async (location?: PersonaLocation) => peekState(await scopeFiles("global", location));
+	async function loadUserState(location?: PersonaLocation) {
+		const files = await scopeFiles("global", location);
+		return { files, state: await peekState(files) };
+	}
+
+	const readUserState = async (location?: PersonaLocation) => (await loadUserState(location)).state;
+
+	const sharesUserStore = (user?: PersonaFiles, project?: PersonaFiles) =>
+		user !== undefined && user.destination === project?.destination;
+
+	async function storeScope(
+		scope: PersonaDefinitionScope,
+		location?: PersonaLocation,
+	): Promise<PersonaDefinitionScope> {
+		if (scope !== "project") return scope;
+		const [user, project] = await Promise.all([scopeFiles("global", location), scopeFiles("project", location)]);
+		return sharesUserStore(user, project) ? "global" : scope;
+	}
 
 	async function readScope(
 		scope: PersonaDefinitionScope,
@@ -339,13 +335,28 @@ export function createPersonaFeature(
 		}
 	}
 
-	async function layers(location: PersonaLocation | undefined, override?: Override) {
-		return Promise.all(
-			PERSONA_DEFINITION_SCOPES.map(async scope => ({
-				scope,
-				personas: override?.scope === scope ? override.personas : await readScope(scope, location),
-			})),
-		);
+	async function layers(
+		location: PersonaLocation | undefined,
+		override?: Override,
+		user?: { files?: PersonaFiles; state: PersonaState },
+	) {
+		const [global, project, session] = await Promise.all([
+			user ?? loadUserState(location),
+			scopeFiles("project", location),
+			override?.scope === "session" ? override.personas : readScope("session", location),
+		]);
+		const sharedProject = sharesUserStore(global.files, project);
+		const ownedProject = sharedProject
+			? {}
+			: override?.scope === "project"
+				? override.personas
+				: (await peekState(project)).personas;
+		const order = [
+			{ scope: "global", personas: override?.scope === "global" ? override.personas : global.state.personas },
+			{ scope: "project", personas: ownedProject },
+			{ scope: "session", personas: session },
+		] satisfies Override[];
+		return { order, sharedProject };
 	}
 
 	async function resolve(
@@ -354,7 +365,7 @@ export function createPersonaFeature(
 		override?: Override,
 	): Promise<Resolved | undefined> {
 		if (!name) return undefined;
-		for (const { scope, personas } of (await layers(location, override)).reverse()) {
+		for (const { scope, personas } of (await layers(location, override)).order.reverse()) {
 			const definition = Object.hasOwn(personas, name) ? personas[name] : undefined;
 			if (definition) return { scope, definition };
 		}
@@ -402,8 +413,8 @@ export function createPersonaFeature(
 						? "persona file escapes the session artifact directory"
 						: "persona file escapes profile agent root",
 			);
-		if (scope === "session" && (await (await createSessionPathGuard(root))(candidate)))
-			throw new Error("The Session persona file resolves into another session's storage.");
+		if (await (await createSessionPathGuard(scope === "session" ? root : undefined))(candidate))
+			throw new Error("The persona file resolves into another session's storage.");
 		const content = await Bun.file(candidate).text();
 		if (!content.trim()) throw new Error("persona file is empty");
 		return content;
@@ -411,9 +422,10 @@ export function createPersonaFeature(
 
 	async function data(id: string, options?: PersonaScopeOptions): Promise<PersonaData> {
 		const location = { ...options, sessionId: id };
-		const state = await readUserState(location);
-		const { name: active } = await selected(state, location);
-		const all = await layers(location);
+		const user = await loadUserState(location);
+		const { state } = user;
+		const { order: all, sharedProject } = await layers(location, undefined, user);
+		const { name: active } = await selected(state, location, layerDefiner(all));
 		const effective = new Map<string, Resolved>();
 		for (const { scope, personas } of all) {
 			for (const [name, definition] of Object.entries(personas)) effective.set(name, { scope, definition });
@@ -422,12 +434,17 @@ export function createPersonaFeature(
 			belowProjectRedirect(state, location) !== undefined || pinnedAt(state.sessionSources?.[id], location);
 		const activeScope = active
 			? pinned
-				? (await resolveSelection(active, location, true))?.scope
+				? Object.hasOwn(state.personas, active)
+					? "global"
+					: undefined
 				: effective.get(active)?.scope
 			: undefined;
 		const only = options?.scope;
 		const items = only
-			? ordered(all.find(layer => layer.scope === only)?.personas ?? {}).map(([name, definition]) => ({
+			? ordered(
+					all.find(layer => layer.scope === (only === "project" && sharedProject ? "global" : only))?.personas ??
+						{},
+				).map(([name, definition]) => ({
 					name,
 					definition,
 					scope: only,
@@ -436,7 +453,12 @@ export function createPersonaFeature(
 					.sort(([a], [b]) => a.localeCompare(b))
 					.map(([name, { scope, definition }]) => ({ name, definition, scope }));
 		return {
-			items: items.map(item => ({ ...item, active: item.name === active && item.scope === activeScope })),
+			items: items.map(item => ({
+				...item,
+				active:
+					item.name === active &&
+					(item.scope === activeScope || (sharedProject && item.scope === "project" && activeScope === "global")),
+			})),
 			active,
 			activeScope,
 			warning: warnings.get(id),
@@ -752,11 +774,12 @@ export function createPersonaFeature(
 	async function selected(
 		state: PersonaState,
 		location: SessionPersonaLocation,
+		definesInLayer?: (scope: PersonaDefinitionScope, name: string) => boolean,
 	): Promise<{ name: string | undefined; followedUserRename?: true }> {
 		const name = state.sessionPersonas[location.sessionId];
 		const pending = pendingHere(state, location);
 		if (name === undefined || pending.length === 0) return { name };
-		const defines = await definer(location);
+		const defines = definesInLayer ?? (await definer(location));
 		const source = state.sessionSources?.[location.sessionId];
 
 		const below = belowProjectRedirect(state, location);
@@ -777,9 +800,12 @@ export function createPersonaFeature(
 
 	/** Which scopes define a name at `location`, with `override` standing in for one scope. */
 	async function definer(location: PersonaLocation | undefined, override?: Override) {
-		const all = await layers(location, override);
-		return (scope: PersonaDefinitionScope, n: string) =>
-			Object.hasOwn(all.find(layer => layer.scope === scope)?.personas ?? {}, n);
+		return layerDefiner((await layers(location, override)).order);
+	}
+
+	function layerDefiner(all: readonly Override[]) {
+		return (scope: PersonaDefinitionScope, name: string) =>
+			Object.hasOwn(all.find(layer => layer.scope === scope)?.personas ?? {}, name);
 	}
 
 	/**
@@ -862,7 +888,9 @@ export function createPersonaFeature(
 			const { scope, definition } = await required(name, location);
 			return source(definition, scope, location);
 		},
-		fileInstructions,
+		async fileInstructions(filePath, scope, location) {
+			return fileInstructions(filePath, await storeScope(scope, location), location);
+		},
 		async show(name, location) {
 			return JSON.stringify((await required(name, location)).definition, null, 2);
 		},
@@ -900,7 +928,7 @@ export function createPersonaFeature(
 		async delete(name, host, explicitScope) {
 			const currentId = host.sessionId;
 			const { selection, before, after } = await withUserState(host, async (state, save) => {
-				const scope = explicitScope ?? (await required(name, host)).scope;
+				const scope = await storeScope(explicitScope ?? (await required(name, host)).scope, host);
 				const remaining = scope === "global" ? { ...state.personas } : await readScope(scope, host);
 				if (!Object.hasOwn(remaining, name)) throw new Error(`Unknown persona: ${name}`);
 				delete remaining[name];
@@ -955,7 +983,7 @@ export function createPersonaFeature(
 		async create(name, definition, options) {
 			validName(name);
 			await settleBeforeEdit(options);
-			const scope = options?.scope ?? "global";
+			const scope = await storeScope(options?.scope ?? "global", options);
 			await source(definition, scope, options, true);
 			await updateScope(scope, options, personas => {
 				if (Object.hasOwn(personas, name)) throw new Error(`Persona already exists: ${name}`);
@@ -966,7 +994,7 @@ export function createPersonaFeature(
 		async edit(name, definition, options) {
 			validName(name);
 			await settleBeforeEdit(options);
-			const scope = options?.scope ?? "global";
+			const scope = await storeScope(options?.scope ?? "global", options);
 			await source(definition, scope, options, true);
 			await updateScope(scope, options, personas => {
 				if (!Object.hasOwn(personas, name)) throw new Error(`Unknown persona: ${name}`);
@@ -985,7 +1013,7 @@ export function createPersonaFeature(
 			return `Cloned persona '${from}' to '${name}'.`;
 		},
 		async saveAll(personas, renames, active, host, options) {
-			const scope = options?.scope ?? "global";
+			const scope = await storeScope(options?.scope ?? "global", host);
 			const keepSelection = options?.keepSelection === true;
 			for (const [name, definition] of Object.entries(personas)) {
 				validName(name);

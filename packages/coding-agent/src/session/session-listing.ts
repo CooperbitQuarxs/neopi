@@ -750,7 +750,7 @@ export function isEmptySession(session: SessionInfo): boolean {
 	if (sanitizeSessionName(session.title)) return false;
 	if (sanitizeSessionName(session.firstMessage === "(no messages)" ? undefined : session.firstMessage)) return false;
 	try {
-		return !hasSessionDefinitions(session.path);
+		return !hasSessionDefinitions(session.path, session.cwd);
 	} catch {
 		// An unreadable definition store isn't known to be empty; leave it reachable for recovery.
 		return false;

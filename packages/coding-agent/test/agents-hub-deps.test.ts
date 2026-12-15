@@ -390,6 +390,18 @@ describe("agents hub scoped definitions", () => {
 		expect(agents.some(agent => agent.name === "project-only" && agent.scope === "project")).toBe(true);
 		expect(agents.some(agent => agent.name === "scope-user" && agent.scope === "user")).toBe(true);
 		expect(agents.some(agent => agent.source === "bundled")).toBe(true);
+		const project = agents.find(agent => agent.name === "project-only" && agent.scope === "project")!;
+		const user = agents.find(agent => agent.name === "scope-user" && agent.scope === "user")!;
+		for (const agent of [project, user]) {
+			await f.deps.assertDefinitionWritable(agent.filePath!); // Ctrl+G's controller boundary
+			await f.deps.saveDefinition(agent.scope!, { ...agent, systemPrompt: "Edited" }, agent);
+			expect(await Bun.file(agent.filePath!).text()).toContain("Edited");
+			await f.deps.deleteDefinition!(agent);
+			expect(await exists(agent.filePath!)).toBe(false);
+		}
+		await expect(
+			f.deps.saveDefinition("session", { name: "broken", description: "private", systemPrompt: "none" }),
+		).rejects.toThrow(/unavailable when this draft started/);
 		f.deps.dispose?.();
 	});
 
@@ -414,6 +426,42 @@ describe("agents hub scoped definitions", () => {
 		a.deps.dispose?.();
 		b.deps.dispose?.();
 	});
+
+	it.each(["existing", "dangling"] as const)(
+		"excludes a Session Persona alias to the %s Project store from the picker and continue",
+		async kind => {
+			const f = await fixture();
+			const owner = SessionManager.create(f.cwd, path.join(f.root, "resume-persona-sessions"));
+			owners.push(owner);
+			await owner.ensureOnDisk();
+			const location = sessionPersonaLocation(owner);
+			const projectStore = path.join(f.cwd, ".omp", "neopi-persona.json");
+			const target = path.join(f.root, "dotfiles", "personas.json");
+			await Bun.write(
+				target,
+				JSON.stringify({
+					schemaVersion: 1,
+					personas: { public: { mode: "replace", source: { kind: "inline", content: "Project" } } },
+					sessionPersonas: {},
+				}),
+			);
+			await fs.symlink(target, projectStore);
+			await fs.mkdir(location.sessionDir!, { recursive: true });
+			await fs.symlink(target, path.join(location.sessionDir!, "neopi-persona.json"));
+			if (kind === "dangling") {
+				await fs.rename(target, path.join(location.sessionDir!, "omomp-persona.json"));
+			}
+			await owner.close();
+			const dir = path.dirname(owner.getSessionFile()!);
+			const picker = await listSessionsForPicker(dir, new FileSessionStorage(), new Set());
+			expect({
+				personas: (await personaFeature().data(location.sessionId, { ...location, scope: "session" })).items,
+				picker: (await picker.complete).sessions,
+				continued: await findMostRecentNonEmptySession(dir),
+			}).toEqual({ personas: [], picker: [], continued: null });
+			f.deps.dispose?.();
+		},
+	);
 
 	it("keeps a fresh Session persona with its transcript and refuses a Project link into its artifacts", async () => {
 		const a = await fixture();
@@ -878,6 +926,35 @@ describe("agents hub scoped definitions", () => {
 		await expect(f.deps.assertDefinitionWritable(dev.filePath!, pinned)).rejects.toThrow(/directory changed/);
 		expect(await Bun.file(path.join(second, "dev.md")).text()).toBe(definition("dev"));
 		expect(await Bun.file(path.join(first, "dev.md")).text()).toContain("Edited.");
+		f.deps.dispose?.();
+	});
+
+	it.each(["project", "user"] as const)("refuses a draft whose %s root only resolves after it starts", async scope => {
+		// Outside HOME so a looping project path cannot fall back to the owner's real .omp/agents.
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "agent-pin-project-"));
+		cleanup.push(root);
+		const f = await fixture({ root });
+		const profile = path.join(getAgentDir(), `agent-pin-${Bun.randomUUIDv7()}`);
+		cleanup.push(profile);
+		setAgentDir(profile);
+		const dir = scope === "project" ? f.projectAgents : path.join(profile, "agents");
+		if (scope === "project") await fs.rmdir(dir);
+		else await fs.mkdir(profile);
+		await fs.symlink(dir, dir);
+		await f.deps.loadAgents();
+		const pinned = f.deps.definitionDestinations();
+		await fs.unlink(dir);
+		const replacement = path.join(f.root, "new-agents");
+		await Bun.write(path.join(replacement, "review.md"), definition("review"));
+		await fs.symlink(replacement, dir);
+		const agent = (await f.deps.loadAgents()).find(agent => agent.name === "review" && agent.scope === scope)!;
+		const error = /unavailable when this draft started/;
+		await expect(
+			f.deps.saveDefinition(scope, { ...agent, systemPrompt: "Wrong target" }, agent, pinned),
+		).rejects.toThrow(error);
+		await expect(f.deps.deleteDefinition!(agent, pinned)).rejects.toThrow(error);
+		await expect(f.deps.assertDefinitionWritable(agent.filePath!, pinned)).rejects.toThrow(error);
+		expect(await Bun.file(path.join(replacement, "review.md")).text()).toBe(definition("review"));
 		f.deps.dispose?.();
 	});
 
