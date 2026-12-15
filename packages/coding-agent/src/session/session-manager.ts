@@ -35,7 +35,12 @@ import * as snapcompact from "@oh-my-pi/snapcompact";
 import { moveFileAcrossDevices } from "../utils/atomic-file";
 import { hasAnnotationDraftsSync } from "../extensibility/custom-commands/bundled/annotate/draft-store";
 import { resolveLocalRoot } from "../internal-urls/local-root";
-import { AgentRegistry, type AgentRegistryApi, type SubagentTranscriptReservation } from "../registry/agent-registry";
+import {
+	AgentRegistry,
+	type AgentRegistryApi,
+	type SubagentTranscriptReservation,
+	type SubagentTranscriptSelection,
+} from "../registry/agent-registry";
 import { ArtifactManager, type ArtifactManagerApi } from "./artifacts";
 import { type BlobPutOptions, type BlobPutResult, BlobStore, lazyImageDataSync } from "./blob-store";
 import type { CompactionMethod } from "./compaction-methods";
@@ -1483,15 +1488,21 @@ export class SessionManager {
 		this.#publishTranscriptRelocation = publish;
 	}
 
+	watchTranscriptTarget(file: string): SubagentTranscriptSelection | undefined {
+		if (this.#agentId) return this.#agentRegistry?.watchTranscriptTarget(path.resolve(file));
+	}
+
 	/** A caller that can roll back a switch holds this from snapshot through commit or restoration. */
 	reserveTranscript(
 		targetFile?: string,
+		targetToken?: number,
 	): SubagentTranscriptReservation | Promise<SubagentTranscriptReservation> | undefined {
 		if (this.#agentId && this.#sessionFile) {
 			return this.#agentRegistry?.reserveSubagentTranscript(
 				this.#agentId,
 				this.#sessionFile,
 				targetFile === undefined ? undefined : path.resolve(targetFile),
+				targetToken,
 			);
 		}
 	}

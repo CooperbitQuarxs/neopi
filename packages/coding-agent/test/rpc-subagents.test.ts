@@ -11,6 +11,7 @@ import {
 	type RpcSessionChangeSession,
 } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
 import {
+	listRpcSubagentHistory,
 	RpcSubagentRegistry,
 	readRpcSubagentTranscript,
 	resolveOwnedLiveSubagent,
@@ -340,7 +341,7 @@ describe("RPC subagent registry", () => {
 		expect(frames).toHaveLength(2);
 	});
 
-	test("keeps a running child owned and readable across a committed /move", () => {
+	test("keeps a running child owned and readable across a committed /move", async () => {
 		AgentRegistry.resetGlobalForTests();
 		const agents = AgentRegistry.global();
 		const source = path.resolve("move-a/root.jsonl");
@@ -362,6 +363,7 @@ describe("RPC subagent registry", () => {
 			eventBus.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, {
 				id: "SubagentA",
 				runToken: "T1",
+				parentToolCallId: "move-tool",
 				index: 0,
 				agent: "task",
 				agentSource: "bundled",
@@ -388,6 +390,11 @@ describe("RPC subagent registry", () => {
 			agents.rebaseSessionFiles(source, destination, [[before, after]]);
 
 			expect(resolveOwnedLiveSubagent(registry, "SubagentA")?.ref.sessionFile).toBe(after);
+			expect(registry.getSubagents()[0]?.sessionFile).toBe(after);
+			const history = await listRpcSubagentHistory({ sessionFile: destination, getAgentId: () => "Main" }, registry);
+			expect(history.subagents).toMatchObject([
+				{ id: "SubagentA", sessionFile: after, parentToolCallId: "move-tool" },
+			]);
 			expect(registry.resolveSessionFile({ subagentId: "SubagentA" })).toBe(after);
 			expect(registry.resolveSessionFile({ sessionFile: before })).toBe(after);
 			expect(registry.resolveSessionFile({ sessionFile: after })).toBe(after);

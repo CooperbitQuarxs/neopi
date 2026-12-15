@@ -106,11 +106,24 @@ export interface SubagentTranscriptReservation {
 	release: () => void;
 }
 
+export interface SubagentTranscriptSelection {
+	token: number;
+	existed: boolean;
+	release: () => void;
+}
+
 interface TranscriptMove {
 	done: Promise<void>;
 	committed?: { destination: string; artifactsRenamed: boolean };
 }
 
+function movedTranscriptPath(source: string, destination: string, file: string): string | undefined {
+	if (file === source) return destination;
+	const from = artifactsDirectoryFor(source);
+	const to = artifactsDirectoryFor(destination);
+	const relative = from && relativePathWithinNormalizedRoot(from, file);
+	return relative && to ? path.join(to, relative) : undefined;
+}
 function isInTranscriptTree(root: string, file: string): boolean {
 	const artifacts = artifactsDirectoryFor(root);
 	return file === root || (artifacts !== null && !!relativePathWithinNormalizedRoot(artifacts, file));
@@ -221,7 +234,10 @@ export interface AgentRegistryApi {
 		parentId: string,
 		parentFile: string,
 		targetFile?: string,
+		targetToken?: number,
 	): SubagentTranscriptReservation | Promise<SubagentTranscriptReservation>;
+	/** Track a selected saved transcript through a drain, without blocking a move. */
+	watchTranscriptTarget(file: string): SubagentTranscriptSelection;
 	/** Follow only a recorded move of this exact path, unless the parent still writes it. */
 	resolveSubagentParent(parentId: string, parentFile: string): string;
 	/** Whether the root transcript at exactly `source` is mid-move: relocated, but its tree's refs not yet rebased. */
@@ -283,6 +299,8 @@ export class AgentRegistry implements AgentRegistryApi {
 	readonly #listeners = new Set<RegistryListener>();
 	readonly #transcriptMoves = new Map<string, TranscriptMove>();
 	readonly #transcriptReservations = new Map<Promise<void>, readonly [file: string, target?: string]>();
+	readonly #transcriptSelections = new Map<number, { file: string; existed: boolean }>();
+	#transcriptSelectionToken = 0;
 	readonly #movedTranscripts = new Map<string, string>();
 	/** Last generation minted for a ref object of this registry. */
 	#generation = 0;
@@ -557,29 +575,21 @@ export class AgentRegistry implements AgentRegistryApi {
 		parentId: string,
 		parentFile: string,
 		targetFile?: string,
+		targetToken?: number,
 	): SubagentTranscriptReservation | Promise<SubagentTranscriptReservation> {
-		// A switch may only reach placement after draining its turn, by which
-		// time a recorded move of the selected file may already have finished.
-		if (targetFile) {
-			const moved = this.#movedTranscripts.get(targetFile);
-			if (moved && !fs.existsSync(targetFile)) targetFile = moved;
-		}
+		const selection = targetToken === undefined ? undefined : this.#transcriptSelections.get(targetToken);
+		if (selection) targetFile = selection.file;
 		const file = this.resolveSubagentParent(parentId, parentFile);
 		for (const [root, move] of this.#transcriptMoves) {
 			const movingTarget = targetFile && isInTranscriptTree(root, targetFile) ? targetFile : undefined;
 			if (!movingTarget && !isInTranscriptTree(root, file) && !isInTranscriptTree(root, parentFile)) continue;
 			const existed = movingTarget !== undefined && fs.existsSync(movingTarget);
 			return move.done.then(() => {
-				let target = targetFile;
-				if (movingTarget && move.committed && !fs.existsSync(movingTarget)) {
+				let target = selection?.file ?? targetFile;
+				if (movingTarget && target === movingTarget && move.committed && !fs.existsSync(movingTarget)) {
 					const { destination, artifactsRenamed } = move.committed;
-					const from = artifactsDirectoryFor(root);
-					const to = artifactsDirectoryFor(destination);
-					const relative = from && relativePathWithinNormalizedRoot(from, movingTarget);
-					const moved = movingTarget === root ? destination : relative && to ? path.join(to, relative) : undefined;
-					// A whole-directory rename carried all its entries. A merge only
-					// proves this exact selection moved when it was seen at its source
-					// or was recorded in the registry. Never open an unrelated occupant.
+					const moved = movedTranscriptPath(root, destination, movingTarget);
+					// A merge does not prove a previously absent selection was carried.
 					if (
 						!moved ||
 						(!artifactsRenamed && !existed && this.#movedTranscripts.get(movingTarget) !== moved) ||
@@ -588,8 +598,9 @@ export class AgentRegistry implements AgentRegistryApi {
 						throw new Error(`Could not locate the selected session after its move: ${movingTarget}`);
 					}
 					target = moved;
+					if (selection) selection.file = moved;
 				}
-				return this.reserveSubagentTranscript(parentId, parentFile, target);
+				return this.reserveSubagentTranscript(parentId, parentFile, target, targetToken);
 			});
 		}
 		const reservation = Promise.withResolvers<void>();
@@ -600,6 +611,19 @@ export class AgentRegistry implements AgentRegistryApi {
 			release: () => {
 				this.#transcriptReservations.delete(reservation.promise);
 				reservation.resolve();
+			},
+		};
+	}
+
+	watchTranscriptTarget(file: string): SubagentTranscriptSelection {
+		const token = ++this.#transcriptSelectionToken;
+		const existed = fs.existsSync(file);
+		this.#transcriptSelections.set(token, { file, existed });
+		return {
+			token,
+			existed,
+			release: () => {
+				this.#transcriptSelections.delete(token);
 			},
 		};
 	}
@@ -625,6 +649,16 @@ export class AgentRegistry implements AgentRegistryApi {
 		if (moving) moving.committed = { destination, artifactsRenamed };
 		const moved = new Map<string, string>(transcripts);
 		moved.set(source, destination);
+		for (const selected of this.#transcriptSelections.values()) {
+			const next =
+				moved.get(selected.file) ??
+				(artifactsRenamed || selected.existed
+					? movedTranscriptPath(source, destination, selected.file)
+					: undefined);
+			if (!next || (!artifactsRenamed && fs.existsSync(selected.file)) || !fs.existsSync(next)) continue;
+			selected.file = next;
+			selected.existed = true;
+		}
 		const destinations = new Set(moved.values());
 		// Fold chains (including inverse moves) without ever matching on basename.
 		for (const [original, current] of this.#movedTranscripts) {

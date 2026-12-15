@@ -193,7 +193,8 @@ export class RpcSubagentRegistry {
 	getSubagents(): RpcSubagentSnapshot[] {
 		return [...this.#subagents.values()]
 			.map(snapshot => {
-				const owned = resolveLiveSnapshot(snapshot);
+				const sessionFile = snapshot.sessionFile && currentTranscriptFile(snapshot.id, snapshot.sessionFile);
+				const owned = resolveLiveSnapshot(snapshot, sessionFile);
 				const retainedFacts = snapshot.progress
 					? {
 							resolvedModel: snapshot.progress.resolvedModel,
@@ -204,6 +205,7 @@ export class RpcSubagentRegistry {
 				const facts = (owned ? getLiveSubagentFacts(owned.session) : undefined) ?? retainedFacts;
 				return {
 					...snapshot,
+					...(sessionFile !== undefined ? { sessionFile } : {}),
 					...facts,
 					...(owned && snapshot.progress ? { progress: { ...snapshot.progress, ...facts } } : {}),
 				};
@@ -360,18 +362,15 @@ export function resolveOwnedLiveSubagent(
 	return snapshot ? resolveLiveSnapshot(snapshot) : undefined;
 }
 
-function resolveLiveSnapshot(snapshot: RpcSubagentSnapshot): RpcOwnedSubagent | undefined {
+function resolveLiveSnapshot(
+	snapshot: RpcSubagentSnapshot,
+	sessionFile = snapshot.sessionFile,
+): RpcOwnedSubagent | undefined {
 	// Progress may become terminal before the lifecycle frame prunes the roster.
-	if ((snapshot.status !== "running" && snapshot.status !== "pending") || !snapshot.sessionFile) return undefined;
+	if ((snapshot.status !== "running" && snapshot.status !== "pending") || !sessionFile) return undefined;
 	const ref = AgentRegistry.global().get(snapshot.id);
-	if (
-		ref?.kind !== "sub" ||
-		ref.status !== "running" ||
-		!ref.session ||
-		ref.sessionFile !== currentTranscriptFile(snapshot.id, snapshot.sessionFile)
-	) {
+	if (ref?.kind !== "sub" || ref.status !== "running" || !ref.session || ref.sessionFile !== sessionFile)
 		return undefined;
-	}
 	return { ref, session: ref.session };
 }
 

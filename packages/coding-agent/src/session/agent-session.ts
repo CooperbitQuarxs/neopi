@@ -16540,6 +16540,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// A file another process owns fails before anything is torn down, so the
 		// current session (and any running turn) stays exactly as it was.
 		if (switchingToDifferentSession) this.sessionManager.assertSessionNotInUse(sessionPath);
+		using selectedTranscript = new DisposableStack();
+		const selection = switchingToDifferentSession
+			? this.sessionManager.watchTranscriptTarget(sessionPath)
+			: undefined;
+		if (selection) selectedTranscript.defer(selection.release);
 		// Emit session_before_switch event (can be cancelled)
 		if (this.#extensionRunner?.hasHandlers("session_before_switch")) {
 			const result = (await this.#extensionRunner.emit({
@@ -16552,9 +16557,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				return false;
 			}
 		}
-		const hadTarget =
-			this.#agentKind === "sub" && switchingToDifferentSession && (await Bun.file(sessionPath).exists());
-
 		this.#disconnectFromAgent();
 		await this.abort({ goalReason: "internal" });
 		await this.#sessionBeforeSwitchReconciler?.();
@@ -16567,7 +16569,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// finish its own transcript/result work before the old turn stops.
 		if (!switchingToDifferentSession) sessionPath = this.sessionManager.getSessionFile() ?? sessionPath;
 		using transcriptPlacement = new DisposableStack();
-		const reservation = this.sessionManager.reserveTranscript(sessionPath);
+		const reservation = this.sessionManager.reserveTranscript(sessionPath, selection?.token);
 		const placement =
 			reservation instanceof Promise
 				? await reservation.catch(error => {
@@ -16664,7 +16666,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// switch rolled back via restoreState); re-read it on the next model call either way.
 			this.#sessionInit = undefined;
 			const movedWhileDraining = previousSessionState.sessionFile !== previousSessionFile;
-			await this.sessionManager.setSessionFile(sessionPath, placement, hadTarget && movedWhileDraining);
+			await this.sessionManager.setSessionFile(sessionPath, placement, selection?.existed && movedWhileDraining);
 			await this.settings.attachSessionFile(this.sessionManager.getSessionFile());
 			this.#bash.markSessionTransition(bashTransition);
 			const newCwd = this.sessionManager.getCwd();

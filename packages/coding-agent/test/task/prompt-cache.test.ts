@@ -732,6 +732,17 @@ describe("task sibling prompt-cache routing", () => {
 		}
 	});
 
+	async function saveUnregisteredChild(root: SessionManager): Promise<string> {
+		const saved = SessionManager.create(root.getCwd(), root.getArtifactsDir()!);
+		try {
+			saved.appendMessage({ role: "user", content: "Previously saved sibling", timestamp: Date.now() });
+			await saved.ensureOnDisk();
+			return saved.getSessionFile()!;
+		} finally {
+			await saved.close();
+		}
+	}
+
 	it.each(["/new", "fork", "entry fork", "reload", "switch"] as const)(
 		"runs a child's %s after its in-flight move",
 		async operation => {
@@ -747,17 +758,7 @@ describe("task sibling prompt-cache routing", () => {
 				const child = childSession.sessionManager;
 				const oldChild = child.getSessionFile()!;
 				const oldRoot = manager.getArtifactsDir()!;
-				let selected: string | undefined;
-				if (operation === "switch") {
-					const saved = SessionManager.create(directory.path(), oldRoot);
-					try {
-						saved.appendMessage({ role: "user", content: "Previously saved sibling", timestamp: Date.now() });
-						await saved.ensureOnDisk();
-						selected = saved.getSessionFile();
-					} finally {
-						await saved.close();
-					}
-				}
+				const selected = operation === "switch" ? await saveUnregisteredChild(manager) : undefined;
 				const moving = Promise.withResolvers<void>();
 				const continueMove = Promise.withResolvers<void>();
 				const rename = fs.promises.rename.bind(fs.promises);
@@ -820,7 +821,7 @@ describe("task sibling prompt-cache routing", () => {
 		},
 	);
 
-	it("can move a child before its pending turn drain finishes a reload", async () => {
+	it("loads a saved sibling when the move finishes while the old turn is draining", async () => {
 		using directory = TempDir.createSync("@omp-task-move-drain-");
 		const { authStorage, initialModel, requests, createParent, runTask, childFor } =
 			await createUnoptedTaskFixture(directory);
@@ -829,6 +830,7 @@ describe("task sibling prompt-cache routing", () => {
 			await root.sessionManager.ensureOnDisk();
 			await runTask(root.getToolByName("task") as TaskTool, "Child");
 			const child = childFor(requests.at(-1)?.sessionId);
+			const selected = await saveUnregisteredChild(root.sessionManager);
 			const draining = Promise.withResolvers<void>();
 			const finishDrain = Promise.withResolvers<void>();
 			const placement = vi.spyOn(AgentRegistry.global(), "reserveSubagentTranscript");
@@ -839,17 +841,20 @@ describe("task sibling prompt-cache routing", () => {
 				await finishDrain.promise;
 				return abort(...args);
 			});
-			const reload = child.reload();
-			await Promise.race([draining.promise, reload]);
+			const switched = child.switchSession(selected);
+			await Promise.race([draining.promise, switched]);
 			const move = root.sessionManager.moveTo(directory.path(), directory.join("after"));
 			try {
 				await move;
+				expect(await Bun.file(selected).exists()).toBe(false);
 			} finally {
 				finishDrain.resolve();
-				await Promise.allSettled([move, reload]);
+				await Promise.allSettled([move, switched]);
 			}
-			await reload;
-			expect(path.dirname(child.sessionManager.getSessionFile()!)).toBe(root.sessionManager.getArtifactsDir()!);
+			expect(await switched).toBe(true);
+			const loadedFile = path.join(root.sessionManager.getArtifactsDir()!, path.basename(selected));
+			expect(child.sessionManager.getSessionFile()).toBe(loadedFile);
+			expect(await Bun.file(loadedFile).text()).toContain("Previously saved sibling");
 		} finally {
 			await Promise.all(sessions.splice(0).map(session => session.dispose()));
 			authStorage.close();
