@@ -26,6 +26,7 @@ import {
 	type PersonaScopeOptions,
 	type PersonaUi,
 	parsePersonaDefinition,
+	personaFileDraftPath,
 	personaFeature,
 	sessionPersonaLocation,
 } from "./persona";
@@ -166,7 +167,7 @@ export async function loadPersonaConfigDoc(
 				mode: definition.mode,
 				sourceKind: definition.source.kind,
 				content: definition.source.kind === "inline" ? definition.source.content : "",
-				path: definition.source.kind === "file" ? definition.source.path : "",
+				path: definition.source.kind === "file" ? personaFileDraftPath(definition.source) : "",
 				literal: definition.literal ?? "",
 				inheritToTasks: definition.inheritToTasks === true,
 			});

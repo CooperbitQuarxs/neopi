@@ -49,6 +49,7 @@ import type { SessionManager } from "../session/session-manager";
 import { JsonStateStore } from "./json-state";
 import {
 	emptyPersonaState,
+	personaFileDraftPath,
 	LEGACY_PERSONA_STATE_FILE,
 	PERSONA_MODES,
 	PERSONA_DEFINITION_SCOPES,
@@ -255,6 +256,7 @@ export function createPersonaFeature(
 	/** Additional information produced only while adopting a shared legacy store. */
 	interface SharedMigration {
 		conflicts: string[];
+		unanchored: string[];
 	}
 
 	interface LoadedUserState extends PersistentFiles {
@@ -326,6 +328,7 @@ export function createPersonaFeature(
 		state: PersonaState,
 		migration: SharedMigration,
 	) {
+		await anchorLegacyFiles(state, destination, migration);
 		const { global, project } = stores;
 		const originals = new Map<string, string>();
 		for (const item of [global, project]) {
@@ -337,9 +340,18 @@ export function createPersonaFeature(
 		const conflictArchive = project?.legacy && originals.get(project.legacy);
 		if (global) delete global.legacy;
 		if (project) delete project.legacy;
+		const notices: string[] = [];
 		if (conflictArchive && migration.conflicts.length > 0) {
-			return `Shared Persona store kept the User version of ${migration.conflicts.map(name => `'${name}'`).join(", ")}. The Project versions are preserved in ${conflictArchive}.`;
+			notices.push(
+				`Shared Persona store kept the User version of ${migration.conflicts.map(name => `'${name}'`).join(", ")}. The Project versions are preserved in ${conflictArchive}.`,
+			);
 		}
+		if (migration.unanchored.length > 0) {
+			notices.push(
+				`Warning: could not anchor legacy Persona files for ${migration.unanchored.map(name => `'${name}'`).join(", ")}. Their original sources were kept.`,
+			);
+		}
+		return notices.length > 0 ? notices.join(" ") : undefined;
 	}
 
 	const invalidStore = (scope: PersonaDefinitionScope) =>
@@ -375,13 +387,9 @@ export function createPersonaFeature(
 				? user
 				: await peekState(files.project)
 			: undefined;
-		const legacyFileRoots: Record<string, string> = { ...user.legacyFileRoots };
-		const projectPersonas =
-			project && files.project
-				? await anchorLegacyFiles(project.personas, "project", location, files.project.destination, legacyFileRoots)
-				: {};
+		const projectPersonas = project ? legacyDefinitions(project.personas, fileRoot("project", location)) : {};
 		const userPersonas = files.global?.legacy
-			? await anchorLegacyFiles(user.personas, "global", location, files.global.destination, legacyFileRoots)
+			? legacyDefinitions(user.personas, fileRoot("global", location))
 			: user.personas;
 		if (migration) {
 			migration.conflicts = Object.keys(projectPersonas)
@@ -391,53 +399,40 @@ export function createPersonaFeature(
 				)
 				.sort();
 		}
-		const state: PersonaState = {
+		return {
 			...(files.global?.legacy ? user : (project ?? user)),
 			personas: { ...projectPersonas, ...userPersonas },
-			legacyFileRoots,
 		};
-		retainLegacyFileRoots(state);
-		return state;
 	}
 
-	/** Preserve the original scope's file lookup when a shared store adopts legacy definitions. */
-	async function anchorLegacyFiles(
-		personas: Record<string, PersonaDefinition>,
-		scope: "global" | "project",
-		location: PersonaLocation | undefined,
-		destination: string,
-		legacyFileRoots: Record<string, string>,
-	): Promise<Record<string, PersonaDefinition>> {
-		let originalRoot: Promise<string> | undefined;
-		let sharedRoot: Promise<string> | undefined;
+	/** Record the origin, but don't touch the source file until it is read or adopted. */
+	function legacyDefinitions(personas: Record<string, PersonaDefinition>, root: string) {
+		const legacyRoot = nodePath.resolve(root);
 		return Object.fromEntries(
-			await Promise.all(
-				Object.entries(personas).map(async ([name, definition]) => {
-					if (definition.source.kind !== "file") return [name, definition] as const;
-					const root = await (originalRoot ??= realTarget(fileRoot(scope, location)));
-					const effectiveRoot = scope === "global" ? root : await (sharedRoot ??= realTarget(agentRoot()));
-					if (root === effectiveRoot && root === nodePath.dirname(destination)) return [name, definition] as const;
-					const path = await realTarget(nodePath.resolve(root, definition.source.path));
-					if (path === root || !isWithin(path, root))
-						throw new Error(
-							`Cannot adopt legacy persona '${name}': its file escapes the original ${scope === "global" ? "User" : "Project"} directory.`,
-						);
-					legacyFileRoots[path] = root;
-					return [name, { ...definition, source: { kind: "file", path } }] as const;
-				}),
-			),
+			Object.entries(personas).map(([name, definition]) => [
+				name,
+				definition.source.kind === "file"
+					? { ...definition, source: { ...definition.source, legacyRoot } }
+					: definition,
+			]),
 		);
 	}
 
-	/** An archive authorizes only an imported path that still belongs to a definition in the primary. */
-	function retainLegacyFileRoots(state: PersonaState) {
-		if (!state.legacyFileRoots) return;
-		const paths = new Set<string>();
-		for (const { source } of Object.values(state.personas)) if (source.kind === "file") paths.add(source.path);
-		for (const path of Object.keys(state.legacyFileRoots)) {
-			if (!paths.has(path)) delete state.legacyFileRoots[path];
+	/** Only adoption inspects all imported files, and one bad file never fails the write. */
+	async function anchorLegacyFiles(state: PersonaState, destination: string, migration: SharedMigration) {
+		let userRoot: Promise<string> | undefined;
+		for (const [name, definition] of ordered(state.personas)) {
+			const { source } = definition;
+			if (source.kind !== "file" || !source.legacyRoot) continue;
+			try {
+				const { candidate, root } = await resolveFileSource(source.path, "global", undefined, source.legacyRoot);
+				const effectiveRoot = await (userRoot ??= fs.realpath(agentRoot()));
+				if (root !== effectiveRoot || root !== nodePath.dirname(destination))
+					state.personas[name] = { ...definition, source: { kind: "file", path: candidate, legacyRoot: root } };
+			} catch {
+				migration.unanchored.push(name);
+			}
 		}
-		if (Object.keys(state.legacyFileRoots).length === 0) delete state.legacyFileRoots;
 	}
 
 	const readUserState = async (location?: PersonaLocation) => (await loadUserState(location)).state;
@@ -556,7 +551,7 @@ export function createPersonaFeature(
 			return definition.source.content;
 		}
 		if (forWrite && scope === "session") await location?.ensureSessionTranscript?.();
-		return fileInstructions(definition.source.path, scope, location);
+		return fileInstructions(definition.source.path, scope, location, definition.source.legacyRoot);
 	}
 
 	/** Directory a scope's file sources are contained in. */
@@ -568,36 +563,39 @@ export function createPersonaFeature(
 		return location.sessionDir;
 	}
 
-	async function fileInstructions(
+	async function resolveFileSource(
 		filePath: string,
 		scope: PersonaDefinitionScope,
 		location: PersonaLocation | undefined,
-	): Promise<string> {
-		const scopeRoot = fileRoot(scope, location);
+		legacyRoot?: string,
+	) {
+		const scopeRoot = (scope === "global" && legacyRoot) || fileRoot(scope, location);
 		const root = scope === "session" ? await readSessionDefinitionDirectory(scopeRoot) : await fs.realpath(scopeRoot);
 		if (!root) throw new Error("Session persona files need their own saved transcript and artifact directory");
 		const candidate = await fs.realpath(nodePath.resolve(root, filePath));
-		const inRoot = candidate !== root && isWithin(candidate, root);
-		const legacyRoot =
-			!inRoot && scope === "global" && nodePath.isAbsolute(filePath)
-				? (await readUserState(location)).legacyFileRoots?.[filePath]
-				: undefined;
-		if (
-			!inRoot &&
-			(!legacyRoot ||
-				!nodePath.isAbsolute(legacyRoot) ||
-				candidate === legacyRoot ||
-				!isWithin(candidate, legacyRoot))
-		)
+		if (candidate === root || !isWithin(candidate, root))
 			throw new Error(
 				scope === "project"
 					? "persona file escapes the project config directory"
 					: scope === "session"
 						? "persona file escapes the session artifact directory"
-						: "persona file escapes profile agent root",
+						: legacyRoot
+							? "persona file escapes its original legacy directory"
+							: "persona file escapes profile agent root",
 			);
 		if (await (await createSessionPathGuard(scope === "session" ? root : undefined))(candidate))
 			throw new Error("The persona file resolves into another session's storage.");
+		if (!(await fs.stat(candidate)).isFile()) throw new Error("Persona source is not a regular file");
+		return { candidate, root };
+	}
+
+	async function fileInstructions(
+		filePath: string,
+		scope: PersonaDefinitionScope,
+		location: PersonaLocation | undefined,
+		legacyRoot?: string,
+	): Promise<string> {
+		const { candidate } = await resolveFileSource(filePath, scope, location, legacyRoot);
 		const content = await Bun.file(candidate).text();
 		if (!content.trim()) throw new Error("persona file is empty");
 		return content;
@@ -687,10 +685,9 @@ export function createPersonaFeature(
 			const files = stores.global;
 			assertDraftDestination(storeDestination, files?.destination);
 			if (!files || files.destination !== initial.destination) throw invalidStore("global");
-			const migration: SharedMigration = { conflicts: [] };
+			const migration: SharedMigration = { conflicts: [], unanchored: [] };
 			const state = await peekUserState(stores, location, migration);
 			return fn(state, async () => {
-				retainLegacyFileRoots(state);
 				if (stores.sharedProject && (files.legacy || stores.project?.legacy)) {
 					const notice = await adoptSharedLegacy(stores, files.destination, state, migration);
 					if (notice) {
@@ -702,21 +699,43 @@ export function createPersonaFeature(
 		});
 	}
 
+	async function withMigrationResult<T>(
+		location: PersonaLocation | undefined,
+		fn: (state: PersonaState, save: () => Promise<void>) => Promise<T>,
+		storeDestination?: string | null,
+	) {
+		let migrationNotice: string | undefined;
+		const result = await withUserState(location, fn, storeDestination, notice => {
+			migrationNotice = notice;
+		});
+		return { result, migrationNotice };
+	}
+
+	const withNotice = (message: string, notice?: string) => (notice ? `${message} ${notice}` : message);
+
+	function findLegacySource(personas: Record<string, PersonaDefinition>, path: string) {
+		for (const { source } of Object.values(personas)) {
+			if (source.kind === "file" && source.legacyRoot && personaFileDraftPath(source) === path) return source;
+		}
+		return undefined;
+	}
+
 	async function updateScope(
 		scope: PersonaDefinitionScope,
 		location: PersonaLocation | undefined,
 		update: (personas: Record<string, PersonaDefinition>) => void,
-	): Promise<void> {
+	): Promise<string | undefined> {
 		if (scope === "global") {
-			await withUserState(location, async (state, save) => {
+			const { migrationNotice } = await withMigrationResult(location, async (state, save) => {
 				update(state.personas);
 				await save();
 			});
-			return;
+			return migrationNotice;
 		}
 		const personas = await readScope(scope, location);
 		update(personas);
 		await writeScope(scope, personas, location);
+		return undefined;
 	}
 
 	function clearAnnotations(id: string) {
@@ -1056,25 +1075,38 @@ export function createPersonaFeature(
 	 * and return its selection. Committing matters: a selection the redirect
 	 * cleared must not revive when a same-named definition appears later.
 	 */
-	async function settleSelection(state: PersonaState, location: SessionPersonaLocation): Promise<string | undefined> {
+	async function settleSelection(
+		state: PersonaState,
+		location: SessionPersonaLocation,
+		reportMigration?: (notice: string) => void,
+	): Promise<string | undefined> {
 		if (pendingHere(state, location).length === 0) return state.sessionPersonas[location.sessionId];
-		return withUserState(location, async (current, save) => {
-			const pinned =
-				belowProjectRedirect(current, location) !== undefined ||
-				pinnedAt(current.sessionSources?.[location.sessionId], location);
-			const { name, followedUserRename } = await selected(current, location);
-			await persistSelection(save, current, location, name, pinned, followedUserRename);
-			return name;
-		});
+		return withUserState(
+			location,
+			async (current, save) => {
+				const pinned =
+					belowProjectRedirect(current, location) !== undefined ||
+					pinnedAt(current.sessionSources?.[location.sessionId], location);
+				const { name, followedUserRename } = await selected(current, location);
+				await persistSelection(save, current, location, name, pinned, followedUserRename);
+				return name;
+			},
+			undefined,
+			reportMigration,
+		);
 	}
 
 	/** Before definitions change, settle the editing session's own redirects against the layers before the edit. */
-	async function settleBeforeEdit(location: PersonaLocation | undefined): Promise<void> {
+	async function settleBeforeEdit(location: PersonaLocation | undefined): Promise<string | undefined> {
 		const sessionId = location?.sessionId;
 		if (!sessionId) return;
 		const state = await readUserState(location);
 		if (pendingHere(state, { ...location, sessionId }).length === 0) return;
-		await settleSelection(state, { ...location, sessionId });
+		let migrationNotice: string | undefined;
+		await settleSelection(state, { ...location, sessionId }, notice => {
+			migrationNotice = notice;
+		});
+		return migrationNotice;
 	}
 
 	function announce(host: PersonaHost, name: string, definition: PersonaDefinition) {
@@ -1100,7 +1132,12 @@ export function createPersonaFeature(
 			return source(definition, scope, location);
 		},
 		async fileInstructions(filePath, scope, location) {
-			return fileInstructions(filePath, await storeScope(scope, location), location);
+			const effective = await storeScope(scope, location);
+			const legacy =
+				effective === "global" && nodePath.isAbsolute(filePath)
+					? findLegacySource((await readUserState(location)).personas, filePath)
+					: undefined;
+			return fileInstructions(filePath, effective, location, legacy?.legacyRoot);
 		},
 		async show(name, location) {
 			return JSON.stringify((await required(name, location)).definition, null, 2);
@@ -1111,9 +1148,11 @@ export function createPersonaFeature(
 		},
 		async use(name, host) {
 			const id = host.sessionId;
-			const definition = await withUserState(host, async (state, save) => {
+			const { result: definition, migrationNotice } = await withMigrationResult(host, async (state, save) => {
 				const resolved = await required(name, host);
-				await source(resolved.definition, resolved.scope, host);
+				const { source: input } = resolved.definition;
+				if (resolved.scope !== "global" || input.kind !== "file" || !input.legacyRoot)
+					await source(resolved.definition, resolved.scope, host);
 				select(state, id, name, sourceOf(resolved, host));
 				await save();
 				return resolved.definition;
@@ -1123,30 +1162,25 @@ export function createPersonaFeature(
 			announce(host, name, definition);
 			host.invalidatePromptCache();
 			setUi(host.ui, name);
-			return `Persona '${name}' active for this session.`;
+			return withNotice(`Persona '${name}' active for this session.`, migrationNotice);
 		},
 		async off(host) {
 			const id = host.sessionId;
-			let migrationNotice: string | undefined;
-			await withUserState(
-				host,
-				async (state, save) => {
-					select(state, id, undefined, undefined);
-					await save();
-				},
-				undefined,
-				notice => {
-					migrationNotice = notice;
-				},
-			);
+			const { migrationNotice } = await withMigrationResult(host, async (state, save) => {
+				select(state, id, undefined, undefined);
+				await save();
+			});
 			warnings.delete(id);
 			host.invalidatePromptCache();
 			setUi(host.ui);
-			return migrationNotice ? `Persona off. ${migrationNotice}` : "Persona off.";
+			return withNotice("Persona off.", migrationNotice);
 		},
 		async delete(name, host, explicitScope) {
 			const currentId = host.sessionId;
-			const { selection, before, after } = await withUserState(host, async (state, save) => {
+			const {
+				result: { selection, before, after },
+				migrationNotice,
+			} = await withMigrationResult(host, async (state, save) => {
 				const scope = await storeScope(explicitScope ?? (await required(name, host)).scope, host);
 				const remaining = scope === "global" ? { ...state.personas } : await readScope(scope, host);
 				if (!Object.hasOwn(remaining, name)) throw new Error(`Unknown persona: ${name}`);
@@ -1197,39 +1231,39 @@ export function createPersonaFeature(
 			} else {
 				setUi(host.ui, selection, warnings.get(currentId));
 			}
-			return `Deleted persona '${name}'.`;
+			return withNotice(`Deleted persona '${name}'.`, migrationNotice);
 		},
 		async create(name, definition, options) {
 			validName(name);
 			await settleBeforeEdit(options);
 			const scope = await storeScope(options?.scope ?? "global", options);
 			await source(definition, scope, options, true);
-			await updateScope(scope, options, personas => {
+			const migrationNotice = await updateScope(scope, options, personas => {
 				if (Object.hasOwn(personas, name)) throw new Error(`Persona already exists: ${name}`);
 				personas[name] = definition;
 			});
-			return `Created persona '${name}'.`;
+			return withNotice(`Created persona '${name}'.`, migrationNotice);
 		},
 		async edit(name, definition, options) {
 			validName(name);
 			await settleBeforeEdit(options);
 			const scope = await storeScope(options?.scope ?? "global", options);
 			await source(definition, scope, options, true);
-			await updateScope(scope, options, personas => {
+			const migrationNotice = await updateScope(scope, options, personas => {
 				if (!Object.hasOwn(personas, name)) throw new Error(`Unknown persona: ${name}`);
 				personas[name] = definition;
 			});
-			return `Updated persona '${name}'.`;
+			return withNotice(`Updated persona '${name}'.`, migrationNotice);
 		},
 		async clone(from, name, location) {
 			validName(name);
-			await settleBeforeEdit(location);
+			const settledNotice = await settleBeforeEdit(location);
 			const { scope, definition } = await required(from, location);
-			await updateScope(scope, location, personas => {
+			const migrationNotice = await updateScope(scope, location, personas => {
 				if (Object.hasOwn(personas, name)) throw new Error(`Persona already exists: ${name}`);
 				personas[name] = structuredClone(definition);
 			});
-			return `Cloned persona '${from}' to '${name}'.`;
+			return withNotice(`Cloned persona '${from}' to '${name}'.`, migrationNotice ?? settledNotice);
 		},
 		async saveAll(personas, renames, active, host, options) {
 			const requested = options?.scope ?? "global";
@@ -1246,8 +1280,29 @@ export function createPersonaFeature(
 			};
 			const scope = await locate();
 			const keepSelection = options?.keepSelection === true;
+			const userDefinitions = scope === "global" ? (await readUserState(host)).personas : undefined;
+			const originalNames = new Map([...renames].map(([before, after]) => [after, before]));
+			const submitted = personas;
+			// Reattach unchanged legacy origins from the store, not from an editable draft field.
+			// Leave a broken existing source alone so the rest of the draft remains saveable.
 			for (const [name, definition] of Object.entries(personas)) {
 				validName(name);
+				if (userDefinitions && definition.source.kind === "file") {
+					const before = userDefinitions[originalNames.get(name) ?? name]?.source;
+					const prior =
+						before?.kind === "file" &&
+						before.legacyRoot &&
+						(before.path === definition.source.path || personaFileDraftPath(before) === definition.source.path)
+							? before
+							: nodePath.isAbsolute(definition.source.path)
+								? findLegacySource(userDefinitions, definition.source.path)
+								: undefined;
+					if (prior) {
+						if (personas === submitted) personas = { ...submitted };
+						personas[name] = { ...definition, source: prior };
+						continue;
+					}
+				}
 				try {
 					await source(definition, scope, host, true);
 				} catch (error) {
@@ -1257,8 +1312,10 @@ export function createPersonaFeature(
 			if (!keepSelection && active !== undefined && !Object.hasOwn(personas, active))
 				throw new Error(`Unknown persona: ${active}`);
 			const id = host.sessionId;
-			let migrationNotice: string | undefined;
-			const { selection, previous, next } = await withUserState(
+			const {
+				result: { selection, previous, next },
+				migrationNotice,
+			} = await withMigrationResult(
 				host,
 				async (state, save) => {
 					const { name: previousName, followedUserRename } = await selected(state, host);
@@ -1335,9 +1392,6 @@ export function createPersonaFeature(
 					return { selection, previous, next };
 				},
 				scope === "global" ? pinnedDestination : undefined,
-				notice => {
-					migrationNotice = notice;
-				},
 			);
 
 			const promptChanged = !sameResolution(previous, next);
@@ -1350,11 +1404,12 @@ export function createPersonaFeature(
 			setUi(host.ui, selection, promptChanged ? undefined : warnings.get(id));
 			const count = Object.keys(personas).length;
 			const saved = `Saved ${count} persona${count === 1 ? "" : "s"} · active: ${selection ?? "off"}.`;
-			return migrationNotice ? `${saved} ${migrationNotice}` : saved;
+			return withNotice(saved, migrationNotice);
 		},
 		async apply(systemPrompt, host) {
 			const id = host.sessionId;
-			const state = await readUserState(host);
+			const stores = await loadUserState(host);
+			const { state } = stores;
 			const stored = state.sessionPersonas[id];
 			if (!stored) return undefined;
 			let name = stored;
@@ -1374,7 +1429,9 @@ export function createPersonaFeature(
 				if (!resolved) throw new Error("selected persona no longer exists");
 				// A pin made in another project stays until the session is back there.
 				const keepPin = recorded?.pinned === true && !pinned;
-				if (!keepPin && !sameSource(sourceOf(resolved, host, pinned), recorded))
+				// Don't turn a read-only turn into legacy adoption just to refresh selection metadata.
+				const sharedLegacy = stores.sharedProject && (stores.global?.legacy || stores.project?.legacy);
+				if (!sharedLegacy && !keepPin && !sameSource(sourceOf(resolved, host, pinned), recorded))
 					// Record where the selection resolves now, so later redirects know what this session used.
 					await withUserState(host, async (current, save) => {
 						if (current.sessionPersonas[id] === name && pendingHere(current, host).length === 0)

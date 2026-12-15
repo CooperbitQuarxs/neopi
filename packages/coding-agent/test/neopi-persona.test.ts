@@ -360,7 +360,7 @@ describe("NeoPi personas", () => {
 				const doc = await loadPersonaConfigDoc("persona", h.sessionId, undefined, { ...h, scope: "project" });
 				expect(doc.entries[0]?.path).toBe(original);
 				await savePersonaConfigDoc("persona", doc, h, undefined, undefined, "project");
-				expect((await new PersonaStore(user).peek()).personas.review?.source).toEqual({
+				expect((await new PersonaStore(user).peek()).personas.review?.source).toMatchObject({
 					kind: "file",
 					path: original,
 				});
@@ -375,6 +375,35 @@ describe("NeoPi personas", () => {
 						/escapes profile agent root/,
 					);
 				}
+			},
+		);
+
+		it.each(["set", "clone", "delete"] as const)(
+			"includes archive conflicts in the non-TUI /persona %s result",
+			async verb => {
+				const cwd = path.join(dir, "repo");
+				const h = { ...scoped("editor", { cwd }), ui: undefined };
+				const project = path.join(cwd, ".omp");
+				const primary = path.join(dir, "neopi-persona.json");
+				for (const root of [dir, project]) {
+					await new PersonaStore(path.join(root, "omomp-persona.json")).write({
+						schemaVersion: 1,
+						personas: {
+							review: inline(`Review from ${root}`),
+							audit: inline(`Audit from ${root}`),
+							work: inline("Work"),
+						},
+						sessionPersonas: {},
+					});
+				}
+				await fs.symlink(primary, path.join(project, "neopi-persona.json"));
+				const result = await runPersonaCommand({ verb, args: verb === "clone" ? ["work", "copy"] : ["work"] }, h);
+				expect(result).toContain(
+					{ set: "active for this session", clone: "Cloned persona", delete: "Deleted persona" }[verb],
+				);
+				expect(result).toContain("'audit'");
+				expect(result).toContain("'review'");
+				expect(result).toContain(path.join(project, "omomp-persona.json.migrated"));
 			},
 		);
 
@@ -1256,63 +1285,133 @@ describe("NeoPi personas", () => {
 		});
 	});
 
-	it("applies the session persona to the provider prompt before extensions see it", async () => {
-		const model: Model<"openai-responses"> = buildModel({
-			id: "mock",
-			name: "mock",
-			api: "openai-responses",
-			provider: "openai",
-			baseUrl: "https://example.invalid",
-			reasoning: false,
-			input: ["text"],
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: 8192,
-			maxTokens: 2048,
-		});
-		const mock = createMockModel({ responses: [{ content: ["Done"] }] });
-		const sent: string[][] = [];
-		const seenByExtension: string[][] = [];
-		const agent = new Agent({
-			getApiKey: () => "test-key",
-			initialState: { model, systemPrompt: BASE, tools: [], messages: [] },
-			convertToLlm,
-			streamFn: (m, context, options) => {
-				sent.push([...(context.systemPrompt ?? [])]);
-				return mock.stream(m, context, options);
-			},
-		});
-		await fs.mkdir(path.join(dir, "project"), { recursive: true });
-		const sessionManager = SessionManager.inMemory(path.join(dir, "project"));
-		const session = new AgentSession({
-			agent,
-			sessionManager,
-			settings: Settings.isolated({ "compaction.enabled": false, "todo.enabled": false }),
-			modelRegistry: { getApiKey: async () => "test-key", getAvailable: () => [model] } as never,
-			extensionRunner: {
-				emitBeforeAgentStart: async (_prompt: string, _images: unknown, systemPrompt: string[]) => {
-					seenByExtension.push(systemPrompt);
-					return undefined;
+	it.each(["ordinary", "loop", "escape", "missing"] as const)(
+		"starts the provider prompt with ordinary or legacy Persona stores (%s)",
+		async kind => {
+			const model: Model<"openai-responses"> = buildModel({
+				id: "mock",
+				name: "mock",
+				api: "openai-responses",
+				provider: "openai",
+				baseUrl: "https://example.invalid",
+				reasoning: false,
+				input: ["text"],
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+				contextWindow: 8192,
+				maxTokens: 2048,
+			});
+			const mock = createMockModel({ handler: { content: ["Done"] } });
+			const sent: string[][] = [];
+			const seenByExtension: string[][] = [];
+			const agent = new Agent({
+				getApiKey: () => "test-key",
+				initialState: { model, systemPrompt: BASE, tools: [], messages: [] },
+				convertToLlm,
+				streamFn: (m, context, options) => {
+					sent.push([...(context.systemPrompt ?? [])]);
+					return mock.stream(m, context, options);
 				},
-				emit: async () => undefined,
-				getUIContext: () => ({ setStatus: () => {}, setWidget: () => {} }),
-			} as unknown as ExtensionRunner,
-			rebuildSystemPrompt: async () => ({ systemPrompt: BASE }),
-		});
-		try {
-			// The session reads the default store in the active agent dir.
-			const personas = createPersonaFeature(new PersonaStore(), () => dir);
-			// Defined only in the session's project scope; the runtime host must locate it.
-			const location = { cwd: sessionManager.getCwd() };
-			await personas.create("pirate", inline("Talk like a pirate.", "append"), { ...location, scope: "project" });
-			await personas.use("pirate", { ...host(sessionManager.getSessionId()), ...location });
+			});
+			await fs.mkdir(path.join(dir, "project"), { recursive: true });
+			const sessionManager = SessionManager.inMemory(path.join(dir, "project"));
+			const session = new AgentSession({
+				agent,
+				sessionManager,
+				settings: Settings.isolated({ "compaction.enabled": false, "todo.enabled": false }),
+				modelRegistry: { getApiKey: async () => "test-key", getAvailable: () => [model] } as never,
+				extensionRunner: {
+					emitBeforeAgentStart: async (_prompt: string, _images: unknown, systemPrompt: string[]) => {
+						seenByExtension.push(systemPrompt);
+						return undefined;
+					},
+					emit: async () => undefined,
+					getUIContext: () => ({ setStatus: () => {}, setWidget: () => {} }),
+				} as unknown as ExtensionRunner,
+				rebuildSystemPrompt: async () => ({ systemPrompt: BASE }),
+			});
+			try {
+				// The session reads the default store in the active agent dir.
+				const personas = createPersonaFeature(new PersonaStore(), () => dir);
+				// Defined only in the session's project scope; the runtime host must locate it.
+				const location = { cwd: sessionManager.getCwd() };
+				if (kind !== "ordinary") {
+					const h = { ...host(sessionManager.getSessionId()), ...location };
+					const project = path.join(location.cwd, ".omp");
+					const primary = path.join(dir, "neopi-persona.json");
+					const userLegacy = path.join(dir, "omomp-persona.json");
+					const projectLegacy = path.join(project, "omomp-persona.json");
+					await fs.mkdir(project, { recursive: true });
+					await fs.symlink(primary, path.join(project, "neopi-persona.json"));
+					const bad = path.join(project, "bad.md");
+					// A same-named valid profile file must never replace a bad original Project source.
+					await Bun.write(path.join(dir, "bad.md"), "Wrong profile instructions");
+					if (kind === "loop") await fs.symlink(bad, bad);
+					if (kind === "escape") await fs.symlink(path.join(dir, "bad.md"), bad);
+					const raw = `${JSON.stringify({
+						schemaVersion: 1,
+						personas: { bad: { mode: "replace", source: { kind: "file", path: "bad.md" } } },
+						sessionPersonas: {},
+					})}\n`;
+					await Bun.write(projectLegacy, raw);
 
-			await session.prompt("hello");
-			await session.waitForIdle();
+					await session.prompt("personas off");
+					await session.waitForIdle();
+					expect(sent.at(-1)).toEqual(BASE);
+					await new PersonaStore(userLegacy).write({
+						schemaVersion: 1,
+						personas: { healthy: inline("Healthy instructions") },
+						sessionPersonas: { [h.sessionId]: "healthy" },
+					});
+					await session.prompt("an unrelated persona is selected");
+					await session.waitForIdle();
+					expect(sent.at(-1)).toEqual(["Healthy instructions"]);
+					expect(await Bun.file(primary).exists()).toBe(false);
+					expect(
+						(await loadPersonaConfigDoc("persona", h.sessionId, undefined, h)).entries.map(entry => entry.name),
+					).toEqual(["bad", "healthy"]);
+					const previous = new PersonaStore(userLegacy);
+					const selectedLegacy = await previous.peek();
+					selectedLegacy.sessionPersonas[h.sessionId] = "bad";
+					await previous.write(selectedLegacy);
+					await session.prompt("selected legacy persona falls back before adoption");
+					await session.waitForIdle();
+					expect(sent.at(-1)).toEqual(BASE);
+					expect((await personaFeature().data(h.sessionId, h)).warning).toBeTruthy();
+					expect(await Bun.file(primary).exists()).toBe(false);
+					expect(await runPersonaCommand({ verb: "off", args: [] }, h)).toContain(
+						"could not anchor legacy Persona files for 'bad'",
+					);
+					expect(await Bun.file(`${projectLegacy}.migrated`).text()).toBe(raw);
+					expect((await new PersonaStore(primary).peek()).personas.bad?.source).toMatchObject({
+						kind: "file",
+						path: "bad.md",
+					});
+					expect(await runPersonaCommand({ verb: "set", args: ["bad"] }, h)).toContain("active for this session");
+					await session.prompt("broken persona falls back");
+					await session.waitForIdle();
+					expect(sent.at(-1)).toEqual(BASE);
+					expect((await personaFeature().data(h.sessionId, h)).warning).toBeTruthy();
 
-			expect(seenByExtension).toEqual([[...BASE, "Talk like a pirate."]]);
-			expect(sent).toEqual([[...BASE, "Talk like a pirate."]]);
-		} finally {
-			await session.dispose();
-		}
-	});
+					const doc = await loadPersonaConfigDoc("persona", h.sessionId, undefined, h);
+					await savePersonaConfigDoc("persona", doc, h); // unchanged bad paths don't prevent other edits
+					doc.entries = doc.entries.filter(entry => entry.name !== "bad");
+					await savePersonaConfigDoc("persona", doc, h);
+					expect((await personaFeature().data(h.sessionId, h)).items.map(entry => entry.name)).toEqual([
+						"healthy",
+					]);
+					return;
+				}
+				await personas.create("pirate", inline("Talk like a pirate.", "append"), { ...location, scope: "project" });
+				await personas.use("pirate", { ...host(sessionManager.getSessionId()), ...location });
+
+				await session.prompt("hello");
+				await session.waitForIdle();
+
+				expect(seenByExtension).toEqual([[...BASE, "Talk like a pirate."]]);
+				expect(sent).toEqual([[...BASE, "Talk like a pirate."]]);
+			} finally {
+				await session.dispose();
+			}
+		},
+	);
 });
