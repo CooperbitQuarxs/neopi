@@ -821,7 +821,7 @@ describe.skipIf(process.platform === "win32")("release executable installation",
 	// The child terminates without running installer catch/finally handlers.
 	// These real on-disk journal snapshots model each durable syscall boundary,
 	// not Windows loader behavior. The helper runner never launches target.
-	async function terminateAt(step: CrashStep): Promise<void> {
+	async function terminateAt(step: CrashStep, replacement = BINARY): Promise<void> {
 		const hash = (value: string) => new Bun.CryptoHasher("sha256").update(value).digest("hex");
 		const script = `
 			import * as fs from "node:fs/promises";
@@ -832,7 +832,7 @@ describe.skipIf(process.platform === "win32")("release executable installation",
 			const journal = {
 				version: 1, target, platform: "win32", phase: "staging", hadPrevious: true,
 				windows: {
-					sha256: ${JSON.stringify(hash(BINARY))},
+					sha256: ${JSON.stringify(hash(replacement))},
 					originalSha256: ${JSON.stringify(hash(ORIGINAL))},
 					previousSha256: ${JSON.stringify(hash(PREVIOUS))}
 				}
@@ -852,7 +852,7 @@ describe.skipIf(process.platform === "win32")("release executable installation",
 				await fs.writeFile(path.join(tx, "staged"), "incomplete binary");
 				process.exit(77);
 			}
-			await fs.writeFile(path.join(tx, "staged"), ${JSON.stringify(BINARY)});
+			await fs.writeFile(path.join(tx, "staged"), ${JSON.stringify(replacement)}, {mode: 0o755});
 			crash("staging");
 			journal.phase = "replace"; await save(); crash("replace-checkpoint");
 			await fs.rename(path.join(tx, "staged"), target + ".new"); crash("new-ready");
@@ -899,6 +899,86 @@ describe.skipIf(process.platform === "win32")("release executable installation",
 			expect(await Bun.file(`${target}.new`).exists()).toBe(false);
 			expect(await transactions()).toEqual([]);
 			expect(await recoverPendingUpdate(target)).toEqual([]);
+		},
+	);
+
+	// Give the legacy writer an isolated profile and simulate the running
+	// compiled process identity, never running any of its journal images.
+	function legacyChild(script: string) {
+		const module = path.resolve(import.meta.dir, "../src/cli/update-install.ts");
+		return Bun.spawnSync(
+			[
+				process.execPath,
+				"-e",
+				`
+			import { claimDefinitionPublication, recoverPendingUpdate } from ${JSON.stringify(module)};
+			const target = ${JSON.stringify(target)};
+			Bun.spawn = () => { throw new Error("unexpected recovery probe"); };
+			${script}
+		`,
+			],
+			{
+				env: {
+					...process.env,
+					HOME: directory,
+					PI_CONFIG_DIR: ".omp",
+					PI_CODING_AGENT_DIR: path.join(directory, ".omp", "agent"),
+					NPI_DEST: "",
+					BUN_BE_BUN: "1",
+				},
+			},
+		);
+	}
+
+	it.each(["bin", "lib/npi-nightly"])("blocks first publication before standalone v1 replay in %s", async location => {
+		const destination = path.join(directory, ".local", location, "npi.exe");
+		await fs.mkdir(path.dirname(destination), { recursive: true });
+		await fs.rename(target, destination);
+		target = destination;
+		await terminateAt("published", COMPATIBLE);
+		const result = legacyChild(`await claimDefinitionPublication(process.env.PI_CODING_AGENT_DIR);`);
+		expect(result.exitCode).toBe(1);
+		expect(result.stderr.toString()).toContain("Resolve the interrupted Windows update");
+		expect(await Bun.file(path.join(directory, ".omp", "agent", "definition-layout-version")).exists()).toBe(false);
+		expect(await Bun.file(target).text()).toBe(COMPATIBLE);
+		expect(await Bun.file(`${target}.old`).text()).toBe(ORIGINAL);
+	});
+
+	it.each(["running", "other", "changed"])(
+		"checks identity and SHA for a metadata-free v1 replacement: %s",
+		async identity => {
+			await terminateAt("published", COMPATIBLE);
+			const manifest = path.join(directory, (await transactions())[0]!, "manifest.json");
+			const legacy = await Bun.file(manifest).json();
+			expect(legacy.version).toBe(1);
+			expect(legacy.layout).toBeUndefined();
+			await Bun.write(path.join(directory, ".omp", "agent", "definition-layout-version"), `${DEFINITION_LAYOUT}\n`);
+			if (identity === "changed") await Bun.write(target, ORIGINAL);
+			const result = legacyChild(`
+			Bun.main = "/$bunfs/root/npi";
+			${identity === "other" ? "" : "process.execPath = target;"}
+			console.log(await recoverPendingUpdate(target));
+		`);
+			if (identity !== "running") {
+				expect(result.exitCode).toBe(1);
+				expect(result.stderr.toString()).toContain("No verified compatible installed image");
+				expect(await Bun.file(`${target}.old`).text()).toBe(ORIGINAL);
+				return;
+			}
+			expect({ code: result.exitCode, stderr: result.stderr.toString() }).toEqual({ code: 0, stderr: "" });
+			expect(result.stdout.toString()).toContain("Kept the verified compatible");
+			expect(await Bun.file(target).text()).toBe(COMPATIBLE);
+			expect(await transactions()).toEqual([]);
+			expect(await Bun.file(`${target}.old`).exists()).toBe(false);
+			const { release, fetcher } = fixture("npi-windows-x64.exe", `${COMPATIBLE}# forward\n`);
+			await installRelease(release, {
+				executablePath: target,
+				platform: "win32",
+				arch: "x64",
+				fetcher,
+				agentDir: path.join(directory, ".omp", "agent"),
+			});
+			expect(await Bun.file(target).text()).toBe(`${COMPATIBLE}# forward\n`);
 		},
 	);
 

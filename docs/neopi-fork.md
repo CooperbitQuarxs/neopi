@@ -68,6 +68,8 @@ The agent directory records the minimum definition layout in `definition-layout-
 
 If an interrupted update cannot safely restore the original reader, recovery keeps a verified compatible replacement and moves the journal and original to a `.retained-update-…` directory beside the executable. Launches and forward updates can then continue. Without a verified compatible replacement, recovery stops and preserves the files. Do not bypass the check by manually restoring an older executable.
 
+Before first publication NeoPi checks for pending legacy Windows swaps beside the running executable, `NPI_DEST`, the stable and nightly binaries in `~/.local/bin` and `~/.local/lib/npi-nightly`, `PI_INSTALL_DIR/npi.exe` and `LOCALAPPDATA/omp/npi.exe`. Resolve any reported interruption before migrating. Independent installations elsewhere are not discovered; reconcile them before sharing the profile and never run their old recovery helpers after migration.
+
 ### Personas
 
 `/persona` opens a fullscreen editor with the roster on the left and the highlighted definition on the right. Ctrl+S advances through **User → Project → Session**, Ctrl+Shift+S goes back, and Tab moves between the roster and preview without changing scope. The strip isn't a focus stop, and an open or unsaved edit stays in its original scope.

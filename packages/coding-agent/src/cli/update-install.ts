@@ -546,6 +546,25 @@ async function guardRestoration(
 	try {
 		const floor = await highestLayoutFloor(agent, base);
 		if (floor && (!verified || layout.originalSupport < floor)) {
+			// A pre-layout Windows writer knew the replacement SHA but not its
+			// reader level. Only the running compiled replacement can attest to
+			// that capability; never probe a path supplied by the journal.
+			const { windows, target } = transaction;
+			if (
+				!layout &&
+				windows &&
+				/(?:\$bunfs|~BUN|%7EBUN)/.test(Bun.main) &&
+				target === (await canonicalTarget(process.execPath)) &&
+				(await verifiedImage(target, windows.sha256))
+			) {
+				transaction.layout = {
+					agentDir: agent,
+					baseConfigRoot: base,
+					originalSupport: 0,
+					originalSha256: windows.originalSha256,
+					installed: { sha256: windows.sha256, support: DEFINITION_LAYOUT },
+				};
+			}
 			// Fence legacy helpers before refusing even when the target is missing.
 			if (transaction.version === 1) {
 				await saveTransaction(directory, { ...transaction, version: 2 });
@@ -792,6 +811,57 @@ export async function claimDefinitionLayout(agentDir: string, baseConfigRoot?: s
 	}
 }
 
+// An old standalone helper does not take the layout claim. Leave the floor
+// unpublished until its pending swap is reconciled. Only inspect known install
+// locations, never walk PATH or follow a journal's target to another directory.
+async function checkLegacyWindowsSwaps(installed?: string): Promise<void> {
+	const local = path.join(os.homedir(), ".local");
+	const targets = [
+		installed,
+		process.execPath,
+		process.env.NPI_DEST,
+		path.join(local, "bin", "npi"),
+		path.join(local, "bin", "npi.exe"),
+		path.join(local, "lib", "npi-nightly", "npi"),
+		path.join(local, "lib", "npi-nightly", "npi.exe"),
+		process.env.PI_INSTALL_DIR && path.join(process.env.PI_INSTALL_DIR, "npi.exe"),
+		process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, "omp", "npi.exe"),
+	];
+	const locations = new Map<string, Set<string>>();
+	for (const target of targets) {
+		if (!target || !path.isAbsolute(target)) continue;
+		const parent = path.dirname(target);
+		const prefixes = locations.get(parent) ?? new Set<string>();
+		prefixes.add(path.basename(target).toLowerCase());
+		locations.set(parent, prefixes);
+	}
+	for (const [parent, prefixes] of locations) {
+		const entries = await fs.readdir(parent, { withFileTypes: true }).catch(error => {
+			if (hasCode(error, "ENOENT")) return [];
+			throw error;
+		});
+		for (const entry of entries) {
+			const name = entry.name.toLowerCase();
+			const separator = name.indexOf(".update-transaction-");
+			if (separator < 0 || !prefixes.has(name.slice(0, separator))) continue;
+			const directory = path.join(parent, entry.name);
+			if (!entry.isDirectory() || entry.isSymbolicLink())
+				throw new Error(`Unsafe updater recovery path: ${directory}`);
+			const manifest = path.join(directory, "manifest.json");
+			if (await regularFile(manifest)) {
+				const journal = await Bun.file(manifest).json();
+				if (
+					journal.version !== 1 ||
+					journal.platform !== "win32" ||
+					!["staging", "replace", "promote"].includes(journal.phase)
+				)
+					continue;
+			}
+			throw new Error(`Resolve the interrupted Windows update before migrating definitions. Keep ${directory}.`);
+		}
+	}
+}
+
 /** A compiled process may have started just before a floor-zero downgrade.
  * Under the publication guard, probe the image now installed at its path,
  * not the running (possibly unlinked) generation. Source hosts have no image. */
@@ -802,6 +872,7 @@ export async function claimDefinitionPublication(
 ): Promise<AsyncDisposable> {
 	const guard = await claimDefinitionLayout(agentDir, baseConfigRoot);
 	try {
+		await checkLegacyWindowsSwaps(installed);
 		if (installed) {
 			await using home = await fs.mkdtempDisposable(path.join(os.tmpdir(), "npi-layout-launch-"));
 			if ((await layoutSupport(installed, home.path)) < DEFINITION_LAYOUT)
@@ -872,7 +943,8 @@ export async function installRelease(release: InstallRelease, options: InstallOp
 	const sha256 = await expectedHash(release, name, fetcher);
 	const directory = await fs.mkdtemp(`${target}.update-transaction-`);
 	const transaction: Transaction = {
-		version: 1,
+		// Distinguish layout-aware staging from a legacy writer even during download.
+		version: options.agentDir ? 2 : 1,
 		target,
 		platform: options.platform ?? process.platform,
 		phase: "staging",
@@ -943,7 +1015,6 @@ export async function installRelease(release: InstallRelease, options: InstallOp
 					transaction.layout.baseConfigRoot,
 				);
 				transaction.layout.installed = { sha256, support };
-				transaction.version = 2;
 			}
 			if (
 				(await canonicalTarget(target)) !== target ||
