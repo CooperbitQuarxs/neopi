@@ -30,6 +30,7 @@ import type {
 	AgentReleaseOptions,
 	PersistedSubagentReviverFactory,
 } from "../../registry/agent-lifecycle";
+import { assertNotHoldingTranscript } from "../../registry/agent-registry";
 import type {
 	AgentHistorySummary,
 	AgentRef,
@@ -41,6 +42,7 @@ import type {
 	RegistryListener,
 	SubagentTranscriptReservation,
 	SubagentTranscriptSelection,
+	TranscriptPlacement,
 } from "../../registry/agent-registry";
 import type { AgentSessionHandle } from "../../session/agent-session-handle";
 import type { AgentSessionDisposeOptions } from "../../session/agent-session-types";
@@ -174,7 +176,8 @@ export class RemoteAgentRegistry implements AgentRegistryApi {
 		return this.#remote.callSync("unregister", id, expected);
 	}
 
-	beginTranscriptMove(source: string): Promise<() => void> {
+	async beginTranscriptMove(source: string): Promise<() => void> {
+		assertNotHoldingTranscript(source);
 		return this.#remote.call("beginTranscriptMove", source);
 	}
 
@@ -187,8 +190,8 @@ export class RemoteAgentRegistry implements AgentRegistryApi {
 		return this.#remote.call("reserveSubagentTranscript", parentId, parentFile, targetFile, targetToken);
 	}
 
-	watchTranscriptTarget(file: string): SubagentTranscriptSelection {
-		return this.#remote.callSync("watchTranscriptTarget", file);
+	watchTranscriptTarget(file: string, verifyIdentity?: boolean): SubagentTranscriptSelection {
+		return this.#remote.callSync("watchTranscriptTarget", file, verifyIdentity);
 	}
 
 	resolveSubagentParent(parentId: string, parentFile: string): string {
@@ -204,8 +207,9 @@ export class RemoteAgentRegistry implements AgentRegistryApi {
 		destination: string,
 		transcripts: readonly (readonly [string, string])[],
 		artifactsRenamed?: boolean,
+		placement?: TranscriptPlacement,
 	): void {
-		this.#remote.callSync("rebaseSessionFiles", source, destination, transcripts, artifactsRenamed);
+		this.#remote.callSync("rebaseSessionFiles", source, destination, transcripts, artifactsRenamed, placement);
 	}
 
 	get(id: string): AgentRef | undefined {

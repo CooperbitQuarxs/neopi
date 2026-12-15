@@ -403,12 +403,20 @@ describe("RPC subagent registry", () => {
 			// Frames carrying the moved path still belong to the run recorded at the original path.
 			progress(after);
 			expect(registry.getSubagents()[0]?.description).toBe(after);
+			// Later frames must not retire the dispatch-time selector until roster disposal.
+			expect(registry.resolveSessionFile({ sessionFile: before })).toBe(after);
+			progress(before);
+			expect(registry.getSubagents()[0]?.description).toBe(before);
+			progress(after);
 			// An unrelated transcript with the same id is not this run.
 			progress(unrelated);
 			expect(registry.getSubagents()[0]?.description).toBe(after);
 			lifecycle("completed", after);
 			expect(registry.getSubagents()).toHaveLength(0);
 			expect(registry.resolveSessionFile({ subagentId: "SubagentA" })).toBe(after);
+			expect(registry.resolveSessionFile({ sessionFile: before })).toBe(after);
+			registry.clear();
+			expect(agents.resolveSubagentParent("SubagentA", before)).toBe(before);
 		} finally {
 			registry.dispose();
 			AgentRegistry.resetGlobalForTests();

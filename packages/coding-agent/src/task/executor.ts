@@ -90,6 +90,8 @@ import {
 	type AgentRef,
 	AgentRegistry,
 	type AgentRegistryApi,
+	holdTranscript,
+	inTranscriptScope,
 	MAIN_AGENT_ID,
 	type SubagentTranscriptSelection,
 } from "../registry/agent-registry";
@@ -625,6 +627,8 @@ export interface ExecutorOptions {
 	invokedAt?: number;
 	acquiredAt?: number;
 	sessionFile?: string | null;
+	/** Exact dispatch-time parent selection, retained by the caller through worker placement. */
+	parentTranscriptToken?: number;
 	persistArtifacts?: boolean;
 	artifactsDir?: string;
 	eventBus?: EventBus;
@@ -3303,6 +3307,10 @@ interface FinalizeRunArgs {
  * event.
  */
 async function finalizeRunResult(args: FinalizeRunArgs): Promise<SingleResult> {
+	return inTranscriptScope(() => publishRunResult(args));
+}
+
+async function publishRunResult(args: FinalizeRunArgs): Promise<SingleResult> {
 	const { monitor, done, index, id, agent, task, assignment, signal, modelOverride, modelRole } = args;
 	const progress = monitor.progress;
 	let exitCode = done.exitCode;
@@ -3382,7 +3390,7 @@ async function finalizeRunResult(args: FinalizeRunArgs): Promise<SingleResult> {
 				undefined,
 				args.transcriptTargetToken,
 			);
-			location.defer(held.release);
+			holdTranscript(location, held);
 			artifactsDir = path.dirname(held.targetFile ?? held.parentFile);
 		}
 		const candidatePath = path.join(artifactsDir, `${id}.md`);
@@ -3879,6 +3887,7 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 			lifecycle.fallback();
 			throw error;
 		}
+		const captured = sessionFile ? AgentRegistry.global().watchTranscriptTarget(sessionFile) : undefined;
 		return async turnError => {
 			try {
 				unsubscribeTurn();
@@ -3959,6 +3968,7 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 						emitTerminal: lifecycle.emitTerminal,
 						outcomeText: yielded ? undefined : turnText,
 						sessionFile,
+						transcriptTargetToken: captured?.token,
 						startTime: turnStartTime,
 					});
 				} catch (caught) {
@@ -4044,6 +4054,7 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 					}
 				}
 			} finally {
+				captured?.release();
 				turnMonitor.releaseOwnership();
 				lifecycle.fallback();
 			}
@@ -4092,14 +4103,14 @@ export async function finalizeSubagentLifecycle(args: {
 		}
 		const file = args.session.sessionManager?.getSessionFile?.();
 		const held = file ? await registry.reserveSubagentTranscript(args.id, file) : undefined;
-		const disposal = (async () => {
-			try {
-				if (held) args.onDisposingTranscript?.(held.parentFile);
-				await args.session.dispose(options);
-			} finally {
-				held?.release();
+		const disposal = inTranscriptScope(async () => {
+			using transcript = new DisposableStack();
+			if (held) {
+				holdTranscript(transcript, held);
+				args.onDisposingTranscript?.(held.parentFile);
 			}
-		})();
+			await args.session.dispose(options);
+		});
 		const remainingMs = Math.max(0, cleanupDeadlineAt - Date.now());
 		try {
 			await untilAborted(AbortSignal.timeout(remainingMs), () => disposal);
@@ -4376,6 +4387,9 @@ async function driveFollowUpTurn(
 	resetYieldTurnState(session.getToolByName("yield"));
 	const ref = AgentRegistry.global().get(id);
 	const sessionFile = ref?.sessionFile ?? undefined;
+	using capture = new DisposableStack();
+	const captured = sessionFile ? AgentRegistry.global().watchTranscriptTarget(sessionFile) : undefined;
+	if (captured) capture.defer(captured.release);
 	const softRequestBudget = options.softRequestBudget ?? 0;
 	const softRequestBudgetNotice = options.softRequestBudgetNotice ?? softRequestBudget > 0;
 
@@ -4494,6 +4508,7 @@ async function driveFollowUpTurn(
 			followUpTurn: true,
 			publishMessageResult: true,
 			sessionFile,
+			transcriptTargetToken: captured?.token,
 			startTime,
 		});
 	} finally {
@@ -4813,118 +4828,120 @@ export async function replayRevivedAgentStart(session: AgentSession): Promise<vo
  * function's `arguments` reachable from its arrow closures, so any extra parameter would be pinned.
  */
 function createWarmSubagentReviver(capture: WarmReviveCapture): AgentReviver {
-	return async expectedAgentRef => {
-		const { id } = capture.spec.prompt;
-		const file = expectedAgentRef.sessionFile;
-		if (!file) throw new Error(`Cannot revive subagent "${id}" without a transcript.`);
-		const held = await AgentRegistry.global().reserveSubagentTranscript(id, file);
-		using transcript = new DisposableStack();
-		transcript.defer(held.release);
-		const reopened = await SessionManager.open(held.parentFile, undefined, undefined, {
-			suppressBreadcrumb: true,
-			throwIfMissing: true,
-		});
-		if (!hasConversationalHistory(reopened.getEntries())) {
-			await reopened.close();
-			throw new Error(
-				`Cannot revive subagent "${id}": session file "${held.parentFile}" has no message history ` +
-					`(truncated to header/session_init). The agent was not revived.`,
-			);
-		}
-		await using pendingManager = new PendingSessionManager(reopened);
-		if (capture.parentArtifactManager) {
-			reopened.adoptArtifactManager(capture.parentArtifactManager);
-		}
-		// The stash died with the parked manager: hand the pending, never-promoted
-		// family candidate to the fresh one so the first eligible request after
-		// revival still finds and persists it.
-		if (capture.pendingCacheCandidate !== undefined) {
-			reopened.setTaskSiblingCandidate(capture.pendingCacheCandidate);
-		}
-		await refreshSubagentIrcRoot(capture.spec.prompt, reopened, held.parentFile);
-		const mcpManager = capture.spec.options.mcpManager;
-		// The revived session reopens its own view, keeping the tools its earlier requests rendered.
-		const mcpFollower = mcpManager
-			? followMCPTools(mcpManager, { scope: reopened.getSessionId() }, explicitSubagentToolNames(capture.spec))
-			: undefined;
-		let revived: AgentSession;
-		// Account pools are owner policy: take the live exact-name entry, as
-		// dispatch and persisted revival do, never the spawn-time copy.
-		const agentAccountPools = validateAgentAccountPools(cfgTaskAgentAccountPools.get(capture.settings.parent));
-		capture.spec.prompt.reviving = true;
-		// A session-local switch since spawn (a prewalk handoff) owns the model and effort: the
-		// transcript restores the effort, and the spawn selection only backs the model up when it is
-		// unavailable. The spawn's prewalk stays configured; the coordinator sees it was spent.
-		// A per-call worker never switches models, so its warm revive never prepends a session-local switch.
-		const sessionLocalModel = capture.perCallModel ? undefined : reopened.getSessionLocalModelChange()?.model;
-		try {
-			try {
-				const options = buildSubagentSessionOptions(
-					capture.spec,
-					restoreSubagentSettings(capture.settings),
-					reopened,
-					expectedAgentRef,
-					mcpFollower,
-				);
-				({ session: revived } = await createAgentSession({
-					...options,
-					...restoredSubagentThinkingOptions(reopened),
-					activeRole: revivedSubagentActiveRole(reopened, options.activeRole, options.prewalk?.role),
-					...(sessionLocalModel
-						? {
-								model: undefined,
-								modelPattern: [
-									sessionLocalModel,
-									...(options.model
-										? [formatModelStringWithRouting(options.model)]
-										: options.modelPattern === undefined
-											? []
-											: [options.modelPattern].flat()),
-								],
-								modelPatternFallbackRole: undefined,
-								modelPatternDefaultFallbackChain: undefined,
-								thinkingLevel: undefined,
-							}
-						: undefined),
-					oauthAccountPools: Object.hasOwn(agentAccountPools, capture.agentName)
-						? agentAccountPools[capture.agentName]
-						: undefined,
-				}));
-			} catch (error) {
-				mcpFollower?.dispose();
-				throw error;
-			}
-			mcpFollower?.bind(revived);
-			pendingManager.handOff();
-			transcript.dispose();
-			trackSubagentSettings(revived, capture);
-			trackSubagentPendingCandidate(revived, capture);
-			trackSubagentIrcRoster(revived, capture.spec.prompt);
-			const withoutParentOwnedTools = (toolNames: string[]): string[] =>
-				capture.keepTodo ? toolNames : toolNames.filter(name => name !== "todo");
-			// Strip what the spawn stripped, before extensions start: the rebuilt session enables its defaults again.
-			const revivedToolNames = revived.getEnabledToolNames();
-			const subagentToolNames = withoutParentOwnedTools(revivedToolNames);
-			if (subagentToolNames.length !== revivedToolNames.length) {
-				await revived.setActiveToolsByName(subagentToolNames);
-			}
-			// Re-run the executor's extension wiring on the rebuilt session. Skipping it leaves the
-			// runner pre-init, so a `tool_call` handler touching a runtime action trips the
-			// fail-closed gate and blocks every tool (including `yield`) in the revived agent (issue #8824).
-			await initializeExtensions(revived, {
-				reportSendError: (action, err) => logger.error("Extension send failed", { action, error: err.message }),
-				reportRuntimeError: err => logger.error("Extension error", { path: err.extensionPath, error: err.error }),
-				filterActiveTools: withoutParentOwnedTools,
+	return expectedAgentRef =>
+		inTranscriptScope(async () => {
+			const { id } = capture.spec.prompt;
+			const file = expectedAgentRef.sessionFile;
+			if (!file) throw new Error(`Cannot revive subagent "${id}" without a transcript.`);
+			const held = await AgentRegistry.global().reserveSubagentTranscript(id, file);
+			using transcript = new DisposableStack();
+			holdTranscript(transcript, held);
+			const reopened = await SessionManager.open(held.parentFile, undefined, undefined, {
+				suppressBreadcrumb: true,
+				throwIfMissing: true,
 			});
-			await replayRevivedAgentStart(revived);
-		} finally {
-			capture.spec.prompt.reviving = false;
-		}
+			if (!hasConversationalHistory(reopened.getEntries())) {
+				await reopened.close();
+				throw new Error(
+					`Cannot revive subagent "${id}": session file "${held.parentFile}" has no message history ` +
+						`(truncated to header/session_init). The agent was not revived.`,
+				);
+			}
+			await using pendingManager = new PendingSessionManager(reopened);
+			if (capture.parentArtifactManager) {
+				reopened.adoptArtifactManager(capture.parentArtifactManager);
+			}
+			// The stash died with the parked manager: hand the pending, never-promoted
+			// family candidate to the fresh one so the first eligible request after
+			// revival still finds and persists it.
+			if (capture.pendingCacheCandidate !== undefined) {
+				reopened.setTaskSiblingCandidate(capture.pendingCacheCandidate);
+			}
+			await refreshSubagentIrcRoot(capture.spec.prompt, reopened, held.parentFile);
+			const mcpManager = capture.spec.options.mcpManager;
+			// The revived session reopens its own view, keeping the tools its earlier requests rendered.
+			const mcpFollower = mcpManager
+				? followMCPTools(mcpManager, { scope: reopened.getSessionId() }, explicitSubagentToolNames(capture.spec))
+				: undefined;
+			let revived: AgentSession;
+			// Account pools are owner policy: take the live exact-name entry, as
+			// dispatch and persisted revival do, never the spawn-time copy.
+			const agentAccountPools = validateAgentAccountPools(cfgTaskAgentAccountPools.get(capture.settings.parent));
+			capture.spec.prompt.reviving = true;
+			// A session-local switch since spawn (a prewalk handoff) owns the model and effort: the
+			// transcript restores the effort, and the spawn selection only backs the model up when it is
+			// unavailable. The spawn's prewalk stays configured; the coordinator sees it was spent.
+			// A per-call worker never switches models, so its warm revive never prepends a session-local switch.
+			const sessionLocalModel = capture.perCallModel ? undefined : reopened.getSessionLocalModelChange()?.model;
+			try {
+				try {
+					const options = buildSubagentSessionOptions(
+						capture.spec,
+						restoreSubagentSettings(capture.settings),
+						reopened,
+						expectedAgentRef,
+						mcpFollower,
+					);
+					({ session: revived } = await createAgentSession({
+						...options,
+						...restoredSubagentThinkingOptions(reopened),
+						activeRole: revivedSubagentActiveRole(reopened, options.activeRole, options.prewalk?.role),
+						...(sessionLocalModel
+							? {
+									model: undefined,
+									modelPattern: [
+										sessionLocalModel,
+										...(options.model
+											? [formatModelStringWithRouting(options.model)]
+											: options.modelPattern === undefined
+												? []
+												: [options.modelPattern].flat()),
+									],
+									modelPatternFallbackRole: undefined,
+									modelPatternDefaultFallbackChain: undefined,
+									thinkingLevel: undefined,
+								}
+							: undefined),
+						oauthAccountPools: Object.hasOwn(agentAccountPools, capture.agentName)
+							? agentAccountPools[capture.agentName]
+							: undefined,
+					}));
+				} catch (error) {
+					mcpFollower?.dispose();
+					throw error;
+				}
+				mcpFollower?.bind(revived);
+				pendingManager.handOff();
+				transcript.dispose();
+				trackSubagentSettings(revived, capture);
+				trackSubagentPendingCandidate(revived, capture);
+				trackSubagentIrcRoster(revived, capture.spec.prompt);
+				const withoutParentOwnedTools = (toolNames: string[]): string[] =>
+					capture.keepTodo ? toolNames : toolNames.filter(name => name !== "todo");
+				// Strip what the spawn stripped, before extensions start: the rebuilt session enables its defaults again.
+				const revivedToolNames = revived.getEnabledToolNames();
+				const subagentToolNames = withoutParentOwnedTools(revivedToolNames);
+				if (subagentToolNames.length !== revivedToolNames.length) {
+					await revived.setActiveToolsByName(subagentToolNames);
+				}
+				// Re-run the executor's extension wiring on the rebuilt session. Skipping it leaves the
+				// runner pre-init, so a `tool_call` handler touching a runtime action trips the
+				// fail-closed gate and blocks every tool (including `yield`) in the revived agent (issue #8824).
+				await initializeExtensions(revived, {
+					reportSendError: (action, err) => logger.error("Extension send failed", { action, error: err.message }),
+					reportRuntimeError: err =>
+						logger.error("Extension error", { path: err.extensionPath, error: err.error }),
+					filterActiveTools: withoutParentOwnedTools,
+				});
+				await replayRevivedAgentStart(revived);
+			} finally {
+				capture.spec.prompt.reviving = false;
+			}
 
-		AgentRegistry.global().syncSessionStatus(id, revived);
-		attachIrcWakeTurnMonitor(revived, capture.wake);
-		return revived;
-	};
+			AgentRegistry.global().syncSessionStatus(id, revived);
+			attachIrcWakeTurnMonitor(revived, capture.wake);
+			return revived;
+		});
 }
 
 /**
@@ -4935,8 +4952,21 @@ function createWarmSubagentReviver(capture: WarmReviveCapture): AgentReviver {
  * read from `options.settings`; a call without settings runs here.
  */
 export async function runSubprocess(options: ExecutorOptions): Promise<SingleResult> {
+	using capture = new DisposableStack();
+	if (
+		options.parentTranscriptToken === undefined &&
+		options.sessionFile &&
+		options.parentAgentId &&
+		options.artifactsDir === artifactsDirectoryFor(options.sessionFile)
+	) {
+		const selected = AgentRegistry.global().watchTranscriptTarget(options.sessionFile);
+		capture.defer(selected.release);
+		options = { ...options, parentTranscriptToken: selected.token };
+	}
 	const pool = isMainThread() && options.settings ? subagentWorkerPool(options.settings) : undefined;
-	return pool ? runSubprocessPlaced(pool, options, runSubprocessOnThisThread) : runSubprocessOnThisThread(options);
+	return await (pool
+		? runSubprocessPlaced(pool, options, runSubprocessOnThisThread)
+		: runSubprocessOnThisThread(options));
 }
 
 /** A routed {@link runSubprocess} call as it crosses into a worker. */
@@ -4965,6 +4995,10 @@ export function runSubagentRunRequest(request: SubagentRunRequest): Promise<Sing
  * monitor it, and finalize its lifecycle. {@link runSubprocess} routes here.
  */
 async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<SingleResult> {
+	return inTranscriptScope(() => runWithTranscriptPlacement(options));
+}
+
+async function runWithTranscriptPlacement(options: ExecutorOptions): Promise<SingleResult> {
 	const {
 		cwd,
 		agent,
@@ -5165,10 +5199,15 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			: undefined;
 	const registry = AgentRegistry.global();
 	if (launchParent) {
-		const held = await registry.reserveSubagentTranscript(launchParent.id, launchParent.file);
-		startupTranscript.defer(held.release);
-		launchParent.file = held.parentFile;
-		options = { ...options, sessionFile: held.parentFile, artifactsDir: artifactsDirectoryFor(held.parentFile)! };
+		const held = await registry.reserveSubagentTranscript(
+			launchParent.id,
+			launchParent.file,
+			undefined,
+			options.parentTranscriptToken,
+		);
+		holdTranscript(startupTranscript, held);
+		const sessionFile = held.targetFile ?? held.parentFile;
+		options = { ...options, sessionFile, artifactsDir: artifactsDirectoryFor(sessionFile)! };
 	}
 	const subtaskSessionFile = options.artifactsDir ? path.join(options.artifactsDir, `${id}.jsonl`) : undefined;
 	let resultFile = subtaskSessionFile;
@@ -6305,7 +6344,10 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			if (session) {
 				monitor.captureSalvage(session);
 				const liveFile = subtaskSessionFile && session.sessionManager?.getSessionFile?.();
-				if (liveFile) resultFile = liveFile;
+				if (liveFile) {
+					resultFile = liveFile;
+					resultTranscript = registry.watchTranscriptTarget(liveFile);
+				}
 				if (options.keepAlive !== false) {
 					attachIrcWakeTurnMonitor(session, wakeOptions);
 				}
@@ -6324,8 +6366,8 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					onDisposingTranscript: subtaskSessionFile
 						? file => {
 								resultFile = file;
-								if (options.keepAlive === false) {
-									// Watch the held child itself before disposal removes its registry ref.
+								if (resultTranscript?.getFile() !== file) {
+									resultTranscript?.release();
 									resultTranscript = registry.watchTranscriptTarget(file);
 								}
 							}

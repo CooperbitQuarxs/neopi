@@ -23,7 +23,7 @@
 import { logger } from "@oh-my-pi/pi-utils";
 import { IrcBus } from "../../irc/bus";
 import { type AdoptOptions, type AgentReviver, AgentLifecycleManager } from "../../registry/agent-lifecycle";
-import { AgentRegistry, type RegistryListener } from "../../registry/agent-registry";
+import { AgentRegistry, type RegistryListener, withBorrowedTranscripts } from "../../registry/agent-registry";
 import { PromptDroppedError, SessionBusyError } from "../../session/agent-session";
 import type { WorkerThreadLink } from "../protocol";
 import { installPeerBridge } from "../peer-agent-session";
@@ -257,10 +257,11 @@ function serveBridge(): RpcServe<MainSessionBridge, SessionBridgeProtocol> {
 		prompt: (_bridge, session, text, options) => session.prompt(text, options),
 		steer: (_bridge, session, text, images, options) => session.steer(text, images, options),
 		abort: (_bridge, session, options) => session.abort(options),
-		dispose: (_bridge, session, options) => session.dispose(options),
+		dispose: (_bridge, session, options, held) => withBorrowedTranscripts(held, () => session.dispose(options)),
 		deliverIrcMessage: (_bridge, session, msg) => session.deliverIrcMessage(msg),
 		waitForIrcReplies: (_bridge, session) => session.waitForIrcReplies(),
-		relocateTranscript: (_bridge, session, source, destination) => session.relocateTranscript(source, destination),
+		relocateTranscript: (_bridge, session, source, destination, oldRoot) =>
+			session.relocateTranscript(source, destination, oldRoot),
 		setSubagentThinkingLevel: (_bridge, session, level) => session.setSubagentThinkingLevel(level),
 		cycleSubagentThinkingLevel: (_bridge, session) => session.cycleSubagentThinkingLevel(),
 		setSubagentModel: (_bridge, session, model, thinkingLevel) => session.setSubagentModel(model, thinkingLevel),
@@ -291,14 +292,14 @@ function serveRegistry(bridge: MainSessionBridge): RpcServe<AgentRegistry, Agent
 			const reservation = await registry.reserveSubagentTranscript(parentId, parentFile, targetFile, targetToken);
 			return { ...reservation, release: bridge.track(reservation.release) };
 		},
-		watchTranscriptTarget: (registry, file) => {
-			const selection = registry.watchTranscriptTarget(file);
+		watchTranscriptTarget: (registry, file, verifyIdentity) => {
+			const selection = registry.watchTranscriptTarget(file, verifyIdentity);
 			return { ...selection, getFile: rpcSync(selection.getFile), release: bridge.track(selection.release) };
 		},
 		resolveSubagentParent: (registry, parentId, parentFile) => registry.resolveSubagentParent(parentId, parentFile),
 		isTranscriptMoveActive: (registry, source) => registry.isTranscriptMoveActive(source),
-		rebaseSessionFiles: (registry, source, destination, transcripts, artifactsRenamed) =>
-			registry.rebaseSessionFiles(source, destination, transcripts, artifactsRenamed),
+		rebaseSessionFiles: (registry, source, destination, transcripts, artifactsRenamed, placement) =>
+			registry.rebaseSessionFiles(source, destination, transcripts, artifactsRenamed, placement),
 		get: (registry, id) => registry.get(id),
 		list: registry => registry.list(),
 		listVisibleTo: (registry, id) => registry.listVisibleTo(id),

@@ -201,6 +201,22 @@ Cancellation/abort semantics in share:
 - The upload itself is not aborted mid-flight; cancellation is UI-level and
   checked after the upload returns.
 
+## Moving a session with live subagents
+
+`/move` waits for in-tree transcript reservations (startup, switching, revival and
+shutdown) to drain before it blocks new placements. A holder may need another
+reservation to finish, so closing admission earlier would deadlock it. The
+accepted trade-off is that continuous new reservations can postpone a move
+indefinitely. A callback that would wait on its own reservation is refused.
+
+A directory merge never overwrites an occupied child slot. A live child left
+there keeps writing at the source and retains IRC access for its owning
+conversation. For entries actually moved, a late append that recreated the
+old file is reconciled into the destination before the writer rebind completes.
+A refused rebind does not redirect the writer's registry entry to a foreign file.
+Queued saved-session switches follow the selected file and fail rather than
+creating a replacement when the moved transcript disappears.
+
 ## New and delete
 
 Interactive `/new` starts a new conversation identity. The TUI first aborts any

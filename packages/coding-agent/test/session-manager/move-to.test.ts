@@ -4,6 +4,7 @@ import * as fsp from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { setImmediate } from "node:timers/promises";
+import { artifactsDirectoryFor } from "@oh-my-pi/pi-coding-agent";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { AgentSessionHandle } from "@oh-my-pi/pi-coding-agent/session/agent-session-handle";
 import type { SessionHeader } from "@oh-my-pi/pi-coding-agent/session/session-entries";
@@ -625,9 +626,9 @@ describe("SessionManager.moveTo", () => {
 			sessionFile: oldChildFile,
 			session: {
 				sessionManager: { getSessionFile: () => child.getSessionFile() },
-				relocateTranscript(source: string, destination: string) {
+				relocateTranscript(source: string, destination: string, oldRoot?: string) {
 					atRebind.resolve();
-					return child.relocateTranscript(source, destination);
+					return child.relocateTranscript(source, destination, oldRoot);
 				},
 			} as AgentSessionHandle,
 		});
@@ -692,6 +693,147 @@ describe("SessionManager.moveTo", () => {
 		}
 	});
 
+	it("#1052 forgets vacated paths after the last delayed capture releases", async () => {
+		const registry = new AgentRegistry();
+		const manager = SessionManager.create(cwdA);
+		manager.setAgentRegistry(registry);
+		await manager.ensureOnDisk();
+		const source = manager.getSessionFile()!;
+		expect(artifactsDirectoryFor(source)).toBe(manager.getArtifactsDir()!);
+		const capture = registry.watchTranscriptTarget(source);
+		try {
+			await manager.moveTo(cwdB);
+			const middle = manager.getSessionFile()!;
+			await manager.moveTo(cwdA, path.join(cwdA, "third"));
+			expect(capture.getFile()).toBe(manager.getSessionFile()!);
+			expect(registry.resolveSubagentParent("Parent", middle)).toBe(middle);
+			capture.release();
+			const fresh = await registry.reserveSubagentTranscript("Parent", source);
+			try {
+				expect(fresh.parentFile).toBe(source);
+			} finally {
+				fresh.release();
+			}
+		} finally {
+			capture.release();
+			await manager.close();
+		}
+	});
+
+	it("#1052 republishes the journal when the open append descriptor lost its last link", async () => {
+		const manager = SessionManager.create(cwdA);
+		try {
+			await manager.ensureOnDisk();
+			manager.appendMessage({ role: "user", content: "first row", timestamp: 1 });
+			await manager.flush();
+			const file = manager.getSessionFile()!;
+			await fsp.unlink(file);
+			manager.appendMessage({ role: "user", content: "second row", timestamp: 2 });
+			await manager.flush();
+			const saved = await Bun.file(file).text();
+			expect(saved).toContain("first row");
+			expect(saved).toContain("second row");
+		} finally {
+			await manager.close();
+		}
+	});
+
+	it.each(["placed", "copied", "collision", "refused", "rejected"] as const)(
+		"#1052 reconciles an append during the final root rewrite (%s)",
+		async scenario => {
+			const storage = new FileSessionStorage();
+			const parent = SessionManager.create(cwdA, undefined, storage);
+			const registry = new AgentRegistry();
+			parent.setAgentRegistry(registry);
+			await parent.ensureOnDisk();
+			const oldRoot = parent.getArtifactsDir()!;
+			const child = SessionManager.create(cwdA, path.join(oldRoot, "nested"));
+			await child.ensureOnDisk(); // No append descriptor: ENOENT republishes the entire journal.
+			const source = child.getSessionFile()!;
+			const destination = path.join(cwdB, path.basename(oldRoot));
+			const target = path.join(destination, "nested", path.basename(source));
+			const spill = spillPath(destination, "17");
+			const merge = scenario === "placed" || scenario === "copied" || scenario === "collision";
+			if (merge) await Bun.write(spill, "unrelated destination spill");
+			const foreign = `${JSON.stringify({ type: "session", id: "foreign" })}\n`;
+			if (scenario === "collision") await Bun.write(target, foreign);
+			const sibling = path.join(oldRoot, "nested", "survivor.txt");
+			const rename = fs.promises.rename.bind(fs.promises);
+			const link = fs.promises.link.bind(fs.promises);
+			const crossDevice =
+				scenario === "copied"
+					? spyOn(fs.promises, "rename").mockImplementation(async (from, to) => {
+							if (from === path.dirname(source))
+								throw Object.assign(new Error("different device"), { code: "EXDEV" });
+							await rename(from, to);
+						})
+					: undefined;
+			const copy =
+				scenario === "copied"
+					? spyOn(fs.promises, "link").mockImplementation(async (from, to) => {
+							if (from === source) throw Object.assign(new Error("different device"), { code: "EXDEV" });
+							await link(from, to);
+						})
+					: undefined;
+			const ref = registry.register({
+				id: "Child",
+				displayName: "Child",
+				kind: "sub",
+				sessionFile: source,
+				session: {
+					sessionManager: child,
+					async relocateTranscript(from: string, to: string, oldRoot?: string) {
+						if (scenario === "rejected") throw new Error("lost worker");
+						return child.relocateTranscript(from, to, oldRoot);
+					},
+				} as unknown as AgentSessionHandle,
+			});
+			const selection = registry.watchTranscriptTarget(source);
+			const write = storage.writeTextAtomic.bind(storage);
+			let appended = false;
+			const rewrite = spyOn(storage, "writeTextAtomic").mockImplementation(async (file, body, options) => {
+				if (!appended && file === `${destination}.jsonl`) {
+					appended = true;
+					expect(await Bun.file(target).exists()).toBe(true);
+					child.appendMessage({ role: "user", content: "late row", timestamp: 2 });
+					await child.flush();
+					expect(await Bun.file(source).text()).toContain("late row");
+					if (scenario === "copied") await Bun.write(sibling, "concurrent writer");
+					if (scenario === "refused") await Bun.write(target, foreign);
+				}
+				await write(file, body, options);
+			});
+			try {
+				await parent.moveTo(cwdB, cwdB);
+				expect(appended).toBe(true);
+				const expected = scenario === "placed" || scenario === "copied" ? target : source;
+				expect((await Bun.file(expected).text()).match(/late row/g)).toHaveLength(1);
+				expect(child.getSessionFile()).toBe(expected);
+				expect(ref.sessionFile).toBe(expected);
+				expect(selection.getFile()).toBe(expected);
+				if (merge) expect(await Bun.file(spill).text()).toBe("unrelated destination spill");
+				if (scenario === "copied") {
+					expect(await Bun.file(sibling).text()).toBe("concurrent writer");
+					expect(await Bun.file(source).exists()).toBe(false);
+				}
+				if (scenario === "placed") {
+					expect(fs.existsSync(oldRoot)).toBe(false);
+					await parent.moveTo(cwdA, path.dirname(oldRoot));
+					expect(child.getSessionFile()).toBe(source);
+					expect(selection.getFile()).toBe(source);
+					expect((await Bun.file(source).text()).match(/late row/g)).toHaveLength(1);
+				}
+				if (scenario === "collision" || scenario === "refused") expect(await Bun.file(target).text()).toBe(foreign);
+			} finally {
+				crossDevice?.mockRestore();
+				copy?.mockRestore();
+				selection.release();
+				rewrite.mockRestore();
+				await Promise.all([parent.close(), child.close()]);
+			}
+		},
+	);
+
 	it.each(["ensureOnDisk without an append handle", "rewriteEntries closed the append handle"] as const)(
 		"keeps a live child's post-rename append after %s",
 		async state => {
@@ -723,8 +865,7 @@ describe("SessionManager.moveTo", () => {
 				sessionFile: oldChildFile,
 				session: {
 					sessionManager: { getSessionFile: () => child.getSessionFile() },
-					relocateTranscript: (source: string, destination: string) =>
-						child.relocateTranscript(source, destination),
+					relocateTranscript: child.relocateTranscript.bind(child),
 				} as AgentSessionHandle,
 			});
 
@@ -764,6 +905,7 @@ describe("SessionManager.moveTo", () => {
 					),
 				).toBe(true);
 				expect(fs.existsSync(oldChildFile)).toBe(false);
+				expect(fs.existsSync(oldArtifacts)).toBe(false);
 			} finally {
 				finishMove.resolve();
 				await Promise.allSettled([move]);

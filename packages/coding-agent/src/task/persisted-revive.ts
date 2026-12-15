@@ -24,6 +24,8 @@ import type { PersistedSubagentReviverFactory } from "../registry/agent-lifecycl
 import {
 	type AgentRef,
 	AgentRegistry,
+	holdTranscript,
+	inTranscriptScope,
 	MAIN_AGENT_ID,
 	registeredSessionDefinitionsRoot,
 } from "../registry/agent-registry";
@@ -294,12 +296,16 @@ function reviveSessionDefinitionsRoot(
  * worker that will home it) and claim `expectedRef` for it.
  */
 export async function revivePersistedSubagent(spec: PersistedReviveSpec, expectedRef: AgentRef): Promise<AgentSession> {
+	return inTranscriptScope(() => openPersistedSubagent(spec, expectedRef));
+}
+
+async function openPersistedSubagent(spec: PersistedReviveSpec, expectedRef: AgentRef): Promise<AgentSession> {
 	const ref = { id: spec.id, displayName: spec.displayName, parentId: spec.parentId };
 	const { taskDepth } = spec;
 	const registry = AgentRegistry.global();
 	const held = await registry.reserveSubagentTranscript(spec.id, expectedRef.sessionFile ?? spec.sessionFile);
 	using transcript = new DisposableStack();
-	transcript.defer(held.release);
+	holdTranscript(transcript, held);
 	const sessionFile = held.parentFile;
 	// Re-open fresh on every revive: park closes the writer, so this takes
 	// the single-writer lock cleanly and restores the full message history.
@@ -624,7 +630,7 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 		mcpFollower?.dispose();
 		const location = await registry.reserveSubagentTranscript(ref.id, reopened.getSessionFile() ?? sessionFile);
 		using cleanup = new DisposableStack();
-		cleanup.defer(location.release);
+		holdTranscript(cleanup, location);
 		// Leave the exact parked generation retriable after any partial initialization failure.
 		if (registry.get(ref.id) === expectedRef && expectedRef.session === session) {
 			registry.detachSession(ref.id, session);

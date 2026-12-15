@@ -22,9 +22,12 @@ it("follows exact committed transcript moves, including an inverse move", async 
 	expect(registry.resolveSubagentParent("Child", path.resolve("a/root/unrecorded.jsonl"))).toBe(
 		path.resolve("a/root/unrecorded.jsonl"),
 	);
+	const captured = registry.watchTranscriptTarget(after);
 	registry.rebaseSessionFiles(destination, source, [[after, before]]);
 	expect(registry.resolveSubagentParent("Child", after)).toBe(before);
 	expect(registry.resolveSubagentParent("Child", before)).toBe(before);
+	captured.release();
+	expect(registry.resolveSubagentParent("Child", after)).toBe(after);
 });
 
 it("does not apply an earlier move to a live parent that reopened the source path", () => {

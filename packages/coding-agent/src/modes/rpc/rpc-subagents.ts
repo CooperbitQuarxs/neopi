@@ -1,7 +1,7 @@
 import * as fs from "node:fs/promises";
 import { isEnoent } from "@oh-my-pi/pi-utils";
 import * as path from "node:path";
-import { type AgentRef, AgentRegistry } from "../../registry/agent-registry";
+import { type AgentRef, AgentRegistry, type SubagentTranscriptSelection } from "../../registry/agent-registry";
 import { registerPersistedSubagents, sessionFileBelongsToRoot } from "../../registry/persisted-agents";
 import { selectSubagentModel } from "../../registry/subagent-controls";
 import { getLiveSubagentFacts } from "../../registry/subagent-facts";
@@ -52,28 +52,24 @@ function isTerminalLifecycleStatus(status: SubagentLifecyclePayload["status"]): 
 	return status !== "started";
 }
 
-/**
- * The transcript a roster-recorded path names now. A successful `/move` rewrites the live ref's
- * `sessionFile`, while lifecycle and progress frames recorded the original path; follow only the
- * committed move of that exact path (never a bare id or basename match).
- */
-function currentTranscriptFile(subagentId: string, recordedFile: string): string {
-	return AgentRegistry.global().resolveSubagentParent(subagentId, recordedFile);
+interface RecordedTranscript {
+	original: string;
+	selection: SubagentTranscriptSelection;
 }
 
 function hasSameOwner(
-	subagentId: string,
+	recorded: RecordedTranscript | undefined,
 	payload: Pick<SubagentLifecyclePayload | SubagentProgressPayload, "parentToolCallId" | "sessionFile">,
 	snapshot: RpcSubagentSnapshot,
 ): boolean {
 	if (payload.parentToolCallId !== undefined && snapshot.parentToolCallId !== undefined) {
-		return payload.parentToolCallId === snapshot.parentToolCallId;
+		if (payload.parentToolCallId !== snapshot.parentToolCallId) return false;
 	}
 	if (payload.sessionFile !== undefined && snapshot.sessionFile !== undefined) {
 		return (
 			payload.sessionFile === snapshot.sessionFile ||
-			currentTranscriptFile(subagentId, payload.sessionFile) ===
-				currentTranscriptFile(subagentId, snapshot.sessionFile)
+			payload.sessionFile === recorded?.original ||
+			payload.sessionFile === recorded?.selection.getFile()
 		);
 	}
 	return true;
@@ -130,7 +126,8 @@ export async function readRpcSubagentTranscript(sessionFile: string, fromByte = 
 
 export class RpcSubagentRegistry {
 	#subagents = new Map<string, RpcSubagentSnapshot>();
-	#transcriptSessionFilesBySubagentId = new Map<string, string>();
+	// Keep one exact dispatch-time selection per live or retained run, not one alias per move.
+	#transcripts = new Map<string, RecordedTranscript>();
 	#staleSubagentIds = new Set<string>();
 	#unsubscribers: Array<() => void> = [];
 	#eventUnsubscribe: (() => void) | undefined;
@@ -157,8 +154,7 @@ export class RpcSubagentRegistry {
 		for (const unsubscribe of this.#unsubscribers) unsubscribe();
 		this.#unsubscribers = [];
 		this.#observabilityBus = undefined;
-		this.#subagents.clear();
-		this.#transcriptSessionFilesBySubagentId.clear();
+		this.clear();
 		this.#staleSubagentIds.clear();
 	}
 
@@ -166,11 +162,12 @@ export class RpcSubagentRegistry {
 		for (const subagentId of this.#subagents.keys()) {
 			addPruned(this.#staleSubagentIds, subagentId, MAX_RETAINED_TRANSCRIPT_REFERENCES);
 		}
-		for (const subagentId of this.#transcriptSessionFilesBySubagentId.keys()) {
+		for (const [subagentId, recorded] of this.#transcripts) {
+			recorded.selection.release();
 			addPruned(this.#staleSubagentIds, subagentId, MAX_RETAINED_TRANSCRIPT_REFERENCES);
 		}
 		this.#subagents.clear();
-		this.#transcriptSessionFilesBySubagentId.clear();
+		this.#transcripts.clear();
 	}
 
 	setSubscriptionLevel(level: RpcSubagentSubscriptionLevel): void {
@@ -193,7 +190,7 @@ export class RpcSubagentRegistry {
 	getSubagents(): RpcSubagentSnapshot[] {
 		return [...this.#subagents.values()]
 			.map(snapshot => {
-				const sessionFile = snapshot.sessionFile && currentTranscriptFile(snapshot.id, snapshot.sessionFile);
+				const sessionFile = this.#transcripts.get(snapshot.id)?.selection.getFile() ?? snapshot.sessionFile;
 				const owned = resolveLiveSnapshot(snapshot, sessionFile);
 				const retainedFacts = snapshot.progress
 					? {
@@ -213,37 +210,33 @@ export class RpcSubagentRegistry {
 			.sort((a, b) => a.index - b.index || a.id.localeCompare(b.id));
 	}
 
-	#rememberTranscriptSession(subagentId: string, sessionFile: string | undefined): void {
-		if (!sessionFile) return;
-		this.#transcriptSessionFilesBySubagentId.delete(subagentId);
-		this.#transcriptSessionFilesBySubagentId.set(subagentId, sessionFile);
-		while (this.#transcriptSessionFilesBySubagentId.size > MAX_RETAINED_TRANSCRIPT_REFERENCES) {
-			const oldest = this.#transcriptSessionFilesBySubagentId.keys().next();
-			if (oldest.done) break;
-			this.#transcriptSessionFilesBySubagentId.delete(oldest.value);
-		}
+	#rememberTranscriptSession(id: string, file: string | undefined, started = false): void {
+		const previous = this.#transcripts.get(id);
+		// Frames can lag several moves. Only a new run can replace a pinned selection.
+		if (!started && previous) return;
+		previous?.selection.release();
+		this.#transcripts.delete(id);
+		if (file)
+			this.#transcripts.set(id, { original: file, selection: AgentRegistry.global().watchTranscriptTarget(file) });
 	}
 
-	/** The current transcript of a recorded file this roster holds, matched by its recorded or moved path. */
-	#findTranscriptSessionFile(sessionFile: string): string | undefined {
-		const recorded: Array<[string, string | undefined]> = [
-			...[...this.#subagents.values()].map((snapshot): [string, string | undefined] => [
-				snapshot.id,
-				snapshot.sessionFile,
-			]),
-			...this.#transcriptSessionFilesBySubagentId,
-		];
-		for (const [subagentId, recordedFile] of recorded) {
-			if (!recordedFile) continue;
-			const current = currentTranscriptFile(subagentId, recordedFile);
-			if (recordedFile === sessionFile || current === sessionFile) return current;
+	#retainCompleted(id: string): void {
+		const completed = this.#transcripts.get(id);
+		if (!completed) return;
+		this.#transcripts.delete(id);
+		this.#transcripts.set(id, completed);
+		if (this.#transcripts.size <= MAX_RETAINED_TRANSCRIPT_REFERENCES) return;
+		for (const [key, recorded] of this.#transcripts) {
+			if (this.#subagents.has(key)) continue;
+			recorded.selection.release();
+			this.#transcripts.delete(key);
+			if (this.#transcripts.size <= MAX_RETAINED_TRANSCRIPT_REFERENCES) break;
 		}
-		return undefined;
 	}
 
 	handleLifecycle(payload: SubagentLifecyclePayload): void {
 		const existing = this.#subagents.get(payload.id);
-		if (existing && !hasSameOwner(payload.id, payload, existing)) return;
+		if (existing && !hasSameOwner(this.#transcripts.get(payload.id), payload, existing)) return;
 		if (!existing && payload.status !== "started") return;
 		if (payload.status === "started") {
 			this.#staleSubagentIds.delete(payload.id);
@@ -263,9 +256,10 @@ export class RpcSubagentRegistry {
 			lastUpdate: Date.now(),
 			progress: existing?.progress,
 		};
-		this.#rememberTranscriptSession(payload.id, sessionFile);
+		this.#rememberTranscriptSession(payload.id, sessionFile, !existing && payload.status === "started");
 		if (isTerminalLifecycleStatus(payload.status)) {
 			this.#subagents.delete(payload.id);
+			this.#retainCompleted(payload.id);
 		} else {
 			this.#subagents.set(payload.id, snapshot);
 		}
@@ -279,7 +273,7 @@ export class RpcSubagentRegistry {
 		if (this.#staleSubagentIds.has(progress.id)) return;
 		const existing = this.#subagents.get(progress.id);
 		if (!existing) return;
-		if (!hasSameOwner(progress.id, payload, existing)) return;
+		if (!hasSameOwner(this.#transcripts.get(progress.id), payload, existing)) return;
 		const sessionFile = payload.sessionFile ?? existing?.sessionFile;
 		this.#rememberTranscriptSession(progress.id, sessionFile);
 		this.#subagents.set(progress.id, {
@@ -309,17 +303,18 @@ export class RpcSubagentRegistry {
 
 	resolveSessionFile(selector: RpcSubagentTranscriptSelector): string {
 		if (selector.subagentId) {
-			const snapshot = this.#subagents.get(selector.subagentId);
-			const sessionFile = snapshot?.sessionFile ?? this.#transcriptSessionFilesBySubagentId.get(selector.subagentId);
+			const sessionFile = this.#transcripts.get(selector.subagentId)?.selection.getFile();
 			if (!sessionFile) {
 				throw new Error(`Unknown subagent or session file unavailable: ${selector.subagentId}`);
 			}
-			return currentTranscriptFile(selector.subagentId, sessionFile);
+			return sessionFile;
 		}
 
 		if (selector.sessionFile) {
-			const sessionFile = this.#findTranscriptSessionFile(selector.sessionFile);
-			if (sessionFile) return sessionFile;
+			for (const { original, selection } of this.#transcripts.values()) {
+				const current = selection.getFile();
+				if (original === selector.sessionFile || current === selector.sessionFile) return current;
+			}
 			throw new Error("Unknown subagent session file");
 		}
 

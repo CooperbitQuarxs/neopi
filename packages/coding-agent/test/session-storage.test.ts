@@ -262,6 +262,27 @@ describe("FileSessionStorage writer", () => {
 		void writer.close();
 	});
 
+	it("#1052 rejects an existing-only append when the replacement vanishes and the held file was unlinked", async () => {
+		const source = path.join(tempDir, "unlinked.jsonl");
+		await Bun.write(source, "before\n");
+		const writer = storage.openWriter(source, { existingOnly: true });
+		await writer.append("first\n");
+		fs.unlinkSync(source);
+		await Bun.write(source, "replacement\n");
+		const open = fs.openSync;
+		const spy = vi.spyOn(fs, "openSync").mockImplementation((file, flags, mode) => {
+			if (file === source && typeof flags === "number" && flags & fs.constants.O_APPEND) fs.unlinkSync(source);
+			return open(file, flags, mode);
+		});
+		try {
+			await expect(writer.append("lost\n")).rejects.toMatchObject({ code: "ENOENT" });
+			expect(fs.existsSync(source)).toBe(false);
+		} finally {
+			spy.mockRestore();
+			await writer.close().catch(() => undefined);
+		}
+	});
+
 	it("keeps the held descriptor when an existing-only append reopen loses the path", async () => {
 		const source = path.join(tempDir, "source.jsonl");
 		const moved = path.join(tempDir, "moved.jsonl");

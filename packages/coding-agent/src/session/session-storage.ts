@@ -392,15 +392,21 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 	 * rollback point).
 	 */
 	#reopenIfReplaced(): number {
-		if (this.#pathNamesHeld() !== false) return fs.fstatSync(this.#fd).size;
+		const named = this.#pathNamesHeld();
+		if (named !== false) {
+			const held = fs.fstatSync(this.#fd);
+			if (held.nlink > 0) return held.size;
+			// A rename preserves a link. An unlink does not: reopen by name or
+			// let existing-only callers recover the journal on ENOENT.
+		}
 		let nextFd: number;
 		try {
 			nextFd = fs.openSync(this.#fpath, this.#appendFlags);
 		} catch (err) {
-			// The path can vanish between the identity check and open. Keep
-			// writing through the held descriptor, just like a missing path at
-			// the identity check: a directory rename may have carried it along.
-			if (!(this.#appendFlags & fs.constants.O_CREAT) && isEnoent(err)) return fs.fstatSync(this.#fd).size;
+			if (!(this.#appendFlags & fs.constants.O_CREAT) && isEnoent(err)) {
+				const held = fs.fstatSync(this.#fd);
+				if (held.nlink > 0) return held.size;
+			}
 			throw err;
 		}
 		writerRegistry.unregister(this);
@@ -420,11 +426,12 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 
 	/**
 	 * Whether the descriptor the last append wrote through is still the file the
-	 * session path names. A vanished path counts as landed: nothing replaced it,
-	 * and `#reopenIfReplaced` would append to the same descriptor again.
+	 * session path names. A directory rename can carry the descriptor away;
+	 * an unlinked descriptor, in contrast, cannot make the write durable.
 	 */
 	#holdsLivePath(): boolean {
-		return this.#pathNamesHeld() !== false;
+		const named = this.#pathNamesHeld();
+		return named ?? fs.fstatSync(this.#fd).nlink > 0;
 	}
 
 	#recordError(err: unknown): Error {
@@ -1362,7 +1369,8 @@ export class FileSessionStorage implements SessionStorage {
 	}
 
 	/** Remove a redundant transcript only if it is still the copy the caller reconciled. */
-	removeSessionFileIfUnchangedSync(fpath: string, previous: fs.BigIntStats): void {
+	removeSessionFileIfUnchangedSync(fpath: string, previous: fs.BigIntStats): boolean {
+		let removed = false;
 		this.#withPublishLock(fpath, () => {
 			const current = fs.lstatSync(fpath, { bigint: true, throwIfNoEntry: false });
 			if (
@@ -1374,8 +1382,10 @@ export class FileSessionStorage implements SessionStorage {
 				current.ctimeNs === previous.ctimeNs
 			) {
 				fs.unlinkSync(fpath);
+				removed = true;
 			}
 		});
+		return removed;
 	}
 
 	/**

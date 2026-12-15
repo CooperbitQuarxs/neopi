@@ -26,6 +26,7 @@ import type {
 	RegistryListener,
 	SubagentTranscriptReservation,
 	SubagentTranscriptSelection,
+	TranscriptPlacement,
 } from "../../registry/agent-registry";
 import type { AgentSessionHandle } from "../../session/agent-session-handle";
 import type { RpcMethod } from "../rpc";
@@ -62,7 +63,7 @@ export type AgentRegistryProtocol = {
 		[parentId: string, parentFile: string, targetFile?: string, targetToken?: number],
 		SubagentTranscriptReservation
 	>;
-	watchTranscriptTarget: RpcMethod<[file: string], SubagentTranscriptSelection>;
+	watchTranscriptTarget: RpcMethod<[file: string, verifyIdentity?: boolean], SubagentTranscriptSelection>;
 	resolveSubagentParent: RpcMethod<[parentId: string, parentFile: string], string>;
 	isTranscriptMoveActive: RpcMethod<[source: string], boolean>;
 	rebaseSessionFiles: RpcMethod<
@@ -71,6 +72,7 @@ export type AgentRegistryProtocol = {
 			destination: string,
 			transcripts: readonly (readonly [string, string])[],
 			artifactsRenamed?: boolean,
+			placement?: TranscriptPlacement,
 		],
 		void
 	>;
