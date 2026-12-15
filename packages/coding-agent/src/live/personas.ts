@@ -38,7 +38,7 @@ function assertMutable(name: string): void {
 		throw new Error("The default live persona is immutable. Clone it instead.");
 }
 
-function validateCustomName(name: string): void {
+export function validateCustomName(name: string): void {
 	assertMutable(name);
 	if (name === CODEX_LIVE_PERSONA) throw new Error("Codex is a reserved live persona");
 	if (!/^[A-Za-z0-9][A-Za-z0-9._-]*(?: \((?:migrated|copy)\)(?: [0-9]+)?)*$/.test(name)) {
@@ -162,8 +162,15 @@ export interface LivePersonaFeature {
 }
 
 export function createLivePersonaFeature(settings: Settings): LivePersonaFeature {
-	function persist(scope: SettingsScope): Promise<void> {
-		return scope === "session" ? settings.saveSessionSettings() : settings.flush();
+	async function persist(scope: SettingsScope, mutate: () => void): Promise<void> {
+		if (scope === "session") {
+			mutate();
+			await settings.saveSessionSettings();
+			return;
+		}
+		const receipt = await settings.persistWithReceipt(mutate);
+		if (receipt.status === "conflict")
+			throw new Error("Live persona settings changed; reopen the editor before saving");
 	}
 
 	async function saveAll(scope: SettingsScope, state: LivePersonaState): Promise<string> {
@@ -175,9 +182,8 @@ export function createLivePersonaFeature(settings: Settings): LivePersonaFeature
 		if (state.codex && !state.codex.instructions.trim()) throw new Error("Codex live persona instructions are empty");
 		const value = names.length || state.codex || state.defaultIngest ? state : undefined;
 		if (!Bun.deepEquals(settings.readScopeValue(cfgLivePersonaDefinitions, scope), value)) {
-			settings.writeScopeValue(cfgLivePersonaDefinitions, value, scope);
+			await persist(scope, () => settings.writeScopeValue(cfgLivePersonaDefinitions, value, scope));
 		}
-		await persist(scope);
 		return `Saved ${names.length} live persona${names.length === 1 ? "" : "s"}.`;
 	}
 	return {
@@ -220,20 +226,19 @@ export function createLivePersonaFeature(settings: Settings): LivePersonaFeature
 		async use(name, scope = "global", beforeWrite) {
 			definition(resolveLivePersonaState(settings, scope), name);
 			beforeWrite?.();
-			settings.writeScopeValue(
-				cfgLivePersona,
-				name === DEFAULT_LIVE_PERSONA && scope === "global" ? undefined : name,
-				scope,
+			await persist(scope, () =>
+				settings.writeScopeValue(
+					cfgLivePersona,
+					name === DEFAULT_LIVE_PERSONA && scope === "global" ? undefined : name,
+					scope,
+				),
 			);
-			await persist(scope);
 			return `Live persona '${name}' selected in ${scope === "global" ? "user" : scope} scope.`;
 		},
 		async inherit(scope, beforeWrite) {
 			beforeWrite?.();
-			settings.writeScopeValue(cfgLivePersona, undefined, scope);
-			const { active } = resolveSelectedLivePersona(settings, scope);
-			await persist(scope);
-			return active;
+			await persist(scope, () => settings.writeScopeValue(cfgLivePersona, undefined, scope));
+			return resolveSelectedLivePersona(settings, scope).active;
 		},
 		async clone(source, name, scope = "global") {
 			validateCustomName(name);

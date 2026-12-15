@@ -66,9 +66,11 @@ At startup NeoPi imports old Persona stores into the owning User, Project or Ses
 
 The agent directory records the minimum definition layout in `definition-layout-version`. The release updater, source installer and installed nightly rollback helper require support for the highest layout used by the default profile, named profiles and the selected agent directory, even if the package version is identical. First publication and the final check and binary swap are mutually exclusive. Contenders wait briefly; retry if the other operation outlasts the wait.
 
-If an interrupted update cannot safely restore the original reader, recovery keeps a verified compatible replacement and moves the journal and original to a `.retained-update-…` directory beside the executable. Launches and forward updates can then continue. Without a verified compatible replacement, recovery stops and preserves the files. Do not bypass the check by manually restoring an older executable.
+Recovery checks both the configuration root and agent directory recorded by the updater and those in use at recovery time. If an interrupted update cannot safely restore the original reader, recovery keeps a verified compatible replacement and moves the journal and original to a `.retained-update-…` directory beside the executable. Launches and forward updates can then continue. Without a verified compatible replacement, recovery stops and preserves the files. Do not bypass the check by manually restoring an older executable.
 
-Before first publication NeoPi checks for pending legacy Windows swaps beside the running executable, `NPI_DEST`, the stable and nightly binaries in `~/.local/bin` and `~/.local/lib/npi-nightly`, `PI_INSTALL_DIR/npi.exe` and `LOCALAPPDATA/omp/npi.exe`. Resolve any reported interruption before migrating. Independent installations elsewhere are not discovered; reconcile them before sharing the profile and never run their old recovery helpers after migration.
+Before first publication NeoPi checks for active updater locks and pending legacy swaps beside the running executable and `NPI_DEST`, and beside both `npi` and `npi.exe` in `~/.local/bin`, `~/.local/lib/npi-nightly`, `PI_INSTALL_DIR` and `LOCALAPPDATA/omp`. Wait for running updates to finish. Run `npi update` for each interrupted installation before migrating, including installations elsewhere that NeoPi cannot discover. If the Windows executable is missing, use that installation's recovery helper before migrating.
+
+**Do not update from old builds or run old recovery helpers after migration.** They do not honor the layout lock. The scan cannot prevent an old updater from starting afterward.
 
 ### Personas
 

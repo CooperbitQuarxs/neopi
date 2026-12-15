@@ -1,6 +1,13 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { getProjectAgentDir, getSessionsDir, isEnoent, stableStringifyJson, withFileLock } from "@oh-my-pi/pi-utils";
+import {
+	getProjectAgentDir,
+	getSessionsDir,
+	isEnoent,
+	logger,
+	stableStringifyJson,
+	withFileLock,
+} from "@oh-my-pi/pi-utils";
 import {
 	DEFINITION_JOURNAL,
 	DEFINITION_LAYOUT,
@@ -16,6 +23,7 @@ import {
 	livePersonaLayer,
 	type LivePersonaDefinition,
 	type LivePersonaState,
+	validateCustomName,
 	validateLivePersonaState,
 } from "../live/personas";
 import { cfgLivePersona, cfgLivePersonaDefinitions } from "../live/settings";
@@ -31,7 +39,7 @@ import { migrateChains } from "../chains/config";
 import { recoverOrphanedBackups } from "../session/session-listing";
 import { FileSessionStorage } from "../session/session-storage";
 import { writeFileAtomically } from "../utils/atomic-file";
-import { isRecord } from "./json-state";
+import { isRecord, isStringRecord } from "./json-state";
 import {
 	emptyPersonaState,
 	PERSONA_REPAIR_PREFIX,
@@ -90,7 +98,13 @@ function liveDigest(state: LivePersonaState, plan: LiveImport): string {
 	]);
 }
 
-function mergeLive(state: LivePersonaState, sources: unknown[], interrupted?: LiveImport): LiveImport {
+function mergeLive(
+	state: LivePersonaState,
+	sources: unknown[],
+	agent: string,
+	notices: string[],
+	interrupted?: LiveImport,
+): LiveImport {
 	const plan: LiveImport = { names: [], codex: false, defaultIngest: false };
 	// A concurrent edit may have changed just one entry after publication.
 	// Reuse only intact assignments recorded by the interrupted import.
@@ -108,7 +122,7 @@ function mergeLive(state: LivePersonaState, sources: unknown[], interrupted?: Li
 		plan.names.push(assigned);
 		return assigned;
 	};
-	for (const source of sources) {
+	for (const [index, source] of sources.entries()) {
 		if (source === undefined) continue;
 		if (
 			!isRecord(source) ||
@@ -119,6 +133,16 @@ function mergeLive(state: LivePersonaState, sources: unknown[], interrupted?: Li
 		if (!isRecord(source.personas)) throw new Error("Invalid legacy live persona definitions");
 		const { Codex, ...custom } = source.personas;
 		if (Codex !== undefined && source.codex !== undefined) insert(custom, "Codex (migrated)", Codex);
+		const renamed = new Map<string, string>();
+		for (const [name, definition] of Object.entries(custom)) {
+			try {
+				validateCustomName(name);
+			} catch {
+				// Only repair the name. The definition still goes through normal validation.
+				delete custom[name];
+				renamed.set(insert(custom, "Legacy", definition, true), name);
+			}
+		}
 		const old = validateLivePersonaState({
 			personas: custom,
 			defaultIngest: source.defaultIngest,
@@ -145,7 +169,13 @@ function mergeLive(state: LivePersonaState, sources: unknown[], interrupted?: Li
 		}
 		for (const [name, def] of Object.entries(old.personas)) {
 			const assigned = assign(name, def);
-			if (source.active === name) plan.active ??= assigned;
+			const original = renamed.get(name) ?? name;
+			if (original !== name) {
+				const file = path.join(agent, LIVE_MIGRATION_FILES[index]!);
+				logger.warn("Renamed invalid legacy live persona", { file, name: original, assigned });
+				notices.push(`${file}: renamed live persona ${JSON.stringify(original)} to ${assigned}`);
+			}
+			if (source.active === original) plan.active ??= assigned;
 		}
 		plan.active ??= source.active;
 	}
@@ -280,8 +310,6 @@ async function migrateOwners(
 		const userFile = await realTarget(path.join(agent, PERSONA_STATE_FILE));
 		const migratePersonas = async (root: string, kind: "User" | "Project" | "Session") => {
 			const legacy = path.join(root, OLD_PERSONAS);
-			const owner = ownerKey(legacy);
-			if (receipt.done.includes(owner)) return;
 			const session = kind === "Session";
 			if (session) {
 				const entry = await fs.lstat(legacy).catch(error => {
@@ -296,75 +324,84 @@ async function migrateOwners(
 			if ((await guard(destination)) || (await guard(source)))
 				throw new Error(`Foreign Session persona store: ${root}`);
 			const shared = kind === "Project" && destination === userFile;
-			// Different scope paths can address the same old and new files.
-			const identity = JSON.stringify([ownerKey(destination), ownerKey(source)]);
-			if (receipt.done.includes(identity)) {
-				await finish(owner);
+			// Don't create an empty project directory just to take its lock.
+			if (
+				!(await Bun.file(destination).exists()) &&
+				!(await fs.lstat(legacy).catch(error => {
+					if (!isEnoent(error)) throw error;
+				}))
+			)
 				return;
-			}
-			const previous = await readOptional(legacy);
-			const current = await readOptional(destination);
-			if (current === undefined && previous === undefined) {
-				if (receipt.pending?.owner === owner)
-					throw new Error(`Missing interrupted Persona migration inputs: ${owner}`);
-				await finish(owner);
-				return;
-			}
-			const original = structuredClone(current);
-			const state = current === undefined ? emptyPersonaState() : validatePersonaState(current);
-			if (receipt.pending?.owner === owner && receipt.pending.digest === digest(state)) {
-				receipt.done.push(identity);
-				await finish(owner);
-				notices.push(`recovered ${owner}`);
-				return;
-			}
-			const before = digest(state);
-			await normalizeSources(state, root, kind, false, notices);
-			if (previous !== undefined && source !== destination) {
-				const old = validatePersonaState(previous);
-				await normalizeSources(old, root, kind, shared, notices);
+			const migrate = async () => {
+				// Profiles can share a project, custom transcript directory or a linked
+				// store. Keep each source's assignments beside the actual destination;
+				// a relative key also survives moving an entire profile to RAM.
+				const file = `${destination}.migration.json`;
+				const key = path.relative(path.dirname(destination), source);
+				const entry = await fs.lstat(file).catch(error => {
+					if (!isEnoent(error)) throw error;
+				});
+				if (entry && !entry.isFile()) throw new Error(`Unsafe Persona migration record: ${file}`);
+				const records = entry ? await readOptional(file) : {};
+				if (!isRecord(records)) throw new Error(`Invalid Persona migration record: ${file}`);
+				const pending = Object.hasOwn(records, key) ? records[key] : undefined;
+				if (pending === true) return;
+				if (pending !== undefined && !isStringRecord(pending))
+					throw new Error(`Invalid Persona migration record: ${file}`);
+				const saveRecord = (assignments: true | Record<string, string>) =>
+					writeFileAtomically(file, JSON.stringify({ ...records, [key]: assignments }));
+				const previous = await readOptional(legacy);
+				const current = await readOptional(destination);
+				if (pending && previous === undefined)
+					throw new Error(`Missing interrupted Persona migration input: ${legacy}`);
+				const original = structuredClone(current);
+				const state = current === undefined ? emptyPersonaState() : validatePersonaState(current);
 				const names = new Map<string, string>();
-				for (const [name, def] of Object.entries(old.personas)) names.set(name, insert(state.personas, name, def));
-				for (const [id, name] of Object.entries(old.sessionPersonas))
-					if (!Object.hasOwn(state.sessionPersonas, id)) {
-						const scope = kind === "User" ? "global" : kind === "Project" ? "project" : "session";
-						const selection = old.sessionSources?.[id];
-						const local = (layer: string, project?: string) =>
-							layer === scope && (scope !== "project" || project === root);
-						state.sessionPersonas[id] =
-							!selection || local(selection.scope, selection.project) ? (names.get(name) ?? name) : name;
-						if (selection) (state.sessionSources ??= {})[id] = selection;
-						const redirects = old.redirects?.[id];
-						if (redirects)
-							(state.redirects ??= {})[id] = redirects.map(r => ({
-								...r,
-								from: local(r.scope, r.project) ? (names.get(r.from) ?? r.from) : r.from,
-								to:
-									r.to !== null && (r.belowProject ? scope === "global" : local(r.scope, r.project))
-										? (names.get(r.to) ?? r.to)
-										: r.to,
-							}));
+				await normalizeSources(state, root, kind, false, notices);
+				if (previous !== undefined && source !== destination) {
+					const old = validatePersonaState(previous);
+					await normalizeSources(old, root, kind, shared, notices);
+					for (const [name, def] of Object.entries(old.personas)) {
+						const assigned = pending && Object.hasOwn(pending, name) ? pending[name] : undefined;
+						names.set(
+							name,
+							assigned !== undefined && Bun.deepEquals(state.personas[assigned], def)
+								? assigned
+								: insert(state.personas, name, def),
+						);
 					}
-			}
-			if (digest(state) === before) {
-				if (previous !== undefined) receipt.done.push(identity);
-				await finish(owner);
-				return;
-			}
-			const write = async () => {
-				if (!Bun.deepEquals(await readOptional(destination), original))
-					throw new Error(`Persona store changed during migration: ${destination}. Retry startup.`);
-				await writeFileAtomically(destination, `${JSON.stringify(state, null, 2)}\n`);
+					for (const [id, name] of Object.entries(old.sessionPersonas))
+						if (!Object.hasOwn(state.sessionPersonas, id)) {
+							const scope = kind === "User" ? "global" : kind === "Project" ? "project" : "session";
+							const selection = old.sessionSources?.[id];
+							const local = (layer: string, project?: string) =>
+								layer === scope && (scope !== "project" || project === root);
+							state.sessionPersonas[id] =
+								!selection || local(selection.scope, selection.project) ? (names.get(name) ?? name) : name;
+							if (selection) (state.sessionSources ??= {})[id] = selection;
+							const redirects = old.redirects?.[id];
+							if (redirects)
+								(state.redirects ??= {})[id] = redirects.map(r => ({
+									...r,
+									from: local(r.scope, r.project) ? (names.get(r.from) ?? r.from) : r.from,
+									to:
+										r.to !== null && (r.belowProject ? scope === "global" : local(r.scope, r.project))
+											? (names.get(r.to) ?? r.to)
+											: r.to,
+								}));
+						}
+				}
+				if (!Bun.deepEquals(state, original ?? emptyPersonaState())) {
+					if (previous !== undefined) await saveRecord(Object.fromEntries(names));
+					if (!Bun.deepEquals(await readOptional(destination), original))
+						throw new Error(`Persona store changed during migration: ${destination}. Retry startup.`);
+					await writeFileAtomically(destination, `${JSON.stringify(state, null, 2)}\n`);
+					notices.push(`${kind} personas (${Object.keys(state.personas).length})`);
+				}
+				if (previous !== undefined) await saveRecord(true);
 			};
-			if (receipt.pending && receipt.pending.owner !== owner)
-				throw new Error(`Finish the interrupted definition migration in ${receipt.pending.owner} first.`);
-			receipt.pending = { owner, digest: digest(state) };
-			await save();
-			if (session) await writeSessionDefinition(root, write);
-			else await withFileLock(destination, write);
-			if (previous !== undefined) receipt.done.push(identity);
-			await finish(owner);
-			notices.push(`${kind} personas (${Object.keys(state.personas).length})`);
+			if (session) await writeSessionDefinition(root, migrate);
+			else await withFileLock(destination, migrate);
 		};
 		const liveOwner = LIVE_MIGRATION_OWNER;
 		if (startup && receipt.done.includes(liveOwner)) {
@@ -385,7 +422,7 @@ async function migrateOwners(
 					if (!plan || pending?.digest !== liveDigest(state, plan)) {
 						if (sources.every(source => source === undefined))
 							throw new Error("Missing interrupted live persona migration inputs");
-						plan = mergeLive(state, sources, plan);
+						plan = mergeLive(state, sources, agent, notices, plan);
 						receipt.pending = { owner: liveOwner, digest: liveDigest(state, plan), live: plan };
 						await save();
 						const result = await settings.persistWithReceipt(() =>
