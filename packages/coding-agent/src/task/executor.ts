@@ -6005,7 +6005,8 @@ async function runWithTranscriptPlacement(options: ExecutorOptions): Promise<Sin
 				({ session, modelFallbackMessage } = await awaitAbortable(sessionPromise));
 				// Pin the exact run before releasing startup placement. Queued IRC
 				// delivery can outlast a move before the roster sees `started`.
-				if (subtaskSessionFile) trackResultTranscript(subtaskSessionFile);
+				if (subtaskSessionFile)
+					resultTranscript = registry.watchTranscriptTarget(subtaskSessionFile, false, { publish: runToken });
 				startupTranscript.dispose();
 				// Stash the sibling family candidate once the child session exists,
 				// independent of its initial model, so a later model change (retry
@@ -6069,7 +6070,6 @@ async function runWithTranscriptPlacement(options: ExecutorOptions): Promise<Sin
 			}
 			// Run-state notifications precede deferrable wire-level `agent_end`,
 			// so adopted keep-alive lifecycle cannot get stuck during prompt unwind.
-			const registry = AgentRegistry.global();
 			registry.syncSessionStatus(id, session);
 			// Messages parked while this agent waited for a spawn slot or was starting.
 			const bus = IrcBus.existing();

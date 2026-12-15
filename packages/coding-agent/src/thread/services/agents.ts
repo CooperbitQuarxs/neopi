@@ -292,8 +292,8 @@ function serveRegistry(bridge: MainSessionBridge): RpcServe<AgentRegistry, Agent
 			const reservation = await registry.reserveSubagentTranscript(parentId, parentFile, targetFile, targetToken);
 			return { ...reservation, release: bridge.track(reservation.release) };
 		},
-		watchTranscriptTarget: (registry, file, verifyIdentity) => {
-			const selection = registry.watchTranscriptTarget(file, verifyIdentity);
+		watchTranscriptTarget: (registry, file, verifyIdentity, handoff) => {
+			const selection = registry.watchTranscriptTarget(file, verifyIdentity, handoff);
 			return { ...selection, getFile: rpcSync(selection.getFile), release: bridge.track(selection.release) };
 		},
 		resolveSubagentParent: (registry, parentId, parentFile) => registry.resolveSubagentParent(parentId, parentFile),

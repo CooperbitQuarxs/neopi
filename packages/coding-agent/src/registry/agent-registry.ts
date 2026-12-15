@@ -161,6 +161,9 @@ export interface SubagentTranscriptReservation {
 	targetSessionId?: string;
 }
 
+/** The executor publishes under its lifecycle run token; rosters only consume. */
+export type TranscriptHandoff = { publish: string } | { follow: string };
+
 export interface SubagentTranscriptSelection {
 	token: number;
 	existed: boolean;
@@ -366,8 +369,13 @@ export interface AgentRegistryApi {
 		targetFile?: string,
 		targetToken?: number,
 	): SubagentTranscriptReservation | Promise<SubagentTranscriptReservation>;
-	/** Track a selected saved transcript through a drain, without blocking a move. */
-	watchTranscriptTarget(file: string, verifyIdentity?: boolean): SubagentTranscriptSelection;
+	/** Track a selection without blocking a move. A lifecycle consumer can
+	 * capture the current placement of the executor's exact run by token. */
+	watchTranscriptTarget(
+		file: string,
+		verifyIdentity?: boolean,
+		handoff?: TranscriptHandoff,
+	): SubagentTranscriptSelection;
 	/** Follow only a recorded move of this exact path, unless the parent still writes it. */
 	resolveSubagentParent(parentId: string, parentFile: string): string;
 	/** Whether the root transcript at exactly `source` is mid-move: relocated, but its tree's refs not yet rebased. */
@@ -434,6 +442,8 @@ export class AgentRegistry implements AgentRegistryApi {
 		number,
 		{ original: string; file: string; verifyIdentity: boolean; sessionId?: string }
 	>();
+	/** Only running executors publish a placement. No completed-run history. */
+	readonly #runTranscripts = new Map<string, { file: string }>();
 	#transcriptSelectionToken = 0;
 	/** Last generation minted for a ref object of this registry. */
 	#generation = 0;
@@ -798,7 +808,15 @@ export class AgentRegistry implements AgentRegistryApi {
 		};
 	}
 
-	watchTranscriptTarget(file: string, verifyIdentity = false): SubagentTranscriptSelection {
+	watchTranscriptTarget(
+		file: string,
+		verifyIdentity = false,
+		handoff?: TranscriptHandoff,
+	): SubagentTranscriptSelection {
+		// Worker notifications may reach main after one or more moves. Fork
+		// an independent watch here, in the same turn that reads the live one.
+		if (handoff && "follow" in handoff) file = this.#runTranscripts.get(handoff.follow)?.file ?? file;
+		const runToken = handoff && "publish" in handoff ? handoff.publish : undefined;
 		const token = ++this.#transcriptSelectionToken;
 		const selected = {
 			original: file,
@@ -807,12 +825,14 @@ export class AgentRegistry implements AgentRegistryApi {
 			sessionId: verifyIdentity ? readSessionHeaderIdSync(file, "regular") : undefined,
 		};
 		this.#transcriptSelections.set(token, selected);
+		if (runToken) this.#runTranscripts.set(runToken, selected);
 		return {
 			token,
 			existed: selected.sessionId !== undefined || fs.existsSync(file),
 			getFile: () => selected.file,
 			release: () => {
 				this.#transcriptSelections.delete(token);
+				if (runToken && this.#runTranscripts.get(runToken) === selected) this.#runTranscripts.delete(runToken);
 			},
 		};
 	}

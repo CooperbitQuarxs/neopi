@@ -58,7 +58,7 @@ export function sessionIdFromContent(content: string): string | undefined {
  * like the async `readSessionHeaderId` in `./session-loader` (kept there to
  * avoid a storage/loader import cycle); change both together.
  */
-export function readSessionHeaderIdSync(filePath: string, mode?: "regular"): string | undefined {
+export function readSessionHeaderIdSync(filePath: string, mode?: "regular" | "regular-no-follow"): string | undefined {
 	try {
 		return peekFileSync(filePath, SESSION_HEADER_READ_LIMIT, sessionHeaderIdFromPrefix, mode);
 	} catch {

@@ -740,7 +740,7 @@ describe("SessionManager.moveTo", () => {
 
 	const persistentGates = process.platform !== "linux" && process.platform !== "win32";
 
-	it.each(["intact", "foreign"] as const)(
+	it.each(["intact", "foreign", "symlink"] as const)(
 		"#1052 parks an exiting writer at its verified transcript (%s)",
 		async scenario => {
 			const parent = SessionManager.create(cwdA);
@@ -761,6 +761,11 @@ describe("SessionManager.moveTo", () => {
 					sessionManager: child,
 					async relocateTranscript() {
 						if (scenario === "foreign") await Bun.write(target, '{"type":"session","id":"foreign"}\n');
+						if (scenario === "symlink") {
+							const outside = path.join(cwdA, "outside.jsonl");
+							await fsp.rename(target, outside);
+							await fsp.symlink(outside, target);
+						}
 						registry.detachSession("Child", ref);
 						registry.setStatus("Child", "parked", ref);
 						throw new Error("worker exited before rebind acknowledgement");
@@ -775,7 +780,7 @@ describe("SessionManager.moveTo", () => {
 				expect(getHeader(await loadEntriesFromFile(target))?.id).toBe(
 					scenario === "foreign" ? "foreign" : child.getSessionId(),
 				);
-				const expected = scenario === "foreign" ? source : target;
+				const expected = scenario === "intact" ? target : source;
 				expect(ref.sessionFile).toBe(expected);
 				expect(selection.getFile()).toBe(expected);
 			} finally {

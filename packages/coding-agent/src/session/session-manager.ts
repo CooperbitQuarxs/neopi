@@ -1693,7 +1693,7 @@ export class SessionManager {
 								current.sessionFile === file &&
 								sessionId &&
 								!this.#storage.existsSync(file) &&
-								readSessionHeaderIdSync(next, "regular") === sessionId
+								readSessionHeaderIdSync(next, "regular-no-follow") === sessionId
 							)
 								return;
 							placement.refused.push(file);

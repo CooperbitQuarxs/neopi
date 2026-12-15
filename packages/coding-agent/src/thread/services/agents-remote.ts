@@ -42,6 +42,7 @@ import type {
 	RegistryListener,
 	SubagentTranscriptReservation,
 	SubagentTranscriptSelection,
+	TranscriptHandoff,
 	TranscriptPlacement,
 } from "../../registry/agent-registry";
 import type { AgentSessionHandle } from "../../session/agent-session-handle";
@@ -190,8 +191,12 @@ export class RemoteAgentRegistry implements AgentRegistryApi {
 		return this.#remote.call("reserveSubagentTranscript", parentId, parentFile, targetFile, targetToken);
 	}
 
-	watchTranscriptTarget(file: string, verifyIdentity?: boolean): SubagentTranscriptSelection {
-		return this.#remote.callSync("watchTranscriptTarget", file, verifyIdentity);
+	watchTranscriptTarget(
+		file: string,
+		verifyIdentity?: boolean,
+		handoff?: TranscriptHandoff,
+	): SubagentTranscriptSelection {
+		return this.#remote.callSync("watchTranscriptTarget", file, verifyIdentity, handoff);
 	}
 
 	resolveSubagentParent(parentId: string, parentFile: string): string {

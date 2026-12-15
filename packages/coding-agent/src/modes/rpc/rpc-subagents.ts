@@ -210,14 +210,20 @@ export class RpcSubagentRegistry {
 			.sort((a, b) => a.index - b.index || a.id.localeCompare(b.id));
 	}
 
-	#rememberTranscriptSession(id: string, file: string | undefined, started = false): void {
+	#rememberTranscriptSession(id: string, file: string | undefined, started = false, runToken?: string): void {
 		const previous = this.#transcripts.get(id);
 		// Frames can lag several moves. Only a new run can replace a pinned selection.
 		if (!started && previous) return;
 		previous?.selection.release();
 		this.#transcripts.delete(id);
-		if (file)
-			this.#transcripts.set(id, { original: file, selection: AgentRegistry.global().watchTranscriptTarget(file) });
+		if (file) {
+			const selection = AgentRegistry.global().watchTranscriptTarget(
+				file,
+				false,
+				runToken ? { follow: runToken } : undefined,
+			);
+			this.#transcripts.set(id, { original: file, selection });
+		}
 	}
 
 	#retainCompleted(id: string): void {
@@ -256,7 +262,7 @@ export class RpcSubagentRegistry {
 			lastUpdate: Date.now(),
 			progress: existing?.progress,
 		};
-		this.#rememberTranscriptSession(payload.id, sessionFile, !existing && payload.status === "started");
+		this.#rememberTranscriptSession(payload.id, sessionFile, !existing, payload.runToken);
 		if (isTerminalLifecycleStatus(payload.status)) {
 			this.#subagents.delete(payload.id);
 			this.#retainCompleted(payload.id);

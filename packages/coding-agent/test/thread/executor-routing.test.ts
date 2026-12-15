@@ -16,6 +16,7 @@ import { AsyncJobManager } from "../../src/async/job-manager";
 import { ModelRegistry } from "../../src/config/model-registry";
 import { Settings } from "../../src/config/settings";
 import { IrcBus } from "../../src/irc/bus";
+import { RpcSubagentRegistry, resolveOwnedLiveSubagent } from "../../src/modes/rpc/rpc-subagents";
 import { AgentLifecycleManager } from "../../src/registry/agent-lifecycle";
 import { AgentRegistry, MAIN_AGENT_ID } from "../../src/registry/agent-registry";
 import { AgentSession } from "../../src/session/agent-session";
@@ -640,6 +641,80 @@ describe("subagent runs routed into pooled workers", () => {
 				message: "again",
 			});
 			expect(again.output).toBe("pong");
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	it(
+		"retains a worker start frame delivered to RPC after the move commits",
+		async () => {
+			const manager = SessionManager.create(cwd, path.join(root, "before"));
+			const parent = rootSession(manager);
+			await manager.ensureOnDisk();
+			const registry = AgentRegistry.global();
+			const sourceFile = manager.getSessionFile()!;
+			const sourceArtifacts = manager.getArtifactsDir()!;
+			registry.register({
+				id: MAIN_AGENT_ID,
+				displayName: "main",
+				kind: "main",
+				session: parent,
+				sessionFile: sourceFile,
+			});
+			const id = "DelayedStart";
+			const original = path.join(sourceArtifacts, `${id}.jsonl`);
+			const rpcBus = new EventBus();
+			const roster = new RpcSubagentRegistry(rpcBus, () => {});
+			// Hold the actual worker notification at main's dispatch boundary.
+			const queued = Promise.withResolvers<unknown>();
+			eventBus.on(TASK_SUBAGENT_LIFECYCLE_CHANNEL, frame => queued.resolve(frame));
+			const controller = new AbortController();
+			const running = runSubprocess(
+				runOptions(id, HANG_TASK, {
+					artifactsDir: sourceArtifacts,
+					sessionFile: sourceFile,
+					parentAgentId: MAIN_AGENT_ID,
+					keepAlive: false,
+					signal: controller.signal,
+				}),
+			);
+			try {
+				const [frame] = await Promise.race([
+					Promise.all([queued.promise, server.hung()]),
+					running.then(() => {
+						throw new Error("Worker settled before the held request");
+					}),
+				]);
+				const child = mirrorOf(registry.get(id)?.session);
+				expect(child.sessionManager.getSessionFile()).toBe(original);
+				await manager.moveTo(cwd, path.join(root, "after"));
+				const moved = path.join(manager.getArtifactsDir()!, `${id}.jsonl`);
+				expect(child.sessionManager.getSessionFile()).toBe(moved);
+				rpcBus.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, frame);
+				expect(roster.getSubagents()[0]?.sessionFile).toBe(moved);
+				expect(resolveOwnedLiveSubagent(roster, id)?.session).toBe(child);
+				server.releaseHangs();
+				await running;
+				if (!frame || typeof frame !== "object" || !("runToken" in frame) || typeof frame.runToken !== "string")
+					throw new Error("Worker start frame lacked its run token");
+				const released = registry.watchTranscriptTarget(original, false, { follow: frame.runToken });
+				try {
+					expect(released.getFile()).toBe(original);
+				} finally {
+					released.release();
+				}
+				await manager.moveTo(cwd, path.join(root, "last"));
+				expect(roster.resolveSessionFile({ sessionFile: original })).toBe(
+					path.join(manager.getArtifactsDir()!, `${id}.jsonl`),
+				);
+				roster.dispose();
+				expect(registry.resolveSubagentParent(id, original)).toBe(original);
+			} finally {
+				roster.dispose();
+				controller.abort();
+				server.releaseHangs();
+				await running.catch(() => {});
+			}
 		},
 		TEST_TIMEOUT_MS,
 	);
