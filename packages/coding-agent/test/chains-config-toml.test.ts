@@ -79,12 +79,41 @@ describe("CHAINS.toml sibling", () => {
 		expect((await discoverChains(project, agentDir)).chains[0]?.name).toBe("Linked");
 		const doc = await editor.loadDoc("user");
 		expect(doc.chains[0]?.name).toBe("Linked");
+		doc.chains[0]!.name = "Edited";
+		await editor.save("user", doc);
+		expect((await loadChainsConfigFile(file)).chains[0]?.name).toBe("Edited");
 		if (kind === "symlink") {
-			doc.chains[0]!.name = "Edited";
-			await editor.save("user", doc);
 			expect((await fs.lstat(file)).isSymbolicLink()).toBe(true);
 			expect(await Bun.file(target).text()).toContain("Edited");
 		}
+	});
+
+	it.each(["delete", "copy"])("protects an unopened User owner against Project link %s", async action => {
+		const user = path.join(agentDir, "CHAINS.toml");
+		const linked = path.join(project, "CHAINS.toml");
+		const sessionDir = path.join(root, "one");
+		const source = '[[chains]]\nname="User"\nsteps=[{name="s",prompt="mine"}]\n';
+		await Bun.write(user, source);
+		await fs.symlink(user, linked);
+		const editor = chainEditorFiles(
+			{ agentDir, projectDir: project, sessionDir },
+			() => {},
+			async () => {},
+			() => "",
+		);
+		const doc = await editor.loadDoc("project");
+		if (action === "delete") {
+			doc.chains = [];
+			await editor.save("project", doc);
+			expect(await fs.lstat(linked).catch(() => undefined)).toBeUndefined();
+		} else {
+			await Bun.write(`${sessionDir}.jsonl`, '{"type":"session","id":"one"}\n');
+			await Bun.write(path.join(sessionDir, "CHAINS.toml"), source.replace("User", "Session"));
+			const session = await editor.loadDoc("session");
+			doc.chains.push({ ...session.chains[0]!, name: "Session (copy)" });
+			await expect(editor.save("project", doc)).rejects.toThrow("same chain file");
+		}
+		expect(await Bun.file(user).text()).toBe(source);
 	});
 
 	it("skips invalid TOML with a warning and never falls back to the YAML beside it", async () => {
@@ -250,42 +279,49 @@ describe("CHAINS.toml sibling", () => {
 		expect(chains.find(c => c.name === "Polish (migrated) 2")?.steps[0]?.prompt).toBe("sibling");
 	});
 
-	it("reserves active .yml names during sibling fallback and restores the selected chain on repair", async () => {
-		const preferred = path.join(project, "CHAINS.yml");
-		await Bun.write(
-			path.join(agentDir, "CHAINS.toml"),
-			'[[chains]]\nname="Polish"\nsteps=[{name="s",prompt="wrong owner"}]\n',
-		);
-		const good =
-			"chains:\n  - name: Polish\n    steps: [{name: s, prompt: active}]\n  - name: Polish (migrated)\n    steps: [{name: s, prompt: reserved}]\n";
-		const broken = good + "  - name: Broken\n";
-		await Bun.write(preferred, broken);
-		await Bun.write(
-			path.join(project, "CHAINS.yaml"),
-			"chains:\n  - name: Polish\n    steps: [{name: s, prompt: sibling}]\n  - name: Other\n    steps: [{name: s, prompt: usable}]\n",
-		);
-		const notice = await migrateChains(project, agentDir);
-		expect(notice).toContain("no valid steps");
-		expect(notice).toContain("Polish (migrated) 2");
-		expect(await Bun.file(preferred).text()).toBe(broken);
-		expect(await Bun.file(`${preferred}.imported`).exists()).toBe(false);
-		const selected = "Polish";
-		const partial = await discoverChains(project, agentDir);
-		expect(partial.chains.find(chain => chain.name === selected)).toBeUndefined();
-		expect(partial.chains.find(chain => chain.name === "Other")?.steps[0]?.prompt).toBe("usable");
-		expect(await migrateChains(project, agentDir)).toContain("no valid steps");
-		expect((await discoverChains(project, agentDir)).chains.find(chain => chain.name === selected)).toBeUndefined();
-		expect(
-			(await discoverChains(root, agentDir)).chains.find(chain => chain.name === selected)?.steps[0]?.prompt,
-		).toBe("wrong owner");
-		await Bun.write(preferred, good);
-		await migrateChains(project, agentDir);
-		const repaired = await discoverChains(project, agentDir);
-		expect(repaired.chains.find(chain => chain.name === selected)?.steps[0]?.prompt).toBe("active");
-		expect(repaired.chains.find(chain => chain.name === "Polish (migrated)")?.steps[0]?.prompt).toBe("reserved");
-		expect(repaired.chains.find(chain => chain.name === "Polish (migrated) 2")?.steps[0]?.prompt).toBe("sibling");
-		expect(await migrateChains(project, agentDir)).toBeUndefined();
-	});
+	it.each([false, true])(
+		"reserves active .yml names during sibling fallback and restores the selected chain on repair (linked: %s)",
+		async linked => {
+			const preferred = path.join(project, "CHAINS.yml");
+			await Bun.write(
+				path.join(agentDir, "CHAINS.toml"),
+				'[[chains]]\nname="Polish"\nsteps=[{name="s",prompt="wrong owner"}]\n',
+			);
+			const good =
+				"chains:\n  - name: Polish\n    steps: [{name: s, prompt: active}]\n  - name: Polish (migrated)\n    steps: [{name: s, prompt: reserved}]\n";
+			const broken = good + "  - name: Broken\n";
+			const source = linked ? path.join(root, "legacy") : preferred;
+			await Bun.write(source, broken);
+			if (linked) await fs.symlink(source, preferred);
+			await Bun.write(
+				path.join(project, "CHAINS.yaml"),
+				"chains:\n  - name: Polish\n    steps: [{name: s, prompt: sibling}]\n  - name: Other\n    steps: [{name: s, prompt: usable}]\n",
+			);
+			const notice = await migrateChains(project, agentDir);
+			expect(notice).toContain("no valid steps");
+			expect(notice).toContain("Polish (migrated) 2");
+			expect(await Bun.file(preferred).text()).toBe(broken);
+			expect(await Bun.file(`${preferred}.imported`).exists()).toBe(false);
+			const selected = "Polish";
+			const partial = await discoverChains(project, agentDir);
+			expect(partial.chains.find(chain => chain.name === selected)).toBeUndefined();
+			expect(partial.chains.find(chain => chain.name === "Other")?.steps[0]?.prompt).toBe("usable");
+			expect(await migrateChains(project, agentDir)).toContain("no valid steps");
+			expect(
+				(await discoverChains(project, agentDir)).chains.find(chain => chain.name === selected),
+			).toBeUndefined();
+			expect(
+				(await discoverChains(root, agentDir)).chains.find(chain => chain.name === selected)?.steps[0]?.prompt,
+			).toBe("wrong owner");
+			await Bun.write(source, good);
+			await migrateChains(project, agentDir);
+			const repaired = await discoverChains(project, agentDir);
+			expect(repaired.chains.find(chain => chain.name === selected)?.steps[0]?.prompt).toBe("active");
+			expect(repaired.chains.find(chain => chain.name === "Polish (migrated)")?.steps[0]?.prompt).toBe("reserved");
+			expect(repaired.chains.find(chain => chain.name === "Polish (migrated) 2")?.steps[0]?.prompt).toBe("sibling");
+			expect(await migrateChains(project, agentDir)).toBeUndefined();
+		},
+	);
 
 	it.each(["deleted", "completed"] as const)(
 		"releases a %s preferred mask on restart without another import",

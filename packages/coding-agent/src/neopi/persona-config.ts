@@ -16,7 +16,6 @@ import {
 	defaultLiveInstructions,
 	type LivePersonaDefinition,
 	livePersonaLayer,
-	resolveLivePersonaState,
 	type LivePersonaData,
 } from "../live/personas";
 import { cfgLivePersona } from "../live/settings";
@@ -32,7 +31,6 @@ import {
 	personaFeature,
 	sessionPersonaLocation,
 } from "./persona";
-import { listPersonalityNames } from "./personality-settings";
 
 /** Editor variant: system-prompt personas, or live voice personas (`/live configure`). */
 export type PersonaScope = "persona" | "live";
@@ -131,7 +129,7 @@ function entry(fields: Partial<PersonaConfigEntry> & { name: string }): PersonaC
 	};
 }
 
-/** Only still-defined selections reserve names for inactive copies. */
+/** Even an unresolved selection can become active when a copy binds its name. */
 export function reservedPersonaSelections(settings: Settings, variant: "live" | "personality"): string[] {
 	const setting = variant === "live" ? cfgLivePersona : cfgPersonality;
 	const names = [setting.get(settings)];
@@ -139,15 +137,7 @@ export function reservedPersonaSelections(settings: Settings, variant: "live" | 
 		const name = settings.readScopeValue(setting, scope);
 		if (typeof name === "string") names.push(name);
 	}
-	const defined =
-		variant === "live"
-			? new Set([
-					DEFAULT_LIVE_PERSONA,
-					CODEX_LIVE_PERSONA,
-					...Object.keys(resolveLivePersonaState(settings).personas),
-				])
-			: new Set(listPersonalityNames(settings));
-	return names.filter(name => defined.has(name));
+	return names;
 }
 
 function liveDefinitionSnapshot(data: LivePersonaData) {

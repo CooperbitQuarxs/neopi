@@ -405,7 +405,7 @@ describe("input controller — slash command history (#3148)", () => {
 });
 
 describe("input controller — post-processing chain controls (#629)", () => {
-	it.each(["linked Project TOML", "retired Project YAML"])(
+	it.each(["linked Project TOML", "retired Project YAML", "linked Project CHAINS.yml", "linked Project CHAINS.yaml"])(
 		"runs the correct Polish owner after migration with %s",
 		async scenario => {
 			await using temp = await TempDir.create("@chain-owner-");
@@ -422,6 +422,9 @@ describe("input controller — post-processing chain controls (#629)", () => {
 				if (scenario === "linked Project TOML") {
 					await Bun.write(temp.join("dotfile"), roster("Polish", "Project"));
 					await fs.symlink(temp.join("dotfile"), project);
+				} else if (scenario.startsWith("linked Project CHAINS")) {
+					await Bun.write(temp.join("dotfile"), "chains: [{name: Polish, steps: [{name: s, prompt: Project}]}]\n");
+					await fs.symlink(temp.join("dotfile"), temp.join("project", scenario.split(" ")[2]!));
 				} else {
 					await Bun.write(project, roster("Other", "Project"));
 					await Bun.write(
@@ -445,7 +448,7 @@ describe("input controller — post-processing chain controls (#629)", () => {
 				cfgChainingActive.set(Settings.instance, "Polish");
 				await submit.submit("draft");
 				expect(onInputCallback).toHaveBeenCalledWith(
-					expect.objectContaining({ text: scenario === "linked Project TOML" ? "Project" : "User" }),
+					expect.objectContaining({ text: scenario === "retired Project YAML" ? "User" : "Project" }),
 				);
 			} finally {
 				restoreSettingsTestState(before);

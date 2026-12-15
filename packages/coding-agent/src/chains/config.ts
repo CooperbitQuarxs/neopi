@@ -258,6 +258,25 @@ function chainsTomlValue(doc: ChainsConfigDoc): Record<string, unknown>[] {
 interface ChainRevision {
 	file: string;
 	source: string | undefined;
+	scope: ChainConfigScope;
+	dirs: ChainDirectories;
+}
+
+/** Check every owner, including unvisited scopes, under the target lock. */
+async function chainWriteDestination({ file, scope, dirs }: ChainRevision, empty: boolean): Promise<string> {
+	const logical = chainsConfigFilePath(scope, dirs);
+	const leaf = path.join(await realTarget(path.dirname(logical)), CHAINS_FILE_NAME);
+	if ((await realTarget(leaf)) !== file) throw new Error(`Chain file redirected: ${logical}`);
+	// An empty linked owner drops its own reference, never the shared target.
+	const removeLink = empty && leaf !== file && scope !== "session";
+	for (const other of ["user", "project", "session"] as const) {
+		if (other === scope || (other === "session" && !dirs.sessionDir)) continue;
+		const sibling = chainsConfigFilePath(other, dirs);
+		const otherLeaf = path.join(await realTarget(path.dirname(sibling)), CHAINS_FILE_NAME);
+		if (leaf === otherLeaf || (!removeLink && file === (await realTarget(otherLeaf))))
+			throw new Error(`${scope} and ${other} refer to the same chain file.`);
+	}
+	return removeLink ? leaf : file;
 }
 
 /** Guard the read/modify/write, including a first creation or removal while the editor was open. */
@@ -271,7 +290,7 @@ export async function saveChainsConfigFile(
 	await fs.mkdir(path.dirname(file), { recursive: true });
 	await withFileLock(file, async () => {
 		if (revision && (await realTarget(file)) !== revision.file) throw new Error(`Chain file redirected: ${file}`);
-		const source = await readFile(file);
+		const source = await readFile(file, false, revision !== undefined && revision.scope !== "session");
 		if (revision && (file !== revision.file || source !== revision.source))
 			throw new Error(`${file} changed; reopen /chain configure before saving.`);
 		const current = source === undefined ? {} : parseSettingsToml(source);
@@ -287,12 +306,17 @@ export async function saveChainsConfigFile(
 			if (new Set(validated.chains.map(chain => chain.name)).size !== doc.chains.length)
 				throw new Error(`${file}: duplicate chain name`);
 		}
-		const output = Object.keys(next).length ? patchRosterToml(source ?? "", next, "chains") : undefined;
+		const destination = revision ? await chainWriteDestination(revision, !doc.chains.length) : file;
+		const output =
+			destination === file && Object.keys(next).length ? patchRosterToml(source ?? "", next, "chains") : undefined;
 		assertTarget?.();
 		if (output === undefined) {
-			if (source !== undefined) await fs.unlink(file);
+			if (source !== undefined || destination !== file) await fs.unlink(destination);
 		} else await writeFileAtomically(file, output, { noReplace: source === undefined });
-		if (revision) revision.source = output;
+		if (revision) {
+			revision.file = destination;
+			revision.source = output;
+		}
 		delete doc.warnings;
 	});
 }
@@ -319,7 +343,7 @@ export function chainEditorFiles(
 			if (other !== scope && revision.file === file)
 				throw new Error(`${scope} and ${other} refer to the same chain file.`);
 		}
-		revisions.set(scope, { file, source });
+		revisions.set(scope, { file, source, scope, dirs });
 	};
 	return {
 		activeName,
@@ -397,7 +421,7 @@ async function pendingPreferredNames(directory: string): Promise<Set<string>> {
 	const names = new Set<string>();
 	try {
 		if ((await readFile(`${file}.imported`, true)) === IMPORTED) return names;
-		const yaml = await readFile(file, true);
+		const yaml = await readFile(file, true, true);
 		if (yaml === undefined) return names;
 		const doc: unknown = Bun.YAML.parse(yaml);
 		if (doc && typeof doc === "object" && !Array.isArray(doc)) {
@@ -496,7 +520,7 @@ async function planImport(
 		const completed = await readFile(`${legacy}.imported`, true);
 		if (completed === IMPORTED) continue;
 		if (completed !== undefined) throw new Error(`Unexpected chain import record: ${legacy}.imported`);
-		const yaml = await readFile(legacy, true);
+		const yaml = await readFile(legacy, true, true);
 		if (yaml === undefined) continue;
 		try {
 			// Convert the original document, not the runtime projection: unknown fields survive.

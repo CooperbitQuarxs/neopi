@@ -10,7 +10,7 @@ import type { Component, OverlayHandle, OverlayOptions, TUI } from "@oh-my-pi/pi
 import { AgentsHubComponent } from "@oh-my-pi/pi-tui/overlays/agents-hub";
 import type { ModelPickerRegistry } from "@oh-my-pi/pi-tui/overlays/model-picker";
 import type { DescribeContext } from "@oh-my-pi/pi-tui/native/node";
-import type { PersonaConfigDoc } from "@oh-my-pi/pi-tui/overlays/persona-config";
+import { type PersonaConfigDoc, PersonaConfigOverlayComponent } from "@oh-my-pi/pi-tui/overlays/persona-config";
 import { cfgLivePersona, cfgLivePersonaDefinitions } from "@oh-my-pi/pi-coding-agent/live/settings";
 import { createLivePersonaFeature } from "@oh-my-pi/pi-coding-agent/live/personas";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
@@ -22,7 +22,6 @@ import {
 	cfgPersonality,
 	cfgCustomPersonalities,
 } from "@oh-my-pi/pi-coding-agent/session/settings";
-import { reservedPersonaSelections } from "@oh-my-pi/pi-coding-agent/neopi/persona-config";
 import * as activityClient from "@oh-my-pi/pi-coding-agent/stats/activity-client";
 import * as settingsReload from "@oh-my-pi/pi-coding-agent/control/settings-reload";
 import { SessionEnvironment } from "@oh-my-pi/pi-coding-agent/session/environment";
@@ -34,6 +33,7 @@ import { createInteractiveModeContext } from "./helpers/interactive-mode-context
 import { executeBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
 import {
 	cfgAutoResume,
+	cfgSettingsDefaultScope,
 	cfgColorBlindMode,
 	cfgComposerShape,
 	cfgStatusLinePreset,
@@ -562,14 +562,52 @@ describe("single-instance menus", () => {
 		expect(opened).toHaveBeenCalledWith(scope);
 	});
 
-	it("releases personality copy names after all definitions are removed", () => {
-		const isolated = Settings.isolated();
-		isolated.writeScopeValue(cfgCustomPersonalities, { guide: "User" }, "global");
-		isolated.writeScopeValue(cfgPersonality, "guide", "project");
-		expect(reservedPersonaSelections(isolated, "personality")).toContain("guide");
-		isolated.writeScopeValue(cfgCustomPersonalities, {}, "global");
-		expect(reservedPersonaSelections(isolated, "personality")).not.toContain("guide");
-	});
+	it.each(["live", "personality"] as const)(
+		"c then Esc leaves dangling %s selections inactive in all scopes",
+		async variant => {
+			const settings = Settings.isolated();
+			cfgSettingsDefaultScope.set(settings, "project");
+			const selection = variant === "live" ? cfgLivePersona : cfgPersonality;
+			settings.writeScopeValue(selection, "default (copy)", "global");
+			settings.writeScopeValue(selection, "default (copy) 2", "project");
+			settings.writeScopeValue(selection, "default", "session");
+			const { ui, mounted, shown } = overlayUi();
+			const renamed = Promise.withResolvers<void>();
+			const ctx = createInteractiveModeContext({
+				settings,
+				refreshSlashCommandState: async () => {},
+				ui: {
+					...ui,
+					requestRender: () => {
+						const active = shown.at(-1);
+						if (
+							active instanceof PersonaConfigOverlayComponent &&
+							active.navigationSnapshot().context.screen === "name"
+						)
+							renamed.resolve();
+					},
+				},
+			});
+			const controller = new SelectorController(ctx);
+			if (variant === "live") controller.showPersonaConfigure("live");
+			else controller.showPersonalityManager("project");
+			const editor = await mounted;
+			if (!(editor instanceof PersonaConfigOverlayComponent)) throw new Error("Expected definition editor");
+			press(editor, "c", "\r");
+			await renamed.promise;
+			press(editor, ESC);
+			expect(editor.navigationSnapshot().context.screen).toBe("detail");
+			const names =
+				variant === "live"
+					? (await createLivePersonaFeature(settings).data("global")).items
+							.filter(row => !row.builtin)
+							.map(row => row.name)
+					: Object.keys(settings.readScopeValue(cfgCustomPersonalities, "global") ?? {});
+			expect(names).toEqual(["default (copy) 3"]);
+			expect(settings.readScopeValue(selection, "global")).toBe("default (copy)");
+			expect(settings.readScopeValue(selection, "project")).toBe("default (copy) 2");
+		},
+	);
 
 	it("opens Personality from the Model tab as a link and applies only in the pinned scope", async () => {
 		const isolated = Settings.isolated();
