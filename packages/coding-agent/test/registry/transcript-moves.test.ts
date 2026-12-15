@@ -1,4 +1,5 @@
-import { expect, it } from "bun:test";
+import { expect, it, spyOn } from "bun:test";
+import * as fs from "node:fs";
 import * as path from "node:path";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { AgentRegistry } from "../../src/registry/agent-registry";
@@ -8,29 +9,27 @@ it.skipIf(process.platform === "win32")("captures a selected FIFO without waitin
 	using directory = TempDir.createSync("transcript-selection-");
 	const fifo = path.resolve(directory.join("selected.jsonl"));
 	expect(Bun.spawnSync(["mkfifo", fifo]).exitCode).toBe(0);
-	// A synchronous FIFO open would block the test runner itself. Bound it
-	// in another process; no writer ever connects.
-	const probe = Bun.spawnSync(
-		[
-			process.execPath,
-			"-e",
-			`
-			import { AgentRegistry } from "../../src/registry/agent-registry";
-			const registry = new AgentRegistry();
-			const selection = registry.watchTranscriptTarget(process.env.TEST_TRANSCRIPT_FIFO, true);
-			console.log(selection.existed);
-			selection.release();
-		`,
-		],
-		{
-			cwd: import.meta.dir,
-			env: { ...process.env, TEST_TRANSCRIPT_FIFO: fifo },
-			timeout: 4000,
-			killSignal: "SIGKILL",
-		},
-	);
-	expect(probe.exitCode, probe.stderr.toString()).toBe(0);
-	expect(probe.stdout.toString().trim()).toBe("true");
+	// Exercise the real FIFO open without racing a subprocess's module load.
+	// Stop a blocking regression before it enters the kernel. The header
+	// reader catches open errors, so assert the observed mode outside it.
+	const open = fs.openSync;
+	const nonblocking: boolean[] = [];
+	const probe = spyOn(fs, "openSync").mockImplementation((file, flags, mode) => {
+		if (file === fifo) {
+			const safe = typeof flags === "number" && (flags & fs.constants.O_NONBLOCK) !== 0;
+			nonblocking.push(safe);
+			if (!safe) throw new Error("Refusing a blocking FIFO open");
+		}
+		return open(file, flags, mode);
+	});
+	try {
+		const selection = new AgentRegistry().watchTranscriptTarget(fifo, true);
+		selection.release();
+		expect(nonblocking).toEqual([true]);
+		expect(selection.existed).toBe(true);
+	} finally {
+		probe.mockRestore();
+	}
 });
 
 it("follows exact committed transcript moves, including an inverse move", async () => {
