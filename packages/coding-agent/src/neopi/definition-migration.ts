@@ -9,7 +9,7 @@ import {
 	LIVE_MIGRATION_FILES,
 	LIVE_MIGRATION_OWNER,
 } from "../cli/definition-layout";
-import { claimDefinitionLayout } from "../cli/update-install";
+import { claimDefinitionPublication } from "../cli/update-install";
 import { Settings, settings as globalSettings } from "../config/settings";
 import {
 	defaultLiveInstructions,
@@ -31,7 +31,13 @@ import { recoverOrphanedBackups } from "../session/session-listing";
 import { FileSessionStorage } from "../session/session-storage";
 import { writeFileAtomically } from "../utils/atomic-file";
 import { isRecord } from "./json-state";
-import { emptyPersonaState, PERSONA_STATE_FILE, type PersonaState, validatePersonaState } from "./persona-state";
+import {
+	emptyPersonaState,
+	PERSONA_REPAIR_PREFIX,
+	PERSONA_STATE_FILE,
+	type PersonaState,
+	validatePersonaState,
+} from "./persona-state";
 
 const OLD_PERSONAS = "omomp-persona.json";
 
@@ -189,7 +195,7 @@ async function normalizeSources(
 			// A broken prompt is repairable; it must not block importing the roster.
 		}
 		// Retain the original location, not a symlink target or a same-named User file.
-		def.source = { kind: "file", path: original };
+		def.source = { kind: "file", path: `${PERSONA_REPAIR_PREFIX}${original}` };
 		notices.push(`${kind} persona ${name}: cannot read ${original}; repair its file in /persona`);
 	}
 }
@@ -258,7 +264,7 @@ async function migrateOwners(
 		};
 		// A crash must never leave data requiring a newer reader without its floor.
 		if (floor < DEFINITION_LAYOUT) {
-			await using _publication = await claimDefinitionLayout(agent);
+			await using _publication = await claimDefinitionPublication(agent);
 			await writeFileAtomically(marker, `${DEFINITION_LAYOUT}\n`);
 		}
 		// RAM sync copies this journal together with the agent tree. Only owners

@@ -4,6 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import {
 	claimDefinitionLayout,
+	claimDefinitionPublication,
 	type InstallRelease,
 	installRelease,
 	recoverPendingUpdate,
@@ -92,6 +93,120 @@ describe.skipIf(process.platform === "win32")("release executable installation",
 	async function transactions(): Promise<string[]> {
 		return (await fs.readdir(directory)).filter(name => name.startsWith("npi.update-transaction-"));
 	}
+
+	it("canonicalizes aliased profile roots and waits for a live publisher to release", async () => {
+		const alias = path.join(directory, "alias");
+		const base = path.join(directory, "config");
+		await fs.mkdir(base);
+		await fs.symlink(base, alias);
+		const holder = await claimDefinitionLayout(path.join(alias, "agent"), base);
+		const contended = Promise.withResolvers<void>();
+		const signal = process.kill;
+		const observer = spyOn(process, "kill").mockImplementation((pid, sig) => {
+			if (pid === process.pid && sig === 0) contended.resolve();
+			return signal(pid, sig);
+		});
+		const waiting = claimDefinitionLayout(path.join(base, "profiles", "p", "agent"));
+		try {
+			expect(await Promise.race([waiting.then(() => "acquired"), contended.promise.then(() => "waiting")])).toBe(
+				"waiting",
+			);
+		} finally {
+			observer.mockRestore();
+			await holder[Symbol.asyncDispose]();
+		}
+		await using _second = await waiting;
+	});
+
+	it("recovers dead and aged empty layout claims, but not a fresh incomplete claim", async () => {
+		const child = Bun.spawn([process.execPath, "-e", ""], {
+			env: { BUN_BE_BUN: "1" },
+			stdout: "ignore",
+			stderr: "ignore",
+		});
+		await child.exited;
+		const lock = path.join(directory, ".definition-layout-lock");
+		await fs.mkdir(lock);
+		await Bun.write(path.join(lock, `${child.pid}-${crypto.randomUUID()}.owner`), "{}");
+		{
+			await using _owner = await claimDefinitionLayout(directory);
+			expect((await fs.readdir(lock))[0]).toStartWith(`${process.pid}-`);
+		}
+		await fs.mkdir(lock);
+		await expect(claimDefinitionLayout(directory)).rejects.toThrow("Timed out");
+		await fs.utimes(lock, 0, 0);
+		await using _owner = await claimDefinitionLayout(directory);
+		expect((await fs.readdir(lock))[0]).toStartWith(`${process.pid}-`);
+	});
+
+	it("a launch reaching publication after a floor-zero rollback checks the installed reader", async () => {
+		await expect(claimDefinitionPublication(directory, target)).rejects.toThrow("installed NeoPi binary");
+		await Bun.write(target, "#!/bin/sh\necho 1\n");
+		await using _publisher = await claimDefinitionPublication(directory, target);
+	});
+
+	it.each(["linux", "win32"] as const)(
+		"retains an interrupted %s upgrade when a floor appears before recovery",
+		async platform => {
+			const agentDir = path.join(directory, "agent");
+			const named = path.join(directory, "profiles", "new", "agent");
+			const { release, fetcher } = fixture(platform === "win32" ? "npi-windows-x64.exe" : "npi-linux-x64");
+			const marker = path.join(named, "definition-layout-version");
+			await expect(
+				installRelease(release, {
+					executablePath: target,
+					agentDir,
+					baseConfigRoot: directory,
+					fetcher,
+					platform,
+					arch: "x64",
+					libc: "glibc",
+					onInstalled: async () => {
+						await using _publication = await claimDefinitionLayout(named);
+						await Bun.write(marker, "1\n");
+						throw new Error("interrupted after publication");
+					},
+				}),
+			).rejects.toThrow("Refusing recovery");
+			const pending = await transactions();
+			expect(pending).toHaveLength(1);
+			const images = await fs.readdir(path.join(directory, pending[0]!));
+			const spawn = spyOn(Bun, "spawn");
+			try {
+				await expect(recoverPendingUpdate(target)).rejects.toThrow("requires definition layout 1");
+				expect(spawn).not.toHaveBeenCalled();
+			} finally {
+				spawn.mockRestore();
+			}
+			expect(await transactions()).toEqual(pending);
+			expect(await fs.readdir(path.join(directory, pending[0]!))).toEqual(images);
+			expect(await Bun.file(target).text()).toBe(BINARY);
+			expect(await Bun.file(`${target}.previous`).text()).toBe(ORIGINAL);
+		},
+	);
+
+	it("allows a verified compatible original to recover after first floor publication", async () => {
+		const original = "#!/bin/sh\necho 1\n";
+		await Bun.write(target, original);
+		const { release, fetcher } = fixture();
+		await expect(
+			installRelease(release, {
+				executablePath: target,
+				agentDir: directory,
+				fetcher,
+				platform: "linux",
+				arch: "x64",
+				libc: "glibc",
+				onInstalled: async () => {
+					await Bun.write(path.join(directory, "definition-layout-version"), "1\n");
+					throw new Error("persistence failed");
+				},
+			}),
+		).rejects.toThrow("persistence failed");
+		expect(await Bun.file(target).text()).toBe(original);
+		expect(await Bun.file(`${target}.previous`).text()).toBe(PREVIOUS);
+		expect(await transactions()).toEqual([]);
+	});
 
 	it("excludes a first named-profile publication through the final rename even with no prior floor", async () => {
 		const { release, fetcher } = fixture();
@@ -356,12 +471,20 @@ describe.skipIf(process.platform === "win32")("release executable installation",
 		"uses a real %s copy fallback when hard links are unavailable",
 		async platform => {
 			const { release, fetcher } = fixture(platform === "win32" ? "npi-windows-x64.exe" : "npi-linux-x64");
+			const copy = fs.copyFile;
+			let copies = 0;
+			spyOn(fs, "copyFile").mockImplementation(async (from, to, flags) => {
+				await using _publication = await claimDefinitionLayout(directory);
+				copies++;
+				await copy(from, to, flags);
+			});
 			spyOn(fs, "link").mockImplementation(async () => {
 				throw failure("hard links unavailable");
 			});
 			await expect(
 				installRelease(release, {
 					executablePath: target,
+					agentDir: directory,
 					fetcher,
 					platform,
 					libc: "glibc",
@@ -372,6 +495,7 @@ describe.skipIf(process.platform === "win32")("release executable installation",
 				}),
 			).rejects.toThrow("copy-backed persistence failed");
 			await unchanged();
+			expect(copies).toBeGreaterThan(0);
 			expect(await transactions()).toEqual([]);
 		},
 	);

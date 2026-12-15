@@ -47,6 +47,7 @@ import {
 	emptyPersonaState,
 	PERSONA_MODES,
 	PERSONA_DEFINITION_SCOPES,
+	PERSONA_REPAIR_PREFIX,
 	PERSONA_STATE_FILE,
 	type PersonaDefinition,
 	type PersonaDefinitionScope,
@@ -457,6 +458,8 @@ export function createPersonaFeature(
 		scope: PersonaDefinitionScope,
 		location: PersonaLocation | undefined,
 	): Promise<string> {
+		if (filePath.startsWith(PERSONA_REPAIR_PREFIX))
+			throw new Error("This Persona source needs repair. Replace its file path in /persona before use.");
 		const { candidate } = await resolveFileSource(filePath, scope, location);
 		const content = await Bun.file(candidate).text();
 		if (!content.trim()) throw new Error("persona file is empty");

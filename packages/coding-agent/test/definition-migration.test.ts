@@ -163,10 +163,42 @@ test("missing anchored Markdown remains editable without binding to a same-named
 	expect(await feature.instructions("healthy", { cwd })).toBe("still available");
 	expect(JSON.parse(await feature.show("broken", { cwd })).source).toEqual({
 		kind: "file",
-		path: path.join(cwd, "guide.md"),
+		path: `repair required: ${path.join(cwd, "guide.md")}`,
 	});
 	await expect(feature.instructions("broken", { cwd })).rejects.toThrow();
 	expect(await migrateDefinitions(settings, cwd)).toBeUndefined();
+});
+
+test("a rejected absolute file inside the new scope stays inert through preview, copy and unrelated saves until explicitly repaired", async () => {
+	await using tmp = await fs.mkdtempDisposable(path.join(os.tmpdir(), "definition-repair-"));
+	const { cwd, agentDir, settings, feature } = await fixture(tmp.path);
+	const file = path.join(agentDir, "user.md");
+	await Bun.write(file, "only after explicit repair");
+	await Bun.write(
+		path.join(agentDir, "omomp-persona.json"),
+		JSON.stringify({
+			schemaVersion: 1,
+			personas: { broken: { mode: "replace", source: { kind: "file", path: file, legacyRoot: cwd } } },
+			sessionPersonas: { s: "broken" },
+		}),
+	);
+	expect(await migrateDefinitions(settings, cwd)).toContain("repair");
+	const host = { cwd, sessionId: "s", invalidatePromptCache() {}, appendEntry() {} };
+	const broken = (await feature.data("s", { cwd })).items[0]!.definition;
+	if (broken.source.kind !== "file") throw new Error("Expected editable file metadata");
+	expect(broken.source.path).toContain(file);
+	await expect(feature.fileInstructions(broken.source.path, "global", host)).rejects.toThrow("repair");
+	await expect(feature.use("broken", host)).rejects.toThrow("repair");
+	const healthy: PersonaDefinition = { mode: "replace", source: { kind: "inline", content: "other" } };
+	await feature.saveAll({ broken, healthy }, new Map(), undefined, host, { keepSelection: true });
+	await expect(feature.instructions("broken", host)).rejects.toThrow("repair");
+	await feature.saveAll(
+		{ broken: { ...broken, source: { kind: "file", path: file } }, healthy },
+		new Map(),
+		"broken",
+		host,
+	);
+	expect(await feature.instructions("broken", host)).toBe("only after explicit repair");
 });
 
 test("an escaping Markdown link survives unrelated edits, but cannot be activated or changed to another invalid source", async () => {
@@ -195,7 +227,7 @@ test("an escaping Markdown link survives unrelated edits, but cannot be activate
 	// The editor omits false/default optional fields on save.
 	const { mode, source } = (await feature.data("s", { cwd })).items[0]!.definition;
 	const broken = { mode, source };
-	expect(broken.source).toEqual({ kind: "file", path: path.join(cwd, "guide.md") });
+	expect(broken.source).toEqual({ kind: "file", path: `repair required: ${path.join(cwd, "guide.md")}` });
 	const healthy: PersonaDefinition = { mode: "replace", source: { kind: "inline", content: "new" } };
 	await feature.saveAll({ broken, healthy }, new Map(), undefined, host, { keepSelection: true });
 	expect(await feature.instructions("healthy", { cwd })).toBe("new");
