@@ -87,7 +87,11 @@ import subagentSystemPromptTemplate from "../prompts/system/subagent-system-prom
 import submitReminderTemplate from "../prompts/system/subagent-yield-reminder.md" with { type: "text" };
 import { AgentLifecycleManager, type AgentReviver } from "../registry/agent-lifecycle";
 import { type AgentRef, AgentRegistry, type AgentRegistryApi, MAIN_AGENT_ID } from "../registry/agent-registry";
-import { ensurePersistedRoster, isCurrentSessionRosterRef } from "../registry/persisted-agents";
+import {
+	ensurePersistedRoster,
+	isCurrentSessionRosterRef,
+	sessionFileBelongsToRoot,
+} from "../registry/persisted-agents";
 import {
 	type CreateAgentSessionOptions,
 	type CreateAgentSessionResult,
@@ -112,6 +116,7 @@ import { SKILL_PROMPT_MESSAGE_TYPE, usageContextTokens } from "../session/messag
 import type { CompletionJournal } from "../session/model-usage-journal";
 import { getPrewalkPatterns, resolvePrewalkCrewSelection } from "../session/prewalk-crew";
 import { hasConversationalHistory, PendingSessionManager, SessionManager } from "../session/session-manager";
+import { artifactsDirectoryFor } from "../session/session-paths";
 import {
 	EPHEMERAL_MODEL_CHANGE_ROLE,
 	PREWALK_MODEL_CHANGE_ROLE,
@@ -3243,6 +3248,11 @@ function startRunLifecycle(
 	};
 }
 
+interface TranscriptParent {
+	id: string;
+	file: string;
+}
+
 interface FinalizeRunArgs {
 	monitor: SubagentRunMonitor;
 	done: { exitCode: number; error?: string; aborted?: boolean; abortReason?: string; durationMs: number };
@@ -3276,6 +3286,8 @@ interface FinalizeRunArgs {
 	followUpTurn?: boolean;
 	publishMessageResult?: boolean;
 	sessionFile?: string;
+	/** A closed one-shot transcript travels with its parent after it leaves the registry. */
+	transcriptParent?: TranscriptParent;
 	startTime: number;
 	rawOutputOverride?: string;
 }
@@ -3356,8 +3368,24 @@ async function finalizeRunResult(args: FinalizeRunArgs): Promise<SingleResult> {
 		!signal?.aborted &&
 		!monitor.runtimeLimitExceeded() &&
 		rawOutput.trim().length > 0;
-	if (args.artifactsDir && (!args.followUpTurn || hasYield || hasMessageResult)) {
-		const candidatePath = path.join(args.artifactsDir, `${id}.md`);
+	let artifactsDir = args.artifactsDir;
+	if (artifactsDir && (!args.followUpTurn || hasYield || hasMessageResult)) {
+		using location = new DisposableStack();
+		if (args.sessionFile && artifactsDir === path.dirname(args.sessionFile)) {
+			const parent = args.transcriptParent;
+			const held = await AgentRegistry.global().reserveSubagentTranscript(
+				parent?.id ?? id,
+				parent?.file ?? args.sessionFile,
+			);
+			location.defer(held.release);
+			if (!parent) {
+				artifactsDir = path.dirname(held.parentFile);
+			} else if (held.parentFile !== parent.file && !(await Bun.file(args.sessionFile).exists())) {
+				// An artifact merge can preserve an occupied transcript slot at its source.
+				artifactsDir = artifactsDirectoryFor(held.parentFile)!;
+			}
+		}
+		const candidatePath = path.join(artifactsDir, `${id}.md`);
 		try {
 			await writeArtifact(candidatePath, rawOutput);
 			outputPath = candidatePath;
@@ -3373,7 +3401,7 @@ async function finalizeRunResult(args: FinalizeRunArgs): Promise<SingleResult> {
 			});
 		}
 		const structured = finalized.structuredOutput;
-		const sidecarPath = path.join(args.artifactsDir, `${id}.json`);
+		const sidecarPath = path.join(artifactsDir, `${id}.json`);
 		if (outputPath && structured && Object.hasOwn(structured, "data")) {
 			try {
 				const serialized = JSON.stringify(structured.data, null, 2);
@@ -3917,7 +3945,10 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 						outputSchema: options.outputSchema,
 						outputSchemaMode: options.outputSchemaMode,
 						outputSchemaSource: options.outputSchemaSource,
-						artifactsDir: options.artifactsDir,
+						artifactsDir:
+							sessionFile && options.sessionFile && options.artifactsDir === path.dirname(options.sessionFile)
+								? path.dirname(sessionFile)
+								: options.artifactsDir,
 						eventBus: options.eventBus,
 						subagentEventBus: options.subagentEventBus,
 						parentToolCallId: options.parentToolCallId,
@@ -4043,6 +4074,7 @@ export async function finalizeSubagentLifecycle(args: {
 	onRelease?: () => Promise<void>;
 	/** Root generation that spawned this agent, captured at spawn; refuses adoption once it is disposed. */
 	root?: AgentRef;
+	onDisposingTranscript?: (file: string) => void;
 }): Promise<void> {
 	const registry = AgentRegistry.global();
 	const ref = registry.get(args.id);
@@ -4058,7 +4090,16 @@ export async function finalizeSubagentLifecycle(args: {
 			args.session.prepareForHeadlessAdvisorDrain();
 			await args.session.waitForAdvisorCatchup(Math.max(0, cleanupDeadlineAt - Date.now()));
 		}
-		const disposal = args.session.dispose(options);
+		const file = args.session.sessionManager?.getSessionFile?.();
+		const held = file ? await registry.reserveSubagentTranscript(args.id, file) : undefined;
+		const disposal = (async () => {
+			try {
+				if (held) args.onDisposingTranscript?.(held.parentFile);
+				await args.session.dispose(options);
+			} finally {
+				held?.release();
+			}
+		})();
 		const remainingMs = Math.max(0, cleanupDeadlineAt - Date.now());
 		try {
 			await untilAborted(AbortSignal.timeout(remainingMs), () => disposal);
@@ -4549,12 +4590,24 @@ function buildSubagentSessionOptions(
 			// each peer's live activity, so a re-collected roster changed the prompt's bytes on every such
 			// rebuild and the provider wrote the whole conversation to its prompt cache again. A rebuild
 			// whose default blocks changed loses the cached prefix anyway, so it catches the roster up.
-			const ircRoster = !inputs.ircEnabled
+			let ircRoster = !inputs.ircEnabled
 				? undefined
 				: inputs.reviving && inputs.ircRoster
 					? inputs.ircRoster
-					: (heldIrcRoster(inputs, defaultPrompt) ??
-						collectIrcPeerRoster(AgentRegistry.global(), inputs.id, inputs.ircRoot.sessionFile));
+					: heldIrcRoster(inputs, defaultPrompt);
+			if (inputs.ircEnabled && !ircRoster) {
+				const registry = AgentRegistry.global();
+				const ref = registry.get(inputs.id);
+				// A spawn under the previous conversation can finish after /new.
+				// Trust the registry's current root only if it contains this transcript.
+				const root =
+					ref?.sessionFile &&
+					ref.ownerSessionFile &&
+					sessionFileBelongsToRoot(ref.sessionFile, ref.ownerSessionFile)
+						? ref.ownerSessionFile
+						: inputs.ircRoot.sessionFile;
+				ircRoster = collectIrcPeerRoster(registry, inputs.id, root);
+			}
 			const subagentPrompt = renderPromptAsset(
 				"system/subagent-system-prompt.md",
 				subagentSystemPromptTemplate,
@@ -4664,7 +4717,6 @@ function restoreSubagentSettings(recipe: SubagentSettingsRecipe): Settings {
 
 /** Everything the lifecycle reviver of a kept-alive subagent needs, captured explicitly. */
 interface WarmReviveCapture {
-	sessionFile: string;
 	spec: SubagentSessionSpec;
 	/** A per-call worker never switches models; its warm revive keeps only the exact saved model. */
 	perCallModel: boolean;
@@ -4763,18 +4815,23 @@ export async function replayRevivedAgentStart(session: AgentSession): Promise<vo
 function createWarmSubagentReviver(capture: WarmReviveCapture): AgentReviver {
 	return async expectedAgentRef => {
 		const { id } = capture.spec.prompt;
-		const reopened = await SessionManager.open(capture.sessionFile, undefined, undefined, {
+		const file = expectedAgentRef.sessionFile;
+		if (!file) throw new Error(`Cannot revive subagent "${id}" without a transcript.`);
+		const held = await AgentRegistry.global().reserveSubagentTranscript(id, file);
+		using transcript = new DisposableStack();
+		transcript.defer(held.release);
+		const reopened = await SessionManager.open(held.parentFile, undefined, undefined, {
 			suppressBreadcrumb: true,
 			throwIfMissing: true,
 		});
 		if (!hasConversationalHistory(reopened.getEntries())) {
 			await reopened.close();
 			throw new Error(
-				`Cannot revive subagent "${id}": session file "${capture.sessionFile}" has no message history ` +
+				`Cannot revive subagent "${id}": session file "${held.parentFile}" has no message history ` +
 					`(truncated to header/session_init). The agent was not revived.`,
 			);
 		}
-		using pendingManager = new PendingSessionManager(reopened);
+		await using pendingManager = new PendingSessionManager(reopened);
 		if (capture.parentArtifactManager) {
 			reopened.adoptArtifactManager(capture.parentArtifactManager);
 		}
@@ -4784,7 +4841,7 @@ function createWarmSubagentReviver(capture: WarmReviveCapture): AgentReviver {
 		if (capture.pendingCacheCandidate !== undefined) {
 			reopened.setTaskSiblingCandidate(capture.pendingCacheCandidate);
 		}
-		await refreshSubagentIrcRoot(capture.spec.prompt, reopened, capture.sessionFile);
+		await refreshSubagentIrcRoot(capture.spec.prompt, reopened, held.parentFile);
 		const mcpManager = capture.spec.options.mcpManager;
 		// The revived session reopens its own view, keeping the tools its earlier requests rendered.
 		const mcpFollower = mcpManager
@@ -4839,6 +4896,7 @@ function createWarmSubagentReviver(capture: WarmReviveCapture): AgentReviver {
 			}
 			mcpFollower?.bind(revived);
 			pendingManager.handOff();
+			transcript.dispose();
 			trackSubagentSettings(revived, capture);
 			trackSubagentPendingCandidate(revived, capture);
 			trackSubagentIrcRoster(revived, capture.spec.prompt);
@@ -5097,11 +5155,33 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 		}
 	}
 
-	// Set up artifact paths and write input file upfront if artifacts dir provided
-	let subtaskSessionFile: string | undefined;
-	if (options.artifactsDir) {
-		subtaskSessionFile = path.join(options.artifactsDir, `${id}.jsonl`);
+	// Hold the actual parent transcript, not its id alone: /new may have reused that id.
+	using startupTranscript = new DisposableStack();
+	const launchParent =
+		options.sessionFile &&
+		options.parentAgentId &&
+		options.artifactsDir === artifactsDirectoryFor(options.sessionFile)
+			? { id: options.parentAgentId, file: options.sessionFile }
+			: undefined;
+	const registry = AgentRegistry.global();
+	if (launchParent) {
+		const held = await registry.reserveSubagentTranscript(launchParent.id, launchParent.file);
+		startupTranscript.defer(held.release);
+		launchParent.file = held.parentFile;
+		options = { ...options, sessionFile: held.parentFile, artifactsDir: artifactsDirectoryFor(held.parentFile)! };
 	}
+	const subtaskSessionFile = options.artifactsDir ? path.join(options.artifactsDir, `${id}.jsonl`) : undefined;
+	let resultFile = subtaskSessionFile;
+	let resultParent = options.keepAlive === false ? launchParent : undefined;
+	const captureResultFile = (file: string): void => {
+		resultFile = file;
+		if (options.keepAlive !== false || !launchParent) return;
+		const parentFile = registry.resolveSubagentParent(launchParent.id, launchParent.file);
+		resultParent =
+			artifactsDirectoryFor(parentFile) === path.dirname(file)
+				? { id: launchParent.id, file: parentFile }
+				: undefined;
+	};
 
 	const settings = options.settings ?? Settings.isolated();
 	// Prewalk selection is pure settings/agent data; resolve it before the child's
@@ -5333,7 +5413,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 		 * Closes the opened session manager (releasing its session lease) while no
 		 * AgentSession has adopted it; cleared once createAgentSession takes over.
 		 */
-		let closeUnadoptedSessionManager: (() => void) | undefined;
+		let closeUnadoptedSessionManager: (() => Promise<void>) | undefined;
 
 		try {
 			checkAbort();
@@ -5692,9 +5772,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 						}
 					: undefined;
 
-			closeUnadoptedSessionManager = () => {
-				void sessionManagerPromise.then(manager => manager.close()).catch(() => {});
-			};
+			closeUnadoptedSessionManager = () => sessionManagerPromise.then(manager => manager.close()).catch(() => {});
 			if (prewalk && prewalkWouldBeNoop(model, effectiveThinkingLevel, prewalk.target, prewalk.thinkingLevel)) {
 				// Equal model and effort need no planning nudges. An effort-only
 				// handoff on the same model still arms prewalk.
@@ -5885,6 +5963,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				);
 				closeUnadoptedSessionManager = undefined;
 				({ session, modelFallbackMessage } = await awaitAbortable(sessionPromise));
+				startupTranscript.dispose();
 				// Stash the sibling family candidate once the child session exists,
 				// independent of its initial model, so a later model change (retry
 				// fallback, model switch) still finds it. Consumption is gated per
@@ -5909,7 +5988,10 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 						() => {},
 						() => {},
 					);
-				void disposal;
+				if (disposal && !startupTranscript.disposed) {
+					const held = startupTranscript.move();
+					void disposal.finally(() => held.dispose());
+				}
 				throw err;
 			}
 			mcpFollower?.bind(session);
@@ -5970,7 +6052,6 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			const isParentOwnedTool = (name: string): boolean => !prewalk && name === "todo";
 			if (sessionFile !== null) {
 				const reviveCapture: WarmReviveCapture = {
-					sessionFile,
 					spec: sessionSpec,
 					perCallModel: perCallModelGrants !== undefined,
 					settings: captureSubagentSettings(settings, subagentSettings),
@@ -6153,7 +6234,12 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 							: String(err);
 			}
 		} finally {
-			closeUnadoptedSessionManager?.();
+			if (closeUnadoptedSessionManager) {
+				const held = startupTranscript.move();
+				void closeUnadoptedSessionManager().finally(() => held.dispose());
+			} else {
+				startupTranscript.dispose();
+			}
 			const cleanupDeadlineAt = Date.now() + cleanupGraceMs;
 			const cleanupChangeStatus =
 				worktree === undefined
@@ -6226,6 +6312,8 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			const session = monitor.takeActiveSession();
 			if (session) {
 				monitor.captureSalvage(session);
+				const liveFile = subtaskSessionFile && session.sessionManager?.getSessionFile?.();
+				if (liveFile) captureResultFile(liveFile);
 				if (options.keepAlive !== false) {
 					attachIrcWakeTurnMonitor(session, wakeOptions);
 				}
@@ -6241,6 +6329,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					cleanupDeadlineAt,
 					onRelease: options.onRelease,
 					root: ownerRoot,
+					onDisposingTranscript: subtaskSessionFile ? captureResultFile : undefined,
 					onCleanupDeferred: completion => {
 						deferredSessionShutdown = completion;
 						deferCleanup(completion);
@@ -6330,12 +6419,13 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			outputSchemaMode: options.outputSchemaMode,
 			outputSchemaSource: options.outputSchemaSource,
 			signal,
-			artifactsDir: options.artifactsDir,
+			artifactsDir: resultFile ? path.dirname(resultFile) : options.artifactsDir,
 			eventBus: options.eventBus,
 			subagentEventBus: options.subagentEventBus,
 			parentToolCallId: options.parentToolCallId,
 			detached: options.detached,
-			sessionFile: subtaskSessionFile,
+			sessionFile: resultFile,
+			transcriptParent: resultParent,
 			startTime,
 		});
 		if (effortPolicyError)

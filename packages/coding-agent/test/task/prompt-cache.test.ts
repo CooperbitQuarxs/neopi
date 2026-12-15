@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as compatAuth from "@oh-my-pi/pi-catalog/compat/auth";
 import * as fs from "node:fs";
+import * as path from "node:path";
 import type { Model, ProviderSessionState, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
 import { buildRequest as buildGeminiRequest } from "@oh-my-pi/pi-ai/providers/google-gemini-cli";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
@@ -11,6 +12,7 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { isCurrentSessionRosterRef } from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
 import * as sdk from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
@@ -589,6 +591,7 @@ describe("task sibling prompt-cache routing", () => {
 					name: "task",
 					description: "Review",
 					systemPrompt: "Review the assignment.",
+					spawns: "*",
 					source: "bundled",
 				},
 			],
@@ -677,6 +680,111 @@ describe("task sibling prompt-cache routing", () => {
 			childFor,
 		};
 	}
+
+	it("keeps a live child and its next grandchild writing under the moved root", async () => {
+		using directory = TempDir.createSync("@omp-task-move-");
+		const { authStorage, initialModel, requests, createParent, runTask, childFor } =
+			await createUnoptedTaskFixture(directory);
+		try {
+			const root = await createParent("before", initialModel);
+			const manager = root.sessionManager;
+			await manager.ensureOnDisk();
+			await runTask(root.getToolByName("task") as TaskTool, "Child");
+			const child = childFor(requests.at(-1)?.sessionId);
+			const oldRoot = manager.getArtifactsDir()!;
+			const oldChild = child.sessionManager.getSessionFile()!;
+			await runTask(child.getToolByName("task") as TaskTool, "ExistingGrandchild");
+			const existing = childFor(requests.at(-1)?.sessionId);
+			const oldExisting = existing.sessionManager.getSessionFile()!;
+			const before = manager.captureState();
+			const destination = directory.join("after");
+			await manager.moveTo(directory.path(), destination);
+
+			await child.prompt("Child wrote after the move.");
+			await runTask(child.getToolByName("task") as TaskTool, "Grandchild");
+			const grandchild = childFor(requests.at(-1)?.sessionId);
+			const rootFile = manager.getSessionFile()!;
+			const childFile = path.join(manager.getArtifactsDir()!, path.relative(oldRoot, oldChild));
+			const existingFile = path.join(manager.getArtifactsDir()!, path.relative(oldRoot, oldExisting));
+			const grandchildFile = path.join(childFile.slice(0, -".jsonl".length), `${grandchild.getAgentId()}.jsonl`);
+			for (const [session, file, text] of [
+				[child, childFile, "Child wrote after the move."],
+				[existing, existingFile, "Review ExistingGrandchild."],
+				[grandchild, grandchildFile, "Review Grandchild."],
+			] as const) {
+				const ref = AgentRegistry.global().get(session.getAgentId()!)!;
+				expect(session.sessionManager.getSessionFile()).toBe(file);
+				expect(ref.sessionFile).toBe(file);
+				expect(ref.ownerSessionFile).toBe(rootFile);
+				expect(isCurrentSessionRosterRef(ref, rootFile)).toBe(true);
+				expect(await Bun.file(file).text()).toContain(text);
+			}
+			expect(await Bun.file(oldChild).exists()).toBe(false);
+
+			await manager.rollbackMove(before);
+			await existing.prompt("Grandchild wrote after the move back.");
+			expect(existing.sessionManager.getSessionFile()).toBe(oldExisting);
+			expect(await Bun.file(oldExisting).text()).toContain("Grandchild wrote after the move back.");
+			expect(await Bun.file(existingFile).exists()).toBe(false);
+		} finally {
+			await Promise.all(sessions.splice(0).map(session => session.dispose()));
+			authStorage.close();
+		}
+	});
+
+	it.each(["/new", "fork", "reload"] as const)("runs a child's %s after its in-flight move", async operation => {
+		using directory = TempDir.createSync("@omp-task-move-new-");
+		const { authStorage, initialModel, requests, createParent, runTask, childFor } =
+			await createUnoptedTaskFixture(directory);
+		try {
+			const root = await createParent("before", initialModel);
+			const manager = root.sessionManager;
+			await manager.ensureOnDisk();
+			await runTask(root.getToolByName("task") as TaskTool, "Child");
+			const childSession = childFor(requests.at(-1)?.sessionId);
+			const child = childSession.sessionManager;
+			const oldChild = child.getSessionFile()!;
+			const oldRootFile = manager.getSessionFile()!;
+			const moving = Promise.withResolvers<void>();
+			const continueMove = Promise.withResolvers<void>();
+			const rename = fs.promises.rename.bind(fs.promises);
+			const paused = vi.spyOn(fs.promises, "rename").mockImplementation(async (from, to) => {
+				if (from === oldRootFile) {
+					moving.resolve();
+					await continueMove.promise;
+				}
+				await rename(from, to);
+			});
+			const move = manager.moveTo(directory.path(), directory.join("after"));
+			await moving.promise;
+			const transition =
+				operation === "/new"
+					? child.newSession()
+					: operation === "fork"
+						? child.fork({ copyArtifacts: true })
+						: childSession.reload();
+			try {
+				const nextTurn = Promise.withResolvers<void>();
+				setImmediate(nextTurn.resolve);
+				await nextTurn.promise;
+				expect(child.getSessionFile()).toBe(oldChild);
+			} finally {
+				continueMove.resolve();
+				await Promise.allSettled([move, transition]);
+				paused.mockRestore();
+			}
+			await move;
+			await transition;
+			const newFile = child.getSessionFile()!;
+			expect(newFile).not.toBe(oldChild);
+			expect(path.dirname(newFile)).toBe(manager.getArtifactsDir()!);
+			if (operation === "reload") expect(path.basename(newFile)).toBe(path.basename(oldChild));
+			expect(await Bun.file(newFile).exists()).toBe(true);
+		} finally {
+			await Promise.all(sessions.splice(0).map(session => session.dispose()));
+			authStorage.close();
+		}
+	});
 
 	// The executor seeds the sibling family candidate from the nonempty parent
 	// lineage once the child session exists; the per-request policy gate then

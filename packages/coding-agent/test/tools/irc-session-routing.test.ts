@@ -348,11 +348,12 @@ describe("session-addressed IRC", () => {
 		using temp = TempDir.createSync("irc-session-move-");
 		const manager = SessionManager.create(temp.path(), temp.join("before"));
 		const { bus, registry, root, send, list } = fixture(undefined, manager);
+		manager.setAgentRegistry(registry);
 		const deliverIrcMessage = vi.fn(async (_message: IrcMessage) => "injected" as const);
 		try {
 			await manager.ensureOnDisk();
 			const sessionFile = await persistChildTranscript(manager, "nested");
-			registry.register({
+			const child = registry.register({
 				id: "Child",
 				kind: "sub",
 				displayName: "Child",
@@ -381,14 +382,13 @@ describe("session-addressed IRC", () => {
 			await manager.moveTo(newCwd, temp.join("after"));
 			expect(manager.getSessionId()).toBe(sessionId);
 			expect(await Bun.file(sessionFile).exists()).toBe(false);
-			expect(
-				await Bun.file(path.join(manager.getArtifactsDir()!, "nested", path.basename(sessionFile))).exists(),
-			).toBe(true);
+			const movedChild = path.join(manager.getArtifactsDir()!, "nested", path.basename(sessionFile));
+			expect(child.sessionFile).toBe(movedChild);
+			expect(await Bun.file(movedChild).exists()).toBe(true);
 			bus.setSessionTransport(root, { send, list });
 			await exercise("after");
 
-			// The retained child still allocates below the artifact path it opened before /move.
-			const grandchild = SessionManager.create(temp.path(), sessionFile.slice(0, -".jsonl".length));
+			const grandchild = SessionManager.create(temp.path(), movedChild.slice(0, -".jsonl".length));
 			try {
 				await grandchild.ensureOnDisk();
 				const deliver = vi.fn(async (_message: IrcMessage) => "injected" as const);

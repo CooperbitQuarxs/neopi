@@ -4,7 +4,7 @@
  * and a scripted OpenAI-compatible server the worker's model registry finds through
  * `models.yml` (the worker mirror re-reads it, so no spies reach into the worker).
  */
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -141,8 +141,12 @@ class FakeModelServer {
 		return file;
 	}
 
-	stop(): void {
+	releaseHangs(): void {
 		for (const release of this.#hangs.splice(0)) release();
+	}
+
+	stop(): void {
+		this.releaseHangs();
 		this.#server.stop(true);
 	}
 
@@ -259,6 +263,7 @@ beforeEach(async () => {
 	settings = Settings.isolated({
 		"task.agentIdleTtlMs": 0,
 		"task.completionProbe": false,
+		"task.workerThreads": 0,
 		"compaction.enabled": false,
 		"retry.enabled": false,
 		"todo.enabled": false,
@@ -330,13 +335,13 @@ function runOptions(id: string, task: string, extra: Partial<ExecutorOptions> = 
 }
 
 /** A real main-thread root session, as main.ts hands the persisted reviver factory. */
-function rootSession(): AgentSession {
+function rootSession(manager = SessionManager.inMemory(cwd)): AgentSession {
 	const model = modelRegistry.find("fake", "fake-model");
 	if (!model) throw new Error("fake model missing from the main registry");
 	const agent = new Agent({ initialState: { model, systemPrompt: ["root"], tools: [] }, convertToLlm });
 	const session = new AgentSession({
 		agent,
-		sessionManager: SessionManager.inMemory(cwd),
+		sessionManager: manager,
 		settings,
 		modelRegistry,
 		agentId: MAIN_AGENT_ID,
@@ -483,6 +488,58 @@ describe("subagent runs routed into pooled workers", () => {
 	);
 
 	it(
+		"keeps a live worker writing to the moved transcript when the root keeps its working directory",
+		async () => {
+			const manager = SessionManager.create(cwd, path.join(root, "sessions-before"));
+			await manager.ensureOnDisk();
+			const rootAgent = rootSession(manager);
+			const rootFile = manager.getSessionFile();
+			const artifactsDir = manager.getArtifactsDir();
+			if (!rootFile || !artifactsDir) throw new Error("expected a persisted root");
+			const registry = AgentRegistry.global();
+			registry.register({
+				id: MAIN_AGENT_ID,
+				displayName: "main",
+				kind: "main",
+				session: rootAgent,
+				sessionFile: rootFile,
+				status: "idle",
+			});
+
+			const before = `before-move-${SCRIPT_ID}`;
+			const first = await runSubprocess(
+				runOptions("Mover", before, { artifactsDir, sessionFile: rootFile, parentAgentId: MAIN_AGENT_ID }),
+			);
+			expect(first.output).toBe("pong");
+			const mirror = mirrorOf(registry.get("Mover")?.session);
+			const source = path.join(artifactsDir, "Mover.jsonl");
+			expect(mirror.sessionFile).toBe(source);
+			await mirror.sessionManager.flush();
+
+			await rootAgent.moveSession(cwd, path.join(root, "sessions-after"));
+			const destination = path.join(manager.getArtifactsDir()!, "Mover.jsonl");
+			expect(destination).not.toBe(source);
+			expect(mirror.sessionFile).toBe(destination);
+			expect(mirror.sessionManager.getSessionFile()).toBe(destination);
+			expect(registry.get("Mover")).toMatchObject({
+				sessionFile: destination,
+				ownerSessionFile: manager.getSessionFile(),
+			});
+
+			const after = `after-move-${SCRIPT_ID}`;
+			const followUp = await runSubagentFollowUpTurn({ id: "Mover", agent: AGENT, message: after });
+			expect(followUp.output).toBe("pong");
+			expect(registry.get("Mover")?.session).toBe(mirror);
+			await mirror.sessionManager.flush();
+			const transcript = await Bun.file(destination).text();
+			expect(transcript).toContain(before);
+			expect(transcript).toContain(after);
+			expect(await Bun.file(source).exists()).toBe(false);
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	it(
 		"revives a parked worker-homed child in a worker for a follow-up turn and for an IRC message",
 		async () => {
 			const first = await runSubprocess(runOptions("Parked", "ping"));
@@ -586,4 +643,101 @@ describe("subagent runs routed into pooled workers", () => {
 		},
 		TEST_TIMEOUT_MS,
 	);
+
+	for (const [route, occupied] of [
+		["local", false],
+		["worker", false],
+		["local", true],
+	] as const) {
+		it(
+			`places a ${route} one-shot result beside its transcript after two parent moves${occupied ? " with an occupied destination" : ""}`,
+			async () => {
+				if (route === "local") setSubagentWorkerPoolForTests(undefined);
+				const manager = SessionManager.create(cwd, path.join(root, "before"));
+				const parent = rootSession(manager);
+				await manager.ensureOnDisk();
+				const registry = AgentRegistry.global();
+				const sourceFile = manager.getSessionFile()!;
+				const sourceArtifacts = manager.getArtifactsDir()!;
+				registry.register({
+					id: MAIN_AGENT_ID,
+					displayName: "main",
+					kind: "main",
+					session: parent,
+					sessionFile: sourceFile,
+					status: "idle",
+				});
+				const movedCwd = path.join(root, "moved-workspace");
+				await fs.mkdir(movedCwd);
+				const controller = new AbortController();
+				const id = "OneShot";
+				const filename = `${id}.jsonl`;
+				const running = runSubprocess(
+					runOptions(id, HANG_TASK, {
+						artifactsDir: sourceArtifacts,
+						sessionFile: sourceFile,
+						parentAgentId: MAIN_AGENT_ID,
+						keepAlive: false,
+						signal: controller.signal,
+					}),
+				);
+				try {
+					await Promise.race([
+						server.hung(),
+						running.then(result => {
+							throw new Error(`The child settled before reaching the held request: ${JSON.stringify(result)}`);
+						}),
+					]);
+					const child = registry.get(id)?.session;
+					expect(child).toBeInstanceOf(route === "local" ? AgentSession : RemoteAgentSession);
+					await manager.moveTo(movedCwd, path.join(root, "during"));
+					const duringArtifacts = manager.getArtifactsDir()!;
+					expect(child?.sessionManager.getSessionFile()).toBe(path.join(duringArtifacts, filename));
+
+					const afterDirectory = path.join(root, "after");
+					const afterArtifacts = path.join(afterDirectory, path.basename(duringArtifacts));
+					const occupiedPath = path.join(afterArtifacts, filename);
+					const occupiedContents = "existing destination transcript";
+					if (occupied) await Bun.write(occupiedPath, occupiedContents);
+					// Start the second move only once teardown has removed the child's registry ref.
+					const reserve = registry.reserveSubagentTranscript.bind(registry);
+					let lateMove: Promise<void> | undefined;
+					const reservation = vi
+						.spyOn(registry, "reserveSubagentTranscript")
+						.mockImplementation((parentId, file) => {
+							if (parentId !== MAIN_AGENT_ID || registry.get(id) || lateMove) return reserve(parentId, file);
+							lateMove = manager.moveTo(cwd, afterDirectory);
+							return lateMove.then(() => reserve(parentId, file));
+						});
+					try {
+						server.releaseHangs();
+						const result = await running;
+						expect(lateMove).toBeDefined();
+						expect(manager.getArtifactsDir()).toBe(afterArtifacts);
+						expect(result.error).toBeUndefined();
+						expect(registry.get(id)).toBeUndefined();
+						const resultDirectory = occupied ? duringArtifacts : afterArtifacts;
+						const resultPath = path.join(resultDirectory, `${id}.md`);
+						expect(result.outputPath).toBe(resultPath);
+						expect(await Bun.file(resultPath).text()).toBe("pong");
+						expect(await Bun.file(path.join(resultDirectory, filename)).text()).toContain(HANG_TASK);
+						expect(await Bun.file(path.join(sourceArtifacts, `${id}.md`)).exists()).toBe(false);
+						if (occupied) {
+							expect(await Bun.file(occupiedPath).text()).toBe(occupiedContents);
+							expect(await Bun.file(path.join(afterArtifacts, `${id}.md`)).exists()).toBe(false);
+						} else {
+							expect(await Bun.file(path.join(duringArtifacts, `${id}.md`)).exists()).toBe(false);
+						}
+					} finally {
+						reservation.mockRestore();
+					}
+				} finally {
+					controller.abort();
+					server.releaseHangs();
+					await running.catch(() => {});
+				}
+			},
+			TEST_TIMEOUT_MS,
+		);
+	}
 });

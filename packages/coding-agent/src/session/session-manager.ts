@@ -23,6 +23,7 @@ import {
 	isFsError,
 	logger,
 	pathIsWithin,
+	relativePathWithinNormalizedRoot,
 	spillIdOfFileName,
 	stringifyJson,
 	toError,
@@ -34,6 +35,7 @@ import * as snapcompact from "@oh-my-pi/snapcompact";
 import { moveFileAcrossDevices } from "../utils/atomic-file";
 import { hasAnnotationDraftsSync } from "../extensibility/custom-commands/bundled/annotate/draft-store";
 import { resolveLocalRoot } from "../internal-urls/local-root";
+import { AgentRegistry, type AgentRegistryApi, type SubagentTranscriptReservation } from "../registry/agent-registry";
 import { ArtifactManager, type ArtifactManagerApi } from "./artifacts";
 import { type BlobPutOptions, type BlobPutResult, BlobStore, lazyImageDataSync } from "./blob-store";
 import type { CompactionMethod } from "./compaction-methods";
@@ -122,6 +124,7 @@ import { setMessageEntryId } from "./message-entry-ids";
 import { SessionJournalEvents, type SessionJournalEvent, type SessionJournalIdentity } from "./session-journal-events";
 import { generateId, hasUnindexedSessionEntries, migrateToCurrentVersion } from "./session-migrations";
 import {
+	artifactsDirectoryFor,
 	computeDefaultSessionDir,
 	hasPositiveMovedProjectEvidence,
 	readTerminalBreadcrumbEntry,
@@ -146,7 +149,6 @@ import {
 } from "./session-workspace";
 import { recordSessionRecap, recordSessionTitle } from "./session-index";
 
-const JSONL_SUFFIX_LENGTH = ".jsonl".length;
 const DRAFT_ONLY_SESSION_MARKER = ".draft-only-session";
 const DISCARDED_ENTRY_BRANCH_MARKER = "discarded-entry-branch";
 /** `model_usage` purpose carrying the billed usage of an assistant turn removed by `discardEntryDurably`. */
@@ -180,11 +182,6 @@ function nowIso(): string {
 
 function fileSafeTimestamp(iso: string): string {
 	return iso.replace(/[:.]/g, "-");
-}
-
-export function artifactsDirectoryFor(sessionFile: string | undefined): string | null {
-	if (!sessionFile?.endsWith(".jsonl")) return null;
-	return sessionFile.slice(0, -JSONL_SUFFIX_LENGTH);
 }
 
 /**
@@ -1086,6 +1083,9 @@ export class SessionManager {
 	 * `null` outside an active relocation.
 	 */
 	#sessionFileRelocating: { source: string; dest: string; copying?: boolean } | null = null;
+	#agentRegistry: AgentRegistryApi | undefined;
+	#agentId: string | undefined;
+	#publishTranscriptRelocation: (() => void) | undefined;
 	/** Atomic entry batch currently staged for a full-file commit. */
 	#atomicEntryBatch: AtomicEntryBatch | undefined;
 
@@ -1472,6 +1472,87 @@ export class SessionManager {
 		} finally {
 			turn.resolve();
 		}
+	}
+
+	setAgentRegistry(registry: AgentRegistryApi, agentId?: string): void {
+		this.#agentRegistry = registry;
+		this.#agentId = agentId;
+	}
+
+	setTranscriptRelocationPublisher(publish: () => void): void {
+		this.#publishTranscriptRelocation = publish;
+	}
+
+	/** A caller that can roll back a switch holds this from snapshot through commit or restoration. */
+	reserveTranscript(): SubagentTranscriptReservation | Promise<SubagentTranscriptReservation> | undefined {
+		if (this.#agentId && this.#sessionFile) {
+			return this.#agentRegistry?.reserveSubagentTranscript(this.#agentId, this.#sessionFile);
+		}
+	}
+
+	/** Repoint a live writer only after its parent has moved the exact transcript it owns. */
+	relocateTranscript(source: string, destination: string): boolean {
+		if (this.#released || !this.#persist || this.#sessionFile !== source) return false;
+		this.#closeWriterEventually();
+		this.#sessionFile = destination;
+		this.#sessionDir = path.dirname(destination);
+		this.#artifactManager = null;
+		this.#artifactManagerLocalRoot = null;
+		// On platforms with a file-backed gate, the move carried the old locked
+		// inode with it. Release it before opening the gate at the new path.
+		this.#adoptLease(undefined);
+		try {
+			this.#syncLease();
+		} catch (error) {
+			// A process may have opened the destination since the move. Never write through its lease.
+			this.seal();
+			this.#noteDiskFailure(error);
+		}
+		this.#journal.state();
+		this.#publishTranscriptRelocation?.();
+		return true;
+	}
+
+	async #rebaseMovedTranscripts(
+		registry: AgentRegistryApi,
+		source: string,
+		destination: string,
+		artifactsRenamed: boolean,
+	): Promise<void> {
+		const from = artifactsDirectoryFor(source);
+		const to = artifactsDirectoryFor(destination);
+		const transcripts = new Map<string, string>();
+		if (from && to) {
+			const relocated = (file: string): string | undefined => {
+				const relative = relativePathWithinNormalizedRoot(from, file);
+				// Nightly's merge can leave an occupied transcript slot untouched.
+				if (!relative || (!artifactsRenamed && this.#storage.existsSync(file))) return undefined;
+				const next = path.join(to, relative);
+				transcripts.set(file, next);
+				return next;
+			};
+			const following: Promise<boolean>[] = [];
+			for (const ref of registry.list()) {
+				if (ref.sessionFile) relocated(ref.sessionFile);
+				const session = ref.session;
+				if (!session) continue;
+				const file = session.sessionManager?.getSessionFile?.();
+				if (!file) continue;
+				const next = transcripts.get(file) ?? relocated(file);
+				if (!next) continue;
+				const result = session.relocateTranscript?.(file, next);
+				if (result instanceof Promise) following.push(result);
+			}
+			if (following.length) {
+				for (const result of await Promise.allSettled(following)) {
+					if (result.status === "rejected") {
+						logger.warn("Could not repoint a moved subagent transcript", { error: String(result.reason) });
+					}
+				}
+			}
+		}
+		this.#publishTranscriptRelocation?.();
+		registry.rebaseSessionFiles(source, destination, [...transcripts]);
 	}
 
 	async #drainAndCloseWriter(): Promise<void> {
@@ -2559,8 +2640,12 @@ export class SessionManager {
 		}
 	}
 	/** Switch to a different session file (resume / branch). */
-	async setSessionFile(sessionFile: string): Promise<void> {
-		await this.#setSessionFile(sessionFile);
+	async setSessionFile(sessionFile: string, placement?: SubagentTranscriptReservation): Promise<void> {
+		using ownedPlacement = new DisposableStack();
+		const reloading = path.resolve(sessionFile) === this.#sessionFile;
+		const reservation = placement ? undefined : this.reserveTranscript();
+		if (reservation) ownedPlacement.defer((reservation instanceof Promise ? await reservation : reservation).release);
+		await this.#setSessionFile(reloading ? (this.#sessionFile ?? sessionFile) : sessionFile);
 	}
 
 	async #setSessionFile(
@@ -2686,6 +2771,9 @@ export class SessionManager {
 	 * once it has content.
 	 */
 	async newSession(options?: NewSessionOptions): Promise<string | undefined> {
+		using placement = new DisposableStack();
+		const reservation = this.reserveTranscript();
+		if (reservation) placement.defer((reservation instanceof Promise ? await reservation : reservation).release);
 		await this.#drainAndCloseWriter();
 		const sessionFile = this.#resetToNewSession(options);
 		if (options?.drop !== true) await this.ensureOnDisk();
@@ -2710,6 +2798,9 @@ export class SessionManager {
 	async fork(options?: {
 		copyArtifacts?: boolean;
 	}): Promise<{ oldSessionFile: string; newSessionFile: string } | undefined> {
+		using placement = new DisposableStack();
+		const reservation = this.reserveTranscript();
+		if (reservation) placement.defer((reservation instanceof Promise ? await reservation : reservation).release);
 		if (!this.#persist || !this.#sessionFile) return undefined;
 
 		const oldSessionFile = this.#sessionFile;
@@ -2834,19 +2925,24 @@ export class SessionManager {
 		}
 
 		let sessionFileExisted = false;
-		// Track source+dest for concurrent completed appends during relocation
-		// (see `#sessionFileRelocating`). Existence of either path decides the
-		// live write target — not a `#diskEpoch` bump, which would cancel any
-		// disk task already queued at the current epoch (e.g. a header-only
-		// `ensureOnDisk()` materializing rewrite) before the drain below runs it.
-		if (this.#persist && this.#sessionFile) {
-			const source = this.#sessionFile;
-			const dest = path.join(nextSessionDir, path.basename(source));
-			this.#sessionFileRelocating = { source, dest };
-		}
+		let releaseTranscriptMove: (() => void) | undefined;
+		let movedFrom: string | undefined;
+		let movedArtifactsByRename = false;
+		const registry = this.#agentRegistry ?? AgentRegistry.global();
 
 		try {
 			if (this.#persist && this.#sessionFile) {
+				// Serializes startup and conversation changes without touching or reserving any disk paths.
+				while (this.#sessionFile && path.dirname(this.#sessionFile) !== nextSessionDir) {
+					const source: string = this.#sessionFile;
+					releaseTranscriptMove = await registry.beginTranscriptMove(source);
+					if (this.#sessionFile === source) break;
+					releaseTranscriptMove();
+					releaseTranscriptMove = undefined;
+				}
+				// Preserve the existing root writer's routing during physical relocation.
+				const source = this.#sessionFile;
+				this.#sessionFileRelocating = { source, dest: path.join(nextSessionDir, path.basename(source)) };
 				this.#storage.ensureDirSync(nextSessionDir);
 				await this.#drainAndCloseWriter();
 				this.#clearDiskError();
@@ -2947,6 +3043,10 @@ export class SessionManager {
 				// Path is repointed; hot-path appends may use `#sessionFile` again.
 				this.#sessionFileRelocating = null;
 				this.#journal.state();
+				if (sessionPathChanged) {
+					movedFrom = oldSessionFile;
+					movedArtifactsByRename = artifactsRenamed;
+				}
 			}
 
 			this.#cwd = resolvedCwd;
@@ -2980,8 +3080,12 @@ export class SessionManager {
 			}
 
 			if (this.#sessionFile) this.#rememberBreadcrumb(resolvedCwd, this.#sessionFile);
+			if (movedFrom && this.#sessionFile) {
+				await this.#rebaseMovedTranscripts(registry, movedFrom, this.#sessionFile, movedArtifactsByRename);
+			}
 		} finally {
 			this.#sessionFileRelocating = null;
+			releaseTranscriptMove?.();
 			// The destination is ours or untouched now.
 			destination?.release();
 		}
@@ -5058,7 +5162,7 @@ export class SessionManager {
  * lease, so a failed setup never keeps the transcript locked against other
  * processes for the rest of this process's life.
  */
-export class PendingSessionManager implements Disposable {
+export class PendingSessionManager implements Disposable, AsyncDisposable {
 	#manager: SessionManager | undefined;
 
 	constructor(manager: SessionManager) {
@@ -5071,10 +5175,14 @@ export class PendingSessionManager implements Disposable {
 	}
 
 	[Symbol.dispose](): void {
+		void this[Symbol.asyncDispose]();
+	}
+
+	async [Symbol.asyncDispose](): Promise<void> {
 		const manager = this.#manager;
 		if (!manager) return;
 		this.#manager = undefined;
-		void manager.close().catch(error => {
+		await manager.close().catch(error => {
 			logger.warn("Failed to close an abandoned session manager", { error: String(error) });
 		});
 	}

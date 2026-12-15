@@ -9671,6 +9671,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.sessionManager.getSessionFile();
 	}
 
+	/** Rebind this live writer after its transcript has moved on disk. */
+	relocateTranscript(source: string, destination: string): boolean {
+		return this.sessionManager.relocateTranscript(source, destination);
+	}
+
 	/** Current Chronicler binding and actionable capture/recovery state. */
 	get chroniclerHealth(): ChroniclerHealth {
 		return this.#chronicler?.health ?? { status: "off" };
@@ -16528,7 +16533,21 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			throw new Error(`No API key for ${explicitModel.provider}/${explicitModel.id}`);
 		}
 		using _transition = this.#beginSessionTransition();
+		const startingFile = this.sessionManager.getSessionFile();
+		using transcriptPlacement = new DisposableStack();
+		const reservation = this.sessionManager.reserveTranscript();
+		const placement = reservation instanceof Promise ? await reservation : reservation;
+		if (placement) transcriptPlacement.defer(placement.release);
 		const previousSessionFile = this.sessionManager.getSessionFile();
+		// A reload queued behind a move must read the new location, not reopen the vacated path.
+		if (
+			previousSessionFile &&
+			startingFile &&
+			previousSessionFile !== startingFile &&
+			path.resolve(sessionPath) === path.resolve(startingFile)
+		) {
+			sessionPath = previousSessionFile;
+		}
 		const switchingToDifferentSession = previousSessionFile
 			? path.resolve(previousSessionFile) !== path.resolve(sessionPath)
 			: true;
@@ -16640,7 +16659,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// The file may be reloaded at the same path with a different latest contract (or the
 			// switch rolled back via restoreState); re-read it on the next model call either way.
 			this.#sessionInit = undefined;
-			await this.sessionManager.setSessionFile(sessionPath);
+			await this.sessionManager.setSessionFile(sessionPath, placement);
 			await this.settings.attachSessionFile(this.sessionManager.getSessionFile());
 			this.#bash.markSessionTransition(bashTransition);
 			const newCwd = this.sessionManager.getCwd();
