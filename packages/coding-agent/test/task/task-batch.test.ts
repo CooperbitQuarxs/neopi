@@ -131,7 +131,7 @@ describe("task.batch schema gating", () => {
 				expect(tool.description.startsWith(`\`${shape}\``)).toBe(true);
 				expect(tool.description).toContain("Auto uses the task text if omitted or blank");
 				expect(tool.examples).toHaveLength(1);
-				const example = tool.examples[0];
+				const example = tool.examples[0]!;
 				expect(example.call).not.toHaveProperty("i");
 				const item = batch ? parsedBatchExample(example.call) : example.call;
 				expect(Object.keys(item).sort()).toEqual(["agent", "solutionSpace", work]);
@@ -152,6 +152,8 @@ describe("task.batch schema gating", () => {
 						intentField: traced ? "i" : undefined,
 					});
 					expect(metadata.get(tool.name)?.examples).toEqual(wire.examples);
+					expect(metadata.get(tool.name)?.parameters).toEqual(wire.parameters);
+					expect(metadata.get(tool.name)?.description).not.toContain("<example>");
 					const docs = toolCatalogDocs(session, tool.name);
 					expect(docs).toContain(JSON.stringify(wire.examples, null, 2));
 					expect(docs).toContain(JSON.stringify(toolWireSchema(wire), null, 2));
@@ -165,6 +167,22 @@ describe("task.batch schema gating", () => {
 		expect(mounted).toContain(JSON.stringify(toolWireSchema(tool), null, 2));
 		cfgTaskDisabledAgents.override(session.settings, ["scout"]);
 		expect(tool.examples[0]).not.toHaveProperty("call.agent");
+	});
+
+	it("selects a permitted worker when both Scout and the implicit default are disabled", async () => {
+		mockDiscovery([taskAgent, { ...taskAgent, name: "scout" }, { ...taskAgent, name: "reviewer" }]);
+		const session = createSession({ settings: { "task.batch": true, "task.disabledAgents": ["scout", "task"] } });
+		const tool = await TaskTool.create(session);
+		expect(parsedBatchExample(tool.examples[0]!.call).agent).toBe("reviewer");
+		expect(tool.description).toContain("default is unavailable");
+		cfgTaskDisabledAgents.override(session.settings, ["scout", "task", "reviewer"]);
+		expect(tool.examples).toEqual([]);
+		expect(tool.examplesForIntent("i")).toEqual([]);
+		cfgTaskDisabledAgents.override(session.settings, []);
+		session.getSessionSpawns = () => "reviewer";
+		expect(parsedBatchExample(tool.examples[0]!.call)).not.toHaveProperty("agent");
+		session.getSessionSpawns = () => "";
+		expect(tool.examples).toEqual([]);
 	});
 
 	function parsedBatchExample(call: Record<string, unknown>): Record<string, unknown> {
@@ -219,6 +237,34 @@ describe("task.batch schema gating", () => {
 		const result = await tool.execute("mixed-work", args as TaskParams);
 		expect(result.isError).toBe(true);
 		expect(getFirstText(result)).toContain("takes `task` or `steps`, not both");
+	});
+
+	it("strips stale legacy batch effort before replacement-mode preflight when effort is disabled", async () => {
+		mockDiscovery();
+		const tool = await TaskTool.create(
+			createSession({
+				settings: {
+					"task.batch": true,
+					"task.enableEffort": false,
+					"effort.mode": "replacement",
+					"async.enabled": false,
+				},
+			}),
+		);
+		const run = vi.spyOn(executorModule, "runSubprocess").mockResolvedValue(makeResult("Solo"));
+		const args = validateAgentToolArguments(tool as unknown as AgentTool, {
+			type: "toolCall",
+			id: "stale-effort",
+			name: tool.name,
+			arguments: {
+				context: "Read only.",
+				tasks: [{ task: "Find parser.", solutionSpace: "Lookup.", effort: "hi" }],
+			},
+		});
+		expect(args).not.toHaveProperty("tasks.0.effort");
+		const result = await tool.execute("stale-effort", args as TaskParams);
+		expect(result.isError).not.toBe(true);
+		expect(run).toHaveBeenCalledTimes(1);
 	});
 
 	it("swaps between the flat and batch wire shapes", async () => {

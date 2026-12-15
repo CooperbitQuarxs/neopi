@@ -93,7 +93,7 @@ function keepPreflightKeys<T, I>(item: FluentType<T, I>): FluentType<unknown, I>
 	return item.onUndeclaredKey("ignore").pipe((input: unknown): unknown => {
 		const out: unknown = item(input);
 		if (out instanceof type.errors || !isRecord(out) || !isRecord(input)) return out;
-		for (const key of ["model", "effort", "task", "steps"]) {
+		for (const key of ["model", "task", "steps"]) {
 			if (Object.hasOwn(input, key) && !Object.hasOwn(out, key)) out[key] = input[key];
 		}
 		return out;

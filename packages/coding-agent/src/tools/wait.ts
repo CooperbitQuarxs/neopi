@@ -31,7 +31,6 @@ const waitSchema = type({});
 type IdleReason = "no-work" | "waiting-on-caller" | "stalled" | "waiting-on-user" | "stopped";
 
 interface WaitDetails extends CoordinationDetails {
-	status?: "idle" | "timeout";
 	idleReason?: IdleReason;
 	eligibleSources?: string[];
 }
