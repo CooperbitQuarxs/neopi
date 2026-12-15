@@ -133,36 +133,41 @@ describe("NeoPi personas", () => {
 			return { ...host(sessionId), cwd, sessionDir };
 		};
 
-		it("reserves another conversation's selection on load and rechecks copy and rename under the lock", async () => {
-			const cwd = path.join(dir, "repo");
-			const a = scoped("a", { cwd });
-			const b = scoped("b", { cwd });
-			const personas = personaFeature();
-			await personas.create("guide", inline("Source"), a);
-			await personas.create("guide (copy)", inline("Original"), b);
-			const load = () => loadPersonaConfigDoc("persona", a.sessionId, undefined, { ...a, scope: "project" });
-			const draft = await load();
-			const source = await loadPersonaConfigDoc("persona", a.sessionId, undefined, { ...a, scope: "global" });
-			const copy = {
-				...source.entries.find(entry => entry.name === "guide")!,
-				name: "guide (copy)",
-				originalName: undefined,
-			};
-			draft.entries.push(copy);
-			await personas.use("guide (copy)", b);
-			expect((await load()).reservedSelections).toContain("guide (copy)");
-			await expect(savePersonaConfigDoc("persona", draft, a, undefined, undefined, "project")).rejects.toThrow(
-				"already selected",
-			);
-			copy.name = "guide (copy) 2";
-			await savePersonaConfigDoc("persona", draft, a, undefined, undefined, "project");
-			const rename = await load();
-			rename.entries[0]!.name = "guide (copy)";
-			await expect(savePersonaConfigDoc("persona", rename, a, undefined, undefined, "project")).rejects.toThrow(
-				"already selected",
-			);
-			expect(await personas.apply(BASE, b)).toEqual(["Original"]);
-		});
+		it.each(["repo", "before-move"])(
+			"reserves another conversation’s selection from %s on load and under the lock",
+			async previous => {
+				const cwd = path.join(dir, "repo");
+				const a = scoped("a", { cwd });
+				const b = scoped("b", { cwd: path.join(dir, previous) });
+				const personas = personaFeature();
+				await personas.create("guide", inline("Source"), a);
+				await personas.create("guide (copy)", inline("Original"), b);
+				const load = () => loadPersonaConfigDoc("persona", a.sessionId, undefined, { ...a, scope: "project" });
+				const draft = await load();
+				const source = await loadPersonaConfigDoc("persona", a.sessionId, undefined, { ...a, scope: "global" });
+				const copy = {
+					...source.entries.find(entry => entry.name === "guide")!,
+					name: "guide (copy)",
+					originalName: undefined,
+				};
+				draft.entries.push(copy);
+				await personas.use("guide (copy)", b);
+				// A move changes the live cwd before the next turn refreshes the recorded source.
+				const moved = scoped("b", { cwd });
+				expect((await load()).reservedSelections).toContain("guide (copy)");
+				await expect(savePersonaConfigDoc("persona", draft, a, undefined, undefined, "project")).rejects.toThrow(
+					"already selected",
+				);
+				copy.name = "guide (copy) 2";
+				await savePersonaConfigDoc("persona", draft, a, undefined, undefined, "project");
+				const rename = await load();
+				rename.entries[0]!.name = "guide (copy)";
+				await expect(savePersonaConfigDoc("persona", rename, a, undefined, undefined, "project")).rejects.toThrow(
+					"already selected",
+				);
+				expect(await personas.apply(BASE, moved)).toEqual(["Original"]);
+			},
+		);
 
 		it("rejects a stale copy when another editor claims its target name", async () => {
 			const h = scoped("copy", { cwd: path.join(dir, "repo") });

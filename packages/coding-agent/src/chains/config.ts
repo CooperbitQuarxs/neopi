@@ -383,7 +383,7 @@ async function planImport(file: string, filenames: readonly string[]): Promise<C
 	const current = source === undefined ? {} : parseSettingsToml(source, target);
 	const reserved = new Set<string>();
 	const lists = [current, ...inputs].map(doc => {
-		const parsed = parseChainsDoc(doc, file);
+		const parsed = parseChainsDoc(doc, file, "preflight");
 		if (parsed.warnings?.length) throw new Error(parsed.warnings.join("; "));
 		for (const chain of parsed.chains) reserved.add(chain.name);
 		return (doc.chains ?? []) as Record<string, unknown>[];
@@ -392,9 +392,11 @@ async function planImport(file: string, filenames: readonly string[]): Promise<C
 	const byName = new Map(rows.map(row => [String(row.name).trim(), row]));
 	const renamed: string[] = [];
 	const next = { ...current };
-	// Last declaration wins in discovery. Process winners first without reordering unrelated names.
+	// Legacy discovery read .yml, not .yaml. Within the winning sibling the last declaration wins.
 	const winners = new Map<string, Record<string, unknown>>();
-	for (const list of lists.slice(1)) for (const entry of list) winners.set(String(entry.name).trim(), entry);
+	for (let index = lists.length - 1; index > 0; index--) {
+		for (const entry of lists[index]!) winners.set(String(entry.name).trim(), entry);
+	}
 	const ordered: Record<string, unknown>[] = [];
 	const deferred: Record<string, unknown>[] = [];
 	for (const [index, input] of inputs.entries()) {

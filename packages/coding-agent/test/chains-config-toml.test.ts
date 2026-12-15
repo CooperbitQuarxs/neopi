@@ -218,10 +218,36 @@ describe("CHAINS.toml sibling", () => {
 			path.join(project, "CHAINS.yml"),
 			"chains:\n  - name: Polish\n    steps: [{name: s, prompt: old}]\n  - name: Polish\n    steps: [{name: s, prompt: active}]\n",
 		);
+		await Bun.write(
+			path.join(project, "CHAINS.yaml"),
+			"chains: [{ name: Polish, steps: [{ name: s, prompt: sibling }] }]\n",
+		);
 		await migrateChains(project, agentDir);
 		const { chains } = await discoverChains(project, agentDir);
 		expect(chains.find(c => c.name === "Polish")?.steps[0]?.prompt).toBe("active");
 		expect(chains.find(c => c.name === "Polish (migrated)")?.steps[0]?.prompt).toBe("old");
+		expect(chains.find(c => c.name === "Polish (migrated) 2")?.steps[0]?.prompt).toBe("sibling");
+	});
+
+	it.each([false, true])("imports unknown tools losslessly with an existing TOML sibling: %s", async existing => {
+		const file = path.join(project, "CHAINS.toml");
+		if (existing)
+			await Bun.write(file, '[[chains]]\nname="Current"\nsteps=[{name="s",prompt="current",tools=["obsolete"]}]\n');
+		await Bun.write(
+			path.join(project, "CHAINS.yml"),
+			"chains: [{name: Legacy, steps: [{name: s, prompt: keep, tools: [read, stale]}]}]\n",
+		);
+		expect(await migrateChains(project, agentDir)).toContain("1 imported");
+		const runtime = await discoverChains(project, agentDir);
+		expect(runtime.chains.find(c => c.name === "Legacy")?.steps[0]?.tools).toEqual(["read"]);
+		expect(runtime.warnings.join(" ")).toContain("stale");
+		const doc = await loadChainsConfigFile(file);
+		expect(doc.chains.find(c => c.name === "Legacy")?.steps[0]?.tools).toEqual(["read", "stale"]);
+		if (existing) expect(doc.chains.find(c => c.name === "Current")?.steps[0]?.tools).toEqual(["obsolete"]);
+		for (const chain of doc.chains) chain.steps[0]!.tools = ["read"];
+		await saveChainsConfigFile(file, doc);
+		expect((await discoverChains(project, agentDir)).warnings).toEqual([]);
+		expect(await migrateChains(project, agentDir)).toBeUndefined();
 	});
 
 	it("saves a repaired tool list or removed chain but never drops invisible rows", async () => {

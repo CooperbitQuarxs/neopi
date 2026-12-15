@@ -1252,12 +1252,21 @@ export class SessionAdvisors {
 		};
 	}
 
+	/** A parked-only roster keeps the implicit default, but its IDs remain selectable by a role.
+	 * An empty array is the explicit all-files-disabled sentinel, unlike an absent roster. */
+	#usesImplicitDefault(): boolean {
+		return (
+			this.#advisorConfigs === undefined ||
+			(this.#advisorConfigs.length > 0 &&
+				this.#advisorConfigs.every(config => config.parkedCopy && config.enabled === false))
+		);
+	}
+
 	#resolveAdvisorRuntimeDescriptors(emitWarnings: boolean): AdvisorRuntimeDescriptor[] {
-		const legacy = this.#advisorConfigs === undefined;
 		const activation = this.#effectiveActivation();
 		const selected = activation.ids === null ? undefined : new Set(activation.ids);
-		const roster: AdvisorConfig[] =
-			legacy && selected === undefined ? [{ name: "default" }] : (this.#advisorConfigs ?? []);
+		const legacy = selected === undefined && this.#usesImplicitDefault();
+		const roster: AdvisorConfig[] = legacy ? [{ name: "default" }] : (this.#advisorConfigs ?? []);
 		if (selected && emitWarnings) {
 			const visibleIds = new Set(
 				roster
@@ -3322,14 +3331,12 @@ export class SessionAdvisors {
 		) {
 			throw new Error(`Advisor name "${config.name}" is already in use.`);
 		}
-		if (!this.#advisorConfigs?.length && this.#advisors.length) this.#launcherLegacyConfig = { name: "default" };
-		const existing = this.#advisorConfigs?.length
-			? this.#advisorConfigs
-			: this.#launcherLegacyConfig
-				? [this.#launcherLegacyConfig]
-				: [];
+		const existing = this.#advisorConfigs ?? [];
+		if (this.#advisors.length && this.#usesImplicitDefault() && this.#effectiveActivation().ids === null) {
+			this.#launcherLegacyConfig = { name: "default" };
+			this.#advisorConfigs = [this.#launcherLegacyConfig, ...existing, config];
+		} else this.#advisorConfigs = [...existing, config];
 		this.#operatorAdvisors.set(config, contextCap);
-		this.#advisorConfigs = [...existing, config];
 		this.setAdvisorEnabled(true);
 	}
 

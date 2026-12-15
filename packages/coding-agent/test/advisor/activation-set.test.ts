@@ -5,6 +5,7 @@ import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import type { AdvisorConfig } from "@oh-my-pi/pi-tui/overlays/advisor-config";
+import { advisorRosterForRuntime, discoverAdvisorConfigs } from "@oh-my-pi/pi-coding-agent/advisor/config";
 import {
 	cfgAdvisorActivation,
 	cfgAdvisorActivationSet,
@@ -108,6 +109,32 @@ describe("role-bound advisor activation", () => {
 		await Promise.resolve();
 		expect(active.liveAdvisors().map(advisor => advisor.name)).toEqual(["Shared", "Old", "Project"]);
 		expect(active.formatAdvisorStatus()).toContain("no activation set, using per-advisor enabled flags");
+	});
+
+	it("keeps the default until an activation set selects a parked copy by ID, including after reload", async () => {
+		const agentDir = path.join(directory, "agent");
+		await Bun.write(
+			path.join(agentDir, "WATCHDOG.toml"),
+			'[[advisors]]\nid="parked-id"\nname="Copied"\nenabled=false\nparkedCopy=true\n',
+		);
+		const configs = advisorRosterForRuntime(await discoverAdvisorConfigs(directory, agentDir));
+		const settings = Settings.isolated({ "advisor.enabled": true });
+		settings.setRoleSetting("selected", cfgAdvisorActivationSet, ["parked-id"]);
+		settings.setRoleSetting("quiet", cfgAdvisorActivationSet, []);
+		const active = start(settings, configs);
+		expect(active.liveAdvisors().map(a => a.name)).toEqual(["default"]);
+		settings.setActiveRole("selected");
+		await Promise.resolve();
+		expect(active.liveAdvisors().map(a => a.name)).toEqual(["Copied"]);
+		active.applyAdvisorConfigs(advisorRosterForRuntime(await discoverAdvisorConfigs(directory, agentDir)), undefined);
+		expect(active.liveAdvisors().map(a => a.name)).toEqual(["Copied"]);
+		expect(active.formatAdvisorStatus()).toContain("Selected advisors: Copied");
+		settings.setActiveRole("quiet");
+		await Promise.resolve();
+		expect(active.liveAdvisors()).toEqual([]);
+		settings.setActiveRole("unset");
+		await Promise.resolve();
+		expect(active.liveAdvisors().map(a => a.name)).toEqual(["default"]);
 	});
 
 	it("does not create a default advisor for an explicitly empty set without a roster", async () => {

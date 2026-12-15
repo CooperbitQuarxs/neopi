@@ -621,9 +621,7 @@ export function createPersonaFeature(
 		for (const [id, name] of Object.entries(state.sessionPersonas)) {
 			if (!includeCurrent && id === location.sessionId) continue;
 			if (scope === "session" && id !== location.sessionId) continue;
-			const source = state.sessionSources?.[id];
-			if (id !== location.sessionId && scope === "project" && source?.project && source.project !== project)
-				continue;
+			// sessionSources records the last resolution, not the current cwd after a move.
 			names.add(name);
 			for (const redirect of state.redirects?.[id] ?? []) {
 				if (redirect.to && (redirect.scope === "global" || redirect.project === project)) names.add(redirect.to);

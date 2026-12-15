@@ -111,7 +111,7 @@ export interface DiscoveredAdvisors {
 
 /** Keep the legacy default for empty enabled files, but never synthesize it when every file is off. */
 export function advisorRosterForRuntime(discovered: DiscoveredAdvisors): AdvisorConfig[] | undefined {
-	return discovered.advisors.some(advisor => advisor.enabled !== false || !advisor.parkedCopy) ||
+	return discovered.advisors.length > 0 ||
 		(discovered.files.length > 0 && discovered.files.every(file => file.enabled === false))
 		? discovered.advisors
 		: undefined;
