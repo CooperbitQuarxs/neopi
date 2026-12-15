@@ -533,18 +533,33 @@ async function retainInstalled(directory: string, transaction: Transaction, floo
 	return retained;
 }
 
+// Replay may run under a different profile or home than the writer. Hold
+// both namespaces through the rename, including external agent overrides.
+async function claimRecoveryLayout(layout: Transaction["layout"]) {
+	const agentDir = getAgentDir();
+	const baseConfigRoot = getBaseConfigRoot();
+	const guard = await claimLayoutRoots(agentDir, baseConfigRoot, layout);
+	try {
+		let floor = await highestLayoutFloor(agentDir, baseConfigRoot);
+		if (layout && (layout.agentDir !== agentDir || layout.baseConfigRoot !== baseConfigRoot))
+			floor = Math.max(floor, await highestLayoutFloor(layout.agentDir, layout.baseConfigRoot));
+		return { agentDir, baseConfigRoot, floor, ...guard };
+	} catch (error) {
+		await guard[Symbol.asyncDispose]();
+		throw error;
+	}
+}
+
 async function guardRestoration(
 	directory: string,
 	transaction: Transaction,
 	image: string,
 ): Promise<AsyncDisposable | string> {
 	const layout = transaction.layout;
-	const agent = layout?.agentDir ?? getAgentDir();
-	const base = layout ? layout.baseConfigRoot : getBaseConfigRoot();
 	const verified = layout && (await verifiedImage(image, layout.originalSha256));
-	const guard = await claimDefinitionLayout(agent, base);
+	const guard = await claimRecoveryLayout(layout);
 	try {
-		const floor = await highestLayoutFloor(agent, base);
+		const { floor } = guard;
 		if (floor && (!verified || layout.originalSupport < floor)) {
 			// A pre-layout Windows writer knew the replacement SHA but not its
 			// reader level. Only the running compiled replacement can attest to
@@ -558,8 +573,8 @@ async function guardRestoration(
 				(await verifiedImage(target, windows.sha256))
 			) {
 				transaction.layout = {
-					agentDir: agent,
-					baseConfigRoot: base,
+					agentDir: guard.agentDir,
+					baseConfigRoot: guard.baseConfigRoot,
 					originalSupport: 0,
 					originalSha256: windows.originalSha256,
 					installed: { sha256: windows.sha256, support: DEFINITION_LAYOUT },
@@ -586,12 +601,8 @@ async function restoreTransaction(directory: string, transaction: Transaction): 
 	if (transaction.phase === "retained") {
 		const layout = transaction.layout;
 		if (!layout) throw new Error(`Missing retained image identity; retain ${directory}`);
-		await using _guard = await claimDefinitionLayout(layout.agentDir, layout.baseConfigRoot);
-		return await retainInstalled(
-			directory,
-			transaction,
-			await highestLayoutFloor(layout.agentDir, layout.baseConfigRoot),
-		);
+		await using guard = await claimRecoveryLayout(layout);
+		return await retainInstalled(directory, transaction, guard.floor);
 	}
 	if (transaction.windows) return restoreWindowsTransaction(directory, transaction);
 	const target = transaction.target;
@@ -622,6 +633,35 @@ async function restoreTransaction(directory: string, transaction: Transaction): 
 	await cleanupTransaction(directory);
 }
 
+async function readJournal(directory: string): Promise<Transaction | undefined> {
+	const manifest = path.join(directory, "manifest.json");
+	if (!(await regularFile(manifest))) {
+		// Initial manifest creation precedes all downloads and executable moves.
+		const files = await fs.readdir(directory);
+		if (files.some(file => file !== "manifest.tmp"))
+			throw new Error(`Missing updater recovery manifest; retain ${directory}`);
+		return undefined;
+	}
+	let transaction: unknown;
+	try {
+		transaction = await Bun.file(manifest).json();
+	} catch (cause) {
+		throw new Error(`Cannot read updater recovery manifest: ${manifest}`, { cause });
+	}
+	if (
+		!transaction ||
+		typeof transaction !== "object" ||
+		!("version" in transaction) ||
+		(transaction.version !== 1 && transaction.version !== 2) ||
+		!("phase" in transaction) ||
+		!["staging", "replace", "promote", "committed", "rolled-back", "retained"].includes(String(transaction.phase)) ||
+		!("platform" in transaction) ||
+		!["linux", "darwin", "win32"].includes(String(transaction.platform))
+	)
+		throw new Error(`Invalid updater recovery manifest; retain ${directory}`);
+	return transaction as Transaction;
+}
+
 async function recoverTransactions(target: string): Promise<string[]> {
 	const messages: string[] = [];
 	const parent = path.dirname(target);
@@ -630,37 +670,16 @@ async function recoverTransactions(target: string): Promise<string[]> {
 		if (!entry.name.startsWith(prefix)) continue;
 		const directory = path.join(parent, entry.name);
 		if (!entry.isDirectory() || entry.isSymbolicLink()) throw new Error(`Unsafe updater recovery path: ${directory}`);
-		const manifest = path.join(directory, "manifest.json");
-		if (!(await regularFile(manifest))) {
-			// Initial manifest creation precedes all downloads and executable moves.
-			// Only an empty/initializing directory is safe to discard without it.
-			const files = await fs.readdir(directory);
-			if (files.some(file => file !== "manifest.tmp"))
-				throw new Error(`Missing updater recovery manifest; retain ${directory}`);
+		const transaction = await readJournal(directory);
+		if (!transaction) {
 			await cleanupTransaction(directory);
 			messages.push(`Recovered interrupted update initialization at ${target}.`);
 			continue;
 		}
-		const transaction: unknown = await Bun.file(manifest).json();
-		if (
-			!transaction ||
-			typeof transaction !== "object" ||
-			!("version" in transaction) ||
-			(transaction.version !== 1 && transaction.version !== 2) ||
-			!("target" in transaction) ||
-			transaction.target !== target ||
-			!("phase" in transaction) ||
-			!["staging", "replace", "promote", "committed", "rolled-back", "retained"].includes(
-				String(transaction.phase),
-			) ||
-			!("platform" in transaction) ||
-			!["linux", "darwin", "win32"].includes(String(transaction.platform)) ||
-			!("hadPrevious" in transaction) ||
-			typeof transaction.hadPrevious !== "boolean"
-		) {
+		if (transaction.target !== target || typeof transaction.hadPrevious !== "boolean") {
 			throw new Error(`Invalid updater recovery manifest; retain ${directory}`);
 		}
-		const layout = (transaction as Transaction).layout;
+		const layout = transaction.layout;
 		if (
 			layout !== undefined &&
 			(!layout ||
@@ -680,18 +699,18 @@ async function recoverTransactions(target: string): Promise<string[]> {
 				!/^[a-f0-9]{64}$/.test(layout.originalSha256))
 		)
 			throw new Error(`Invalid definition layout recovery manifest; retain ${directory}`);
-		const windows = (transaction as Transaction).windows;
+		const windows = transaction.windows;
 		if (
 			windows &&
-			((transaction as Transaction).platform !== "win32" ||
+			(transaction.platform !== "win32" ||
 				!/^[a-f0-9]{64}$/.test(windows.sha256) ||
 				!/^[a-f0-9]{64}$/.test(windows.originalSha256) ||
-				((transaction as Transaction).hadPrevious && !/^[a-f0-9]{64}$/.test(windows.previousSha256 ?? "")) ||
+				(transaction.hadPrevious && !/^[a-f0-9]{64}$/.test(windows.previousSha256 ?? "")) ||
 				(windows.detached !== undefined && typeof windows.detached !== "boolean"))
 		)
 			throw new Error(`Invalid Windows recovery manifest; retain ${directory}`);
-		const interruptedPhase = (transaction as Transaction).phase;
-		const retained = await restoreTransaction(directory, transaction as Transaction);
+		const interruptedPhase = transaction.phase;
+		const retained = await restoreTransaction(directory, transaction);
 		if (retained) {
 			messages.push(
 				`Kept the verified compatible installed image; the previous reader is too old. Recovery files: ${retained}.`,
@@ -718,6 +737,17 @@ async function reclaimDirectory(directory: string, layout: boolean): Promise<boo
 		await fs.rmdir(directory);
 		return true;
 	}
+	const pid = liveLockOwner(entries, purpose, directory);
+	if (pid) {
+		if (layout) return false;
+		throw new Error(`Another updater operation (PID ${pid}) owns ${directory}; retry after it finishes`);
+	}
+	await fs.unlink(path.join(directory, entries[0]!));
+	await fs.rmdir(directory);
+	return true;
+}
+
+function liveLockOwner(entries: string[], purpose: string, directory: string): number | undefined {
 	const owner = entries.length === 1 ? /^(\d+)-[a-f0-9-]+\.owner$/.exec(entries[0]!) : null;
 	if (!owner)
 		throw new Error(`Incomplete ${purpose} lock ${directory}; remove it only after confirming no owner is running`);
@@ -725,15 +755,11 @@ async function reclaimDirectory(directory: string, layout: boolean): Promise<boo
 	if (!Number.isSafeInteger(pid) || pid <= 0) throw new Error(`Invalid ${purpose} lock owner: ${directory}`);
 	try {
 		process.kill(pid, 0);
-		if (layout) return false;
-		throw new Error(`Another updater operation (PID ${pid}) owns ${directory}; retry after it finishes`);
+		return pid;
 	} catch (error) {
-		if (layout && hasCode(error, "EPERM")) return false;
+		if (hasCode(error, "EPERM")) return pid;
 		if (!hasCode(error, "ESRCH")) throw error;
 	}
-	await fs.unlink(path.join(directory, entries[0]!));
-	await fs.rmdir(directory);
-	return true;
 }
 
 // Publish the already-populated directory in one rename. Contenders can
@@ -781,17 +807,33 @@ async function claimDirectory(directory: string, deadline?: number): Promise<() 
  * created yet. An explicit external agent directory also guards its own floor.
  * Only first publication and the final compatibility check/swap participate. */
 export async function claimDefinitionLayout(agentDir: string, baseConfigRoot?: string): Promise<AsyncDisposable> {
+	return claimLayoutRoots(agentDir, baseConfigRoot);
+}
+
+function agentLayoutRoot(agentDir: string): string {
 	const agent = path.resolve(agentDir);
 	const parent = path.dirname(agent);
 	const profiles = path.dirname(parent);
-	const root =
-		path.basename(agent) !== "agent"
-			? agent
-			: path.basename(profiles) === "profiles"
-				? path.dirname(profiles)
-				: parent;
+	return path.basename(agent) !== "agent"
+		? agent
+		: path.basename(profiles) === "profiles"
+			? path.dirname(profiles)
+			: parent;
+}
+
+async function claimLayoutRoots(
+	agentDir: string,
+	baseConfigRoot?: string,
+	recorded?: Transaction["layout"],
+): Promise<AsyncDisposable> {
+	const directories = new Set([agentLayoutRoot(agentDir), baseConfigRoot]);
+	if (recorded) {
+		directories.add(agentLayoutRoot(recorded.agentDir));
+		directories.add(recorded.baseConfigRoot);
+	}
 	const roots = new Set<string>();
-	for (const dir of baseConfigRoot ? [root, baseConfigRoot] : [root]) {
+	for (const dir of directories) {
+		if (!dir) continue;
 		await fs.mkdir(dir, { recursive: true, mode: 0o700 });
 		roots.add(await fs.realpath(dir));
 	}
@@ -811,21 +853,21 @@ export async function claimDefinitionLayout(agentDir: string, baseConfigRoot?: s
 	}
 }
 
-// An old standalone helper does not take the layout claim. Leave the floor
-// unpublished until its pending swap is reconciled. Only inspect known install
-// locations, never walk PATH or follow a journal's target to another directory.
-async function checkLegacyWindowsSwaps(installed?: string): Promise<void> {
+// Legacy updaters can hold the executable lock before creating a journal.
+// They do not participate in our layout claim, so a later start is not fenced.
+// Never walk PATH or follow a journal's target to another directory.
+async function checkLegacyUpdates(installed?: string): Promise<void> {
 	const local = path.join(os.homedir(), ".local");
 	const targets = [
 		installed,
 		process.execPath,
 		process.env.NPI_DEST,
-		path.join(local, "bin", "npi"),
-		path.join(local, "bin", "npi.exe"),
-		path.join(local, "lib", "npi-nightly", "npi"),
-		path.join(local, "lib", "npi-nightly", "npi.exe"),
-		process.env.PI_INSTALL_DIR && path.join(process.env.PI_INSTALL_DIR, "npi.exe"),
-		process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, "omp", "npi.exe"),
+		...[
+			path.join(local, "bin"),
+			path.join(local, "lib", "npi-nightly"),
+			process.env.PI_INSTALL_DIR,
+			process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, "omp"),
+		].flatMap(dir => (dir ? [path.join(dir, "npi"), path.join(dir, "npi.exe")] : [])),
 	];
 	const locations = new Map<string, Set<string>>();
 	for (const target of targets) {
@@ -842,22 +884,32 @@ async function checkLegacyWindowsSwaps(installed?: string): Promise<void> {
 		});
 		for (const entry of entries) {
 			const name = entry.name.toLowerCase();
+			const suffix = ".update-lock";
+			if (name.endsWith(suffix) && prefixes.has(name.slice(0, -suffix.length))) {
+				const lock = path.join(parent, entry.name);
+				try {
+					if (!entry.isDirectory() || entry.isSymbolicLink()) throw new Error(`Unsafe updater lock: ${lock}`);
+					if (!liveLockOwner(await fs.readdir(lock), "updater", lock)) continue;
+				} catch (error) {
+					if (hasCode(error, "ENOENT")) continue;
+					throw new Error(`${error} Old builds must not update after migration.`, { cause: error });
+				}
+				throw new Error(
+					`Wait for the updater holding ${lock} before migrating definitions. Old builds must not update after migration.`,
+				);
+			}
 			const separator = name.indexOf(".update-transaction-");
 			if (separator < 0 || !prefixes.has(name.slice(0, separator))) continue;
 			const directory = path.join(parent, entry.name);
 			if (!entry.isDirectory() || entry.isSymbolicLink())
 				throw new Error(`Unsafe updater recovery path: ${directory}`);
-			const manifest = path.join(directory, "manifest.json");
-			if (await regularFile(manifest)) {
-				const journal = await Bun.file(manifest).json();
-				if (
-					journal.version !== 1 ||
-					journal.platform !== "win32" ||
-					!["staging", "replace", "promote"].includes(journal.phase)
-				)
-					continue;
-			}
-			throw new Error(`Resolve the interrupted Windows update before migrating definitions. Keep ${directory}.`);
+			const journal = await readJournal(directory);
+			if (journal?.version !== 1) continue;
+			const windows = journal.platform === "win32";
+			if (journal.phase === "replace" || journal.phase === "promote" || (windows && journal.phase === "staging"))
+				throw new Error(
+					`Resolve the interrupted ${windows ? "Windows " : ""}update before migrating definitions. Run npi update for this installation first. Keep ${directory}. Old builds must not update after migration.`,
+				);
 		}
 	}
 }
@@ -872,7 +924,7 @@ export async function claimDefinitionPublication(
 ): Promise<AsyncDisposable> {
 	const guard = await claimDefinitionLayout(agentDir, baseConfigRoot);
 	try {
-		await checkLegacyWindowsSwaps(installed);
+		await checkLegacyUpdates(installed);
 		if (installed) {
 			await using home = await fs.mkdtempDisposable(path.join(os.tmpdir(), "npi-layout-launch-"));
 			if ((await layoutSupport(installed, home.path)) < DEFINITION_LAYOUT)

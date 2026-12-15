@@ -25,17 +25,22 @@ function Save($dir, $journal) {
 function Retire([string]$p, [string]$dir) {
   [IO.File]::Move($p, (Join-Path $dir ('discard-' + [Guid]::NewGuid().ToString())))
 }
-function LayoutRoot($journal) {
-  if ($journal.layout.baseConfigRoot) { return $journal.layout.baseConfigRoot }
-  $config = if ($env:PI_CONFIG_DIR) { $env:PI_CONFIG_DIR } else { '.omp' }
-  return (Join-Path $HOME $config)
+function AgentLayoutRoot([string]$agent) {
+  $agent = [IO.Path]::GetFullPath($agent)
+  if ([IO.Path]::GetFileName($agent) -cne 'agent') { return $agent }
+  $parent = [IO.Path]::GetDirectoryName($agent)
+  $profiles = [IO.Path]::GetDirectoryName($parent)
+  if ($profiles -and [IO.Path]::GetFileName($profiles) -ceq 'profiles') { return [IO.Path]::GetDirectoryName($profiles) }
+  return $parent
 }
-function LayoutFloor($root, $journal) {
-  $agents = @((Join-Path $root 'agent'), $journal.layout.agentDir, $env:PI_CODING_AGENT_DIR)
-  $profiles = Join-Path $root 'profiles'
-  if (Test-Path -LiteralPath $profiles) {
-    foreach ($profileDir in (Get-ChildItem -LiteralPath $profiles -Directory -Force)) {
-      $agents += Join-Path $profileDir.FullName 'agent'
+function LayoutFloor($bases, $agents) {
+  foreach ($base in $bases) {
+    $agents += Join-Path $base 'agent'
+    $profiles = Join-Path $base 'profiles'
+    if (Test-Path -LiteralPath $profiles) {
+      foreach ($profileDir in (Get-ChildItem -LiteralPath $profiles -Directory -Force)) {
+        $agents += Join-Path $profileDir.FullName 'agent'
+      }
     }
   }
   $floor = 0L
@@ -115,7 +120,8 @@ try {
       Write-Output "Recovered Windows update journal (initializing): $($dir.FullName)"
       continue
     }
-    $j = Get-Content -LiteralPath $manifest -Raw | ConvertFrom-Json
+    try { $j = Get-Content -LiteralPath $manifest -Raw | ConvertFrom-Json }
+    catch { throw "Cannot read recovery journal $($manifest): $_" }
     if ($j.version -notin @(1, 2) -or $j.target -cne $target -or $j.platform -cne 'win32' -or $j.phase -notin @('staging', 'replace', 'promote', 'committed', 'rolled-back', 'retained') -or $j.hadPrevious -isnot [bool] -or $null -eq $j.windows -or $j.windows.sha256 -cnotmatch '^[a-f0-9]{64}$' -or $j.windows.originalSha256 -cnotmatch '^[a-f0-9]{64}$' -or ($j.hadPrevious -and $j.windows.previousSha256 -cnotmatch '^[a-f0-9]{64}$')) { throw "Invalid recovery journal: $manifest" }
     if ($j.phase -eq 'retained') { throw "Restart NeoPi to finish retaining the compatible executable. Keep $manifest." }
     $old = $target + '.old'
@@ -126,10 +132,19 @@ try {
     if ($phase -in @('replace', 'promote')) {
       # Restore the old generation conservatively; never execute journal data.
       if (Verified $old $j.windows.originalSha256) {
-        $root = LayoutRoot $j
-        $lease = ClaimLayout $root
+        # All named profiles are included under each base. External overrides
+        # also participate in the same publication claims as the JS updater.
+        $config = if ($env:PI_CONFIG_DIR) { $env:PI_CONFIG_DIR } else { '.omp' }
+        $bases = @((Join-Path $HOME $config), $j.layout.baseConfigRoot) | Where-Object { $_ }
+        $agents = @($env:PI_CODING_AGENT_DIR, $j.layout.agentDir)
+        $roots = @($bases)
+        foreach ($agent in $agents) { if ($agent) { $roots += AgentLayoutRoot $agent } }
+        $leases = @()
         try {
-          $floor = LayoutFloor $root $j
+          foreach ($root in ($roots | ForEach-Object { [IO.Path]::GetFullPath($_) } | Sort-Object -Unique)) {
+            $leases += ClaimLayout $root
+          }
+          $floor = LayoutFloor $bases $agents
           if ($floor -gt 0 -and ($j.layout.originalSha256 -cne $j.windows.originalSha256 -or $j.layout.originalSupport -notmatch '^[1-9][0-9]*$' -or [long]$j.layout.originalSupport -lt $floor)) {
             # A v1 helper must never replay this refused transaction.
             if ($j.version -eq 1) { $j.version = 2; Save $dir.FullName $j }
@@ -147,8 +162,10 @@ try {
           [IO.File]::Move($old, $target)
           Write-Output "Restored interrupted Windows executable replacement: $target"
         } finally {
-          [IO.File]::Delete($lease)
-          [IO.Directory]::Delete([IO.Path]::GetDirectoryName($lease))
+          foreach ($lease in $leases) {
+            [IO.File]::Delete($lease)
+            [IO.Directory]::Delete([IO.Path]::GetDirectoryName($lease))
+          }
         }
       } elseif ((Regular $old) -or -not (Verified $target $j.windows.originalSha256)) {
         throw "No verified original image. Retain $old and $new for manual recovery."

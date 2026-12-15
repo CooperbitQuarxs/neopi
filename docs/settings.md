@@ -1295,6 +1295,10 @@ The number falls when you view a room or DM; reading a message in Traffic does n
 
 ### Interaction
 
+Persona migration records each legacy source beside its destination in `neopi-persona.json.migration.json`. Keep this file with the store: profiles sharing a project or session use it to avoid importing deleted entries again. Invalid legacy Live names receive a generated name; the migration notice identifies the original file and name.
+
+If another editor changes Live personas before your User or Project save completes, reopen the editor and reapply your changes. A conflicting definition save does not change the active selection.
+
 | Key                    | Type    | Default         | Values                                                                                                  |
 | ---------------------- | ------- | --------------- | ------------------------------------------------------------------------------------------------------- |
 | `steeringMode`         | enum    | `one-at-a-time` | `all`, `one-at-a-time`. How queued steering messages are delivered.                                     |

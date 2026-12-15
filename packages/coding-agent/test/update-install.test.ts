@@ -904,7 +904,7 @@ describe.skipIf(process.platform === "win32")("release executable installation",
 
 	// Give the legacy writer an isolated profile and simulate the running
 	// compiled process identity, never running any of its journal images.
-	function legacyChild(script: string) {
+	function legacyChild(script: string, overrides: NodeJS.ProcessEnv = {}) {
 		const module = path.resolve(import.meta.dir, "../src/cli/update-install.ts");
 		return Bun.spawnSync(
 			[
@@ -924,11 +924,87 @@ describe.skipIf(process.platform === "win32")("release executable installation",
 					PI_CONFIG_DIR: ".omp",
 					PI_CODING_AGENT_DIR: path.join(directory, ".omp", "agent"),
 					NPI_DEST: "",
+					OMP_PROFILE: "",
+					PI_PROFILE: "",
+					PI_INSTALL_DIR: "",
+					LOCALAPPDATA: "",
+					...overrides,
 					BUN_BE_BUN: "1",
 				},
 			},
 		);
 	}
+
+	function publish(overrides: NodeJS.ProcessEnv = { NPI_DEST: target }) {
+		return legacyChild(
+			"await using guard = await claimDefinitionPublication(process.env.PI_CODING_AGENT_DIR);",
+			overrides,
+		);
+	}
+
+	it.each(["custom/npi", "custom/npi.exe", "local/omp/npi", "local/omp/npi.exe"])(
+		"blocks first publication while %s owns the updater lock before journaling",
+		async relative => {
+			const executable = path.join(directory, relative);
+			await Bun.write(executable, ORIGINAL);
+			const env = {
+				PI_INSTALL_DIR: path.join(directory, "custom"),
+				LOCALAPPDATA: path.join(directory, "local"),
+			};
+			await withUpdateLock(executable, async () => {
+				const result = publish(env);
+				expect(result.exitCode).toBe(1);
+				expect(result.stderr.toString()).toContain(`${executable}.update-lock`);
+				expect(result.stderr.toString()).toContain("Old builds must not update after migration");
+			});
+			expect(publish(env).exitCode).toBe(0);
+		},
+	);
+
+	it.each(["replace", "promote"])("reconciles a v1 POSIX %s with npi update before publication", async phase => {
+		const tx = await fs.mkdtemp(`${target}.update-transaction-`);
+		await Bun.write(
+			path.join(tx, "manifest.json"),
+			JSON.stringify({
+				version: 1,
+				target,
+				platform: "linux",
+				phase,
+				hadPrevious: true,
+			}),
+		);
+		await fs.rename(target, path.join(tx, "original"));
+		await Bun.write(target, COMPATIBLE);
+		const blocked = publish();
+		expect(blocked.exitCode).toBe(1);
+		expect(blocked.stderr.toString()).toContain("Run npi update");
+		expect(blocked.stderr.toString()).not.toContain("Windows");
+		expect(await Bun.file(target).text()).toBe(COMPATIBLE);
+		const updater = path.resolve(import.meta.dir, "../src/cli/neopi-updater.ts");
+		const result = legacyChild(`
+			import { runNeoPiUpdate } from ${JSON.stringify(updater)};
+			await runNeoPiUpdate([], { executablePath: target });
+		`);
+		expect({ code: result.exitCode, error: result.stderr.toString() }).toEqual({ code: 0, error: "" });
+		expect(result.stdout.toString()).toContain(`Recovered interrupted update journal (${phase})`);
+		await unchanged();
+		expect(await transactions()).toEqual([]);
+		expect(publish().exitCode).toBe(0);
+	});
+
+	it("ignores only initializing journals and identifies missing or corrupt manifests", async () => {
+		const tx = await fs.mkdtemp(`${target}.update-transaction-`);
+		const manifest = path.join(tx, "manifest.json");
+		expect(publish().exitCode).toBe(0);
+		await Bun.write(path.join(tx, "manifest.tmp"), "{");
+		expect(publish().exitCode).toBe(0);
+		await Bun.write(path.join(tx, "original"), ORIGINAL);
+		expect(publish().stderr.toString()).toContain(`Missing updater recovery manifest; retain ${tx}`);
+		await Bun.write(manifest, "{");
+		expect(publish().stderr.toString()).toContain(manifest);
+		await expect(recoverPendingUpdate(target)).rejects.toThrow(manifest);
+		await unchanged();
+	});
 
 	it.each(["bin", "lib/npi-nightly"])("blocks first publication before standalone v1 replay in %s", async location => {
 		const destination = path.join(directory, ".local", location, "npi.exe");
@@ -1004,6 +1080,56 @@ describe.skipIf(process.platform === "win32")("release executable installation",
 		}
 		await Bun.write(manifest, JSON.stringify(journal));
 		return manifest;
+	}
+
+	it("rechecks the current root before finishing a retained checkpoint", async () => {
+		const manifest = await interruptBelowFloor(true);
+		const journal = await Bun.file(manifest).json();
+		await Bun.write(manifest, JSON.stringify({ ...journal, version: 2, phase: "retained" }));
+		await Bun.write(path.join(directory, ".omp", "agent", "definition-layout-version"), `${DEFINITION_LAYOUT + 1}\n`);
+		const result = legacyChild("await recoverPendingUpdate(target);");
+		expect(result.exitCode).toBe(1);
+		expect(result.stderr.toString()).toContain(`definition layout ${DEFINITION_LAYOUT + 1}`);
+		expect(await Bun.file(target).exists()).toBe(false);
+		expect(await Bun.file(`${target}.new`).text()).toBe(COMPATIBLE);
+	});
+
+	for (const engine of ["JS", "PowerShell"]) {
+		it
+			.skipIf(engine === "PowerShell" && !process.env.NPI_TEST_PWSH)
+			.each(["current profile", "current override", "recorded override"])(
+			`${engine} replay checks the %s outside the other configuration root`,
+			async location => {
+				const manifest = await interruptBelowFloor(false);
+				await fs.unlink(path.join(directory, "profiles", "named", "agent", "definition-layout-version"));
+				const journal = await Bun.file(manifest).json();
+				journal.layout.agentDir = path.join(directory, "writer");
+				await Bun.write(manifest, JSON.stringify(journal));
+				const current = path.join(directory, "reader");
+				const marked =
+					location === "current profile"
+						? path.join(directory, ".other", "profiles", "p", "agent")
+						: location === "current override"
+							? current
+							: journal.layout.agentDir;
+				await Bun.write(path.join(marked, "definition-layout-version"), `${DEFINITION_LAYOUT}\n`);
+				const env = { PI_CONFIG_DIR: ".other", PI_CODING_AGENT_DIR: current };
+				const helper = `${target}.recover.ps1`;
+				if (engine === "PowerShell") await Bun.write(helper, WINDOWS_RECOVERY_HELPER);
+				const result =
+					engine === "JS"
+						? legacyChild("await recoverPendingUpdate(target);", env)
+						: Bun.spawnSync([process.env.NPI_TEST_PWSH!, "-NoProfile", "-NonInteractive", "-File", helper], {
+								cwd: directory,
+								env: { ...process.env, HOME: directory, USERPROFILE: directory, ...env },
+							});
+				expect(result.exitCode).toBe(1);
+				expect(result.stderr.toString()).toContain(`definition layout ${DEFINITION_LAYOUT}`);
+				expect(await Bun.file(target).exists()).toBe(false);
+				expect(await Bun.file(`${target}.old`).text()).toBe(ORIGINAL);
+				expect(await Bun.file(manifest).json()).toMatchObject({ version: 2 });
+			},
+		);
 	}
 
 	it("fences legacy Windows replay when neither image proves layout support", async () => {

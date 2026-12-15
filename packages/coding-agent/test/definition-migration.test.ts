@@ -1,4 +1,5 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
+import { promises as atomicFs } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -119,6 +120,89 @@ test("startup imports each owner once, even when two launches race; current name
 	} finally {
 		await manager.close();
 	}
+});
+
+test("different profiles share Project and custom Session receipts even after deleting imports", async () => {
+	await using tmp = await fs.mkdtempDisposable(path.join(os.tmpdir(), "definition-owners-"));
+	const { cwd, settings } = await fixture(tmp.path);
+	const manager = SessionManager.create(cwd, path.join(tmp.path, "shared"));
+	await manager.ensureOnDisk();
+	const session = manager.getArtifactsDir()!;
+	await manager.close();
+	const roots = [path.join(cwd, ".omp"), session];
+	for (const root of roots) await Bun.write(path.join(root, "omomp-persona.json"), store("old"));
+	const another = (name: string) => Settings.loadIsolated({ cwd, agentDir: path.join(tmp.path, name, "agent") });
+	const second = await another("second");
+	await Promise.all([settings, second].map(profile => migrateDefinitions(profile, cwd, session)));
+	for (const root of roots) {
+		const destination = path.join(root, "neopi-persona.json");
+		expect((await Bun.file(destination).json()).personas).toEqual({ guide: inline("old") });
+		await fs.unlink(destination);
+	}
+	await migrateDefinitions(await another("third"), cwd, session);
+	for (const root of roots) expect(await Bun.file(path.join(root, "neopi-persona.json")).exists()).toBe(false);
+});
+
+test("a retry after publication reuses each imported assignment despite unrelated edits", async () => {
+	await using tmp = await fs.mkdtempDisposable(path.join(os.tmpdir(), "definition-published-"));
+	const { cwd, settings } = await fixture(tmp.path);
+	const project = path.join(cwd, ".omp");
+	const destination = path.join(project, "neopi-persona.json");
+	await Bun.write(destination, store("current"));
+	await Bun.write(
+		path.join(project, "omomp-persona.json"),
+		JSON.stringify({
+			schemaVersion: 1,
+			personas: { guide: inline("old"), extra: inline("more") },
+			sessionPersonas: { other: "guide" },
+		}),
+	);
+	const rename = atomicFs.rename;
+	const interrupt = spyOn(atomicFs, "rename").mockImplementation(async (from, to) => {
+		await rename(from, to);
+		if (to === destination) throw new Error("interrupted after publication");
+	});
+	try {
+		await expect(migrateDefinitions(settings, cwd)).rejects.toThrow("interrupted after publication");
+	} finally {
+		interrupt.mockRestore();
+	}
+	const edited = await Bun.file(destination).json();
+	edited.personas.unrelated = inline("new");
+	await Bun.write(destination, JSON.stringify(edited));
+	await migrateDefinitions(await Settings.loadIsolated({ agentDir: path.join(tmp.path, "other"), cwd }), cwd);
+	expect(await Bun.file(destination).json()).toMatchObject({ sessionPersonas: { other: "guide (migrated)" } });
+	expect((await Bun.file(destination).json()).personas).toEqual({
+		guide: inline("current"),
+		"guide (migrated)": inline("old"),
+		extra: inline("more"),
+		unrelated: inline("new"),
+	});
+});
+
+test("invalid hand-edited legacy Live names keep both definitions and follow the renamed selection", async () => {
+	await using tmp = await fs.mkdtempDisposable(path.join(os.tmpdir(), "definition-live-name-"));
+	const { cwd, settings, agentDir } = await fixture(tmp.path);
+	const file = path.join(agentDir, "omomp-live-personas.json");
+	await Bun.write(
+		file,
+		JSON.stringify({
+			schemaVersion: 1,
+			active: "my friend",
+			personas: {
+				"my friend": { instructions: "imported" },
+				"Legacy (migrated)": { instructions: "reserved" },
+			},
+		}),
+	);
+	const message = await migrateDefinitions(settings, cwd);
+	expect(message).toContain(file);
+	expect(message).toContain("my friend");
+	const { active, state } = resolveSelectedLivePersona(await Settings.loadReadOnly({ cwd, agentDir }));
+	expect(state.personas["Legacy (migrated)"]?.instructions).toBe("reserved");
+	expect(state.personas[active]?.instructions).toBe("imported");
+	expect(Object.keys(state.personas)).toHaveLength(2);
+	expect(await migrateDefinitions(settings, cwd)).toBeUndefined();
 });
 
 test("a malformed source is neither discarded nor marked imported; retry preserves anchored Markdown", async () => {

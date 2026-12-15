@@ -206,6 +206,8 @@ export async function savePersonaConfigDoc(
 		if (!selection) throw new Error("Live persona editor requires a settings scope");
 		const { settings, scope: target } = selection;
 		const live = createLivePersonaFeature(settings);
+		// A selection-only save has no definition write to detect a stale roster.
+		if (target !== "session" && doc.liveDefinitionSnapshot) await settings.recheckSettingsFiles();
 		const current = await live.data(target);
 		beforeSelectionWrite?.();
 		if (doc.liveDefinitionSnapshot && !Bun.deepEquals(doc.liveDefinitionSnapshot, liveDefinitionSnapshot(current))) {

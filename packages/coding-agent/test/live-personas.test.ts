@@ -13,6 +13,7 @@ import {
 import { cfgLivePersona, cfgLivePersonaDefinitions } from "@oh-my-pi/pi-coding-agent/live/settings";
 import { resolveLiveCallProfile } from "../src/live/call-profile";
 import { resolveLiveIngestSettings, normalizeLiveIngestSettings } from "../src/live/ingest-settings";
+import { loadPersonaConfigDoc, savePersonaConfigDoc } from "../src/neopi/persona-config";
 
 describe("live personas", () => {
 	let dir: string;
@@ -105,6 +106,37 @@ describe("live personas", () => {
 		expect(settings.readScopeValue(cfgLivePersona, "global")).toBe("iris");
 		expect(settings.readScopeValue(cfgLivePersona, "session")).toBeUndefined();
 	});
+
+	test.each(["global", "project"] as const)(
+		"a stale %s editor refuses a skipped write before selection",
+		async scope => {
+			const options = { cwd: dir, agentDir: path.join(dir, "agent") };
+			const first = await Settings.loadIsolated(options);
+			await createLivePersonaFeature(first).saveAll(scope, { personas: { iris: { instructions: "original" } } });
+			const other = await Settings.loadIsolated(options);
+			const selection = { settings: first, scope };
+			const host = { sessionId: "s", invalidatePromptCache() {}, appendEntry() {} };
+			const doc = await loadPersonaConfigDoc("live", host.sessionId, selection);
+			const baseline = structuredClone(doc.liveDefinitionSnapshot);
+			doc.entries.find(entry => entry.name === "iris")!.content = "draft";
+			doc.active = "iris";
+			doc.selectionChanged = true;
+			doc.inheritSelection = undefined;
+			// Race after the in-memory snapshot check but before taking the YAML write lock.
+			const persist = first.persistWithReceipt.bind(first);
+			first.persistWithReceipt = async mutate => {
+				await createLivePersonaFeature(other).edit("iris", "winner", scope);
+				return persist(mutate);
+			};
+			await expect(savePersonaConfigDoc("live", doc, host, selection)).rejects.toThrow(/changed.*reopen/);
+			expect(doc.liveDefinitionSnapshot).toEqual(baseline);
+			const durable = await Settings.loadReadOnly(options);
+			expect(durable.readScopeValue(cfgLivePersonaDefinitions, scope)).toMatchObject({
+				personas: { iris: { instructions: "winner" } },
+			});
+			expect(durable.readScopeValue(cfgLivePersona, scope)).toBeUndefined();
+		},
+	);
 
 	test("reloads generated names in the owning project and transcript only", async () => {
 		const agentDir = path.join(dir, "agent");
