@@ -861,6 +861,50 @@ describe("task sibling prompt-cache routing", () => {
 		}
 	});
 
+	it("reopens the moved transcript for two queued child reloads", async () => {
+		using directory = TempDir.createSync("@omp-task-move-reload-");
+		const { authStorage, initialModel, requests, createParent, runTask, childFor } =
+			await createUnoptedTaskFixture(directory);
+		try {
+			const root = await createParent("before", initialModel);
+			await root.sessionManager.ensureOnDisk();
+			await runTask(root.getToolByName("task") as TaskTool, "Child");
+			const child = childFor(requests.at(-1)?.sessionId);
+			const source = child.sessionFile!;
+			const sessionId = child.sessionManager.getSessionId();
+			const draining = Promise.withResolvers<void>();
+			const finishDrain = Promise.withResolvers<void>();
+			const abort = child.abort.bind(child);
+			vi.spyOn(child, "abort").mockImplementationOnce(async (...args) => {
+				draining.resolve();
+				await finishDrain.promise;
+				return abort(...args);
+			});
+			const reopen = vi.spyOn(child.sessionManager, "setSessionFile");
+			const first = child.reload();
+			await Promise.race([draining.promise, first]);
+			const second = child.reload();
+			try {
+				await root.sessionManager.moveTo(directory.path(), directory.join("after"));
+				expect(reopen).not.toHaveBeenCalled();
+			} finally {
+				finishDrain.resolve();
+				await Promise.allSettled([first, second]);
+			}
+			await Promise.all([first, second]);
+
+			const destination = path.join(root.sessionManager.getArtifactsDir()!, path.basename(source));
+			expect(reopen.mock.calls.map(([file]) => file)).toEqual([destination, destination]);
+			expect(child.sessionFile).toBe(destination);
+			expect(child.sessionManager.getSessionId()).toBe(sessionId);
+			expect(await Bun.file(destination).text()).toContain("Review Child.");
+			expect(await Bun.file(source).exists()).toBe(false);
+		} finally {
+			await Promise.all(sessions.splice(0).map(session => session.dispose()));
+			authStorage.close();
+		}
+	});
+
 	// The executor seeds the sibling family candidate from the nonempty parent
 	// lineage once the child session exists; the per-request policy gate then
 	// decides whether a given request uses it. A child that starts on an

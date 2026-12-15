@@ -1108,6 +1108,24 @@ export function powerAssertionOptions(mode: "off" | "idle" | "display" | "system
 /** A session change either carries the live model or loads an existing session. */
 export type SessionChangeOrigin = "carried" | "loaded";
 
+interface SessionSwitchOptions {
+	onCwdChange?: (newCwd: string, previousCwd: string) => Promise<boolean>;
+	/** Collab snapshot adoption keeps the guest's process cwd and marks the replica runtime-only. */
+	preserveLocalCwd?: boolean;
+	/**
+	 * Use this model instead of the target's saved one (like `--model` at startup),
+	 * and record it in the session when it differs.
+	 */
+	model?: Model;
+	/** Keep the current model without restoring the target's (collab replicas mirror the host's model). */
+	keepModel?: boolean;
+	/**
+	 * Receives the model fallback warning after the switch commits, instead of a
+	 * `notice` event, for hosts that re-render the transcript after switching.
+	 */
+	onModelFallback?: (warning: string) => void;
+}
+
 /**
  * Snapshot a live subagent for `/dump all`: registry status/heartbeat, the
  * partial assistant message still streaming (never persisted until
@@ -16483,10 +16501,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * file and re-emit session_switch hooks.
 	 */
 	async reload(): Promise<void> {
-		const sessionFile = this.sessionFile;
-		if (!sessionFile) return;
-		const switched = await this.switchSession(sessionFile);
-		if (!switched) throw new Error("Session reload cancelled");
+		if (!this.sessionFile) return;
+		if (!(await this.#switchSession(undefined))) throw new Error("Session reload cancelled");
 	}
 	/**
 	 * Switch to a different session file.
@@ -16506,28 +16522,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * callers can detect this by comparing `getRecordedCwd()` with `getCwd()`.
 	 * @returns true if switch completed, false if cancelled by hook or cwd change
 	 */
-	async switchSession(
-		sessionPath: string,
-		options?: {
-			onCwdChange?: (newCwd: string, previousCwd: string) => Promise<boolean>;
-			/** Collab snapshot adoption keeps the guest's process cwd and marks the replica runtime-only. */
-			preserveLocalCwd?: boolean;
-			/**
-			 * Use this model instead of the target's saved one, like an explicit
-			 * `--model` at startup, and record it in the session when it differs.
-			 */
-			model?: Model;
-			/** Keep the current model without restoring the target's (collab replicas mirror the host's model). */
-			keepModel?: boolean;
-			/**
-			 * Receives the model fallback warning after the switch commits, instead of a
-			 * `notice` event; for hosts that re-render the transcript after switching.
-			 */
-			onModelFallback?: (warning: string) => void;
-		},
-	): Promise<boolean> {
-		const queued = this.#enterSessionTransition(() => this.switchSession(sessionPath, options));
+	switchSession(sessionPath: string, options?: SessionSwitchOptions): Promise<boolean> {
+		return this.#switchSession(sessionPath, options);
+	}
+
+	async #switchSession(sessionPath: string | undefined, options?: SessionSwitchOptions): Promise<boolean> {
+		const queued = this.#enterSessionTransition(() => this.#switchSession(sessionPath, options));
 		if (queued) return queued;
+		// A reload targets the current transcript when its turn runs, not when it queued.
+		sessionPath ??= this.sessionFile;
+		if (sessionPath === undefined) return true;
 		const explicitModel = options?.model;
 		if (explicitModel && !this.#modelRegistry.hasConfiguredAuth(explicitModel)) {
 			throw new Error(`No API key for ${explicitModel.provider}/${explicitModel.id}`);
