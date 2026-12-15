@@ -231,6 +231,7 @@
 				"irc.operator.notifyDefault",
 				"language",
 				"live.persona",
+				"live.personaDefinitions",
 				"modelFolders",
 				"modelVariants",
 				"models.catalogProviderStalenessMinutes",

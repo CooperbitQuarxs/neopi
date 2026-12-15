@@ -42,6 +42,7 @@ import { getKeybindings } from "../keybindings";
 import { formatKeyHint } from "../app-keybindings";
 import { editorKey } from "../chrome/keybinding-hints";
 import { MenuHelp, menuHintLines } from "../components/menu-hints";
+import { COPY_SCOPE_KEY, copyScopeLabel } from "../components/copy-to-scope";
 import {
 	buildBrowserItems,
 	ModelBrowser,
@@ -82,6 +83,9 @@ export interface HubAgent extends AgentDefinitionDraft {
 	/** Where the definition that wins this name lives, when it is not this one. */
 	overriddenBy?: AgentDefinitionScope | "plugin" | "bundled";
 	disabled: boolean;
+	globallyDisabled?: boolean;
+	/** File-local activation is independent of the name-based global ban. */
+	scopeEnabled?: boolean;
 	/** `task.agentModelOverrides[name]` as a comma-joined pattern list. */
 	overrideModel?: string;
 	/** `task.agentPrewalk[name]`: "on", "off", or a model pattern. */
@@ -147,6 +151,8 @@ function definitionDraft(agent: HubAgent): AgentDefinitionDraft {
 		plugin: _plugin,
 		overriddenBy: _overriddenBy,
 		disabled: _disabled,
+		globallyDisabled: _globallyDisabled,
+		scopeEnabled: _scopeEnabled,
 		overrideModel: _overrideModel,
 		prewalkOverride: _prewalkOverride,
 		advisorOverride: _advisorOverride,
@@ -240,6 +246,7 @@ export interface AgentsHubDeps {
 		definition: AgentDefinitionDraft,
 		original?: HubAgent,
 		destinations?: AgentDefinitionDestinations,
+		operation?: "copy" | "enable" | "disable",
 	) => Promise<string>;
 	/** Concrete directory of each writable scope, as of the last `loadAgents`. */
 	definitionDestinations?: () => AgentDefinitionDestinations;
@@ -350,6 +357,8 @@ export class AgentsHubComponent implements Component, ScopeView {
 	#assignParent: AgentStripNavigationState | null = null;
 	#restoringNavigation = false;
 	#pendingOperations = 0;
+	#reloading = false;
+	#disposed = false;
 	onNavigationVisit?: (page: string, previousSnapshot: unknown) => void;
 
 	#definitionEditor: AgentDefinitionEditor | null = null;
@@ -412,6 +421,7 @@ export class AgentsHubComponent implements Component, ScopeView {
 	}
 
 	dispose(): void {
+		this.#disposed = true;
 		this.#definitionEditor?.dispose();
 		this.#deps.dispose?.();
 	}
@@ -431,22 +441,13 @@ export class AgentsHubComponent implements Component, ScopeView {
 	// ═══════════════════════════════════════════════════════════════════════
 
 	async #reload(): Promise<void> {
+		this.#reloading = true;
 		this.#loadError = null;
 		try {
+			const agents = await this.#deps.loadAgents();
+			if (this.#disposed) return;
 			const selected = this.#selectedAgent();
-			this.#allAgents = (await this.#deps.loadAgents()).sort(
-				(a, b) => ORIGIN_ORDER(a) - ORIGIN_ORDER(b) || a.name.localeCompare(b.name),
-			);
-			const seen = new Map<string, HubAgent>();
-			for (const agent of this.#allAgents) {
-				const key = `${agent.plugin ? "plugin" : agent.source}:${agent.name}`;
-				const first = seen.get(key);
-				if (first) {
-					SHARED_ROW_IDS.add(first);
-					SHARED_ROW_IDS.add(agent);
-				} else seen.set(key, agent);
-			}
-			this.#buildRows();
+			this.#installAgents(agents);
 			if (selected) {
 				let index = selected.filePath
 					? this.#rows.findIndex(r => r.kind === "agent" && r.agent.filePath === selected.filePath)
@@ -463,8 +464,24 @@ export class AgentsHubComponent implements Component, ScopeView {
 			this.#allAgents = [];
 			this.#buildRows();
 			this.#loadError = error instanceof Error ? error.message : String(error);
+		} finally {
+			this.#reloading = false;
 		}
 		this.#requestRender();
+	}
+
+	#installAgents(agents: HubAgent[]): void {
+		this.#allAgents = agents.sort((a, b) => ORIGIN_ORDER(a) - ORIGIN_ORDER(b) || a.name.localeCompare(b.name));
+		const seen = new Map<string, HubAgent>();
+		for (const agent of this.#allAgents) {
+			const key = `${agent.plugin ? "plugin" : agent.source}:${agent.name}`;
+			const first = seen.get(key);
+			if (first) {
+				SHARED_ROW_IDS.add(first);
+				SHARED_ROW_IDS.add(agent);
+			} else seen.set(key, agent);
+		}
+		this.#buildRows();
 	}
 
 	/** Only a file a writable scope owns opens for editing; plugin, extension and bundled files are never edited in place. */
@@ -521,7 +538,7 @@ export class AgentsHubComponent implements Component, ScopeView {
 	}
 
 	get lockReason(): string | undefined {
-		if (this.#pendingOperations > 0 || this.#definitionEditor?.busy)
+		if (this.#reloading || this.#pendingOperations > 0 || this.#definitionEditor?.busy)
 			return t("overlays.agents_hub.scope_locked_busy");
 		if (this.#draftPinned || this.#assigning || this.#strip || (this.#definitionFocused && this.#definitionEditor))
 			return t("overlays.agents_hub.scope_locked_editing");
@@ -595,13 +612,53 @@ export class AgentsHubComponent implements Component, ScopeView {
 		return this.#allAgents.filter(candidate => candidate.name === agent.name);
 	}
 
+	#clearGlobalBan(): void {
+		const agent = this.#selectedAgent();
+		if (!agent?.globallyDisabled || this.isLocked || this.#disposed) return;
+		this.#deps.setAgentDisabled(agent.name, { disabled: false });
+		for (const row of this.#namesakes(agent)) {
+			row.globallyDisabled = false;
+			row.disabled = row.scopeEnabled === false;
+		}
+		this.#notice = null;
+		this.#requestRender();
+	}
+
 	#toggleAgent(agent: HubAgent): void {
+		if (agent.scope && agent.filePath) {
+			if (this.#canRetargetDraft()) void this.#toggleScopedAgent(agent, agent.scope);
+			return;
+		}
 		const disabled = !agent.disabled;
-		for (const namesake of this.#namesakes(agent)) namesake.disabled = disabled;
+		for (const namesake of this.#namesakes(agent)) {
+			namesake.globallyDisabled = disabled;
+			namesake.disabled = disabled || namesake.scopeEnabled === false;
+		}
 		agent.disabled = disabled;
 		this.#deps.setAgentDisabled(agent.name, { disabled });
 		this.#notice = `${agent.name} ${agent.disabled ? t("overlays.agents_hub.notice_disabled") : t("overlays.agents_hub.notice_enabled")}`;
 		this.#requestRender();
+	}
+
+	async #toggleScopedAgent(agent: HubAgent, scope: AgentDefinitionScope): Promise<void> {
+		this.#pendingOperations++;
+		try {
+			await this.#deps.saveDefinition(
+				scope,
+				definitionDraft(agent),
+				agent,
+				this.#draftDestinations,
+				agent.disabled ? "enable" : "disable",
+			);
+			if (this.#disposed) return;
+			this.#clearCreateFlow(false);
+			await this.#reload();
+		} catch (error) {
+			this.#notice = error instanceof Error ? error.message : String(error);
+		} finally {
+			this.#pendingOperations--;
+			this.#requestRender();
+		}
 	}
 
 	#overrideFor(agent: HubAgent, property: PropertyKind): string | undefined {
@@ -921,6 +978,46 @@ export class AgentsHubComponent implements Component, ScopeView {
 		else if (!agent && this.#definitionEditor) this.#clearCreateFlow(false);
 	}
 
+	#copySelected(): void {
+		const agent = this.#selectedAgent();
+		if (!agent || this.#search.focused || !this.#canRetargetDraft()) return;
+		this.#beginCreateFlow(agent);
+		this.#definitionEditor?.handleInput(COPY_SCOPE_KEY);
+		this.#requestRender();
+	}
+
+	async #copyDefinition(
+		agent: HubAgent,
+		scope: AgentDefinitionScope,
+		destinations?: AgentDefinitionDestinations,
+	): Promise<() => void> {
+		const filePath = await this.#deps.saveDefinition(
+			scope,
+			structuredClone(definitionDraft(agent)),
+			agent,
+			destinations,
+			"copy",
+		);
+		const agents = await this.#deps.loadAgents();
+		const copy = agents.find(item => item.scope === scope && item.filePath === filePath);
+		if (!copy?.disabled || copy.scopeEnabled !== false)
+			throw new Error(`Could not reload the inactive copy: ${shortenPath(filePath)}`);
+		return () => {
+			if (this.#disposed) return;
+			this.#clearCreateFlow(false);
+			this.#scope = fileScope(scope);
+			this.#search.setValue("");
+			this.#notice = null;
+			this.#rowHover = null;
+			this.#installAgents(agents);
+			this.#rowIndex = this.#rows.findIndex(row => row.kind === "agent" && row.agent === copy);
+			this.#viewport.reveal();
+			this.#beginCreateFlow(copy);
+			this.#definitionEditor?.rename();
+			this.#requestRender();
+		};
+	}
+
 	#beginCreateFlow(
 		agent?: HubAgent,
 		draft?: AgentDefinitionDraft,
@@ -956,6 +1053,12 @@ export class AgentsHubComponent implements Component, ScopeView {
 				// A scope's own file saves in place; plugin and bundled definitions are saved as an override.
 				saveScopeEditable: !agent?.scope,
 				definitionPath: agent?.scope ? agent.filePath : undefined,
+				copy: agent
+					? {
+							source: agent.scope,
+							save: scope => this.#copyDefinition(agent, scope, destinations),
+						}
+					: undefined,
 				save: async (definition, scope, options) => {
 					const filePath = await this.#deps.saveDefinition(
 						scope,
@@ -1018,6 +1121,7 @@ export class AgentsHubComponent implements Component, ScopeView {
 	// ═══════════════════════════════════════════════════════════════════════
 
 	handleInput(data: string): void {
+		if (this.#reloading || this.#pendingOperations || this.#disposed) return;
 		this.#nativeVersion++;
 		if (!data.startsWith("\x1b[<")) this.#scopeNotice = undefined;
 		const textFocused =
@@ -1101,6 +1205,14 @@ export class AgentsHubComponent implements Component, ScopeView {
 				this.#viewport.reveal();
 			}
 			this.#requestRender();
+			return;
+		}
+		if (matchesKey(data, "b")) {
+			this.#clearGlobalBan();
+			return;
+		}
+		if (matchesKey(data, COPY_SCOPE_KEY)) {
+			this.#copySelected();
 			return;
 		}
 		if (matchesKey(data, "n")) {
@@ -1692,6 +1804,7 @@ export class AgentsHubComponent implements Component, ScopeView {
 	}
 
 	handleNativeEvent(event: NativeUiEvent): void {
+		if (this.#reloading || this.#pendingOperations || this.#disposed) return;
 		this.#syncDefinitionEditor();
 		if (this.#fullEditor) {
 			this.#definitionEditor?.handleNativeEvent(event);
@@ -1791,6 +1904,12 @@ export class AgentsHubComponent implements Component, ScopeView {
 		}
 		const agent = this.#selectedAgent();
 		switch (pick.act) {
+			case "clear-ban":
+				this.#clearGlobalBan();
+				return;
+			case "copy":
+				if (!this.#assigning && !this.#help.open) this.#copySelected();
+				return;
 			case "configure":
 				if (agent && this.#canRetargetDraft()) this.#openAgentStrip(agent);
 				return;
@@ -1864,6 +1983,12 @@ export class AgentsHubComponent implements Component, ScopeView {
 					keys: ["enter"],
 					primary: true,
 				},
+				...(agent?.globallyDisabled && !locked && !this.#search.focused
+					? [{ id: "clear-ban", label: t("overlays.agents_hub.clear_ban"), keys: ["b"] }]
+					: []),
+				...(agent && !locked && !this.#search.focused
+					? [{ id: "copy", label: copyScopeLabel(), keys: [COPY_SCOPE_KEY] }]
+					: []),
 				{ id: "configure", label: t("overlays.agents_hub.overrides"), keys: ["o"], disabled: locked ?? noAgent },
 				{
 					id: "toggle",
@@ -2324,18 +2449,22 @@ export class AgentsHubComponent implements Component, ScopeView {
 				: agent?.source === "bundled" && !this.#draftPinned
 					? { keys: [], label: t("overlays.agents_hub.bundled_file_hint") }
 					: undefined;
+		const copy: NativeHint | undefined =
+			agent && !locked ? { keys: [COPY_SCOPE_KEY], label: copyScopeLabel() } : undefined;
 		if (this.#definitionFocused) {
 			return [
+				copy,
 				actionHint("tui.select.confirm", t("overlays.agents_hub.edit_field")),
 				peer,
 				search,
 				file,
-				{ keys: ["c"], label: t("overlays.agents_hub.copy") },
 				newAgent,
 				cancel(t("overlays.agents_hub.back_lower")),
 			];
 		}
 		return [
+			agent?.globallyDisabled && !locked ? { keys: ["b"], label: t("overlays.agents_hub.clear_ban") } : undefined,
+			copy,
 			newAgent,
 			peer,
 			actionHint(
@@ -2354,12 +2483,18 @@ export class AgentsHubComponent implements Component, ScopeView {
 
 	get blocksMenuHistory(): boolean {
 		const editor = this.#definitionEditor;
-		// An unsaved generated patch must not be dropped by restoring an older snapshot.
-		return editor?.busy === true || (editor?.reviewing === true && editor.dirty) || this.#pendingOperations > 0;
+		// Never jump away from a modal picker, pending rename, or unsaved generated patch.
+		return (
+			this.#fullEditor ||
+			editor?.busy === true ||
+			(editor?.reviewing === true && editor.dirty) ||
+			this.#pendingOperations > 0
+		);
 	}
 
 	/** History may not carry an unsaved draft or a running save into another scope's roster. */
 	menuHistoryBlockedReason(snapshot: unknown): string | undefined {
+		if (this.blocksMenuHistory) return this.lockReason;
 		const scope =
 			typeof snapshot === "object" && snapshot !== null && "scope" in snapshot
 				? (snapshot as AgentsHubNavigationSnapshot).scope
@@ -2446,6 +2581,7 @@ export class AgentsHubComponent implements Component, ScopeView {
 	}
 
 	restoreNavigation(snapshot: unknown): void {
+		if (this.blocksMenuHistory || this.#disposed) return;
 		if (!snapshot || typeof snapshot !== "object") return;
 		const state = snapshot as AgentsHubNavigationSnapshot;
 		if (!state.search || !SETTINGS_FILE_SCOPES.includes(state.scope)) return;

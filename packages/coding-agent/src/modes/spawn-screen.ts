@@ -39,6 +39,7 @@ import { getSelectListTheme, theme } from "@oh-my-pi/pi-tui/theme";
 import { uiProvenanceSuffix } from "@oh-my-pi/pi-tui/theme/provenance";
 import { formatModelStringWithRouting } from "../config/model-resolver";
 import { isSpawnName, parseSpawnContextCap, type AgentLauncher, type SpawnDraft } from "../neopi/agent-launcher";
+import { formatSpawnType } from "../neopi/spawn-spec";
 
 interface SpawnScreenDeps {
 	launcher: AgentLauncher;
@@ -81,7 +82,7 @@ export class SpawnScreen implements Component {
 	) {
 		const first = deps.launcher.presets[0];
 		if (!first) throw new Error("No agent types are available.");
-		this.#defaults = deps.launcher.resolveSpec(first.type);
+		this.#defaults = deps.launcher.resolveSpec(formatSpawnType(first.type));
 		this.#draft = { ...this.#defaults };
 		this.#tools = this.#buildTools();
 		this.#root = new SelectList([], 12, getSelectListTheme(), { activateOnSpace: false });
@@ -109,7 +110,7 @@ export class SpawnScreen implements Component {
 		if (typeof snapshot !== "object" || snapshot === null || !("draft" in snapshot)) return;
 		const draft = snapshot.draft as SpawnDraft;
 		if (!draft || !this.deps.launcher.presets.some(preset => preset.type === draft.type)) return;
-		this.#defaults = this.deps.launcher.resolveSpec(draft.type);
+		this.#defaults = this.deps.launcher.resolveSpec(formatSpawnType(draft.type));
 		this.#draft = { ...draft };
 		this.#tools = this.#buildTools();
 		this.#back();
@@ -179,7 +180,7 @@ export class SpawnScreen implements Component {
 	#selectType(type: string): void {
 		if (type === this.#draft.type) return;
 		const { name, assignment } = this.#draft;
-		this.#defaults = this.deps.launcher.resolveSpec(type);
+		this.#defaults = this.deps.launcher.resolveSpec(formatSpawnType(type));
 		this.#draft = { ...this.#defaults, name, assignment };
 		this.#tools = this.#buildTools();
 	}
@@ -197,7 +198,9 @@ export class SpawnScreen implements Component {
 				break;
 			case "model":
 				this.#pickModel("Model + effort", this.#draft.model, model => {
-					this.#draft.model = this.deps.launcher.resolveSpec(`${this.#draft.type}@${model}`).model;
+					this.#draft.model = this.deps.launcher.resolveSpec(
+						`${formatSpawnType(this.#draft.type)}@${model}`,
+					).model;
 				});
 				break;
 			case "context":
@@ -398,7 +401,9 @@ export class SpawnScreen implements Component {
 							}
 							if (value.includes(";")) throw new Error("Enter just one selector.");
 							const key = field === "prewalk" ? "pre" : "advisor";
-							apply(this.deps.launcher.resolveSpec(`${this.#draft.type};${key}=${value}`)[field]);
+							apply(
+								this.deps.launcher.resolveSpec(`${formatSpawnType(this.#draft.type)};${key}=${value}`)[field],
+							);
 						},
 						target,
 					);

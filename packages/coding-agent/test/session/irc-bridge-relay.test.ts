@@ -203,8 +203,8 @@ describe("IrcBridge broadcast legs reaching a streaming recipient", () => {
 		expect(record.attribution).toBe("agent");
 		expect(record.details).toEqual({ id: "remote-1", from: "Main", message: "Check progress", remote });
 		expect(record.content).toContain("from primary agent `Main` in peer session");
-		expect(record.content).toContain('session: "peer-session-1234"');
-		expect(record.content).not.toContain('to: "Main"');
+		expect(record.content).toContain('`op: "send", session: "peer-session-1234", to: "Main", message: "…"`');
+		expect(record.content).toContain("`to` alone addresses a local peer");
 		expect(record.content).not.toContain("agent://Main");
 		expect(observed).toContainEqual({ type: "irc_message", message: record });
 	});

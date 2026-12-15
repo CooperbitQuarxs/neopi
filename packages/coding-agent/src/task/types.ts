@@ -236,6 +236,8 @@ export interface ParentSessionMetadata {
 /** Agent definition (bundled or discovered) */
 export interface AgentDefinition {
 	name: string;
+	/** File-local activation for scoped definitions; task.disabledAgents still applies by name. */
+	scopeEnabled?: boolean;
 	description: string;
 	systemPrompt: string;
 	/** Runtime harness selected for this agent; omitted frontmatter normalizes to `omp`. */

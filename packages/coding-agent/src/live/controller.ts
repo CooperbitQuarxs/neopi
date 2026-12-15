@@ -531,16 +531,15 @@ export class LiveSessionController {
 							sessionInstructionsTemplate,
 							{
 								personaInstructions: prompt.render(
-									await resolveLiveInstructions(undefined, cwd, this.#session.settings),
+									await resolveLiveInstructions(this.#session.settings, cwd),
 									userContext,
 								),
 							},
 							{ cwd },
 						);
 			const historySettings = await resolveLiveIngestSettings(
-				undefined,
-				this.#codexInstructions !== undefined,
 				this.#session.settings,
+				this.#codexInstructions !== undefined,
 			);
 			const history = historySettings.seedHistory
 				? buildLiveHistorySeed(

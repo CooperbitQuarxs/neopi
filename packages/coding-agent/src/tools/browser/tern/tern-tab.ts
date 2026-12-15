@@ -1981,11 +1981,16 @@ export class TernTab implements InProcessRunTab {
 		let delay = 30;
 		let wheels = 0;
 		let recentred = false;
-		let last: TargetFailure;
+		// Every round sets this before it can break; the initial value only satisfies flow analysis.
+		let last: TargetFailure = { reason: "missing", count: 0 };
+		let rounds = 0;
 		for (;;) {
 			const found = await this.#locate(spec, frame);
 			if (!found) {
 				last = { reason: "missing", count: 0 };
+			} else if (rounds > 0 && Date.now() - started >= timeoutMs) {
+				// A late locate leaves this round's resolve no budget; keep the earlier diagnosis.
+				break;
 			} else {
 				const resolved = await this.#dom({
 					read: "resolve",
@@ -2045,7 +2050,10 @@ export class TernTab implements InProcessRunTab {
 			if (elapsed + delay >= timeoutMs) break;
 			if (last.reason === "missing" && explicitTimeout === undefined && elapsed >= ZERO_MATCH_FAIL_FAST_MS) break;
 			await untilAborted(this.#signal, () => Bun.sleep(delay));
+			// A late wake can still eat the rest of the budget the check above left.
+			if (Date.now() - started >= timeoutMs) break;
 			delay = Math.min(250, Math.round(delay * 1.5));
+			rounds++;
 		}
 		throw targetTimeout(label, Date.now() - started, last);
 	}

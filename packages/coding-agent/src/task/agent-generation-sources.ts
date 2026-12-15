@@ -75,7 +75,7 @@ export async function listAgentGenerationSources(options: {
 		options.agents(),
 		options.advisors(),
 		personas.data(options.personaLocation.sessionId ?? "", options.personaLocation),
-		createLivePersonaFeature().data(),
+		createLivePersonaFeature(options.settings).data(),
 		Promise.all(
 			DOCUMENT_CAPABILITIES.map(async ([id, kind]) => {
 				const { items } = await loadCapability<AuthoringDocument>(id, {

@@ -2,7 +2,7 @@ import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { type ControlActor, runAsControlCommand } from "../control/actor";
 import type { AgentSession } from "../session/agent-session";
 import { type AgentViewSession, isLocalAgentSession } from "../session/agent-session-handle";
-import { executeAcpBuiltinSlashCommand } from "./builtin-registry";
+import type * as BuiltinRegistry from "./builtin-registry";
 import type { AcpBuiltinSlashCommandResult } from "./types";
 
 export interface FocusedAgentCommandResult {
@@ -17,6 +17,8 @@ export async function runFocusedAgentCommand(
 	actor?: ControlActor,
 	images?: ImageContent[],
 ): Promise<FocusedAgentCommandResult> {
+	// Worker session publication must not initialize the registry while its command modules are loading.
+	const { executeAcpBuiltinSlashCommand }: typeof BuiltinRegistry = require("./builtin-registry");
 	const output: string[] = [];
 	const result = await runAsControlCommand(actor, () =>
 		executeAcpBuiltinSlashCommand(text, {

@@ -49,6 +49,7 @@ const WATCHDOG_ADVISOR_KEYS = [
 	"instructions",
 	"systemPrompt",
 	"enabled",
+	"parkedCopy",
 	"includeThinking",
 	"scope",
 	"maxNotesPerUpdate",
@@ -144,6 +145,7 @@ const advisorEntrySchema = type({
 	"instructions?": "string",
 	"systemPrompt?": "string",
 	"enabled?": "boolean",
+	"parkedCopy?": "boolean",
 	"includeThinking?": "boolean",
 	"maxNotesPerUpdate?": "number",
 	"scope?": sessionScopeSchema,
@@ -215,6 +217,7 @@ function editableAdvisorConfig(entry: AdvisorYamlEntry): AdvisorConfig {
 	if (entry.instructions?.trim()) advisor.instructions = entry.instructions;
 	if (entry.systemPrompt !== undefined) advisor.systemPrompt = entry.systemPrompt;
 	if (entry.enabled !== undefined) advisor.enabled = entry.enabled;
+	if (entry.parkedCopy && entry.enabled === false) advisor.parkedCopy = true;
 	if (entry.includeThinking !== undefined) advisor.includeThinking = entry.includeThinking;
 	if (entry.scope !== undefined) advisor.scope = entry.scope;
 	if (
@@ -403,6 +406,7 @@ export async function discoverAdvisorConfigs(
 	const sources = new Map<string, { path: string; scope: AdvisorConfigScope }>();
 	const sharedParts: string[] = [];
 	let sharedMaxNotesPerUpdate: number | undefined;
+	let hasEnabledRoster = false;
 	const warnings: string[] = [];
 	const warn = (message: string, context?: Record<string, unknown>): void => {
 		warnings.push(message);
@@ -436,6 +440,10 @@ export async function discoverAdvisorConfigs(
 		for (const message of docWarnings) warn(message, { path: item.path });
 		if (enabled !== undefined) files[index].enabled = enabled;
 		if (enabled === false) continue;
+		// A newly created destination containing only parked copies does not open
+		// an otherwise closed file gate. Explicitly enabled or empty files still do.
+		if (enabled === true || !entries.length || entries.some(entry => !entry.parkedCopy || entry.enabled !== false))
+			hasEnabledRoster = true;
 
 		if (instructions?.trim()) {
 			const expanded = (await expandAtImports(instructions, item.path)).trim();
@@ -470,6 +478,7 @@ export async function discoverAdvisorConfigs(
 						? Math.trunc(entry.maxNotesPerUpdate)
 						: undefined,
 				enabled: entry.enabled,
+				...(entry.parkedCopy && entry.enabled === false ? { parkedCopy: true } : {}),
 				includeThinking: entry.includeThinking,
 				scope: entry.scope,
 				instructions: entryInstructions,
@@ -477,6 +486,9 @@ export async function discoverAdvisorConfigs(
 		}
 	}
 
+	if (!hasEnabledRoster && files.some(file => file.enabled === false)) {
+		for (const advisor of advisors.values()) advisor.suppressImplicitDefault = true;
+	}
 	return {
 		advisors: [...advisors.values()],
 		sources,
@@ -739,6 +751,7 @@ export function serializeWatchdogConfig(doc: WatchdogConfigDoc): string {
 				appendYamlString(lines, "    ", "systemPrompt", advisor.systemPrompt);
 			}
 			if (advisor.enabled !== undefined) lines.push(`    enabled: ${advisor.enabled}`);
+			if (advisor.parkedCopy && advisor.enabled === false) lines.push("    parkedCopy: true");
 			if (advisor.includeThinking !== undefined) lines.push(`    includeThinking: ${advisor.includeThinking}`);
 			if (
 				typeof advisor.maxNotesPerUpdate === "number" &&
@@ -768,6 +781,7 @@ function watchdogAdvisorValues(advisor: AdvisorConfig): Record<(typeof WATCHDOG_
 		instructions: advisor.instructions?.trim() ? advisor.instructions : undefined,
 		systemPrompt: advisor.systemPrompt,
 		enabled: advisor.enabled,
+		parkedCopy: advisor.enabled === false && advisor.parkedCopy ? true : undefined,
 		includeThinking: advisor.includeThinking,
 		reviewMode: advisor.reviewMode,
 		reviewInterval: advisor.reviewInterval,
@@ -924,6 +938,7 @@ function patchWatchdogDocument(
 		for (const change of changes) {
 			if (change.value === undefined) change.map.delete(advisorField);
 			else change.map.set(advisorField, change.value);
+			if (advisorField === "enabled" && change.value !== false) change.map.delete("parkedCopy");
 		}
 		return document.toString({ lineWidth: 0 });
 	}
@@ -1131,6 +1146,14 @@ export async function saveWatchdogConfigFile(
 ): Promise<void> {
 	const storedBaseline = watchdogBaselines.get(doc);
 	const baseline = storedBaseline?.filePath === filePath ? storedBaseline : undefined;
+	// Preserve an existing empty file's contribution to the implicit default when its first row is parked.
+	if (
+		((baseline?.sourceWasPresent && !baseline.doc.advisors.length) || watchdogRepairDocs.has(doc)) &&
+		doc.enabled === undefined &&
+		doc.advisors.length &&
+		doc.advisors.every(row => row.parkedCopy && row.enabled === false)
+	)
+		doc.enabled = true;
 	if (!options?.advisorField) ensureAdvisorIds(doc);
 	const toml = isTomlConfigPath(filePath);
 	await withFileLock(filePath, async () => {

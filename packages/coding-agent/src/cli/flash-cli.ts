@@ -5,12 +5,19 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { Database } from "bun:sqlite";
 import chalk from "@oh-my-pi/pi-utils/chalk";
+import { isEnoent } from "@oh-my-pi/pi-utils/fs-error";
 import { t, type TranslationValues } from "@oh-my-pi/pi-utils/i18n";
 import { parseSettingsToml, patchSettingsToml, settingsTomlSource } from "@oh-my-pi/pi-utils/settings-toml";
 import systemBuilder from "../../../../scripts/npi-system-build.py" with { type: "text" };
 import systemController from "../../../../scripts/npi-system.py" with { type: "text" };
 import systemInitHook from "../../../../scripts/npi-system-initcpio-hook.sh" with { type: "text" };
 import systemInstallHook from "../../../../scripts/npi-system-initcpio-install.sh" with { type: "text" };
+import {
+	DEFINITION_JOURNAL,
+	DEFINITION_LAYOUT_FILE,
+	LIVE_MIGRATION_FILES,
+	LIVE_MIGRATION_OWNER,
+} from "./definition-layout";
 import { type PortableBundle, validatePortableBundle } from "./portable-bundle";
 
 export interface FlashCommandArgs {
@@ -88,8 +95,10 @@ export const PORTABLE_AGENT_MANIFEST: readonly PortableAgentEntry[] = [
 	{ root: "agent", source: "models.yml", scopes: ["seed", "ram"] },
 	{ root: "agent", source: "models.toml", scopes: ["seed", "ram"] },
 	{ root: "agent", source: "neopi-persona.json", scopes: ["seed", "ram"] },
+	...LIVE_MIGRATION_FILES.map(source => ({ root: "agent", source, scopes: ["seed", "ram"] }) as const),
+	{ root: "agent", source: DEFINITION_JOURNAL, scopes: ["ram"] },
+	{ root: "agent", source: DEFINITION_LAYOUT_FILE, scopes: ["ram"] },
 	{ root: "agent", source: "neopi-loadout.json", scopes: ["seed", "ram"] },
-	{ root: "agent", source: "neopi-live-personas.json", scopes: ["seed", "ram"] },
 	{ root: "agent", source: "last-changelog-version", scopes: ["seed", "ram"] },
 	{ root: "agent", source: "agents", scopes: ["seed", "ram"] },
 	{ root: "agent", source: "commands", scopes: ["seed", "ram"] },
@@ -546,6 +555,21 @@ async function walkManifest(root: string, current: string = root): Promise<Paylo
 	return entries.sort((a, b) => a.path.localeCompare(b.path));
 }
 
+// Do not seed the host's path-specific receipts. A portable profile imports only
+// inputs the host has not yet merged into the config being copied.
+async function needsLiveImport(agent: string): Promise<boolean> {
+	const journal = path.join(agent, DEFINITION_JOURNAL);
+	try {
+		const receipt = await Bun.file(journal).json();
+		if (!Array.isArray(receipt?.done) || receipt.pending?.owner === LIVE_MIGRATION_OWNER)
+			throw new FlashError(`Finish definition migration before flashing: ${journal}`);
+		return !receipt.done.includes(LIVE_MIGRATION_OWNER);
+	} catch (error) {
+		if (isEnoent(error)) return true;
+		throw error;
+	}
+}
+
 export async function stagePayload(user: PayloadUser): Promise<StagedPayload> {
 	const root = await fs.mkdtemp(path.join(os.tmpdir(), "npi-payload-"));
 	const stagedHome = path.join(root, "home");
@@ -562,8 +586,10 @@ export async function stagePayload(user: PayloadUser): Promise<StagedPayload> {
 			omp: [sourceOmp, path.join(stagedHome, ".omp")],
 			home: [user.home, stagedHome],
 		} as const;
+		const importLive = await needsLiveImport(sourceAgent);
 		for (const entry of PORTABLE_AGENT_MANIFEST) {
 			if (!entry.scopes.includes("seed")) continue;
+			if (!importLive && LIVE_MIGRATION_FILES.some(file => file === entry.source)) continue;
 			const [sourceRoot, destinationRoot] = roots[entry.root];
 			const source = path.join(sourceRoot, entry.source);
 			const destination = path.join(destinationRoot, entry.source);
@@ -578,6 +604,8 @@ export async function stagePayload(user: PayloadUser): Promise<StagedPayload> {
 			if (entry.database) await snapshotDatabase(source, destination);
 			else await copySelected(source, destination, skipped);
 		}
+		if (importLive !== (await needsLiveImport(sourceAgent)))
+			throw new FlashError("Definition migration ran while copying the profile; retry flashing.");
 
 		const sourceSsh = path.join(user.home, ".ssh");
 		if (await exists(sourceSsh)) await copySelected(sourceSsh, path.join(stagedHome, ".ssh"), skipped);

@@ -119,7 +119,8 @@ describe("JobsSheet", () => {
 		expect(source.cancel).toHaveBeenCalledTimes(1);
 	});
 
-	it("opens on the job asked for when it is listed, else on the first, as when opened any other way", () => {
+	it("opens on the job asked for when it is listed, else on the first, as when opened any other way", async () => {
+		await initTheme();
 		const source = { load: () => JOBS, inspect: (id: string) => DETAILS[id], close: vi.fn() };
 		const onJob = new JobsSheet(source, { selected: "bash-2" });
 		expect(prop(list(onJob.describe(CX)), "selected")).toBe("bash-2");

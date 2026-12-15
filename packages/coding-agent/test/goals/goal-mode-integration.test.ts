@@ -137,6 +137,30 @@ async function waitForMicrotasks(): Promise<void> {
 	await Promise.resolve();
 }
 
+async function armGoalCompletionInput(mode: InteractiveMode): Promise<{
+	nextTurn: Promise<SubmittedUserInput>;
+	submitNextTurn: NonNullable<InteractiveMode["onInputCallback"]>;
+}> {
+	const armed = Promise.withResolvers<NonNullable<InteractiveMode["onInputCallback"]>>();
+	// Goal exit awaits tool roster refresh before getUserInput installs its callback.
+	Object.defineProperty(mode, "onInputCallback", {
+		configurable: true,
+		enumerable: true,
+		set(callback: InteractiveMode["onInputCallback"]) {
+			Object.defineProperty(mode, "onInputCallback", { value: callback, writable: true });
+			if (callback) armed.resolve(callback);
+		},
+	});
+	const nextTurn = mode.getUserInput();
+	const submitNextTurn = await Promise.race([
+		armed.promise,
+		nextTurn.then(() => {
+			throw new Error("Input resolved before the test submitted the next turn");
+		}),
+	]);
+	return { nextTurn, submitNextTurn };
+}
+
 async function armInputWaiter(mode: InteractiveMode): Promise<{
 	inputPromise: Promise<void>;
 	getResolvedInput: () => SubmittedUserInput | undefined;
@@ -725,12 +749,7 @@ describe("InteractiveMode goal mode integration", () => {
 		expect(harness.session.getGoalModeState()?.enabled).toBe(false);
 		expect(await toolNamesFor(harness)).not.toContain("goal");
 
-		const nextTurn = harness.mode.getUserInput();
-		// getUserInput observes mode === "exiting" and awaits #exitGoalMode before
-		// arming onInputCallback. Drain microtasks until that side-effect lands.
-		for (let i = 0; i < 100 && harness.session.getGoalModeState() !== undefined; i++) {
-			await Bun.sleep(0);
-		}
+		const { nextTurn, submitNextTurn } = await armGoalCompletionInput(harness.mode);
 		expect(harness.mode.goalModeEnabled).toBe(false);
 		expect(harness.mode.goalModePaused).toBe(false);
 		expect(harness.session.getGoalModeState()).toBeUndefined();
@@ -744,7 +763,7 @@ describe("InteractiveMode goal mode integration", () => {
 			}),
 		);
 
-		harness.mode.onInputCallback?.(harness.mode.startPendingSubmission({ text: "next turn" }));
+		submitNextTurn(harness.mode.startPendingSubmission({ text: "next turn" }));
 		await nextTurn;
 	});
 	const lateToolExitCases: Array<{
@@ -759,10 +778,8 @@ describe("InteractiveMode goal mode integration", () => {
 				);
 				if (!goalTool) throw new Error("expected goal tool to be active");
 				await goalTool.execute("call-1", { op: "complete" });
-				const nextTurn = mode.getUserInput();
-				// getUserInput awaits the completion exit before arming onInputCallback.
-				for (let i = 0; i < 100 && session.getGoalModeState() !== undefined; i++) await waitForMicrotasks();
-				mode.onInputCallback?.(mode.startPendingSubmission({ text: "next turn" }));
+				const { nextTurn, submitNextTurn } = await armGoalCompletionInput(mode);
+				submitNextTurn(mode.startPendingSubmission({ text: "next turn" }));
 				await nextTurn;
 			},
 		},
