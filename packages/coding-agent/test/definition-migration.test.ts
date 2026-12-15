@@ -3,7 +3,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { getSessionsDir } from "@oh-my-pi/pi-utils";
-import { definitionLayoutFloor } from "../src/cli/definition-layout";
+import { DEFINITION_LAYOUT, definitionLayoutFloor } from "../src/cli/definition-layout";
 import { Settings } from "../src/config/settings";
 import { createLivePersonaFeature, resolveSelectedLivePersona } from "../src/live/personas";
 import { cfgLivePersonaDefinitions } from "../src/live/settings";
@@ -116,7 +116,7 @@ test("startup imports each owner once, even when two launches race; current name
 		}
 		expect(notices.filter(Boolean)).toHaveLength(1);
 		expect(notices.find(Boolean)).toContain("Session personas");
-		expect(await definitionLayoutFloor(agentDir)).toBe(2);
+		expect(await definitionLayoutFloor(agentDir)).toBe(DEFINITION_LAYOUT);
 		expect(await feature.instructions("guide", { cwd, sessionDir })).toBe("session");
 		expect(await feature.instructions("guide", { cwd })).toBe("project");
 		expect(await feature.instructions("guide", { cwd: tmp.path })).toBe("current");
