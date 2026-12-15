@@ -47,14 +47,17 @@ staged=$(mktemp "$dest.new.XXXXXX")
 previous=""
 moved=0
 installed=0
+replace_checked() {
+	bun -e 'import { replaceLocalBinary } from "./packages/coding-agent/src/cli/neopi-updater"; await replaceLocalBinary(process.argv[1], process.argv[2])' "$1" "$dest"
+}
 cleanup() {
 	rm -f -- "$staged"
 	[[ -z $smoke_home ]] || rm -rf -- "$smoke_home"
 	if [[ -n $previous ]]; then
-		if ((installed)); then
+		if ((installed || !moved)); then
 			rm -f -- "$previous"
 		else
-			mv -f -- "$previous" "$dest" && say "restored the previous $dest"
+			replace_checked "$previous" && say "restored the previous $dest"
 		fi
 	elif ((moved && !installed)); then
 		# A first install that failed after the rename: no unverified npi.
@@ -81,14 +84,13 @@ smoke() {
 	[[ $reported == "npi/$version" ]] || die "$1 reports '$reported', expected npi/$version"
 	run_isolated "$1" --smoke-test >/dev/null || die "$1 --smoke-test failed"
 }
-# Resolve the invoking profile before smoke checks substitute an isolated HOME.
-bun -e 'import { checkLocalDefinitionLayout } from "./packages/coding-agent/src/cli/neopi-updater"; await checkLocalDefinitionLayout(process.argv[1])' "$staged" || die "definition layout check failed"
 smoke "$staged"
 if [[ -e $dest ]]; then
 	previous=$(mktemp -u "$dest.old.XXXXXX")
 	ln -- "$dest" "$previous"
 fi
-mv -f -- "$staged" "$dest"
+# Check the invoking profiles and rename in the same definition-layout guard.
+replace_checked "$staged" || die "definition layout check or replacement failed"
 moved=1
 say "installed $dest"
 

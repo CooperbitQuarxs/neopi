@@ -1,6 +1,10 @@
 import { isRecord, isStringRecord } from "./json-state";
 
 export const PERSONA_STATE_FILE = "neopi-persona.json";
+// The editor, preview and copy paths exchange a single string. Keep rejected
+// locations visibly marked all the way through that round trip, never as a
+// runnable path. Replacing the field explicitly subjects it to normal checks.
+export const PERSONA_REPAIR_PREFIX = "repair required: ";
 
 // The schema is shared by Persona reads/writes and Session cleanup.
 export type PersonaMode = "replace" | "prepend" | "append" | "literal-substitute";

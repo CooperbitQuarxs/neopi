@@ -9,14 +9,8 @@ if (( $# )); then echo 'Rollback takes no arguments.' >&2; exit 2; fi
 dir="$HOME/.local/lib/npi-nightly"
 [[ -x $dir/npi.previous ]] || { echo "No previous nightly binary at $dir/npi.previous" >&2; exit 1; }
 [[ ! $dir/npi.previous -ef $dir/npi ]] || { echo 'Already running the previous build.' >&2; exit 1; }
-# Pin the checked inode: an intervening install must not substitute a different previous image.
-slot=$(mktemp -d "$dir/rollback.XXXXXXXX")
-trap 'unlink "$slot/candidate" 2>/dev/null || :; rmdir "$slot"' EXIT
-ln -- "$dir/npi.previous" "$slot/candidate"
-[[ $("$dir/npi" --check-definition-layout "$slot/candidate") == compatible ]] || {
+[[ $("$dir/npi" --rollback-nightly) == restored ]] || {
  echo 'Rollback refused: could not verify definition layout compatibility.' >&2
  exit 1
 }
-ln -f -- "$dir/npi" "$dir/npi.rolled-back"
-mv -fT -- "$slot/candidate" "$dir/npi"
 echo "npi-nightly restored the previous build; the replaced binary is at $dir/npi.rolled-back."

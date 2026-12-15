@@ -391,8 +391,8 @@ installers.
   A separate `npi.exe.recover.ps1` reads the journal and can recover even when
   `npi.exe` is missing. Run it with
   `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\npi.exe.recover.ps1`.
-  If necessary, with `npi.exe` absent, manually rename `npi.exe.old` back to
-  `npi.exe`. The next launch/update reports and reconciles interrupted swaps.
+  Never manually rename `npi.exe.old` into place: it may not read the current
+  definition layout. Keep the recovery files if the helper refuses the swap.
   Real Windows loader/filesystem verification remains **unverified** pending
   the prerelease Windows check; injected-failure checks are not that proof.
 - The recovery updater starts at **18.18.8**, first source commit

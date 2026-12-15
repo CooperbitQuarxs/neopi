@@ -9,8 +9,10 @@ import {
 	LIVE_MIGRATION_FILES,
 	LIVE_MIGRATION_OWNER,
 } from "../cli/definition-layout";
+import { claimDefinitionPublication } from "../cli/update-install";
 import { Settings, settings as globalSettings } from "../config/settings";
 import {
+	defaultLiveInstructions,
 	livePersonaLayer,
 	type LivePersonaDefinition,
 	type LivePersonaState,
@@ -26,9 +28,17 @@ import {
 	writeSessionDefinition,
 } from "../session/definition-artifacts";
 import { migrateChains } from "../chains/config";
+import { recoverOrphanedBackups } from "../session/session-listing";
+import { FileSessionStorage } from "../session/session-storage";
 import { writeFileAtomically } from "../utils/atomic-file";
 import { isRecord } from "./json-state";
-import { emptyPersonaState, PERSONA_STATE_FILE, type PersonaState, validatePersonaState } from "./persona-state";
+import {
+	emptyPersonaState,
+	PERSONA_REPAIR_PREFIX,
+	PERSONA_STATE_FILE,
+	type PersonaState,
+	validatePersonaState,
+} from "./persona-state";
 
 const OLD_PERSONAS = "omomp-persona.json";
 
@@ -48,9 +58,10 @@ async function readOptional(file: string): Promise<unknown> {
 	}
 }
 
-function insert<T>(definitions: Record<string, T>, name: string, value: T): string {
+function insert<T>(definitions: Record<string, T>, name: string, value: T, reserved = false): string {
 	let target = name;
-	for (let i = 1; Object.hasOwn(definitions, target); i++) target = `${name} (migrated)${i === 1 ? "" : ` ${i}`}`;
+	for (let i = 1; (reserved && i === 1) || Object.hasOwn(definitions, target); i++)
+		target = `${name} (migrated)${i === 1 ? "" : ` ${i}`}`;
 	Object.defineProperty(definitions, target, { value, enumerable: true, writable: true, configurable: true });
 	return target;
 }
@@ -84,15 +95,15 @@ function mergeLive(state: LivePersonaState, sources: unknown[], interrupted?: Li
 	// A concurrent edit may have changed just one entry after publication.
 	// Reuse only intact assignments recorded by the interrupted import.
 	const remaining = new Set(interrupted?.names);
-	const assign = (name: string, definition: LivePersonaDefinition) => {
+	const assign = (name: string, definition: LivePersonaDefinition, reserved = false) => {
 		for (const previous of remaining) {
-			if (previous !== name && !previous.startsWith(`${name} (migrated)`)) continue;
+			if ((reserved || previous !== name) && !previous.startsWith(`${name} (migrated)`)) continue;
 			if (!Bun.deepEquals(state.personas[previous], definition)) continue;
 			remaining.delete(previous);
 			plan.names.push(previous);
 			return previous;
 		}
-		const assigned = insert(state.personas, name, definition);
+		const assigned = insert(state.personas, name, definition, reserved);
 		remaining.delete(assigned);
 		plan.names.push(assigned);
 		return assigned;
@@ -113,9 +124,18 @@ function mergeLive(state: LivePersonaState, sources: unknown[], interrupted?: Li
 			defaultIngest: source.defaultIngest,
 			codex: source.codex ?? Codex,
 		});
-		if (old.defaultIngest && !state.defaultIngest) {
-			state.defaultIngest = old.defaultIngest;
-			plan.defaultIngest = true;
+		if (old.defaultIngest) {
+			if (
+				!state.defaultIngest ||
+				(interrupted?.defaultIngest &&
+					!plan.defaultIngest &&
+					Bun.deepEquals(state.defaultIngest, old.defaultIngest))
+			) {
+				state.defaultIngest = old.defaultIngest;
+				plan.defaultIngest = true;
+			} else {
+				assign("Default", { instructions: defaultLiveInstructions, ingest: old.defaultIngest }, true);
+			}
 		}
 		if (old.codex) {
 			if (!state.codex || (interrupted?.codex && !plan.codex && Bun.deepEquals(state.codex, old.codex))) {
@@ -154,31 +174,30 @@ async function normalizeSources(
 		const original = path.resolve(oldRoot ?? root, source.path);
 		try {
 			const origin = await fs.realpath(oldRoot ?? root);
-			if (oldRoot !== undefined && kind !== "User" && origin !== (await fs.realpath(root)))
-				throw new Error(`Foreign Persona source root: ${origin}`);
+			const foreignRoot = oldRoot !== undefined && kind !== "User" && origin !== (await fs.realpath(root));
 			const file = await fs.realpath(original);
 			if (
-				!isWithin(file, origin) ||
-				(session && !isWithin(file, root)) ||
-				(await (
+				!foreignRoot &&
+				isWithin(file, origin) &&
+				(!session || isWithin(file, root)) &&
+				!(await (
 					await createSessionPathGuard(session ? root : undefined)
-				)(file))
-			)
-				throw new Error(`Unsafe Persona source: ${file}`);
-			// A former shared store may be opened from a different project tomorrow.
-			def.source = { kind: "inline", content: await Bun.file(file).text() };
-		} catch (error) {
-			if (
-				!["ENOENT", "ENOTDIR", "EACCES", "EPERM", "EISDIR", "ELOOP"].includes(
-					(error as NodeJS.ErrnoException).code ?? "",
-				)
-			)
-				throw error;
-			// Keep the exact location editable. Normal file containment checks still
-			// apply on use; never silently bind a missing source to a different root.
-			def.source = { kind: "file", path: original };
-			notices.push(`${kind} persona ${name}: cannot read ${original}; repair its file in /persona`);
+				)(file)) &&
+				(await fs.stat(file)).isFile()
+			) {
+				// A former shared store may be opened from a different project tomorrow.
+				const content = await Bun.file(file).text();
+				if (content.trim()) {
+					def.source = { kind: "inline", content };
+					continue;
+				}
+			}
+		} catch {
+			// A broken prompt is repairable; it must not block importing the roster.
 		}
+		// Retain the original location, not a symlink target or a same-named User file.
+		def.source = { kind: "file", path: `${PERSONA_REPAIR_PREFIX}${original}` };
+		notices.push(`${kind} persona ${name}: cannot read ${original}; repair its file in /persona`);
 	}
 }
 
@@ -245,14 +264,27 @@ async function migrateOwners(
 			await save();
 		};
 		// A crash must never leave data requiring a newer reader without its floor.
-		if (floor < DEFINITION_LAYOUT) await writeFileAtomically(marker, `${DEFINITION_LAYOUT}\n`);
+		if (floor < DEFINITION_LAYOUT) {
+			await using _publication = await claimDefinitionPublication(agent);
+			await writeFileAtomically(marker, `${DEFINITION_LAYOUT}\n`);
+		}
+		// RAM sync copies this journal together with the agent tree. Only owners
+		// inside it move; external projects and custom session roots stay absolute.
+		const realAgent = await fs.realpath(agent);
+		const ownerKey = (file: string) => {
+			for (const base of [agent, realAgent]) {
+				if (isWithin(file, base)) return `agent:${path.relative(base, file)}`;
+			}
+			return file;
+		};
 		const userFile = await realTarget(path.join(agent, PERSONA_STATE_FILE));
 		const migratePersonas = async (root: string, kind: "User" | "Project" | "Session") => {
-			const owner = path.join(root, OLD_PERSONAS);
+			const legacy = path.join(root, OLD_PERSONAS);
+			const owner = ownerKey(legacy);
 			if (receipt.done.includes(owner)) return;
 			const session = kind === "Session";
 			if (session) {
-				const entry = await fs.lstat(owner).catch(error => {
+				const entry = await fs.lstat(legacy).catch(error => {
 					if (!isEnoent(error)) throw error;
 				});
 				if (!sessionPersonaFiles(root) || (entry && !entry.isFile()))
@@ -260,17 +292,17 @@ async function migrateOwners(
 			}
 			const destination = await realTarget(path.join(root, PERSONA_STATE_FILE));
 			const guard = await createSessionPathGuard(session ? root : undefined);
-			const source = await realTarget(owner);
+			const source = await realTarget(legacy);
 			if ((await guard(destination)) || (await guard(source)))
 				throw new Error(`Foreign Session persona store: ${root}`);
 			const shared = kind === "Project" && destination === userFile;
 			// Different scope paths can address the same old and new files.
-			const identity = JSON.stringify([destination, source]);
+			const identity = JSON.stringify([ownerKey(destination), ownerKey(source)]);
 			if (receipt.done.includes(identity)) {
 				await finish(owner);
 				return;
 			}
-			const previous = await readOptional(owner);
+			const previous = await readOptional(legacy);
 			const current = await readOptional(destination);
 			if (current === undefined && previous === undefined) {
 				if (receipt.pending?.owner === owner)
@@ -389,7 +421,9 @@ async function migrateOwners(
 		if (project !== agent) await migratePersonas(project, "Project");
 		const sessions = getSessionsDir(agent);
 		const scanSessions = async (directory: string, recursive: boolean) => {
-			if (receipt.done.includes(directory)) return;
+			const key = ownerKey(directory);
+			if (receipt.done.includes(key)) return;
+			const recovered = new Set<string>();
 			const files = new Bun.Glob(`${recursive ? "**" : "*"}/{${OLD_PERSONAS},${PERSONA_STATE_FILE}}`);
 			if (
 				await fs.stat(directory).catch(error => {
@@ -397,11 +431,19 @@ async function migrateOwners(
 				})
 			) {
 				for await (const file of files.scan({ cwd: directory, absolute: true, dot: true, followSymlinks: false })) {
-					const root = await readSessionDefinitionDirectory(path.dirname(file));
+					const artifacts = path.dirname(file);
+					const container = path.dirname(artifacts);
+					let root = await readSessionDefinitionDirectory(artifacts);
+					if (!root && !recovered.has(container)) {
+						// Match picker recovery before closing the directory receipt.
+						recovered.add(container);
+						await recoverOrphanedBackups(container, new FileSessionStorage());
+						root = await readSessionDefinitionDirectory(artifacts);
+					}
 					if (root) await migratePersonas(root, "Session");
 				}
 			}
-			await finish(directory);
+			await finish(key);
 		};
 		if (startup) await scanSessions(sessions, true);
 		if (sessionSearchDir && !isWithin(path.resolve(sessionSearchDir), sessions))

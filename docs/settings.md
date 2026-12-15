@@ -1354,9 +1354,10 @@ For a process crash or power loss between the Windows renames, the independent
 can restore a verified old image or finish a verified new image without
 starting NeoPi. Run
 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\npi.exe.recover.ps1`.
-If the target is absent, manual emergency recovery is
-`Rename-Item -LiteralPath .\npi.exe.old -NewName npi.exe`.
-Keep the journal and recovery images if recovery reports an error.
+Do not manually rename `.old` into place: it may not read the current definition
+layout. Keep the journal and recovery images if recovery reports an error.
+When only the verified new image meets the layout floor, restart NeoPi after
+recovery to finish retaining the old image outside the active journal.
 Real Windows loader/filesystem behavior remains **unverified** until the
 prerelease Windows check; injected-failure/termination checks do not replace it.
 

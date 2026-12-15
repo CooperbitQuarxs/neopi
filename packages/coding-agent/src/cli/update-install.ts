@@ -1,9 +1,11 @@
-// Recovery-route module: deliberately only built-ins and Bun; importing the normal
-// environment/settings helpers here would also initialize the ordinary startup graph.
+// Recovery route: use only Bun, built-ins and native-free profile paths;
+// importing the ordinary settings graph here would initialize the app.
 import type { Stats } from "node:fs";
 import * as fs from "node:fs/promises";
+import * as os from "node:os";
 import * as path from "node:path";
-import { definitionLayoutFloor } from "./definition-layout";
+import { getAgentDir, getBaseConfigRoot } from "@oh-my-pi/pi-utils/dirs";
+import { DEFINITION_LAYOUT, definitionLayoutFloor } from "./definition-layout";
 import { WINDOWS_RECOVERY_HELPER } from "./update-recovery-helper";
 
 export interface ReleaseAsset {
@@ -34,11 +36,20 @@ interface InstallOptions {
 }
 
 interface Transaction {
-	version: 1;
+	// v2 fences older standalone helpers that cannot enforce the layout floor.
+	version: 1 | 2;
 	target: string;
 	platform: NodeJS.Platform;
-	phase: "staging" | "replace" | "promote" | "committed" | "rolled-back";
+	phase: "staging" | "replace" | "promote" | "committed" | "rolled-back" | "retained";
 	hadPrevious: boolean;
+	// Probed while the original was installed. Never execute a journal image.
+	layout?: {
+		agentDir: string;
+		baseConfigRoot?: string;
+		originalSha256: string;
+		originalSupport: number;
+		installed?: { sha256: string; support: number };
+	};
 	windows?: { sha256: string; originalSha256: string; previousSha256?: string; detached?: boolean };
 }
 
@@ -263,20 +274,19 @@ async function probe(executable: string, flag: string, home: string): Promise<st
 			NO_COLOR: "1",
 		},
 	});
-	let timedOut = false;
-	const timer = setTimeout(() => {
-		timedOut = true;
-		child.kill("SIGKILL");
-	}, PROBE_TIMEOUT_MS);
+	// A descendant can retain stdout even after the candidate exits.
+	const timeout = Promise.withResolvers<never>();
+	const timer = setTimeout(() => timeout.reject(new Error(`NeoPi ${flag} startup check timed out`)), PROBE_TIMEOUT_MS);
 	try {
-		const [exitCode, output] = await Promise.all([child.exited, boundedText(child.stdout, 4096)]);
-		if (timedOut || exitCode !== 0)
-			throw new Error(`NeoPi ${flag} startup check failed for ${executable}${timedOut ? " (timed out)" : ""}`);
+		const [exitCode, output] = await Promise.race([
+			Promise.all([child.exited, boundedText(child.stdout, 4096)]),
+			timeout.promise,
+		]);
+		if (exitCode !== 0) throw new Error(`NeoPi ${flag} startup check failed for ${executable}`);
 		return output.text.trim();
 	} finally {
 		clearTimeout(timer);
 		if (child.exitCode === null) child.kill("SIGKILL");
-		await child.exited;
 	}
 }
 
@@ -287,12 +297,7 @@ async function probeVersion(executable: string, release: InstallRelease, home: s
 		throw new Error(`NeoPi --version startup check failed for ${executable}`);
 }
 
-export async function checkDefinitionLayout(
-	executable: string,
-	agentDir: string,
-	home: string,
-	baseConfigRoot?: string,
-): Promise<void> {
+async function highestLayoutFloor(agentDir: string, baseConfigRoot?: string): Promise<number> {
 	// Profiles share the executable, even when rollback is invoked from a fresh profile.
 	const agents = new Set([agentDir]);
 	if (baseConfigRoot) {
@@ -308,12 +313,29 @@ export async function checkDefinitionLayout(
 	}
 	let floor = 0;
 	for (const dir of agents) floor = Math.max(floor, await definitionLayoutFloor(dir));
-	if (!floor) return;
+	return floor;
+}
+
+async function layoutSupport(executable: string, home: string): Promise<number> {
 	const support = await probe(executable, "--definition-layout-version", home).catch(() => "");
-	if (!/^[1-9]\d*$/.test(support) || !Number.isSafeInteger(Number(support)) || Number(support) < floor)
+	return /^[1-9]\d*$/.test(support) && Number.isSafeInteger(Number(support)) ? Number(support) : 0;
+}
+
+export async function checkDefinitionLayout(
+	executable: string,
+	agentDir: string,
+	home: string,
+	baseConfigRoot?: string,
+): Promise<number> {
+	const floor = await highestLayoutFloor(agentDir, baseConfigRoot);
+	// Record the checked reader even at floor zero: another channel can
+	// publish a floor between replacement and interrupted-update replay.
+	const support = await layoutSupport(executable, home);
+	if (support < floor)
 		throw new Error(
 			`Refusing update or rollback: a profile requires definition layout ${floor}. Choose a newer NeoPi build; the existing binary was not replaced.`,
 		);
+	return support;
 }
 
 async function saveTransaction(directory: string, transaction: Transaction): Promise<void> {
@@ -359,7 +381,7 @@ async function cleanupWindowsTransaction(directory: string, transaction: Transac
 	await cleanupTransaction(directory);
 }
 
-async function restoreWindowsTransaction(directory: string, transaction: Transaction): Promise<void> {
+async function restoreWindowsTransaction(directory: string, transaction: Transaction): Promise<string | undefined> {
 	const windows = transaction.windows!;
 	const target = transaction.target;
 	const old = `${target}.old`;
@@ -374,6 +396,9 @@ async function restoreWindowsTransaction(directory: string, transaction: Transac
 		return;
 	}
 	if (await verifiedImage(old, windows.originalSha256)) {
+		const decision = await guardRestoration(directory, transaction, old);
+		if (typeof decision === "string") return decision;
+		await using _guard = decision;
 		if (await regularFile(target)) {
 			if (!(await verifiedImage(target, windows.sha256)) && !(await verifiedImage(target, windows.originalSha256)))
 				throw new Error(`Refusing to replace changed executable: ${target}`);
@@ -382,7 +407,7 @@ async function restoreWindowsTransaction(directory: string, transaction: Transac
 		// Replay restores the stable old generation without consuming a copy.
 		await fs.rename(old, target);
 	} else if ((await regularFile(old)) || !(await verifiedImage(target, windows.originalSha256))) {
-		throw new Error(`No verified original executable; run recovery helper ${target}.recover.ps1`);
+		throw new Error(`No verified original executable; retain recovery files at ${directory}`);
 	}
 	const previous = `${target}.previous`;
 	const saved = path.join(directory, "previous");
@@ -441,20 +466,134 @@ async function publishRecovery(
 	target: string,
 	directory: string,
 	platform: NodeJS.Platform,
-): Promise<void> {
+	transaction?: Transaction,
+): Promise<string | undefined> {
 	const pending = path.join(directory, `restore-${crypto.randomUUID()}`);
 	await linkRecovery(source, pending);
-	if (platform === "win32" && (await regularFile(target))) {
-		await fs.rename(target, path.join(directory, `discard-${crypto.randomUUID()}`));
+	try {
+		const decision = transaction && (await guardRestoration(directory, transaction, pending));
+		if (typeof decision === "string") return decision;
+		await using _guard = decision;
+		if (platform === "win32" && (await regularFile(target))) {
+			await fs.rename(target, path.join(directory, `discard-${crypto.randomUUID()}`));
+		}
+		await fs.rename(pending, target);
+	} catch (error) {
+		// A refused replay must not accumulate a full copy on every retry.
+		await fs.rm(pending, { force: true });
+		throw error;
 	}
-	await fs.rename(pending, target);
 }
 
-async function restoreTransaction(directory: string, transaction: Transaction): Promise<void> {
-	if (transaction.windows) {
-		await restoreWindowsTransaction(directory, transaction);
-		return;
+/** A verified, compatible release may keep running when the rollback image
+ * is too old. Keep all evidence outside the replay namespace and free the
+ * stable Windows slot for forward updates. The retained checkpoint makes a
+ * crash between detaching .old and moving the directory replayable. */
+async function retainInstalled(directory: string, transaction: Transaction, floor: number): Promise<string> {
+	const { target, layout, windows } = transaction;
+	const installed = layout?.installed;
+	// A crash between the Windows renames may leave no installed image. Only
+	// the verified staged generation may fill that hole, never a changed file.
+	if (
+		windows &&
+		installed &&
+		installed.support >= floor &&
+		installed.sha256 === windows.sha256 &&
+		!(await regularFile(target)) &&
+		(await verifiedImage(`${target}.new`, windows.sha256))
+	) {
+		await fs.rename(`${target}.new`, target);
 	}
+	if (
+		!installed ||
+		installed.support < floor ||
+		(windows && windows.sha256 !== installed.sha256) ||
+		!(await verifiedImage(target, installed.sha256))
+	)
+		throw new Error(
+			`Refusing recovery: a profile requires definition layout ${floor}. No verified compatible installed image; retain ${directory}.`,
+		);
+	if (transaction.phase !== "retained") {
+		await saveTransaction(directory, { ...transaction, version: 2, phase: "retained" });
+		transaction.phase = "retained";
+	}
+	if (windows) {
+		const retired = path.join(directory, "original");
+		if (!(await regularFile(retired))) {
+			const old = `${target}.old`;
+			if (!(await verifiedImage(old, windows.originalSha256)))
+				throw new Error(`Unverified recovery image; retain ${directory}`);
+			await fs.rename(old, retired);
+		} else if (!(await verifiedImage(retired, windows.originalSha256))) {
+			throw new Error(`Changed recovery image; retain ${directory}`);
+		}
+	}
+	const retained = `${target}.retained-update-${crypto.randomUUID()}`;
+	await fs.rename(directory, retained);
+	return retained;
+}
+
+async function guardRestoration(
+	directory: string,
+	transaction: Transaction,
+	image: string,
+): Promise<AsyncDisposable | string> {
+	const layout = transaction.layout;
+	const agent = layout?.agentDir ?? getAgentDir();
+	const base = layout ? layout.baseConfigRoot : getBaseConfigRoot();
+	const verified = layout && (await verifiedImage(image, layout.originalSha256));
+	const guard = await claimDefinitionLayout(agent, base);
+	try {
+		const floor = await highestLayoutFloor(agent, base);
+		if (floor && (!verified || layout.originalSupport < floor)) {
+			// A pre-layout Windows writer knew the replacement SHA but not its
+			// reader level. Only the running compiled replacement can attest to
+			// that capability; never probe a path supplied by the journal.
+			const { windows, target } = transaction;
+			if (
+				!layout &&
+				windows &&
+				/(?:\$bunfs|~BUN|%7EBUN)/.test(Bun.main) &&
+				target === (await canonicalTarget(process.execPath)) &&
+				(await verifiedImage(target, windows.sha256))
+			) {
+				transaction.layout = {
+					agentDir: agent,
+					baseConfigRoot: base,
+					originalSupport: 0,
+					originalSha256: windows.originalSha256,
+					installed: { sha256: windows.sha256, support: DEFINITION_LAYOUT },
+				};
+			}
+			// Fence legacy helpers before refusing even when the target is missing.
+			if (transaction.version === 1) {
+				await saveTransaction(directory, { ...transaction, version: 2 });
+				transaction.version = 2;
+			}
+			if (!transaction.windows) await fs.unlink(image); // disposable restore link/copy, never the original
+			const retained = await retainInstalled(directory, transaction, floor);
+			await guard[Symbol.asyncDispose]();
+			return retained;
+		}
+		return guard;
+	} catch (error) {
+		await guard[Symbol.asyncDispose]();
+		throw error;
+	}
+}
+
+async function restoreTransaction(directory: string, transaction: Transaction): Promise<string | undefined> {
+	if (transaction.phase === "retained") {
+		const layout = transaction.layout;
+		if (!layout) throw new Error(`Missing retained image identity; retain ${directory}`);
+		await using _guard = await claimDefinitionLayout(layout.agentDir, layout.baseConfigRoot);
+		return await retainInstalled(
+			directory,
+			transaction,
+			await highestLayoutFloor(layout.agentDir, layout.baseConfigRoot),
+		);
+	}
+	if (transaction.windows) return restoreWindowsTransaction(directory, transaction);
 	const target = transaction.target;
 	const original = path.join(directory, "original");
 	const previous = `${target}.previous`;
@@ -466,7 +605,8 @@ async function restoreTransaction(directory: string, transaction: Transaction): 
 	if (await regularFile(original)) {
 		// Recovery originals remain immutable until restoration AND its journal
 		// update succeed. A second interruption can replay these steps safely.
-		await publishRecovery(original, target, directory, transaction.platform);
+		const retained = await publishRecovery(original, target, directory, transaction.platform, transaction);
+		if (retained) return retained;
 	} else if (transaction.phase === "promote" || !(await regularFile(target))) {
 		throw new Error(`Interrupted update has no executable to restore; retain recovery directory ${directory}`);
 	}
@@ -506,11 +646,13 @@ async function recoverTransactions(target: string): Promise<string[]> {
 			!transaction ||
 			typeof transaction !== "object" ||
 			!("version" in transaction) ||
-			transaction.version !== 1 ||
+			(transaction.version !== 1 && transaction.version !== 2) ||
 			!("target" in transaction) ||
 			transaction.target !== target ||
 			!("phase" in transaction) ||
-			!["staging", "replace", "promote", "committed", "rolled-back"].includes(String(transaction.phase)) ||
+			!["staging", "replace", "promote", "committed", "rolled-back", "retained"].includes(
+				String(transaction.phase),
+			) ||
 			!("platform" in transaction) ||
 			!["linux", "darwin", "win32"].includes(String(transaction.platform)) ||
 			!("hadPrevious" in transaction) ||
@@ -518,6 +660,26 @@ async function recoverTransactions(target: string): Promise<string[]> {
 		) {
 			throw new Error(`Invalid updater recovery manifest; retain ${directory}`);
 		}
+		const layout = (transaction as Transaction).layout;
+		if (
+			layout !== undefined &&
+			(!layout ||
+				typeof layout.agentDir !== "string" ||
+				!path.isAbsolute(layout.agentDir) ||
+				(layout.baseConfigRoot !== undefined &&
+					(typeof layout.baseConfigRoot !== "string" || !path.isAbsolute(layout.baseConfigRoot))) ||
+				!Number.isSafeInteger(layout.originalSupport) ||
+				layout.originalSupport < 0 ||
+				(layout.installed !== undefined &&
+					(!layout.installed ||
+						!Number.isSafeInteger(layout.installed.support) ||
+						layout.installed.support < 0 ||
+						typeof layout.installed.sha256 !== "string" ||
+						!/^[a-f0-9]{64}$/.test(layout.installed.sha256))) ||
+				typeof layout.originalSha256 !== "string" ||
+				!/^[a-f0-9]{64}$/.test(layout.originalSha256))
+		)
+			throw new Error(`Invalid definition layout recovery manifest; retain ${directory}`);
 		const windows = (transaction as Transaction).windows;
 		if (
 			windows &&
@@ -529,7 +691,13 @@ async function recoverTransactions(target: string): Promise<string[]> {
 		)
 			throw new Error(`Invalid Windows recovery manifest; retain ${directory}`);
 		const interruptedPhase = (transaction as Transaction).phase;
-		await restoreTransaction(directory, transaction as Transaction);
+		const retained = await restoreTransaction(directory, transaction as Transaction);
+		if (retained) {
+			messages.push(
+				`Kept the verified compatible installed image; the previous reader is too old. Recovery files: ${retained}.`,
+			);
+			continue;
+		}
 		messages.push(
 			`Recovered interrupted update journal (${interruptedPhase}) at ${target}; retained cleanup is retried on later launches.`,
 		);
@@ -537,59 +705,186 @@ async function recoverTransactions(target: string): Promise<string[]> {
 	return messages;
 }
 
-async function claimUpdateLock(target: string): Promise<() => Promise<void>> {
-	const directory = `${target}.update-lock`;
-	for (;;) {
-		try {
-			await fs.mkdir(directory, { mode: 0o700 });
-			break;
-		} catch (error) {
-			if (!hasCode(error, "EEXIST")) throw error;
-		}
-		const stat = await fs.lstat(directory);
-		if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error(`Unsafe updater lock: ${directory}`);
-		const entries = await fs.readdir(directory);
-		const owner = entries.length === 1 ? /^(\d+)-[a-f0-9-]+\.owner$/.exec(entries[0]!) : null;
-		// Never infer staleness from age. PID reuse/EPERM means busy. An empty or
-		// malformed lock (e.g. death between mkdir and owner creation) needs manual
-		// removal only after confirming no updater is running; guessing is unsafe.
-		if (!owner)
-			throw new Error(`Incomplete updater lock ${directory}; remove it only after confirming no updater is running`);
-		const pid = Number(owner[1]);
-		if (!Number.isSafeInteger(pid) || pid <= 0) throw new Error(`Invalid updater lock owner: ${directory}`);
-		try {
-			process.kill(pid, 0);
-			throw new Error(`Another updater (PID ${pid}) owns ${directory}`);
-		} catch (error) {
-			if (!hasCode(error, "ESRCH")) throw error;
-		}
-		// Delete the exact unique dead-owner marker, not a reusable owner.json.
-		// Only its successful remover may rmdir; competing reclaimers cannot
-		// accidentally erase a newly acquired lock's different owner marker.
-		try {
-			await fs.unlink(path.join(directory, entries[0]!));
-			await fs.rmdir(directory);
-		} catch (error) {
-			if (!hasCode(error, "ENOENT")) throw error;
-			throw new Error(`Updater lock changed while reclaiming it; retry: ${directory}`, { cause: error });
-		}
+// Only a dead PID's unique marker may be removed. A competing reclaimer
+// cannot unlink a successor's marker; rmdir cannot remove a populated claim.
+async function reclaimDirectory(directory: string, layout: boolean): Promise<boolean> {
+	const purpose = layout ? "definition layout" : "updater";
+	const stat = await fs.lstat(directory);
+	if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error(`Unsafe ${purpose} lock: ${directory}`);
+	const entries = await fs.readdir(directory);
+	if (layout && entries.length === 0) {
+		// Older publishers could die between mkdir and recording the owner.
+		if (Date.now() - stat.mtimeMs < 30_000) return false;
+		await fs.rmdir(directory);
+		return true;
 	}
-	const owner = path.join(directory, `${process.pid}-${crypto.randomUUID()}.owner`);
+	const owner = entries.length === 1 ? /^(\d+)-[a-f0-9-]+\.owner$/.exec(entries[0]!) : null;
+	if (!owner)
+		throw new Error(`Incomplete ${purpose} lock ${directory}; remove it only after confirming no owner is running`);
+	const pid = Number(owner[1]);
+	if (!Number.isSafeInteger(pid) || pid <= 0) throw new Error(`Invalid ${purpose} lock owner: ${directory}`);
 	try {
-		const file = await fs.open(owner, "wx", 0o600);
-		try {
-			await file.writeFile(JSON.stringify({ pid: process.pid }));
-		} finally {
-			await file.close();
+		process.kill(pid, 0);
+		if (layout) return false;
+		throw new Error(`Another updater operation (PID ${pid}) owns ${directory}; retry after it finishes`);
+	} catch (error) {
+		if (layout && hasCode(error, "EPERM")) return false;
+		if (!hasCode(error, "ESRCH")) throw error;
+	}
+	await fs.unlink(path.join(directory, entries[0]!));
+	await fs.rmdir(directory);
+	return true;
+}
+
+// Publish the already-populated directory in one rename. Contenders can
+// never see a new claim without its owner, including after a process crash.
+async function claimDirectory(directory: string, deadline?: number): Promise<() => Promise<void>> {
+	const layout = deadline !== undefined;
+	const staging = await fs.mkdtemp(`${directory}.claim-`);
+	const owner = `${process.pid}-${crypto.randomUUID()}.owner`;
+	try {
+		await fs.writeFile(path.join(staging, owner), JSON.stringify({ pid: process.pid }), { flag: "wx", mode: 0o600 });
+		for (let attempt = 0; ; attempt++) {
+			if (layout ? performance.now() >= deadline : attempt >= 3)
+				throw new Error(
+					`Timed out waiting for ${layout ? "definition layout" : "updater"} lock ${directory}; retry after the other operation finishes.`,
+				);
+			try {
+				let free = false;
+				try {
+					free = await reclaimDirectory(directory, layout);
+				} catch (error) {
+					if (!hasCode(error, "ENOENT")) throw error;
+					free = true;
+				}
+				if (free) {
+					await fs.rename(staging, directory);
+					break;
+				}
+			} catch (error) {
+				if (!hasCode(error, "EEXIST") && !hasCode(error, "ENOTEMPTY")) throw error;
+			}
+			if (layout) await Bun.sleep(25);
 		}
 	} catch (error) {
-		await fs.rm(directory, { recursive: true, force: true });
+		await fs.rm(staging, { recursive: true, force: true });
 		throw error;
 	}
 	return async () => {
-		await fs.unlink(owner);
-		await fs.rmdir(directory);
+		await fs.rename(directory, staging);
+		await fs.unlink(path.join(staging, owner));
+		await fs.rmdir(staging);
 	};
+}
+
+/** One namespace for the default and all named profiles, including ones not
+ * created yet. An explicit external agent directory also guards its own floor.
+ * Only first publication and the final compatibility check/swap participate. */
+export async function claimDefinitionLayout(agentDir: string, baseConfigRoot?: string): Promise<AsyncDisposable> {
+	const agent = path.resolve(agentDir);
+	const parent = path.dirname(agent);
+	const profiles = path.dirname(parent);
+	const root =
+		path.basename(agent) !== "agent"
+			? agent
+			: path.basename(profiles) === "profiles"
+				? path.dirname(profiles)
+				: parent;
+	const roots = new Set<string>();
+	for (const dir of baseConfigRoot ? [root, baseConfigRoot] : [root]) {
+		await fs.mkdir(dir, { recursive: true, mode: 0o700 });
+		roots.add(await fs.realpath(dir));
+	}
+	const releases: Array<() => Promise<void>> = [];
+	const release = async () => {
+		await Promise.all(releases.map(unlock => unlock()));
+	};
+	try {
+		const deadline = performance.now() + 1500;
+		for (const dir of [...roots].sort()) {
+			releases.push(await claimDirectory(path.join(dir, ".definition-layout-lock"), deadline));
+		}
+		return { [Symbol.asyncDispose]: release };
+	} catch (error) {
+		await release();
+		throw error;
+	}
+}
+
+// An old standalone helper does not take the layout claim. Leave the floor
+// unpublished until its pending swap is reconciled. Only inspect known install
+// locations, never walk PATH or follow a journal's target to another directory.
+async function checkLegacyWindowsSwaps(installed?: string): Promise<void> {
+	const local = path.join(os.homedir(), ".local");
+	const targets = [
+		installed,
+		process.execPath,
+		process.env.NPI_DEST,
+		path.join(local, "bin", "npi"),
+		path.join(local, "bin", "npi.exe"),
+		path.join(local, "lib", "npi-nightly", "npi"),
+		path.join(local, "lib", "npi-nightly", "npi.exe"),
+		process.env.PI_INSTALL_DIR && path.join(process.env.PI_INSTALL_DIR, "npi.exe"),
+		process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, "omp", "npi.exe"),
+	];
+	const locations = new Map<string, Set<string>>();
+	for (const target of targets) {
+		if (!target || !path.isAbsolute(target)) continue;
+		const parent = path.dirname(target);
+		const prefixes = locations.get(parent) ?? new Set<string>();
+		prefixes.add(path.basename(target).toLowerCase());
+		locations.set(parent, prefixes);
+	}
+	for (const [parent, prefixes] of locations) {
+		const entries = await fs.readdir(parent, { withFileTypes: true }).catch(error => {
+			if (hasCode(error, "ENOENT")) return [];
+			throw error;
+		});
+		for (const entry of entries) {
+			const name = entry.name.toLowerCase();
+			const separator = name.indexOf(".update-transaction-");
+			if (separator < 0 || !prefixes.has(name.slice(0, separator))) continue;
+			const directory = path.join(parent, entry.name);
+			if (!entry.isDirectory() || entry.isSymbolicLink())
+				throw new Error(`Unsafe updater recovery path: ${directory}`);
+			const manifest = path.join(directory, "manifest.json");
+			if (await regularFile(manifest)) {
+				const journal = await Bun.file(manifest).json();
+				if (
+					journal.version !== 1 ||
+					journal.platform !== "win32" ||
+					!["staging", "replace", "promote"].includes(journal.phase)
+				)
+					continue;
+			}
+			throw new Error(`Resolve the interrupted Windows update before migrating definitions. Keep ${directory}.`);
+		}
+	}
+}
+
+/** A compiled process may have started just before a floor-zero downgrade.
+ * Under the publication guard, probe the image now installed at its path,
+ * not the running (possibly unlinked) generation. Source hosts have no image. */
+export async function claimDefinitionPublication(
+	agentDir: string,
+	installed = /(?:\$bunfs|~BUN|%7EBUN)/.test(Bun.main) ? process.execPath : undefined,
+	baseConfigRoot = getBaseConfigRoot(),
+): Promise<AsyncDisposable> {
+	const guard = await claimDefinitionLayout(agentDir, baseConfigRoot);
+	try {
+		await checkLegacyWindowsSwaps(installed);
+		if (installed) {
+			await using home = await fs.mkdtempDisposable(path.join(os.tmpdir(), "npi-layout-launch-"));
+			if ((await layoutSupport(installed, home.path)) < DEFINITION_LAYOUT)
+				throw new Error(
+					"The installed NeoPi binary changed or cannot read the new definition layout. Update and restart before migrating.",
+				);
+		}
+		return guard;
+	} catch (error) {
+		await guard[Symbol.asyncDispose]();
+		throw error;
+	}
 }
 
 /** Lightweight recovery entry: target may be missing between Windows renames. */
@@ -615,7 +910,7 @@ export async function withUpdateLock<T>(
 	onRecovered?: (messages: string[]) => void,
 ): Promise<T> {
 	const target = await canonicalTarget(executablePath);
-	const releaseDirectoryLock = await claimUpdateLock(target);
+	const releaseDirectoryLock = await claimDirectory(`${target}.update-lock`);
 	try {
 		const recovered = await recoverTransactions(target);
 		onRecovered?.(recovered);
@@ -648,7 +943,8 @@ export async function installRelease(release: InstallRelease, options: InstallOp
 	const sha256 = await expectedHash(release, name, fetcher);
 	const directory = await fs.mkdtemp(`${target}.update-transaction-`);
 	const transaction: Transaction = {
-		version: 1,
+		// Distinguish layout-aware staging from a legacy writer even during download.
+		version: options.agentDir ? 2 : 1,
 		target,
 		platform: options.platform ?? process.platform,
 		phase: "staging",
@@ -666,12 +962,15 @@ export async function installRelease(release: InstallRelease, options: InstallOp
 	try {
 		await saveTransaction(directory, transaction);
 		if (transaction.windows) {
-			// Created once and never replaced by an executable swap.
+			// Upgrade only our exact pre-floor helper, never an independent script.
 			const helperPath = `${target}.recover.ps1`;
-			if (await regularFile(helperPath)) {
-				if ((await Bun.file(helperPath).text()) !== WINDOWS_RECOVERY_HELPER)
+			const existing = await regularFile(helperPath);
+			if (!existing || (await Bun.file(helperPath).text()) !== WINDOWS_RECOVERY_HELPER) {
+				if (
+					existing &&
+					(await fileHash(helperPath)) !== "6b646ebfd1c3724a5edfc19aa34e4d4a9bfd88c2a1940ae311656af947e4aa20"
+				)
 					throw new Error(`Refusing to overwrite independent recovery helper: ${helperPath}`);
-			} else {
 				const temporaryHelper = path.join(directory, "recover.ps1");
 				const helper = await fs.open(temporaryHelper, "wx", 0o700);
 				try {
@@ -692,34 +991,56 @@ export async function installRelease(release: InstallRelease, options: InstallOp
 		const home = path.join(directory, "home");
 		await fs.mkdir(home, { mode: 0o700 });
 		await probeVersion(staged, release, home);
-		if (options.agentDir) await checkDefinitionLayout(staged, options.agentDir, home, options.baseConfigRoot);
-		if (
-			(await canonicalTarget(target)) !== target ||
-			!sameFile(originalStat, await regularFile(target)) ||
-			(previousStat
-				? !sameFile(previousStat, await regularFile(previousPath))
-				: (await regularFile(previousPath)) !== undefined)
-		) {
-			throw new Error("Installed executable or previous image changed during download; refusing replacement");
-		}
-		await saveTransaction(directory, { ...transaction, phase: "replace" });
-		transaction.phase = "replace";
 		const original = transaction.windows ? `${target}.old` : path.join(directory, "original");
-		if (transaction.windows) {
-			await fs.rename(staged, `${target}.new`);
-			if (!(await verifiedImage(`${target}.new`, sha256))) throw new Error("Staged Windows SHA256 changed");
-			await fs.rename(target, original);
-			try {
-				await fs.rename(`${target}.new`, target);
-			} catch (error) {
-				// Required immediate rename-back, before general journal replay.
-				await fs.rename(original, target);
-				throw error;
+		// Hard-link fallback can copy a whole executable. Stage it before the
+		// layout guard; the target identity is checked again before publication.
+		if (!transaction.windows) await linkRecovery(target, original);
+		if (options.agentDir) {
+			transaction.layout = {
+				agentDir: path.resolve(options.agentDir),
+				baseConfigRoot: options.baseConfigRoot && path.resolve(options.baseConfigRoot),
+				originalSha256: transaction.windows?.originalSha256 ?? (await fileHash(original)),
+				originalSupport: await layoutSupport(target, home),
+			};
+		}
+		{
+			await using _publication = options.agentDir
+				? await claimDefinitionLayout(options.agentDir, options.baseConfigRoot)
+				: undefined;
+			if (transaction.layout) {
+				const support = await checkDefinitionLayout(
+					staged,
+					transaction.layout.agentDir,
+					home,
+					transaction.layout.baseConfigRoot,
+				);
+				transaction.layout.installed = { sha256, support };
 			}
-		} else {
-			// A hard link preserves the executing inode without copying the binary.
-			await linkRecovery(target, original);
-			await fs.rename(staged, target);
+			if (
+				(await canonicalTarget(target)) !== target ||
+				!sameFile(originalStat, await regularFile(target)) ||
+				(previousStat
+					? !sameFile(previousStat, await regularFile(previousPath))
+					: (await regularFile(previousPath)) !== undefined)
+			) {
+				throw new Error("Installed executable or previous image changed during download; refusing replacement");
+			}
+			await saveTransaction(directory, { ...transaction, phase: "replace" });
+			transaction.phase = "replace";
+			if (transaction.windows) {
+				await fs.rename(staged, `${target}.new`);
+				if (!(await verifiedImage(`${target}.new`, sha256))) throw new Error("Staged Windows SHA256 changed");
+				await fs.rename(target, original);
+				try {
+					await fs.rename(`${target}.new`, target);
+				} catch (error) {
+					// Required immediate rename-back, before general journal replay.
+					await fs.rename(original, target);
+					throw error;
+				}
+			} else {
+				await fs.rename(staged, target);
+			}
 		}
 		await probeVersion(target, release, home);
 		await saveTransaction(directory, { ...transaction, phase: "promote" });
@@ -740,14 +1061,20 @@ export async function installRelease(release: InstallRelease, options: InstallOp
 	} catch (error) {
 		// The in-memory phase also covers a failed journal write before a move.
 		// Never clean up on rollback failure: show the surviving recovery path.
+		let retained: string | undefined;
 		try {
-			await restoreTransaction(directory, transaction);
+			retained = await restoreTransaction(directory, transaction);
 		} catch (rollbackError) {
 			throw new Error(
-				`Update failed (${String(error)}); rollback failed (${String(rollbackError)}). Recovery files: ${directory}.${transaction.windows ? ` Run PowerShell helper ${target}.recover.ps1; if target is absent, manually rename ${target}.old back to ${target}.` : ""}`,
+				`Update failed (${String(error)}); rollback failed (${String(rollbackError)}). Recovery files: ${directory}.`,
 				{ cause: error },
 			);
 		}
+		if (retained)
+			throw new Error(
+				`Update interrupted (${String(error)}). Kept the verified compatible executable; recovery files: ${retained}.`,
+				{ cause: error },
+			);
 		throw error;
 	}
 }

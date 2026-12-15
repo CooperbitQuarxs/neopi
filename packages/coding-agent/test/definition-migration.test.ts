@@ -4,11 +4,13 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { getSessionsDir } from "@oh-my-pi/pi-utils";
 import { DEFINITION_LAYOUT, definitionLayoutFloor } from "../src/cli/definition-layout";
+import { claimDefinitionLayout } from "../src/cli/update-install";
 import { Settings } from "../src/config/settings";
-import { createLivePersonaFeature, resolveSelectedLivePersona } from "../src/live/personas";
+import { normalizeLiveIngestSettings } from "../src/live/ingest-settings";
+import { createLivePersonaFeature, defaultLiveInstructions, resolveSelectedLivePersona } from "../src/live/personas";
 import { cfgLivePersonaDefinitions } from "../src/live/settings";
 import { migrateDefinitions } from "../src/neopi/definition-migration";
-import { createPersonaFeature, PersonaStore } from "../src/neopi/persona";
+import { createPersonaFeature, type PersonaDefinition, PersonaStore } from "../src/neopi/persona";
 import { listCustomPersonalitiesForScope } from "../src/neopi/personality-settings";
 import { hasSessionDefinitions } from "../src/session/definition-artifacts";
 import { SessionManager } from "../src/session/session-manager";
@@ -187,10 +189,155 @@ test("missing anchored Markdown remains editable without binding to a same-named
 	expect(await feature.instructions("healthy", { cwd })).toBe("still available");
 	expect(JSON.parse(await feature.show("broken", { cwd })).source).toEqual({
 		kind: "file",
-		path: path.join(cwd, "guide.md"),
+		path: `repair required: ${path.join(cwd, "guide.md")}`,
 	});
 	await expect(feature.instructions("broken", { cwd })).rejects.toThrow();
 	expect(await migrateDefinitions(settings, cwd)).toBeUndefined();
+});
+
+test("a rejected absolute file inside the new scope stays inert through preview, copy and unrelated saves until explicitly repaired", async () => {
+	await using tmp = await fs.mkdtempDisposable(path.join(os.tmpdir(), "definition-repair-"));
+	const { cwd, agentDir, settings, feature } = await fixture(tmp.path);
+	const file = path.join(agentDir, "user.md");
+	await Bun.write(file, "only after explicit repair");
+	await Bun.write(
+		path.join(agentDir, "omomp-persona.json"),
+		JSON.stringify({
+			schemaVersion: 1,
+			personas: { broken: { mode: "replace", source: { kind: "file", path: file, legacyRoot: cwd } } },
+			sessionPersonas: { s: "broken" },
+		}),
+	);
+	expect(await migrateDefinitions(settings, cwd)).toContain("repair");
+	const host = { cwd, sessionId: "s", invalidatePromptCache() {}, appendEntry() {} };
+	const broken = (await feature.data("s", { cwd })).items[0]!.definition;
+	if (broken.source.kind !== "file") throw new Error("Expected editable file metadata");
+	expect(broken.source.path).toContain(file);
+	await expect(feature.fileInstructions(broken.source.path, "global", host)).rejects.toThrow("repair");
+	await expect(feature.use("broken", host)).rejects.toThrow("repair");
+	const healthy: PersonaDefinition = { mode: "replace", source: { kind: "inline", content: "other" } };
+	await feature.saveAll({ broken, healthy }, new Map(), undefined, host, { keepSelection: true });
+	await expect(feature.instructions("broken", host)).rejects.toThrow("repair");
+	await feature.saveAll(
+		{ broken: { ...broken, source: { kind: "file", path: file } }, healthy },
+		new Map(),
+		"broken",
+		host,
+	);
+	expect(await feature.instructions("broken", host)).toBe("only after explicit repair");
+});
+
+test("an escaping Markdown link survives unrelated edits, but cannot be activated or changed to another invalid source", async () => {
+	await using tmp = await fs.mkdtempDisposable(path.join(os.tmpdir(), "definition-link-"));
+	const { cwd, agentDir, settings, feature } = await fixture(tmp.path);
+	// A target inside User is still outside the original Project boundary.
+	const outside = path.join(agentDir, "outside.md");
+	await Bun.write(outside, "must not be imported");
+	await fs.symlink(outside, path.join(cwd, "guide.md"));
+	await Bun.write(
+		path.join(agentDir, "omomp-persona.json"),
+		JSON.stringify({
+			schemaVersion: 1,
+			personas: {
+				broken: {
+					mode: "replace",
+					inheritToTasks: false,
+					source: { kind: "file", path: "guide.md", legacyRoot: cwd },
+				},
+			},
+			sessionPersonas: {},
+		}),
+	);
+	expect(await migrateDefinitions(settings, cwd)).toContain("repair");
+	const host = { cwd, sessionId: "s", invalidatePromptCache() {}, appendEntry() {} };
+	// The editor omits false/default optional fields on save.
+	const { mode, source } = (await feature.data("s", { cwd })).items[0]!.definition;
+	const broken = { mode, source };
+	expect(broken.source).toEqual({ kind: "file", path: `repair required: ${path.join(cwd, "guide.md")}` });
+	const healthy: PersonaDefinition = { mode: "replace", source: { kind: "inline", content: "new" } };
+	await feature.saveAll({ broken, healthy }, new Map(), undefined, host, { keepSelection: true });
+	expect(await feature.instructions("healthy", { cwd })).toBe("new");
+	await expect(feature.instructions("broken", { cwd })).rejects.toThrow();
+	await expect(feature.saveAll({ broken, healthy }, new Map(), "broken", host)).rejects.toThrow("broken");
+	await expect(
+		feature.saveAll(
+			{ broken: { ...broken, source: { kind: "file", path: "missing.md" } }, healthy },
+			new Map(),
+			undefined,
+			host,
+		),
+	).rejects.toThrow("broken");
+	await feature.saveAll({ broken: healthy, healthy }, new Map(), "broken", host);
+	expect(await feature.instructions("broken", { cwd })).toBe("new");
+});
+
+test("RAM copies recognize migrated User and Session receipts without rebasing external owners", async () => {
+	await using tmp = await fs.mkdtempDisposable(path.join(os.tmpdir(), "definition-ram-"));
+	const { cwd, agentDir, settings } = await fixture(tmp.path);
+	const project = path.join(cwd, ".omp", "omomp-persona.json");
+	await Bun.write(project, store("project"));
+	await Bun.write(path.join(agentDir, "omomp-persona.json"), store("user"));
+	const manager = SessionManager.create(cwd, path.join(getSessionsDir(agentDir), "project"));
+	await manager.ensureOnDisk();
+	const artifacts = manager.getArtifactsDir()!;
+	await manager.close();
+	await Bun.write(path.join(artifacts, "omomp-persona.json"), store("session"));
+	await migrateDefinitions(settings, cwd);
+	await Bun.write(project, "never reopen the external input");
+	const ram = path.join(tmp.path, "ram", "agent");
+	await fs.cp(agentDir, ram, { recursive: true });
+	const copied = path.join(ram, path.relative(agentDir, artifacts));
+	const session = await Settings.loadIsolated({ agentDir: ram, cwd });
+	expect(await migrateDefinitions(session, cwd, copied)).toBeUndefined();
+	for (const dir of [ram, copied]) {
+		const current = await Bun.file(path.join(dir, "neopi-persona.json")).json();
+		expect(Object.keys(current.personas)).toEqual(["guide"]);
+	}
+});
+
+test("Default Live ingest collisions preserve each losing variant with the bundled instructions", async () => {
+	await using tmp = await fs.mkdtempDisposable(path.join(os.tmpdir(), "definition-ingest-"));
+	const { cwd, agentDir, settings } = await fixture(tmp.path);
+	const winner = normalizeLiveIngestSettings({ ircPrimary: false });
+	settings.writeScopeValue(cfgLivePersonaDefinitions, { personas: {}, defaultIngest: winner }, "global");
+	await settings.flush();
+	const variants = [
+		normalizeLiveIngestSettings({ ircPeers: false }),
+		normalizeLiveIngestSettings({ seedHistory: true }),
+	];
+	for (const [index, prefix] of ["neopi", "omomp"].entries()) {
+		await Bun.write(
+			path.join(agentDir, `${prefix}-live-personas.json`),
+			JSON.stringify({
+				schemaVersion: 1,
+				personas: {},
+				defaultIngest: variants[index],
+			}),
+		);
+	}
+	await migrateDefinitions(settings, cwd);
+	const { state } = resolveSelectedLivePersona(await Settings.loadReadOnly({ cwd, agentDir }));
+	expect(state.defaultIngest).toEqual(winner);
+	expect(state.personas).toEqual({
+		"Default (migrated)": { instructions: defaultLiveInstructions, ingest: variants[0] },
+		"Default (migrated) 2": { instructions: defaultLiveInstructions, ingest: variants[1] },
+	});
+});
+
+test("a checked replacement excludes first floor publication even in a newly created named profile", async () => {
+	await using tmp = await fs.mkdtempDisposable(path.join(os.tmpdir(), "definition-publish-"));
+	const { cwd, agentDir } = await fixture(tmp.path);
+	const named = path.join(tmp.path, "profiles", "new", "agent");
+	{
+		await using _swap = await claimDefinitionLayout(agentDir, tmp.path);
+		await Bun.write(path.join(named, "omomp-persona.json"), store("pending"));
+		const settings = await Settings.loadIsolated({ agentDir: named, cwd });
+		await expect(migrateDefinitions(settings, cwd)).rejects.toThrow("definition layout");
+		expect(await definitionLayoutFloor(named)).toBe(0);
+		expect(await Bun.file(path.join(named, "neopi-persona.json")).exists()).toBe(false);
+	}
+	await migrateDefinitions(await Settings.loadIsolated({ agentDir: named, cwd }), cwd);
+	expect(await definitionLayoutFloor(named)).toBe(DEFINITION_LAYOUT);
 });
 
 test("shared Project and User paths import a linked legacy store once from the User root", async () => {
@@ -286,26 +433,28 @@ test("a conflicting Live edit and interruption before selection preserve both de
 });
 
 for (const custom of [false, true]) {
-	test(`first-launch picker and continue see a legacy-only session (custom directory: ${custom})`, async () => {
-		await using tmp = await fs.mkdtempDisposable(path.join(os.tmpdir(), "definition-resume-"));
-		const { cwd, agentDir, settings } = await fixture(tmp.path);
-		const directory = custom ? path.join(tmp.path, "custom") : path.join(getSessionsDir(agentDir), "project");
-		const manager = SessionManager.create(cwd, directory);
-		await manager.ensureOnDisk();
-		const file = manager.getSessionFile()!;
-		await Bun.write(path.join(manager.getArtifactsDir()!, "omomp-persona.json"), store("only content"));
-		await manager.close();
-		expect(hasSessionDefinitions(file)).toBe(false);
-		await migrateDefinitions(settings, cwd, undefined, custom ? directory : undefined);
-		const picker = await SessionManager.listForPicker(cwd, directory, undefined, "directory");
-		expect((await picker.complete).sessions.map(row => row.path)).toContain(file);
-		const continued = await SessionManager.continueRecent(cwd, directory);
-		try {
-			expect(continued.getSessionFile()).toBe(file);
-		} finally {
-			await continued.close();
-		}
-	});
+	for (const orphan of [false, true])
+		test(`first-launch picker and continue see a legacy-only session (custom directory: ${custom}, orphan: ${orphan})`, async () => {
+			await using tmp = await fs.mkdtempDisposable(path.join(os.tmpdir(), "definition-resume-"));
+			const { cwd, agentDir, settings } = await fixture(tmp.path);
+			const directory = custom ? path.join(tmp.path, "custom") : path.join(getSessionsDir(agentDir), "project");
+			const manager = SessionManager.create(cwd, directory);
+			await manager.ensureOnDisk();
+			const file = manager.getSessionFile()!;
+			await Bun.write(path.join(manager.getArtifactsDir()!, "omomp-persona.json"), store("only content"));
+			await manager.close();
+			if (orphan) await fs.rename(file, `${file}.123.bak`);
+			expect(hasSessionDefinitions(file)).toBe(false);
+			await migrateDefinitions(settings, cwd, undefined, custom ? directory : undefined);
+			const picker = await SessionManager.listForPicker(cwd, directory, undefined, "directory");
+			expect((await picker.complete).sessions.map(row => row.path)).toContain(file);
+			const continued = await SessionManager.continueRecent(cwd, directory);
+			try {
+				expect(continued.getSessionFile()).toBe(file);
+			} finally {
+				await continued.close();
+			}
+		});
 }
 
 test("definition-only cleanup drops only empty, regular Session settings", async () => {

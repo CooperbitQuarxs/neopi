@@ -17,13 +17,77 @@ function Verified([string]$p, [string]$hash) {
 }
 function Save($dir, $journal) {
   $tmp = Join-Path $dir 'manifest.tmp'
-  $bytes = [Text.Encoding]::UTF8.GetBytes(($journal | ConvertTo-Json -Compress))
+  $bytes = [Text.Encoding]::UTF8.GetBytes(($journal | ConvertTo-Json -Depth 5 -Compress))
   $stream = [IO.File]::Open($tmp, 'Create', 'Write', 'None')
   try { $stream.Write($bytes, 0, $bytes.Length); $stream.Flush($true) } finally { $stream.Dispose() }
   [IO.File]::Replace($tmp, (Join-Path $dir 'manifest.json'), [System.Management.Automation.Language.NullString]::Value)
 }
 function Retire([string]$p, [string]$dir) {
   [IO.File]::Move($p, (Join-Path $dir ('discard-' + [Guid]::NewGuid().ToString())))
+}
+function LayoutRoot($journal) {
+  if ($journal.layout.baseConfigRoot) { return $journal.layout.baseConfigRoot }
+  $config = if ($env:PI_CONFIG_DIR) { $env:PI_CONFIG_DIR } else { '.omp' }
+  return (Join-Path $HOME $config)
+}
+function LayoutFloor($root, $journal) {
+  $agents = @((Join-Path $root 'agent'), $journal.layout.agentDir, $env:PI_CODING_AGENT_DIR)
+  $profiles = Join-Path $root 'profiles'
+  if (Test-Path -LiteralPath $profiles) {
+    foreach ($profileDir in (Get-ChildItem -LiteralPath $profiles -Directory -Force)) {
+      $agents += Join-Path $profileDir.FullName 'agent'
+    }
+  }
+  $floor = 0L
+  foreach ($agent in $agents) {
+    if (-not $agent) { continue }
+    $file = Join-Path $agent 'definition-layout-version'
+    if (Test-Path -LiteralPath $file) {
+      if (-not (Regular $file)) { throw "Invalid definition layout marker: $file" }
+      $text = [IO.File]::ReadAllText($file).Trim()
+      if ($text -cnotmatch '^[1-9][0-9]*$' -or [long]$text -gt 9007199254740991) { throw "Invalid definition layout marker: $file" }
+      $floor = [Math]::Max($floor, [long]$text)
+    }
+  }
+  return $floor
+}
+function ClaimLayout($root) {
+  $null = [IO.Directory]::CreateDirectory($root)
+  $guard = Join-Path $root '.definition-layout-lock'
+  $token = $PID.ToString() + '-' + [Guid]::NewGuid().ToString() + '.owner'
+  $staging = $guard + '.claim-' + [Guid]::NewGuid().ToString()
+  $null = New-Item -ItemType Directory -Path $staging
+  try {
+    [IO.File]::WriteAllText((Join-Path $staging $token), '{}')
+    for ($i = 0; $i -lt 60; $i++) {
+      try {
+        [IO.Directory]::Move($staging, $guard)
+        return (Join-Path $guard $token)
+      } catch [IO.IOException] {
+        if (Test-Path -LiteralPath $guard) {
+          $item = Get-Item -LiteralPath $guard -Force
+          if (-not $item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Unsafe definition layout lock' }
+          $owners = @(Get-ChildItem -LiteralPath $guard -Force)
+          if ($owners.Count -eq 1 -and $owners[0].Name -match '^(\d+)-[a-f0-9-]+\.owner$') {
+            $ownerPid = [int]$Matches[1]
+            if ($ownerPid -gt 0 -and -not (Get-Process -Id $ownerPid -ErrorAction SilentlyContinue)) {
+              [IO.File]::Delete($owners[0].FullName)
+              [IO.Directory]::Delete($guard)
+            }
+          } elseif ($owners.Count -eq 0 -and $item.LastWriteTimeUtc -lt [DateTime]::UtcNow.AddSeconds(-30)) {
+            [IO.Directory]::Delete($guard)
+          }
+        }
+        Start-Sleep -Milliseconds 25
+      }
+    }
+    throw 'Timed out waiting for definition layout publication; retry recovery.'
+  } finally {
+    if ([IO.Directory]::Exists($staging)) {
+      [IO.File]::Delete((Join-Path $staging $token))
+      [IO.Directory]::Delete($staging)
+    }
+  }
 }
 try {
   if (Test-Path -LiteralPath $lock) {
@@ -52,7 +116,8 @@ try {
       continue
     }
     $j = Get-Content -LiteralPath $manifest -Raw | ConvertFrom-Json
-    if ($j.version -ne 1 -or $j.target -cne $target -or $j.platform -cne 'win32' -or $j.phase -notin @('staging', 'replace', 'promote', 'committed', 'rolled-back') -or $j.hadPrevious -isnot [bool] -or $null -eq $j.windows -or $j.windows.sha256 -cnotmatch '^[a-f0-9]{64}$' -or $j.windows.originalSha256 -cnotmatch '^[a-f0-9]{64}$' -or ($j.hadPrevious -and $j.windows.previousSha256 -cnotmatch '^[a-f0-9]{64}$')) { throw "Invalid recovery journal: $manifest" }
+    if ($j.version -notin @(1, 2) -or $j.target -cne $target -or $j.platform -cne 'win32' -or $j.phase -notin @('staging', 'replace', 'promote', 'committed', 'rolled-back', 'retained') -or $j.hadPrevious -isnot [bool] -or $null -eq $j.windows -or $j.windows.sha256 -cnotmatch '^[a-f0-9]{64}$' -or $j.windows.originalSha256 -cnotmatch '^[a-f0-9]{64}$' -or ($j.hadPrevious -and $j.windows.previousSha256 -cnotmatch '^[a-f0-9]{64}$')) { throw "Invalid recovery journal: $manifest" }
+    if ($j.phase -eq 'retained') { throw "Restart NeoPi to finish retaining the compatible executable. Keep $manifest." }
     $old = $target + '.old'
     $new = $target + '.new'
     $previous = $target + '.previous'
@@ -61,12 +126,30 @@ try {
     if ($phase -in @('replace', 'promote')) {
       # Restore the old generation conservatively; never execute journal data.
       if (Verified $old $j.windows.originalSha256) {
-        if (Regular $target) {
-          if (-not (Verified $target $j.windows.sha256) -and -not (Verified $target $j.windows.originalSha256)) { throw 'Current executable changed; retaining recovery images' }
-          Retire $target $dir.FullName
+        $root = LayoutRoot $j
+        $lease = ClaimLayout $root
+        try {
+          $floor = LayoutFloor $root $j
+          if ($floor -gt 0 -and ($j.layout.originalSha256 -cne $j.windows.originalSha256 -or $j.layout.originalSupport -notmatch '^[1-9][0-9]*$' -or [long]$j.layout.originalSupport -lt $floor)) {
+            # A v1 helper must never replay this refused transaction.
+            if ($j.version -eq 1) { $j.version = 2; Save $dir.FullName $j }
+            if (-not (Regular $target) -and $j.layout.installed.sha256 -ceq $j.windows.sha256 -and $j.layout.installed.support -match '^[1-9][0-9]*$' -and [long]$j.layout.installed.support -ge $floor -and (Verified $new $j.windows.sha256)) {
+              [IO.File]::Move($new, $target)
+              Write-Output "Recovered compatible executable; restart NeoPi to retain the journal: $manifest"
+              continue
+            }
+            throw "Refusing recovery below definition layout $floor. Retaining the installed image and $manifest."
+          }
+          if (Regular $target) {
+            if (-not (Verified $target $j.windows.sha256) -and -not (Verified $target $j.windows.originalSha256)) { throw 'Current executable changed; retaining recovery images' }
+            Retire $target $dir.FullName
+          }
+          [IO.File]::Move($old, $target)
+          Write-Output "Restored interrupted Windows executable replacement: $target"
+        } finally {
+          [IO.File]::Delete($lease)
+          [IO.Directory]::Delete([IO.Path]::GetDirectoryName($lease))
         }
-        [IO.File]::Move($old, $target)
-        Write-Output "Restored interrupted Windows executable replacement: $target"
       } elseif ((Regular $old) -or -not (Verified $target $j.windows.originalSha256)) {
         throw "No verified original image. Retain $old and $new for manual recovery."
       }
