@@ -32,6 +32,7 @@ import {
 } from "../config/model-resolver";
 import type { PromptTemplate } from "../config/prompt-templates";
 import type { Settings } from "../config/settings";
+import { parseYamlMappingDocument, yamlDocumentRoot } from "../config/yaml-document";
 import type { PersonaLocation } from "../neopi/persona";
 import { createSessionPathGuard, isWithin, realTarget, writeSessionDefinition } from "../session/definition-artifacts";
 import { refreshAgentDiscovery } from "../task";
@@ -531,9 +532,16 @@ export function createAgentsHubDeps(
 						const enabled = operation === "enable";
 						let document = text;
 						if (!sidecarPath) {
-							document = Object.hasOwn(frontmatter, key)
-								? text.replace(/^(["']?scope(?:Enabled|-enabled)["']?\s*:\s*)(?:true|false)\b/m, `$1${enabled}`)
-								: text.replace(/^(---[ \t]*)(\r?\n)/m, `$1$2scopeEnabled: ${enabled}$2`);
+							const fence = /^(?:\uFEFF)?---[ \t]*(\r?\n)([\s\S]*?)^---[ \t]*(?:\r?\n|$)/m.exec(text);
+							if (!fence) throw new Error(`Cannot safely edit activation in ${shortenPath(source)}.`);
+							const yaml = parseYamlMappingDocument(fence[2]!);
+							const mapping = yamlDocumentRoot(yaml);
+							const insert = !mapping.has(key);
+							mapping.set(key, enabled);
+							if (insert && !mapping.flow) mapping.items.unshift(mapping.items.pop()!);
+							const content = yaml.toString({ lineWidth: 0 }).replaceAll("\n", fence[1]!);
+							const start = fence.index + fence[0].indexOf(fence[1]!) + fence[1]!.length;
+							document = text.slice(0, start) + content + text.slice(start + fence[2]!.length);
 							if (
 								!isDeepStrictEqual(parseAgentDefinitionDocument(document), {
 									...current,

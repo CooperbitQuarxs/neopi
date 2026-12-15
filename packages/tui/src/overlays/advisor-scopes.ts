@@ -32,6 +32,7 @@ import { visibleWidth } from "../utils";
 import {
 	AdvisorConfigOverlayComponent,
 	cloneAdvisorConfig,
+	fileViewScope,
 	type AdvisorConfigCallbacks,
 	type AdvisorConfigDeps,
 	type AdvisorConfig,
@@ -49,11 +50,6 @@ function fileScopeLabel(scope: AdvisorConfigScope): string {
 	if (scope === "project") return t("overlaysModel.advisorScopes.scope.project");
 	if (scope === "project-omp") return t("overlaysModel.advisorScopes.scope.project-omp");
 	return scopeLabel(scope === "user" ? "global" : scope);
-}
-
-function fileViewScope(scope: AdvisorConfigScope): SettingsFileScope {
-	if (scope === "user") return "global";
-	return scope === "project-omp" ? "project" : scope;
 }
 
 function activationSetScope(scope: SettingsFileScope): AdvisorActivationSetScope {
@@ -352,6 +348,7 @@ export class AdvisorScopeOverlayComponent implements Component, ScopeView {
 					const enabled = value === "disable" ? false : value === "enable" || advisor.enabled === false;
 					if ((advisor.enabled !== false) === enabled) continue;
 					advisor.enabled = enabled ? undefined : false;
+					delete advisor.parkedCopy;
 					fileChanges++;
 				}
 				if (fileChanges === 0) continue;
@@ -412,10 +409,12 @@ export class AdvisorScopeOverlayComponent implements Component, ScopeView {
 					),
 				copyAdvisor: async (advisor, targetPath) => {
 					const target = this.#files.find(source => source.path === targetPath);
-					if (!target) throw new Error(t("overlaysModel.advisorScopes.copyDestinationMissing"));
+					if (!target || fileViewScope(target.scope) === fileViewScope(file.scope))
+						throw new Error(t("overlaysModel.advisorScopes.copyDestinationMissing"));
 					const doc = await this.#cb.loadFile(targetPath);
 					const copy = cloneAdvisorConfig(advisor, doc.advisors);
 					copy.enabled = false;
+					copy.parkedCopy = true;
 					doc.advisors.push(copy);
 					await this.#write(target, doc);
 					const index = target.doc.advisors.findIndex(entry => entry.id === copy.id);

@@ -1579,7 +1579,9 @@ export class SelectorController {
 			if (this.#openMenus.get(menu.kind) !== menu || sessionDir !== this.ctx.session.getSessionDefinitionsDir())
 				throw new Error(t("overlaysModel.personaConfig.targetChanged"));
 		};
-		const initialScope: ChainConfigScope = "project";
+		const historyTarget = this.#definitionHistoryTarget();
+		const initialScope: ChainConfigScope =
+			ChainConfigOverlayComponent.historyScope(menu.restoreSnapshot, historyTarget) ?? "project";
 		void (async () => {
 			// Prefer the nearest existing project roster, including .omp and nested owners.
 			let projectDir = cwd;
@@ -1633,7 +1635,7 @@ export class SelectorController {
 			const overlay = new ChainConfigOverlayComponent(this.ctx.ui, deps, initialScope, initialDoc, {
 				loadDoc: files.loadDoc,
 				activeName: files.activeName,
-				historyTarget: this.#definitionHistoryTarget(),
+				historyTarget,
 				save: async (scope, doc) => {
 					await files.save(scope, doc);
 					const discovered = await discoverChains(cwd, agentDir, sessionDir);

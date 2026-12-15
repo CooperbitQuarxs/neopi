@@ -49,6 +49,32 @@ test("unselected session definitions keep otherwise empty sessions available, re
 	}
 });
 
+test("startup reports a bad chain sibling once and imports usable sources without resurrecting them", async () => {
+	await using tmp = await fs.mkdtempDisposable(path.join(os.tmpdir(), "definition-chains-"));
+	const { cwd, agentDir, settings } = await fixture(tmp.path);
+	const malformed = path.join(agentDir, "CHAINS.yml");
+	const target = path.join(agentDir, "CHAINS.toml");
+	await Bun.write(target, '[[chains]]\nname="Current"\nsteps=[{name="s",prompt="canonical"}]\n');
+	await Bun.write(malformed, "chains: [");
+	const valid = "chains: [{ name: Other, steps: [{name: s, prompt: good}] }]\n";
+	await Bun.write(path.join(agentDir, "CHAINS.yaml"), valid);
+	await Bun.write(path.join(cwd, "CHAINS.yml"), valid);
+	const notice = await migrateDefinitions(settings, cwd);
+	expect(notice?.match(/Prompt chain import failed/g)).toHaveLength(1);
+	expect(notice).toContain(malformed);
+	expect(await Bun.file(malformed).text()).toBe("chains: [");
+	expect(await Bun.file(target).text()).toContain("canonical");
+	expect(await Bun.file(target).text()).toContain("good");
+	expect(await Bun.file(path.join(cwd, "CHAINS.toml")).text()).toContain("good");
+	expect(await Bun.file(`${target}.imported`).exists()).toBe(false);
+	await fs.unlink(target);
+	await Bun.write(malformed, valid.replace("Other", "Repaired"));
+	await migrateDefinitions(settings, cwd);
+	expect(await Bun.file(target).text()).toContain("Repaired");
+	expect(await Bun.file(target).text()).not.toContain("Other");
+	expect(await migrateDefinitions(settings, cwd)).toBeUndefined();
+});
+
 test("startup imports each owner once, even when two launches race; current names and scoped personalities survive", async () => {
 	await using tmp = await fs.mkdtempDisposable(path.join(os.tmpdir(), "definition-layout-"));
 	const { cwd, agentDir, settings, feature } = await fixture(tmp.path);

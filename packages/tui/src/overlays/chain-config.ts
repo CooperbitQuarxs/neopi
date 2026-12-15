@@ -166,6 +166,11 @@ interface ChainNavigationSnapshot {
  * geometry needed to make every row clickable.
  */
 export class ChainConfigOverlayComponent implements Component, ScopeView {
+	static historyScope(snapshot: unknown, target: string | undefined): ChainConfigScope | undefined {
+		const state = snapshot as ChainNavigationSnapshot | undefined;
+		if (!state || state.dirty || state.target !== target) return;
+		if (state.scope === "user" || state.scope === "project" || state.scope === "session") return state.scope;
+	}
 	readonly #section = new ScopeSection(this);
 	#notice = "";
 	#disposed = false;
@@ -294,6 +299,10 @@ export class ChainConfigOverlayComponent implements Component, ScopeView {
 		const reason = this.lockReason;
 		if (reason) return this.#flash(reason);
 		const next = scope === "global" ? "user" : scope;
+		this.#loadScope(next);
+	}
+
+	#loadScope(next: ChainConfigScope, restore?: ChainNavigationSnapshot): void {
 		this.#pendingOperations++;
 		void this.#cb
 			.loadDoc(next)
@@ -309,6 +318,7 @@ export class ChainConfigOverlayComponent implements Component, ScopeView {
 			.catch(error => this.#report(error))
 			.finally(() => {
 				this.#pendingOperations--;
+				if (restore && !this.#disposed && this.#scope === next) this.restoreNavigation(restore);
 				if (!this.#disposed) this.#cb.requestRender();
 			});
 	}
@@ -1478,6 +1488,21 @@ export class ChainConfigOverlayComponent implements Component, ScopeView {
 		const state = snapshot as ChainNavigationSnapshot;
 		if (!state.context || !state.doc || !Array.isArray(state.doc.chains)) return;
 		if (this.#disposed || this.menuHistoryBlockedReason(state)) return;
+		const scope = ChainConfigOverlayComponent.historyScope(state, this.#cb.historyTarget);
+		if (scope && scope !== this.#scope) {
+			this.#loadScope(scope, state);
+			return;
+		}
+		if (scope && !this.#dirty && !Bun.deepEquals(state.doc, this.#doc)) {
+			// A changed file invalidates positional navigation, not the identity of a surviving row.
+			const selected = (state.content as SelectListNavigationState | undefined)?.selectedValue;
+			const match = state.context.screen === "list" && selected ? /^chain:(\d+)$/.exec(selected) : undefined;
+			const index = match ? Number(match[1]) : state.context.chainIndex;
+			const name = index === undefined ? undefined : state.doc.chains[index]?.name;
+			const current = this.#doc.chains.findIndex(chain => chain.name === name);
+			this.#showList(current < 0 ? undefined : `chain:${current}`);
+			return;
+		}
 		if (
 			state.target !== this.#cb.historyTarget ||
 			state.scope !== this.#scope ||

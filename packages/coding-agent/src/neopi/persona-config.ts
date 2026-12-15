@@ -195,6 +195,7 @@ export async function loadPersonaConfigDoc(
 			});
 		}),
 		active: data.active,
+		reservedSelections: data.reservedSelections,
 		...(data.active && !data.items.some(item => item.active) ? { inheritSelection: true as const } : {}),
 		definitionSnapshot: Object.fromEntries(data.items.map(item => [item.name, item.definition])),
 		storeDestination: data.storeDestination,

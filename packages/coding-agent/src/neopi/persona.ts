@@ -135,6 +135,8 @@ export interface PersonaData {
 	active?: string;
 	/** Scope the selection resolves to; absent when it resolves nowhere. */
 	activeScope?: PersonaDefinitionScope;
+	/** Shared names a newly copied definition must not shadow. */
+	reservedSelections?: string[];
 	warning?: string;
 	/** Canonical store for a scoped draft; null means the store couldn't be authorized. */
 	storeDestination?: string | null;
@@ -503,6 +505,7 @@ export function createPersonaFeature(
 			: [...effective.entries()]
 					.sort(([a], [b]) => a.localeCompare(b))
 					.map(([name, { scope, definition }]) => ({ name, definition, scope }));
+
 		return {
 			items: items.map(item => ({
 				...item,
@@ -512,6 +515,9 @@ export function createPersonaFeature(
 			})),
 			active,
 			activeScope,
+			reservedSelections: only
+				? reservedSelections(state, location, only === "project" && sharedProject ? "global" : only)
+				: undefined,
 			storeDestination,
 			warning: warnings.get(id),
 		};
@@ -601,6 +607,29 @@ export function createPersonaFeature(
 		if (!name) return undefined;
 		const personas = override?.scope === "global" ? override.personas : await readScope("global", location);
 		return Object.hasOwn(personas, name) ? { scope: "global", definition: personas[name] } : undefined;
+	}
+
+	/** Other conversations resolve ordinary selections by name, including pending rename targets. */
+	function reservedSelections(
+		state: PersonaState,
+		location: SessionPersonaLocation,
+		scope: PersonaDefinitionScope,
+		includeCurrent = true,
+	): string[] {
+		const names = new Set<string>();
+		const project = projectRoot(location);
+		for (const [id, name] of Object.entries(state.sessionPersonas)) {
+			if (!includeCurrent && id === location.sessionId) continue;
+			if (scope === "session" && id !== location.sessionId) continue;
+			const source = state.sessionSources?.[id];
+			if (id !== location.sessionId && scope === "project" && source?.project && source.project !== project)
+				continue;
+			names.add(name);
+			for (const redirect of state.redirects?.[id] ?? []) {
+				if (redirect.to && (redirect.scope === "global" || redirect.project === project)) names.add(redirect.to);
+			}
+		}
+		return [...names];
 	}
 
 	/** This session's redirects judged at `location`: User ones and its live project's. */
@@ -1105,13 +1134,10 @@ export function createPersonaFeature(
 					if (options?.expectedDefinitions !== undefined) {
 						if (!Bun.deepEquals(before, options.expectedDefinitions))
 							throw new Error("Persona definitions changed; reopen /persona before saving.");
-						if (
-							keepSelection &&
-							previousName &&
-							!Object.hasOwn(before, previousName) &&
-							Object.hasOwn(personas, previousName)
-						)
-							throw new Error(`Persona '${previousName}' is already selected; choose another name.`);
+						for (const name of reservedSelections(state, host, scope, keepSelection)) {
+							if (!Object.hasOwn(before, name) && Object.hasOwn(personas, name))
+								throw new Error(`Persona '${name}' is already selected; choose another name.`);
+						}
 					}
 					const removed = removedNames(before, personas, renames);
 					const override: Override = { scope, personas };

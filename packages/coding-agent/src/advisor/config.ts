@@ -49,6 +49,7 @@ const WATCHDOG_ADVISOR_KEYS = [
 	"instructions",
 	"systemPrompt",
 	"enabled",
+	"parkedCopy",
 	"includeThinking",
 	"scope",
 	"maxNotesPerUpdate",
@@ -110,7 +111,7 @@ export interface DiscoveredAdvisors {
 
 /** Keep the legacy default for empty enabled files, but never synthesize it when every file is off. */
 export function advisorRosterForRuntime(discovered: DiscoveredAdvisors): AdvisorConfig[] | undefined {
-	return discovered.advisors.length > 0 ||
+	return discovered.advisors.some(advisor => advisor.enabled !== false || !advisor.parkedCopy) ||
 		(discovered.files.length > 0 && discovered.files.every(file => file.enabled === false))
 		? discovered.advisors
 		: undefined;
@@ -144,6 +145,7 @@ const advisorEntrySchema = type({
 	"instructions?": "string",
 	"systemPrompt?": "string",
 	"enabled?": "boolean",
+	"parkedCopy?": "boolean",
 	"includeThinking?": "boolean",
 	"maxNotesPerUpdate?": "number",
 	"scope?": sessionScopeSchema,
@@ -215,6 +217,7 @@ function editableAdvisorConfig(entry: AdvisorYamlEntry): AdvisorConfig {
 	if (entry.instructions?.trim()) advisor.instructions = entry.instructions;
 	if (entry.systemPrompt !== undefined) advisor.systemPrompt = entry.systemPrompt;
 	if (entry.enabled !== undefined) advisor.enabled = entry.enabled;
+	if (entry.parkedCopy && entry.enabled === false) advisor.parkedCopy = true;
 	if (entry.includeThinking !== undefined) advisor.includeThinking = entry.includeThinking;
 	if (entry.scope !== undefined) advisor.scope = entry.scope;
 	if (
@@ -470,6 +473,7 @@ export async function discoverAdvisorConfigs(
 						? Math.trunc(entry.maxNotesPerUpdate)
 						: undefined,
 				enabled: entry.enabled,
+				...(entry.parkedCopy && entry.enabled === false ? { parkedCopy: true } : {}),
 				includeThinking: entry.includeThinking,
 				scope: entry.scope,
 				instructions: entryInstructions,
@@ -739,6 +743,7 @@ export function serializeWatchdogConfig(doc: WatchdogConfigDoc): string {
 				appendYamlString(lines, "    ", "systemPrompt", advisor.systemPrompt);
 			}
 			if (advisor.enabled !== undefined) lines.push(`    enabled: ${advisor.enabled}`);
+			if (advisor.parkedCopy && advisor.enabled === false) lines.push("    parkedCopy: true");
 			if (advisor.includeThinking !== undefined) lines.push(`    includeThinking: ${advisor.includeThinking}`);
 			if (
 				typeof advisor.maxNotesPerUpdate === "number" &&
@@ -768,6 +773,7 @@ function watchdogAdvisorValues(advisor: AdvisorConfig): Record<(typeof WATCHDOG_
 		instructions: advisor.instructions?.trim() ? advisor.instructions : undefined,
 		systemPrompt: advisor.systemPrompt,
 		enabled: advisor.enabled,
+		parkedCopy: advisor.enabled === false && advisor.parkedCopy ? true : undefined,
 		includeThinking: advisor.includeThinking,
 		reviewMode: advisor.reviewMode,
 		reviewInterval: advisor.reviewInterval,
@@ -924,6 +930,7 @@ function patchWatchdogDocument(
 		for (const change of changes) {
 			if (change.value === undefined) change.map.delete(advisorField);
 			else change.map.set(advisorField, change.value);
+			if (advisorField === "enabled" && change.value !== false) change.map.delete("parkedCopy");
 		}
 		return document.toString({ lineWidth: 0 });
 	}

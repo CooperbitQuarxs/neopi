@@ -167,6 +167,22 @@ describe("agents hub scoped definitions", () => {
 		f.deps.dispose?.();
 	});
 
+	it("toggles a flow mapping twice without rewriting the Markdown body", async () => {
+		const f = await fixture();
+		const file = path.join(f.projectAgents, "flow.md");
+		const body = "Review changes.\n---\nscopeEnabled: false\n";
+		await Bun.write(file, "---\n{name: flow, description: Review changes}\n---\n" + body);
+		for (const operation of ["disable", "enable"] as const) {
+			const agent = (await f.deps.loadAgents()).find(item => item.filePath === file)!;
+			await f.deps.saveDefinition("project", agent, agent, undefined, operation);
+			expect(await Bun.file(file).text()).toEndWith("---\n" + body);
+			expect((await f.deps.loadAgents()).find(item => item.filePath === file)?.disabled).toBe(
+				operation === "disable",
+			);
+		}
+		f.deps.dispose?.();
+	});
+
 	it("toggles a sidecar-backed definition without changing its Markdown or other metadata", async () => {
 		const f = await fixture();
 		const file = path.join(f.projectAgents, "vault.md");

@@ -1176,6 +1176,7 @@ describe.each(["persona", "personality", "live"] as const)("%s copy to another s
 		});
 		const before = structuredClone(original);
 		const target: PersonaConfigDoc = { entries: [entry("work (copy)")], active: "work", inheritSelection: true };
+		if (variant === "persona") target.reservedSelections = ["work (copy) 3"];
 		const writes: PersonaConfigDoc[] = [];
 		const gate = Promise.withResolvers<string>();
 		const started = Promise.withResolvers<void>();
@@ -1222,7 +1223,7 @@ describe.each(["persona", "personality", "live"] as const)("%s copy to another s
 		expect(writes[0]).toMatchObject({ active: "work", inheritSelection: true });
 		expect(writes[0]?.selectionChanged).toBeUndefined();
 		const copied = writes[0]!.entries[1]!;
-		expect(copied.name).toBe("work (copy) 3");
+		expect(copied.name).toBe(variant === "persona" ? "work (copy) 4" : "work (copy) 3");
 		expect(copied.content).toBe(original.content);
 		for (const key of ["originalName", "builtin", "builtinContent", "editableBuiltin", "definitionScope"])
 			expect(copied).not.toHaveProperty(key);

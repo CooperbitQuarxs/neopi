@@ -261,6 +261,44 @@ describe("ChainConfigOverlayComponent", () => {
 		expect(loaded).toEqual(["session", "project", "user", "project"]);
 	});
 
+	it.each(["user", "session"] as const)("reopens clean %s history from the current roster by name", async scope => {
+		const chain = (name: string, prompt: string) => ({ name, steps: [{ name: "step", prompt }] });
+		const old = makeOverlay(
+			{ chains: [] },
+			{ loadDoc: async () => ({ chains: [chain("First", "old"), chain("Keep", "old")] }) },
+		);
+		old.overlay.requestScope(scope === "user" ? "global" : scope);
+		await old.settled();
+		old.press("\x1b[B");
+		const snapshot = old.overlay.navigationSnapshot();
+		expect(ChainConfigOverlayComponent.historyScope(snapshot, undefined)).toBe(scope);
+		const current = { chains: [chain("Other", "new"), chain("Another", "new"), chain("Keep", "fresh")] };
+		const reopened = makeOverlay(
+			{ chains: [] },
+			{
+				loadDoc: async requested => {
+					expect(requested).toBe(scope);
+					return current;
+				},
+			},
+		);
+		reopened.overlay.restoreNavigation(snapshot);
+		await reopened.settled();
+		expect(reopened.overlay.navigationSnapshot()).toMatchObject({
+			scope,
+			doc: current,
+			content: { selectedValue: "chain:2" },
+		});
+		const removed = makeOverlay({ chains: [] }, { loadDoc: async () => ({ chains: current.chains.slice(0, 2) }) });
+		removed.overlay.restoreNavigation(snapshot);
+		await removed.settled();
+		expect(removed.overlay.navigationSnapshot()).toMatchObject({
+			scope,
+			doc: { chains: current.chains.slice(0, 2) },
+			content: { selectedValue: "chain:0" },
+		});
+	});
+
 	it("refuses to switch scope with unsaved edits", async () => {
 		const harness = makeOverlay({ chains: [] });
 		const { press, retype, loaded, notices } = harness;

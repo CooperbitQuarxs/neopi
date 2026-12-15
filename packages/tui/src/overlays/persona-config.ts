@@ -136,6 +136,7 @@ export interface PersonaConfigDoc {
 	selectionChanged?: true;
 	/** Loaded definitions, checked by the host before replacing a scoped roster. */
 	definitionSnapshot?: unknown;
+	reservedSelections?: readonly string[];
 	/** Opaque snapshot of live definitions for stale-draft detection. */
 	liveDefinitionSnapshot?: unknown;
 	/** Canonical destination loaded by the ordinary Persona editor; kept with draft history. */
@@ -1212,6 +1213,7 @@ export class PersonaConfigOverlayComponent implements Component {
 					throw new Error(t("overlaysModel.personaConfig.definitionsChanged"));
 				const occupied = doc.entries.map(entry => entry.name);
 				if (doc.active) occupied.push(doc.active);
+				occupied.push(...(doc.reservedSelections ?? []));
 				occupied.push(...(host.reservedNames?.() ?? []));
 				copy.name = scopeCopyName(source.name, occupied);
 				const index = doc.entries.push(copy) - 1;
@@ -1805,7 +1807,11 @@ export class PersonaConfigOverlayComponent implements Component {
 		input.onSubmit = value => {
 			const name = value.trim();
 			if (name && name !== entry.name) {
-				if (this.#doc.active === name || this.#cb.copyScope?.reservedNames?.().includes(name)) {
+				if (
+					this.#doc.active === name ||
+					this.#doc.reservedSelections?.includes(name) ||
+					this.#cb.copyScope?.reservedNames?.().includes(name)
+				) {
 					this.#flash(t("overlaysModel.personaConfig.selectionConflict"));
 					return;
 				}

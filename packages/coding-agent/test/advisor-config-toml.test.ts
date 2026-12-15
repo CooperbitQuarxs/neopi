@@ -5,6 +5,7 @@ import * as path from "node:path";
 import { parseSettingsToml } from "@oh-my-pi/pi-utils/settings-toml";
 import {
 	advisorConfigFilePath,
+	advisorRosterForRuntime,
 	type DiscoveredAdvisors,
 	discoverAdvisorConfigs,
 	loadWatchdogConfigFile,
@@ -30,6 +31,32 @@ describe("WATCHDOG.toml sibling", () => {
 		vi.restoreAllMocks();
 		await fs.rm(root, { recursive: true, force: true });
 	});
+
+	it.each(["WATCHDOG.toml", "WATCHDOG.yml"])(
+		"keeps the implicit default until a parked copy is activated in %s",
+		async filename => {
+			const file = path.join(project, filename);
+			await Bun.write(file, "");
+			const doc = await loadWatchdogConfigFile(file);
+			doc.advisors.push({ name: "default (copy)", enabled: false, parkedCopy: true });
+			await saveWatchdogConfigFile(file, doc);
+			const runtime = async () => advisorRosterForRuntime(await discoverAdvisorConfigs(project, agentDir));
+			expect(await runtime()).toBeUndefined();
+			const renamed = await loadWatchdogConfigFile(file);
+			renamed.advisors[0]!.name = "Reviewer";
+			await saveWatchdogConfigFile(file, renamed);
+			expect(await runtime()).toBeUndefined();
+			const active = await loadWatchdogConfigFile(file);
+			delete active.advisors[0]!.enabled;
+			await saveWatchdogConfigFile(file, active, { advisorField: "enabled" });
+			expect(await runtime()).toMatchObject([{ name: "Reviewer" }]);
+			expect(await Bun.file(file).text()).not.toContain("parkedCopy");
+			const disabled = await loadWatchdogConfigFile(file);
+			disabled.advisors[0]!.enabled = false;
+			await saveWatchdogConfigFile(file, disabled);
+			expect(await runtime()).toMatchObject([{ name: "Reviewer", enabled: false }]);
+		},
+	);
 
 	it("replaces both YAML rosters in the same directory", async () => {
 		await Bun.write(path.join(project, "WATCHDOG.yml"), "advisors:\n  - name: FromYml\n");

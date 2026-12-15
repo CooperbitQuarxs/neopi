@@ -122,7 +122,9 @@ Invalid TOML fails closed. It is reported like invalid YAML for that file, and t
 
 A frontmatter sidecar that is invalid, unreadable, or shared by both `X.md` and `X.mdc` skips that file with a warning instead of using its YAML fence. Saves from the agents hub, `npi agents unpack --force` and managed skills write metadata to an existing sidecar and only the body to the markdown file.
 
-Prompt chains are TOML-only. Startup imports older chain rosters into `CHAINS.toml` in their owning directory. The editor can create this file, including under the current session’s artifacts.
+Prompt chains are TOML-only. Startup imports older chain rosters into `CHAINS.toml` in their owning directory. A failed import leaves that source untouched for retry after repair, without blocking other imports or startup. The editor can create this file, including under the current session’s artifacts.
+
+Copying an advisor to another scope saves it disabled. If the implicit default was running, it stays active until you enable the copy or configure an explicit roster. Disabling an advisor after enabling it does not restore the implicit default.
 
 For `WATCHDOG.toml` and `CHAINS.toml`, an editor save rewrites only an edited `advisors` or `chains` list, as `[[advisors]]` or `[[chains]]` tables at the end of the file; comments inside that list are not kept, while other keys and comments keep their bytes. An editor never recreates a TOML roster that was deleted while it was open.
 

@@ -98,6 +98,8 @@ export interface AdvisorConfig {
 	systemPrompt?: string;
 	/** Defaults to true; false retains the advisor in the roster and status displays without building its runtime. */
 	enabled?: boolean;
+	/** A disabled cross-scope copy does not replace an implicit default until first enabled. */
+	parkedCopy?: boolean;
 	/** Include the primary assistant's reasoning in this advisor's updates; defaults to true. */
 	includeThinking?: boolean;
 	/** Maximum non-blocker notes per advisor prompt update (default 4); blockers are exempt. */
@@ -111,6 +113,11 @@ export interface AdvisorConfig {
 
 /** The exact storage layer of an advisor roster. */
 export type AdvisorConfigScope = "project" | "project-omp" | "user" | "session";
+
+export function fileViewScope(scope: AdvisorConfigScope) {
+	if (scope === "user") return "global";
+	return scope === "project-omp" ? "project" : scope;
+}
 
 /** Editable raw contents of one `WATCHDOG.yml`, without cross-level merging or `@import` expansion, for exact round trips. */
 export interface WatchdogConfigDoc {
@@ -1906,6 +1913,7 @@ export class AdvisorConfigOverlayComponent implements Component {
 					return;
 				}
 				advisor.enabled = advisor.enabled === false ? undefined : false;
+				delete advisor.parkedCopy;
 				this.#dirty = true;
 				this.#showList(value);
 				return;
@@ -2228,6 +2236,7 @@ export class AdvisorConfigOverlayComponent implements Component {
 			case "toggleEnabled": {
 				const a = this.#doc.advisors[index];
 				a.enabled = a.enabled === false ? undefined : false;
+				delete a.parkedCopy;
 				this.#dirty = true;
 				this.#showDetail(index);
 				return;
@@ -2285,7 +2294,9 @@ export class AdvisorConfigOverlayComponent implements Component {
 		const sources = await this.#cb.getSources?.();
 		if (!sources || revision !== this.#viewRevision || this.#dirty) return;
 		const targets = sources
-			.filter(source => source.path !== this.#deps.filePath)
+			.filter(
+				source => source.path !== this.#deps.filePath && fileViewScope(source.scope) !== fileViewScope(this.#scope),
+			)
 			.map(source => ({ value: source.path, label: source.scope, description: shortenPath(source.path) }));
 		const list = new CopyScopePicker<() => void>({
 			targets,

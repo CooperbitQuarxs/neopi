@@ -197,19 +197,65 @@ describe("CHAINS.toml sibling", () => {
 		expect((await discoverChains(project, agentDir)).chains).toEqual([]);
 	});
 
-	it("preflights every owner without replacing broken TOML or dropping a malformed chain", async () => {
+	it("continues other owners without replacing broken TOML or dropping a malformed chain", async () => {
 		const yaml = "chains:\n  - name: a\n    steps: [{ name: s, prompt: ok }]\n";
 		await Bun.write(path.join(agentDir, "CHAINS.yml"), yaml);
 		await Bun.write(path.join(project, "CHAINS.yml"), "chains: [{name: broken}]");
-		await expect(migrateChains(project, agentDir)).rejects.toThrow("no valid steps");
-		expect(await Bun.file(path.join(agentDir, "CHAINS.toml")).exists()).toBe(false);
+		expect(await migrateChains(project, agentDir)).toContain("no valid steps");
+		expect(await Bun.file(path.join(agentDir, "CHAINS.toml")).exists()).toBe(true);
+		expect(await Bun.file(path.join(project, "CHAINS.toml.imported")).exists()).toBe(false);
 		await Bun.write(path.join(project, "CHAINS.yml"), yaml);
 		const file = path.join(project, "CHAINS.toml");
 		await Bun.write(file, "chains = [\n");
-		await expect(migrateChains(project, agentDir)).rejects.toThrow();
+		expect(await migrateChains(project, agentDir)).toContain("import failed");
 		await expect(saveChainsConfigFile(file, { chains: [] })).rejects.toThrow();
 		expect(await Bun.file(file).text()).toBe("chains = [\n");
 		expect(await Bun.file(`${file}.imported`).exists()).toBe(false);
+	});
+
+	it("keeps the last legacy definition selected and preserves the shadowed steps", async () => {
+		await Bun.write(
+			path.join(project, "CHAINS.yml"),
+			"chains:\n  - name: Polish\n    steps: [{name: s, prompt: old}]\n  - name: Polish\n    steps: [{name: s, prompt: active}]\n",
+		);
+		await migrateChains(project, agentDir);
+		const { chains } = await discoverChains(project, agentDir);
+		expect(chains.find(c => c.name === "Polish")?.steps[0]?.prompt).toBe("active");
+		expect(chains.find(c => c.name === "Polish (migrated)")?.steps[0]?.prompt).toBe("old");
+	});
+
+	it("saves a repaired tool list or removed chain but never drops invisible rows", async () => {
+		const file = path.join(project, "CHAINS.toml");
+		const source =
+			'future = 1\n[[chains]]\nname = "Fix"\nsteps = [{ name = "s", prompt = "p", tools = ["read", "unknown"] }]\n[[chains]]\nname = "Keep"\nsteps = [{name = "k", prompt = "keep", extra = 7}]\n';
+		await Bun.write(file, source);
+		const editor = chainEditorFiles(
+			{ agentDir, projectDir: project },
+			() => {},
+			async () => {},
+			() => "",
+		);
+		const draft = await editor.loadDoc("project");
+		expect(draft.warnings?.[0]).toContain("unknown tool");
+		await expect(editor.save("project", draft)).rejects.toThrow("unknown tool");
+		expect(await Bun.file(file).text()).toBe(source);
+		draft.chains[0]!.steps[0]!.tools = ["read"];
+		await editor.save("project", draft);
+		expect(draft.warnings).toBeUndefined();
+		await Bun.write(file, source);
+		const removed = await editor.loadDoc("project");
+		removed.chains.shift();
+		await editor.save("project", removed);
+		expect(parseSettingsToml(await Bun.file(file).text())).toMatchObject({
+			future: 1,
+			chains: [{ name: "Keep", steps: [{ extra: 7 }] }],
+		});
+		const hidden = source + '[[chains]]\nname="broken"\n';
+		await Bun.write(file, hidden);
+		const unsafe = await editor.loadDoc("project");
+		unsafe.chains.shift();
+		await expect(editor.save("project", unsafe)).rejects.toThrow("no valid steps");
+		expect(await Bun.file(file).text()).toBe(hidden);
 	});
 
 	it("materializes the owned transcript and resolves the latest Session roster after a move", async () => {

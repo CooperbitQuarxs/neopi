@@ -26,7 +26,9 @@ function stringField(value: unknown): string | undefined {
 	return typeof value === "string" && value.trim() ? value : undefined;
 }
 
-function parseTools(value: unknown, where: string, warnings: string[]): string[] | undefined {
+type ParseMode = "runtime" | "editor" | "preflight";
+
+function parseTools(value: unknown, where: string, warnings: string[], mode: ParseMode): string[] | undefined {
 	if (value === undefined || value === null) return undefined;
 	if (!Array.isArray(value)) {
 		warnings.push(`${where}: tools must be a list — ignored`);
@@ -36,13 +38,16 @@ function parseTools(value: unknown, where: string, warnings: string[]): string[]
 	const names = normalizeToolNames(value.filter((item): item is string => typeof item === "string"));
 	const known = names.filter(name => {
 		if (KNOWN_TOOL_NAMES.has(name)) return true;
-		warnings.push(`${where}: unknown tool "${name}" — dropped`);
+		// Unknown names survive editor load. Only the proposed roster must resolve them.
+		if (mode !== "preflight")
+			warnings.push(`${where}: unknown tool "${name}"${mode === "runtime" ? " — dropped" : ""}`);
 		return false;
 	});
-	return known.length > 0 ? known : undefined;
+	const tools = mode === "editor" ? names : known;
+	return tools.length > 0 ? tools : undefined;
 }
 
-function parseStep(raw: unknown, where: string, warnings: string[]): ChainStep | undefined {
+function parseStep(raw: unknown, where: string, warnings: string[], mode: ParseMode): ChainStep | undefined {
 	if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
 		warnings.push(`${where}: expected a mapping — step dropped`);
 		return undefined;
@@ -68,7 +73,7 @@ function parseStep(raw: unknown, where: string, warnings: string[]): ChainStep |
 	if (enabled === false) step.enabled = false;
 	const model = stringField(rawModel)?.trim();
 	if (model) step.model = model;
-	const tools = parseTools(rawTools, `${where} (${name})`, warnings);
+	const tools = parseTools(rawTools, `${where} (${name})`, warnings, mode);
 	if (tools) step.tools = tools;
 	if (context === true) step.context = true;
 	// Presence, not content: an explicitly empty override replaces the bundled prompt with none.
@@ -77,7 +82,7 @@ function parseStep(raw: unknown, where: string, warnings: string[]): ChainStep |
 }
 
 /** Validate one mapping entry by entry, keeping every valid chain for runtime discovery. */
-function parseChainsDoc(doc: Record<string, unknown>, filePath: string): ChainsConfigDoc {
+function parseChainsDoc(doc: Record<string, unknown>, filePath: string, mode: ParseMode = "runtime"): ChainsConfigDoc {
 	const warnings: string[] = [];
 	const chains: ChainConfig[] = [];
 	const rawChains = doc.chains ?? [];
@@ -98,7 +103,7 @@ function parseChainsDoc(doc: Record<string, unknown>, filePath: string): ChainsC
 		}
 		const rawSteps = Array.isArray(entry.steps) ? entry.steps : [];
 		const steps = rawSteps
-			.map((step, stepIndex) => parseStep(step, `${where}.steps[${stepIndex}]`, warnings))
+			.map((step, stepIndex) => parseStep(step, `${where}.steps[${stepIndex}]`, warnings, mode))
 			.filter((step): step is ChainStep => step !== undefined);
 		if (steps.length === 0) {
 			warnings.push(`${where} (${name}): no valid steps — chain dropped`);
@@ -114,9 +119,9 @@ function parseChainsDoc(doc: Record<string, unknown>, filePath: string): ChainsC
 	return warnings.length > 0 ? { chains, warnings } : { chains };
 }
 
-function parseChainsText(text: string, filePath: string): ChainsConfigDoc {
+function parseChainsText(text: string, filePath: string, mode: ParseMode = "runtime"): ChainsConfigDoc {
 	try {
-		return parseChainsDoc(parseSettingsToml(text), filePath);
+		return parseChainsDoc(parseSettingsToml(text), filePath, mode);
 	} catch (err) {
 		return { chains: [], warnings: [`${filePath}: failed to parse TOML (${String(err)})`] };
 	}
@@ -215,7 +220,7 @@ export async function chainProjectDirectory(cwd: string, agentDir: string, fallb
 export async function loadChainsConfigFile(file: string): Promise<ChainsConfigDoc> {
 	if (path.basename(file) !== CHAINS_FILE_NAME) throw new Error(`Expected ${CHAINS_FILE_NAME}: ${file}`);
 	const source = await readFile(file);
-	return source === undefined ? { chains: [] } : parseChainsText(source, file);
+	return source === undefined ? { chains: [] } : parseChainsText(source, file, "editor");
 }
 
 function chainsTomlValue(doc: ChainsConfigDoc): Record<string, unknown>[] {
@@ -246,7 +251,6 @@ export async function saveChainsConfigFile(
 	assertTarget?: () => void,
 ): Promise<void> {
 	if (path.basename(file) !== CHAINS_FILE_NAME) throw new Error(`Expected ${CHAINS_FILE_NAME}: ${file}`);
-	if (doc.warnings?.length) throw new Error(doc.warnings.join("; "));
 	await fs.mkdir(path.dirname(file), { recursive: true });
 	await withFileLock(file, async () => {
 		if (revision && (await realTarget(file)) !== revision.file) throw new Error(`Chain file redirected: ${file}`);
@@ -254,7 +258,9 @@ export async function saveChainsConfigFile(
 		if (revision && (file !== revision.file || source !== revision.source))
 			throw new Error(`${file} changed; reopen /chain configure before saving.`);
 		const current = source === undefined ? {} : parseSettingsToml(source);
-		const problems = parseChainsDoc(current, file).warnings;
+		// Never replace data the editor could not display. Unknown tool names, however,
+		// remain visible in the editable step and are validated against the proposed roster below.
+		const problems = parseChainsDoc(current, file, "preflight").warnings;
 		if (problems?.length) throw new Error(problems.join("; "));
 		const next = Object.fromEntries(Object.entries(current).filter(([key]) => key !== "chains"));
 		if (doc.chains.length) {
@@ -270,6 +276,7 @@ export async function saveChainsConfigFile(
 			if (source !== undefined) await fs.unlink(file);
 		} else await writeFileAtomically(file, output, { noReplace: source === undefined });
 		if (revision) revision.source = output;
+		delete doc.warnings;
 	});
 }
 
@@ -311,7 +318,7 @@ export function chainEditorFiles(
 			const target = await checkOwner(file, root);
 			const source = await readFile(target);
 			pin(scope, target, source);
-			return source === undefined ? { chains: [] } : parseChainsText(source, target);
+			return source === undefined ? { chains: [] } : parseChainsText(source, target, "editor");
 		},
 		async save(scope: ChainConfigScope, doc: ChainsConfigDoc): Promise<void> {
 			assertTarget();
@@ -350,14 +357,17 @@ interface ChainImport {
 const IMPORTED = "chains-v1\n";
 
 /** A completion record survives intentional deletion of the last chain or the entire TOML file. */
-async function planImport(file: string): Promise<ChainImport | undefined> {
+async function planImport(file: string, filenames: readonly string[]): Promise<ChainImport | undefined> {
 	const marker = await readFile(`${file}.imported`, true);
 	if (marker === IMPORTED) return;
 	if (marker !== undefined) throw new Error(`Unexpected chain import record: ${file}.imported`);
 	const directory = path.dirname(file);
 	const inputs: Record<string, unknown>[] = [];
-	for (const filename of ["CHAINS.yml", "CHAINS.yaml"]) {
+	for (const filename of filenames) {
 		const legacy = path.join(directory, filename);
+		const completed = await readFile(`${legacy}.imported`, true);
+		if (completed === IMPORTED) continue;
+		if (completed !== undefined) throw new Error(`Unexpected chain import record: ${legacy}.imported`);
 		const yaml = await readFile(legacy, true);
 		if (yaml === undefined) continue;
 		try {
@@ -382,6 +392,11 @@ async function planImport(file: string): Promise<ChainImport | undefined> {
 	const byName = new Map(rows.map(row => [String(row.name).trim(), row]));
 	const renamed: string[] = [];
 	const next = { ...current };
+	// Last declaration wins in discovery. Process winners first without reordering unrelated names.
+	const winners = new Map<string, Record<string, unknown>>();
+	for (const list of lists.slice(1)) for (const entry of list) winners.set(String(entry.name).trim(), entry);
+	const ordered: Record<string, unknown>[] = [];
+	const deferred: Record<string, unknown>[] = [];
 	for (const [index, input] of inputs.entries()) {
 		for (const [key, value] of Object.entries(input)) {
 			if (key === "chains") continue;
@@ -390,21 +405,26 @@ async function planImport(file: string): Promise<ChainImport | undefined> {
 		}
 		for (const entry of lists[index + 1]!) {
 			const name = String(entry.name).trim();
-			let candidate = name;
-			let number = 1;
-			// Replay after publication but before completion finds the identical entry in its assigned slot.
-			while (byName.has(candidate) || (candidate !== name && reserved.has(candidate))) {
-				const existing = byName.get(candidate);
-				if (existing && isDeepStrictEqual(existing, { ...entry, name: candidate })) break;
-				candidate = `${name} (migrated)${number === 1 ? "" : ` ${number}`}`;
-				number++;
-			}
-			if (byName.has(candidate)) continue;
-			if (candidate !== name) renamed.push(candidate);
-			const row = { ...entry, name: candidate };
-			rows.push(row);
-			byName.set(candidate, row);
+			if (!byName.has(name) && winners.get(name) !== entry) deferred.push(entry);
+			else ordered.push(entry);
 		}
+	}
+	for (const entry of [...ordered, ...deferred]) {
+		const name = String(entry.name).trim();
+		let candidate = name;
+		let number = 1;
+		// Replay after publication but before completion finds the identical entry in its assigned slot.
+		while (byName.has(candidate) || (candidate !== name && reserved.has(candidate))) {
+			const existing = byName.get(candidate);
+			if (existing && isDeepStrictEqual(existing, { ...entry, name: candidate })) break;
+			candidate = `${name} (migrated)${number === 1 ? "" : ` ${number}`}`;
+			number++;
+		}
+		if (byName.has(candidate)) continue;
+		if (candidate !== name) renamed.push(candidate);
+		const row = { ...entry, name: candidate };
+		rows.push(row);
+		byName.set(candidate, row);
 	}
 	if (rows.length) next.chains = rows;
 	const content = patchRosterToml(source ?? "", next, "chains");
@@ -412,25 +432,49 @@ async function planImport(file: string): Promise<ChainImport | undefined> {
 	return { file: target, source, content, count: rows.length - lists[0]!.length, renamed };
 }
 
-/** Startup only. Preflight all owners before publishing; concurrent startups serialize on each editor lock. */
+/** Startup only. Each owner serializes with editor writes. A bad sibling cannot strand other imports. */
 export async function migrateChains(cwd: string, agentDir: string): Promise<string | undefined> {
-	const plans: ChainImport[] = [];
-	for (const { path: file } of orderedConfigCandidatePaths(cwd, agentDir, [CHAINS_FILE_NAME])) {
-		const plan = await planImport(file);
-		if (plan) plans.push(plan);
-	}
 	const notices: string[] = [];
-	for (const { file, source, content, count, renamed } of plans) {
-		await withFileLock(file, async () => {
-			if ((await checkOwner(file)) !== file) throw new Error(`Chain import directory changed: ${file}`);
-			const current = await planImport(file);
+	const failures: string[] = [];
+	const siblings = ["CHAINS.yml", "CHAINS.yaml"];
+	async function publish(file: string, filenames: string[], plan: ChainImport) {
+		const { file: target, source, content, count, renamed } = plan;
+		await withFileLock(target, async () => {
+			if ((await checkOwner(file)) !== target) throw new Error(`Chain import directory changed: ${file}`);
+			const current = await planImport(file, filenames);
 			if (!current) return;
 			if (current.source !== source || current.content !== content)
 				throw new Error(`${file} changed during chain migration. Restart to retry.`);
-			if (content !== source) await writeFileAtomically(file, content, { noReplace: source === undefined });
-			await writeFileAtomically(`${file}.imported`, IMPORTED, { noReplace: true });
-			notices.push(`${file}: ${count} imported${renamed.length ? ` (renamed: ${renamed.join(", ")})` : ""}`);
+			if (content !== source) await writeFileAtomically(target, content, { noReplace: source === undefined });
+			const marker = filenames.length === 1 ? path.join(path.dirname(target), filenames[0]!) : target;
+			await writeFileAtomically(`${marker}.imported`, IMPORTED, { noReplace: true });
+			notices.push(`${target}: ${count} imported${renamed.length ? ` (renamed: ${renamed.join(", ")})` : ""}`);
 		});
 	}
+	for (const { path: file } of orderedConfigCandidatePaths(cwd, agentDir, [CHAINS_FILE_NAME])) {
+		let plan: ChainImport | undefined;
+		try {
+			plan = await planImport(file, siblings);
+		} catch {
+			// Isolate a malformed source. Record only siblings actually published, even if the TOML is later deleted.
+			for (const filename of siblings) {
+				try {
+					const single = await planImport(file, [filename]);
+					if (single) await publish(file, [filename], single);
+				} catch (error) {
+					failures.push(`${path.join(path.dirname(file), filename)}: ${String(error)}`);
+				}
+			}
+			continue;
+		}
+		if (!plan) continue;
+		try {
+			await publish(file, siblings, plan);
+		} catch (error) {
+			failures.push(`${file}: ${String(error)}`);
+		}
+	}
+	if (failures.length)
+		notices.push(`Prompt chain import failed; repair the source and restart: ${failures.join("; ")}`);
 	return notices.length ? `Prompt chains: ${notices.join("; ")}` : undefined;
 }
