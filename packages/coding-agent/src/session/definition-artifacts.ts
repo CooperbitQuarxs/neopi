@@ -6,10 +6,13 @@ import {
 	getSessionsDir,
 	isEnoent,
 	isEnotdir,
+	isRecord,
 	resolveEquivalentPath,
 	withFileLock,
 } from "@oh-my-pi/pi-utils";
-import { LEGACY_PERSONA_STATE_FILE, PERSONA_STATE_FILE, validatePersonaState } from "../neopi/persona-state";
+import { overlaySettingsToml, parseSettingsToml } from "@oh-my-pi/pi-utils/settings-toml";
+import { YAML } from "bun";
+import { PERSONA_STATE_FILE, validatePersonaState } from "../neopi/persona-state";
 import { readSessionHeaderIdSync } from "./session-header-id";
 import { readSessionHeaderId } from "./session-loader";
 import { artifactsDirectoryFor } from "./session-paths";
@@ -120,18 +123,37 @@ function isOwnedAgentDefinition(file: string, ownRoot: string, sessionsRoot: str
 /** The root is the canonical, owned artifact directory (or its verified prospective path). */
 export function sessionPersonaFiles(root: string) {
 	const destination = path.join(root, PERSONA_STATE_FILE);
-	const legacy = path.join(root, LEGACY_PERSONA_STATE_FILE);
-	const currentStat = syncFs.lstatSync(destination, { throwIfNoEntry: false });
-	const legacyStat = syncFs.lstatSync(legacy, { throwIfNoEntry: false });
-	for (const stat of [
-		currentStat,
-		legacyStat,
-		syncFs.lstatSync(`${destination}.bak`, { throwIfNoEntry: false }),
-		syncFs.lstatSync(`${legacy}.bak`, { throwIfNoEntry: false }),
-	]) {
+	for (const file of [destination, `${destination}.bak`]) {
+		const stat = syncFs.lstatSync(file, { throwIfNoEntry: false });
 		if (stat && !stat.isFile()) return undefined;
 	}
-	return !currentStat && legacyStat ? { destination, source: legacy, legacy } : { destination, source: destination };
+	return { destination };
+}
+
+/** Layer-owned definitions count even when no selection is active. Ignore foreign sidecar links. */
+function hasSettingsDefinitions(root: string): boolean {
+	const read = (name: string) => {
+		const file = path.join(root, name);
+		return syncFs.lstatSync(file, { throwIfNoEntry: false })?.isFile()
+			? syncFs.readFileSync(file, "utf8")
+			: undefined;
+	};
+	const yaml = read("settings.yml");
+	const toml = read("settings.toml");
+	if (yaml === undefined && toml === undefined) return false;
+	const parsed: unknown = yaml === undefined ? {} : YAML.parse(yaml);
+	const settings = overlaySettingsToml(
+		isRecord(parsed) ? parsed : {},
+		toml === undefined ? {} : parseSettingsToml(toml),
+	);
+	if (isRecord(settings.customPersonalities) && Object.keys(settings.customPersonalities).length) return true;
+	const live = isRecord(settings.live) && settings.live.personaDefinitions;
+	return (
+		isRecord(live) &&
+		(live.codex !== undefined ||
+			live.defaultIngest !== undefined ||
+			(isRecord(live.personas) && Object.keys(live.personas).length > 0))
+	);
 }
 
 /** Explicit definitions count as content for resume. */
@@ -173,10 +195,11 @@ export function hasSessionDefinitions(sessionFile: string): boolean {
 	} catch (error) {
 		if (!isAbsent(error) && (error as NodeJS.ErrnoException).code !== "ELOOP") throw error;
 	}
+	if (hasSettingsDefinitions(root)) return true;
 	const files = sessionPersonaFiles(root);
 	if (!files) return false;
 	try {
-		const state = validatePersonaState(JSON.parse(syncFs.readFileSync(files.source, "utf8")));
+		const state = validatePersonaState(JSON.parse(syncFs.readFileSync(files.destination, "utf8")));
 		return Object.keys(state.personas).length > 0;
 	} catch (error) {
 		if (isAbsent(error)) return false;

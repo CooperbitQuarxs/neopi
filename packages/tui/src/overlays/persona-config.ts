@@ -124,8 +124,10 @@ export interface PersonaConfigDoc {
 	active?: string;
 	/** The active value previews inheritance; do not write it back when saving definitions. */
 	inheritSelection?: true;
-	/** Only an explicit ordinary Persona selection (including Off) is persisted as a new selection. */
+	/** Only an explicit selection is persisted when saving definitions. */
 	selectionChanged?: true;
+	/** Opaque snapshot of live definitions for stale-draft detection. */
+	liveDefinitionSnapshot?: unknown;
 	/** Canonical destination loaded by the ordinary Persona editor; kept with draft history. */
 	storeDestination?: string | null;
 }
@@ -180,7 +182,7 @@ export interface PersonaConfigDeps {
 	generation?: PersonaGenerationDeps;
 }
 
-const NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+const NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*(?: \((?:migrated|copy)\)(?: [0-9]+)?)*$/;
 const PREVIEW_WIDTH = 60;
 
 function previewLineOrNone(text: string | undefined): string {
@@ -942,7 +944,7 @@ export class PersonaConfigOverlayComponent implements Component {
 				: wasActive || (entry.builtin && !entry.editableBuiltin)
 					? undefined
 					: entry.name;
-		if (this.#deps.variant === "persona") this.#doc.selectionChanged = true;
+		if (this.#deps.variant !== "personality") this.#doc.selectionChanged = true;
 		this.#dirty = true;
 	}
 
@@ -1201,7 +1203,11 @@ export class PersonaConfigOverlayComponent implements Component {
 			void this.#cb.inherit().then(
 				({ active, message }) => {
 					this.#saving = false;
-					this.#doc.active = this.#doc.entries.some(entry => entry.name === active) ? active : undefined;
+					this.#doc.active =
+						this.#deps.variant === "live" || this.#doc.entries.some(entry => entry.name === active)
+							? active
+							: undefined;
+					delete this.#doc.selectionChanged;
 					this.#doc.inheritSelection = true;
 					this.#showList(value);
 					this.#flash(message, "success");
@@ -1292,6 +1298,8 @@ export class PersonaConfigOverlayComponent implements Component {
 				path: sourceEntry?.path ?? "",
 				literal: sourceEntry?.literal ?? "",
 				inheritToTasks: sourceEntry?.inheritToTasks ?? false,
+				liveModel: sourceEntry?.liveModel,
+				liveVoice: sourceEntry?.liveVoice,
 				sources: sourceEntry ? structuredClone(sourceEntry.sources) : fresh?.fields,
 				sourcesRaw: structuredClone(sourceEntry ? sourceEntry.sourcesRaw : fresh?.raw),
 			});
@@ -1304,7 +1312,7 @@ export class PersonaConfigOverlayComponent implements Component {
 
 	#temporaryPersonaScope(): boolean {
 		return (
-			this.#deps.variant === "persona" &&
+			this.#deps.variant !== "personality" &&
 			this.#cb.temporarySession === true &&
 			this.#cb.editingScope?.() === "session"
 		);
@@ -1312,13 +1320,16 @@ export class PersonaConfigOverlayComponent implements Component {
 
 	/** Where Save will write the generated draft; the destination is fixed while the panel is mounted. */
 	#destination(): string {
+		if (this.#temporaryPersonaScope()) return t("overlaysModel.advisorScopes.volatileSessionSettings");
 		if (this.#deps.variant === "persona") {
-			if (this.#temporaryPersonaScope()) return t("overlaysModel.advisorScopes.volatileSessionSettings");
 			return t("overlaysModel.personaConfig.destinationPersona", {
 				scope: scopeLabel(this.#cb.editingScope?.() ?? "global"),
 			});
 		}
-		if (this.#deps.variant === "live") return t("overlaysModel.personaConfig.destinationLive");
+		if (this.#deps.variant === "live")
+			return t("overlaysModel.personaConfig.destinationLive", {
+				scope: scopeLabel(this.#cb.editingScope?.() ?? "global"),
+			});
 		return t("overlaysModel.personaConfig.destinationPersonality", {
 			scope: scopeLabel(this.#cb.editingScope?.() ?? "project"),
 		});
@@ -1724,7 +1735,10 @@ export class PersonaConfigOverlayComponent implements Component {
 					this.#flash(t("overlaysModel.personaConfig.invalidNamedEntry", { name }));
 					return;
 				}
-				if (this.#isActive(entry)) this.#doc.active = this.#doc.inheritSelection ? undefined : name;
+				if (this.#isActive(entry) && !this.#doc.inheritSelection) {
+					this.#doc.active = name;
+					if (this.#deps.variant === "live") this.#doc.selectionChanged = true;
+				}
 				entry.name = name;
 				this.#dirty = true;
 			}

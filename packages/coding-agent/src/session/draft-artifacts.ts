@@ -33,6 +33,13 @@ export function removeDisposableDraftArtifacts(artifactsDir: string): boolean {
 		if (entry.name === "agents" && entry.isDirectory() && fs.readdirSync(target).length === 0) continue;
 		if (!entry.isFile()) return false;
 		if (entry.name === DRAFT_ONLY_SESSION_MARKER && fs.lstatSync(target).size === 0) continue;
+		// Settings writes an empty YAML mapping when the last session override is cleared.
+		if (
+			entry.name === "settings.yml" &&
+			fs.lstatSync(target).nlink === 1 &&
+			fs.readFileSync(target, "utf8").trim() === "{}"
+		)
+			continue;
 		if (entry.name === PERSONA_STATE_FILE && isDisposablePersonaStore(target, false)) continue;
 		if (
 			entry.name === PERSONA_BACKUP_FILE &&

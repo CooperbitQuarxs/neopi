@@ -1295,6 +1295,10 @@ The number falls when you view a room or DM; reading a message in Traffic does n
 
 ### Interaction
 
+Persona migration records each legacy source beside its destination in `neopi-persona.json.migration.json`. Keep this file with the store: profiles sharing a project or session use it to avoid importing deleted entries again. Invalid legacy Live names receive a generated name; the migration notice identifies the original file and name.
+
+If another editor changes Live personas before your User or Project save completes, reopen the editor and reapply your changes. A conflicting definition save does not change the active selection.
+
 | Key                    | Type    | Default         | Values                                                                                                  |
 | ---------------------- | ------- | --------------- | ------------------------------------------------------------------------------------------------------- |
 | `steeringMode`         | enum    | `one-at-a-time` | `all`, `one-at-a-time`. How queued steering messages are delivered.                                     |
@@ -1351,9 +1355,10 @@ For a process crash or power loss between the Windows renames, the independent
 can restore a verified old image or finish a verified new image without
 starting NeoPi. Run
 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\npi.exe.recover.ps1`.
-If the target is absent, manual emergency recovery is
-`Rename-Item -LiteralPath .\npi.exe.old -NewName npi.exe`.
-Keep the journal and recovery images if recovery reports an error.
+Do not manually rename `.old` into place: it may not read the current definition
+layout. Keep the journal and recovery images if recovery reports an error.
+When only the verified new image meets the layout floor, restart NeoPi after
+recovery to finish retaining the old image outside the active journal.
 Real Windows loader/filesystem behavior remains **unverified** until the
 prerelease Windows check; injected-failure/termination checks do not replace it.
 

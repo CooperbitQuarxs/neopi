@@ -55,12 +55,22 @@ Before extension discovery, startup runs a one-time migration in the active agen
 | Command | State file (agent dir) |
 | --- | --- |
 | `/persona` | `neopi-persona.json` in the chosen configuration scope |
-| `/live configure` | `neopi-live-personas.json` (selection: `live.persona` setting) |
+| `/live configure` | `live.personaDefinitions` and `live.persona` in the chosen settings layer |
 | `/loadout` | `neopi-loadout.json` |
 | `/repl`, `/kernel` | none (per TUI session) |
 | `/notice <text>` | current session transcript |
 
-Each store is schema-v1 JSON written atomically with a `.bak` of the previous file. A missing `neopi-*` file falls back to the pre-rename `omomp-*` file.
+Persona and loadout JSON writes are atomic and keep a `.bak` of the previous file. Loadouts still recognize the old file name.
+
+At startup NeoPi imports old Persona stores into the owning User, Project or Session directory and moves shared live personas into User settings. Session imports happen before resume discovery, including `--session-dir`. Project imports run when the project is first opened, including through ACP, `/move` or resume. Missing or unsafe Markdown prompts appear with `repair required:` in `/persona`; replace the marked path with a valid file in the owning scope or switch to inline instructions. Until then, previews, copies that read the file and prompt application cannot use it. Existing definitions win their names; imported collisions receive ` (migrated)` with a number if needed. Quote a numeric clone target to distinguish it from the suffix, e.g. `/persona clone iris (migrated) "2"`. The originals and older archives are not used as ongoing configuration. Back up your agent directory, project configuration and session artifacts before upgrading.
+
+The agent directory records the minimum definition layout in `definition-layout-version`. The release updater, source installer and installed nightly rollback helper require support for the highest layout used by the default profile, named profiles and the selected agent directory, even if the package version is identical. First publication and the final check and binary swap are mutually exclusive. Contenders wait briefly; retry if the other operation outlasts the wait.
+
+Recovery checks both the configuration root and agent directory recorded by the updater and those in use at recovery time. If an interrupted update cannot safely restore the original reader, recovery keeps a verified compatible replacement and moves the journal and original to a `.retained-update-…` directory beside the executable. Launches and forward updates can then continue. Without a verified compatible replacement, recovery stops and preserves the files. Do not bypass the check by manually restoring an older executable.
+
+Before first publication NeoPi checks for active updater locks and pending legacy swaps beside the running executable and `NPI_DEST`, and beside both `npi` and `npi.exe` in `~/.local/bin`, `~/.local/lib/npi-nightly`, `PI_INSTALL_DIR` and `LOCALAPPDATA/omp`. Wait for running updates to finish. Run `npi update` for each interrupted installation before migrating, including installations elsewhere that NeoPi cannot discover. If the Windows executable is missing, use that installation's recovery helper before migrating.
+
+**Do not update from old builds or run old recovery helpers after migration.** They do not honor the layout lock. The scan cannot prevent an old updater from starting afterward.
 
 ### Personas
 
@@ -68,7 +78,7 @@ Each store is schema-v1 JSON written atomically with a `.bak` of the previous fi
 
 Only definitions owned by the selected scope are listed; use `y`, switch scope, then use `p` to copy a definition. A file-backed definition copied to another scope becomes inline text so the copy keeps its original instructions. Each layer has its own `neopi-persona.json`: the user agent directory, the project's `.omp` directory, or the session's own artifacts directory. Saving a Session persona before the first turn creates its transcript first. Relative file sources resolve in that layer's directory. A session configured not to save a transcript can keep inline Session definitions in memory but has no directory for file sources. A same-name definition resolves Session, then Project, then User.
 
-User and Project personas may share a store, including through links to dotfiles. Browsing leaves legacy `omomp-persona.json` files in place. The first shared-store write archives the originals as `.migrated` files (with numeric suffixes when needed), keeps file definitions tied to their original directories, and reports any names where the User version won. A broken legacy file source stays editable and only affects turns that select that persona; NeoPi falls back to the normal prompt with a warning. If a store link is repointed while an editor is open, reopen the editor before saving. Session Persona stores and backups must be regular files in that conversation's own artifacts directory. No scope can read or edit another conversation's private artifacts.
+User and Project personas may share a store, including through links to dotfiles. If a store link is repointed while an editor is open, reopen the editor before saving. Session Persona stores and backups must be regular files in that conversation's own artifacts directory. No scope can read or edit another conversation's private artifacts.
 
 Enter edits, Space selects a persona for the current session (again to turn it off), Delete twice removes the highlighted definition, `s` saves, and Esc closes (confirming unsaved changes). A definition-only save leaves the selection alone; seeing the active name in the editor isn't a new selection. A persona has a mode (replace, prepend, append, or literal-substitute), inline text or a file source, and an inherit-to-tasks flag.
 
@@ -76,7 +86,7 @@ When a User or Project persona is renamed, other sessions resolve their selectio
 A pending Project rename remains pending when the session visits a different project. Deleting a Project persona lets affected selections fall back below Project, or turns them off if there is no fallback; a later Project replacement with the same name does not take over.
 A User fallback follows its definition's new name even if the session applies or makes the rename from a different project.
 
-`/live configure` opens the same editor for the live voice model. The bundled default is read-only; clone it to customize. A new live persona starts from the default instructions. **Codex** is an optional built-in persona with its own prompt, requested model, and voice. The scope strip selects the write target for `live.persona`; definitions remain shared. The same selection appears in `/settings` as **Live Persona**, and Session overrides Project, which overrides User. A selection naming a persona that no longer exists falls back to the default with a warning.
+`/live configure` opens the same editor for the live voice model. The bundled default is read-only; clone it to customize. A new live persona starts from the default instructions. **Codex** is an optional built-in persona with its own prompt, requested model, and voice. The scope strip selects where both the definitions and the selection are saved. Each roster shows its own custom entries alongside the built-ins. The same selection appears in `/settings` as **Live Persona**, and Session overrides Project, which overrides User. A selection naming a persona that no longer exists falls back to the default with a warning.
 
 Choose **Generate live persona** to select a generator model, then reference prompts with Space, then describe the persona and press Enter. The reference pool includes the default live template, all custom live and session personas, and discovered prompt templates. Nothing is selected automatically. Use the default template alone, existing prompts alone, or both. Generation opens the new entry in the existing editor with Name selected. Its instructions and context sources remain editable, and Save & apply persists it without changing any running voice session. Esc cancels generation or returns to the preceding step.
 

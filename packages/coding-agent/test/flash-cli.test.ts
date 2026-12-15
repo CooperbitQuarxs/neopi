@@ -24,6 +24,9 @@ import {
 	stagePayload,
 	verifyPayload,
 } from "../src/cli/flash-cli";
+import { Settings } from "../src/config/settings";
+import { resolveSelectedLivePersona } from "../src/live/personas";
+import { migrateDefinitions } from "../src/neopi/definition-migration";
 
 const temps: string[] = [];
 afterEach(async () => Promise.all(temps.splice(0).map(temp => fs.rm(temp, { recursive: true, force: true }))));
@@ -228,6 +231,48 @@ describe("portable payload", () => {
 		expect(await verifyPayload(seeded, payload.entries)).toEqual([]);
 	});
 
+	test("seeds both pending Live inputs but never replays already imported stores", async () => {
+		const home = await fs.mkdtemp(path.join(os.tmpdir(), "portable-live-"));
+		temps.push(home);
+		const agent = path.join(home, ".omp", "agent");
+		await fs.mkdir(agent, { recursive: true });
+		const db = new Database(path.join(agent, "agent.db"));
+		db.exec("CREATE TABLE fixture (value TEXT)");
+		db.close();
+		const config = "live:\n  persona: voice\n";
+		await Bun.write(path.join(agent, "config.yml"), config);
+		for (const [prefix, name] of [
+			["neopi", "voice"],
+			["omomp", "other"],
+		]) {
+			await Bun.write(
+				path.join(agent, `${prefix}-live-personas.json`),
+				JSON.stringify({
+					schemaVersion: 1,
+					personas: { [name]: { instructions: name } },
+				}),
+			);
+		}
+		const payload = await stagePayload({ name: "fixture", home });
+		temps.push(payload.root);
+		const cwd = path.join(payload.root, "home");
+		const agentDir = path.join(cwd, ".omp", "agent");
+		const settings = await Settings.loadIsolated({ cwd, agentDir });
+		await migrateDefinitions(settings, cwd);
+		expect(resolveSelectedLivePersona(await Settings.loadReadOnly({ cwd, agentDir }))).toMatchObject({
+			active: "voice",
+			state: { personas: { voice: { instructions: "voice" }, other: { instructions: "other" } } },
+		});
+		expect(await Bun.file(path.join(agent, "config.yml")).text()).toBe(config);
+		const journal = path.join(agent, "definition-migration.json");
+		expect(await Bun.file(journal).exists()).toBe(false);
+		await Bun.write(journal, JSON.stringify({ done: ["User live personas"] }));
+		const migrated = await stagePayload({ name: "fixture", home });
+		temps.push(migrated.root);
+		expect(migrated.entries.some(entry => entry.path.endsWith("-live-personas.json"))).toBe(false);
+		expect(migrated.entries.some(entry => entry.path.endsWith("definition-migration.json"))).toBe(false);
+	});
+
 	test("uses one manifest for seed and RAM scopes", () => {
 		const names = PORTABLE_AGENT_MANIFEST.map(entry => `${entry.root}/${entry.source}`);
 		for (const required of [
@@ -236,7 +281,6 @@ describe("portable payload", () => {
 			"agent/models.yml",
 			"agent/neopi-persona.json",
 			"agent/neopi-loadout.json",
-			"agent/neopi-live-personas.json",
 			"agent/sessions",
 			"agent/blobs",
 			"omp/install-id",

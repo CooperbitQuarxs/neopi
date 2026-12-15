@@ -385,14 +385,19 @@ installers.
   silently replace a machine-wide executable.
 - Every install selects the exact platform asset, verifies its release's
   `SHA256SUMS.txt`, smoke-checks the staged executable and retains `npi.previous`.
+- Before migrating definitions, finish any running updates and run `npi update`
+  in each installation with an interrupted update. Keep the recovery files.
+  **Do not update from old builds or run old recovery helpers after migration.**
+  NeoPi cannot detect every installation or stop an old updater started after
+  its [pre-migration check](docs/neopi-fork.md).
 - POSIX replacement is atomic. Windows uses **recoverable replacement**:
   checksum-verified `npi.exe.new`, running image renamed to `npi.exe.old`, then
   the new image published, with immediate restoration if publication fails.
   A separate `npi.exe.recover.ps1` reads the journal and can recover even when
   `npi.exe` is missing. Run it with
   `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\npi.exe.recover.ps1`.
-  If necessary, with `npi.exe` absent, manually rename `npi.exe.old` back to
-  `npi.exe`. The next launch/update reports and reconciles interrupted swaps.
+  Never manually rename `npi.exe.old` into place: it may not read the current
+  definition layout. Keep the recovery files if the helper refuses the swap.
   Real Windows loader/filesystem verification remains **unverified** pending
   the prerelease Windows check; injected-failure checks are not that proof.
 - The recovery updater starts at **18.18.8**, first source commit

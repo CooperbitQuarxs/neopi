@@ -449,7 +449,7 @@ describe("agents hub scoped definitions", () => {
 			await fs.mkdir(location.sessionDir!, { recursive: true });
 			await fs.symlink(target, path.join(location.sessionDir!, "neopi-persona.json"));
 			if (kind === "dangling") {
-				await fs.rename(target, path.join(location.sessionDir!, "omomp-persona.json"));
+				await fs.unlink(target);
 			}
 			await owner.close();
 			const dir = path.dirname(owner.getSessionFile()!);
@@ -463,7 +463,7 @@ describe("agents hub scoped definitions", () => {
 		},
 	);
 
-	it.each(["neopi-persona.json", "omomp-persona.json", "neopi-persona.json.bak", "omomp-persona.json.bak"])(
+	it.each(["neopi-persona.json", "neopi-persona.json.bak"])(
 		"refuses a Session %s link through another project's store without removing it",
 		async fileName => {
 			const f = await fixture();

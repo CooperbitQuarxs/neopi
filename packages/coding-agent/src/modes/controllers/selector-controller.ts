@@ -160,12 +160,10 @@ import { createLivePersonaGeneration } from "../../live/persona-generation";
 import {
 	createLivePersonaFeature,
 	DEFAULT_LIVE_PERSONA,
-	LivePersonaStore,
-	type LivePersonaState,
-	onLivePersonaStateChanged,
+	resolveLivePersonaState,
 	validatedLivePersonaName,
 } from "../../live/personas";
-import { cfgLivePersona } from "../../live/settings";
+import { cfgLivePersona, cfgLivePersonaDefinitions } from "../../live/settings";
 import { createAgentsHubDeps } from "../agents-hub-deps";
 import type { AgentLauncher, SpawnDraft } from "../../neopi/agent-launcher";
 import { SpawnScreen } from "../spawn-screen";
@@ -767,9 +765,14 @@ export class SelectorController {
 		getAvailableThemes()
 			.then(async availableThemes => {
 				await this.ctx.settings.recheckSettingsFiles();
-				const liveStore = new LivePersonaStore();
-				const inspectLivePersonas = () => liveStore.peek().catch(() => undefined);
-				let liveState = await inspectLivePersonas();
+				const inspectLivePersonas = () => {
+					try {
+						return resolveLivePersonaState(this.ctx.settings);
+					} catch {
+						return undefined;
+					}
+				};
+				let liveState = inspectLivePersonas();
 
 				const scope = initialScope ?? cfgSettingsDefaultScope.get(this.ctx.settings);
 				const settingsHost = createSettingsHost(this.ctx.settings, scope);
@@ -820,21 +823,11 @@ export class SelectorController {
 								fallback: effective === configured ? undefined : liveState ? "missing" : "unavailable",
 							};
 						},
-						onPersonaSelectionChange: refresh => {
-							let latestInspection: Promise<LivePersonaState | undefined> | undefined;
-							const stop = onLivePersonaStateChanged(() => {
-								const inspection = (latestInspection = inspectLivePersonas());
-								void inspection.then(state => {
-									if (latestInspection !== inspection) return;
-									liveState = state;
-									refresh();
-								});
-							});
-							return () => {
-								stop();
-								latestInspection = undefined;
-							};
-						},
+						onPersonaSelectionChange: refresh =>
+							cfgLivePersonaDefinitions.listen(this.ctx.settings, () => {
+								liveState = inspectLivePersonas();
+								refresh();
+							}),
 						onChange: (id, value) => this.handleSettingChange(id, lookup(id)?.get(this.ctx.settings) ?? value),
 						onApply: async selectedScope => {
 							await this.ctx.settings.flush();
@@ -1073,6 +1066,8 @@ export class SelectorController {
 					throw new Error(t("overlaysModel.controller.personality.save_cancelled"));
 				}
 			}
+			if (scope === "session" && this.ctx.settings.sessionSettingsFile)
+				await this.ctx.sessionManager.ensureDefinitionTranscript();
 			validateTarget();
 			savePersonalityDefinitions(
 				this.ctx.settings,
@@ -1083,7 +1078,8 @@ export class SelectorController {
 				listCustomPersonalitiesForScope(this.ctx.settings, scope).map(entry => [entry.name, entry.scope]),
 			);
 			for (const entry of doc.entries) if (!entry.builtin) entry.definitionScope = saved.get(entry.name);
-			await this.ctx.settings.flush();
+			if (scope === "session") await this.ctx.settings.saveSessionSettings();
+			else await this.ctx.settings.flush();
 			await this.ctx.refreshSlashCommandState();
 			return t("overlaysModel.controller.personality.saved", { scope: selectorScopeLabel(scope) });
 		};
@@ -1811,6 +1807,8 @@ export class SelectorController {
 			doc,
 			{
 				save: async next => {
+					if (scope === "live" && selectionScope === "session" && this.ctx.settings.sessionSettingsFile)
+						await host.ensureSessionTranscript?.();
 					validateTarget();
 					const message = await savePersonaConfigDoc(
 						scope,
@@ -1820,19 +1818,34 @@ export class SelectorController {
 						validateTarget,
 						selectionScope,
 					);
-					if (scope === "persona") {
+					validateTarget();
+					if (scope === "live" && selectionScope !== "session") {
+						await this.ctx.settings.recheckSettingsFiles();
 						validateTarget();
-						const saved = await load(selectionScope);
-						validateTarget();
-						next.active = saved.active;
-						next.inheritSelection = saved.inheritSelection;
-						for (const entry of next.entries) entry.originalName = entry.name;
 					}
+					const saved = await load(selectionScope);
+					validateTarget();
+					if (scope === "live") {
+						// A selection write can reconcile a concurrent definition edit.
+						// Bind entries and baseline together; redraw keeps the old row index.
+						const remaining = new Map(saved.entries.map(entry => [entry.name, entry]));
+						const entries = next.entries.map(({ name }) => {
+							const entry = remaining.get(name);
+							if (!entry) throw new Error("Live persona definitions changed; reopen the editor before saving");
+							remaining.delete(name);
+							return entry;
+						});
+						next.entries = entries.concat([...remaining.values()]);
+					}
+					next.active = saved.active;
+					next.inheritSelection = saved.inheritSelection;
+					next.liveDefinitionSnapshot = saved.liveDefinitionSnapshot;
+					for (const entry of next.entries) if (!entry.builtin) entry.originalName = entry.name;
 					return message;
 				},
 				editingScope: () => selectionScope,
 				historyTarget,
-				temporarySession: host.sessionDir === undefined,
+				temporarySession: scope === "live" ? !this.ctx.settings.sessionSettingsFile : host.sessionDir === undefined,
 				readFileSource:
 					scope === "persona"
 						? async (path, from) => {
@@ -1856,7 +1869,7 @@ export class SelectorController {
 					? {
 							inherit: async () => {
 								validateTarget();
-								const live = createLivePersonaFeature(undefined, this.ctx.settings);
+								const live = createLivePersonaFeature(this.ctx.settings);
 								const active = await live.inherit(selectionScope, validateTarget);
 								return {
 									active: active === DEFAULT_LIVE_PERSONA ? undefined : active,

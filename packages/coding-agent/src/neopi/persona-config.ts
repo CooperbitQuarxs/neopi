@@ -5,18 +5,17 @@
  */
 import type { PersonaConfigDoc, PersonaConfigEntry } from "@oh-my-pi/pi-tui/overlays/persona-config";
 import type { Settings, SettingsScope } from "../config/settings";
-import {
-	liveIngestSettingsFromFields,
-	liveIngestSourceFields,
-	type LiveIngestPersonaSettings,
-} from "../live/ingest-settings";
+import { liveIngestSettingsFromFields, liveIngestSourceFields } from "../live/ingest-settings";
 import {
 	CODEX_LIVE_PERSONA,
 	createLivePersonaFeature,
 	DEFAULT_LIVE_PERSONA,
 	defaultLiveInstructions,
 	type LivePersonaDefinition,
+	livePersonaLayer,
+	type LivePersonaData,
 } from "../live/personas";
+import { cfgLivePersona } from "../live/settings";
 import type { AgentSession } from "../session/agent-session";
 import {
 	type PersonaDefinition,
@@ -26,7 +25,6 @@ import {
 	type PersonaScopeOptions,
 	type PersonaUi,
 	parsePersonaDefinition,
-	personaFileDraftPath,
 	personaFeature,
 	sessionPersonaLocation,
 } from "./persona";
@@ -34,7 +32,7 @@ import {
 /** Editor variant: system-prompt personas, or live voice personas (`/live configure`). */
 export type PersonaScope = "persona" | "live";
 
-/** Where the live editor reads and writes the `live.persona` selection. */
+/** Pinned settings owner for both live definitions and the independent selection. */
 export interface LivePersonaSelectionScope {
 	settings: Settings;
 	scope: SettingsScope;
@@ -81,7 +79,9 @@ export interface ParsedPersonaCommand {
 }
 
 export function parsePersonaCommand(input: string): ParsedPersonaCommand {
-	const [verb = "", ...args] = input.trim().split(/\s+/).filter(Boolean);
+	const [verb = "", ...args] = input.trim().match(/\S+(?: \((?:copy|migrated)\)(?: [0-9]+(?=\s|$))?)*/g) ?? [];
+	// Quoting a numeric clone target distinguishes it from a suffix on the source.
+	if (verb.toLowerCase() === "clone" && args[1]) args[1] = args[1].replace(/^"(\d+)"$/, "$1");
 	return { verb: verb.toLowerCase(), args };
 }
 
@@ -126,6 +126,10 @@ function entry(fields: Partial<PersonaConfigEntry> & { name: string }): PersonaC
 	};
 }
 
+function liveDefinitionSnapshot(data: LivePersonaData) {
+	return data.items.map(({ active: _active, ...definition }) => definition);
+}
+
 /**
  * Build the editor's doc. System-prompt personas list only `definitions.scope`
  * (default global); a selection resolving to another scope is previewed with
@@ -138,7 +142,9 @@ export async function loadPersonaConfigDoc(
 	definitions?: PersonaScopeOptions,
 ): Promise<PersonaConfigDoc> {
 	if (scope === "live") {
-		const data = await createLivePersonaFeature(undefined, selection?.settings).data(selection?.scope);
+		if (!selection) throw new Error("Live persona editor requires a settings scope");
+		const { settings, scope: target } = selection;
+		const data = await createLivePersonaFeature(settings).data(target);
 		return {
 			entries: data.items.map(item =>
 				entry({
@@ -154,6 +160,8 @@ export async function loadPersonaConfigDoc(
 				}),
 			),
 			active: data.active === DEFAULT_LIVE_PERSONA ? undefined : data.active,
+			liveDefinitionSnapshot: liveDefinitionSnapshot(data),
+			inheritSelection: settings.readScopeValue(cfgLivePersona, target) === undefined ? true : undefined,
 		};
 	}
 	const definitionScope = definitions?.scope ?? "global";
@@ -167,7 +175,7 @@ export async function loadPersonaConfigDoc(
 				mode: definition.mode,
 				sourceKind: definition.source.kind,
 				content: definition.source.kind === "inline" ? definition.source.content : "",
-				path: definition.source.kind === "file" ? personaFileDraftPath(definition.source) : "",
+				path: definition.source.kind === "file" ? definition.source.path : "",
 				literal: definition.literal ?? "",
 				inheritToTasks: definition.inheritToTasks === true,
 			});
@@ -195,24 +203,49 @@ export async function savePersonaConfigDoc(
 	definitionScope: PersonaDefinitionScope = "global",
 ): Promise<string> {
 	if (scope === "live") {
-		const personas: Record<string, { instructions: string; ingest: LiveIngestPersonaSettings }> = {};
-		let defaultIngest: LiveIngestPersonaSettings | undefined;
-		let codex: LivePersonaDefinition | undefined;
-		for (const item of doc.entries) {
-			const ingest = liveIngestSettingsFromFields(item.sources, item.sourcesRaw);
-			if (item.name === CODEX_LIVE_PERSONA && item.editableBuiltin) {
-				codex = { instructions: item.content, ingest };
-				if (item.liveModel?.trim()) codex.model = item.liveModel.trim();
-				if (item.liveVoice?.trim()) codex.voice = item.liveVoice.trim();
-			} else if (item.builtin) defaultIngest = ingest;
-			else personas[item.name] = { instructions: item.content, ingest };
+		if (!selection) throw new Error("Live persona editor requires a settings scope");
+		const { settings, scope: target } = selection;
+		const live = createLivePersonaFeature(settings);
+		// A selection-only save has no definition write to detect a stale roster.
+		if (target !== "session" && doc.liveDefinitionSnapshot) await settings.recheckSettingsFiles();
+		const current = await live.data(target);
+		beforeSelectionWrite?.();
+		if (doc.liveDefinitionSnapshot && !Bun.deepEquals(doc.liveDefinitionSnapshot, liveDefinitionSnapshot(current))) {
+			throw new Error("Live persona definitions changed; reopen the editor before saving");
 		}
-		const live = createLivePersonaFeature(undefined, selection?.settings);
-		const saved = await live.saveAll(personas, defaultIngest, codex);
-		if (!selection || doc.inheritSelection) return saved;
-		const next = doc.active ?? DEFAULT_LIVE_PERSONA;
-		if ((await live.data(selection.scope)).active === next) return saved;
-		return `${saved} ${await live.use(next, selection.scope, beforeSelectionWrite)}`;
+		const layer = livePersonaLayer(settings, target);
+		const personas: Record<string, LivePersonaDefinition> = {};
+		const originals = new Map(current.items.map(item => [item.name, item]));
+		for (const item of doc.entries) {
+			if (Object.hasOwn(personas, item.name)) throw new Error(`Duplicate live persona: ${item.name}`);
+			const ingest = liveIngestSettingsFromFields(item.sources, item.sourcesRaw);
+			// Keep the raw form of untouched entries. In particular, never pin inherited built-ins.
+			const previous = originals.get(item.name);
+			if (
+				previous &&
+				previous.instructions === item.content &&
+				previous.model === item.liveModel &&
+				previous.voice === item.liveVoice &&
+				Bun.deepEquals(previous.ingest, ingest)
+			) {
+				if (item.builtin) continue;
+				personas[item.name] = layer.personas[item.name]!;
+				continue;
+			}
+			const definition: LivePersonaDefinition = { instructions: item.content, ingest };
+			if (item.liveModel?.trim()) definition.model = item.liveModel.trim();
+			if (item.liveVoice?.trim()) definition.voice = item.liveVoice.trim();
+			if (item.name === CODEX_LIVE_PERSONA && item.editableBuiltin) layer.codex = definition;
+			else if (item.builtin) layer.defaultIngest = ingest;
+			else {
+				personas[item.name] = definition;
+			}
+		}
+		layer.personas = personas;
+		const saved = await live.saveAll(target, layer);
+		beforeSelectionWrite?.();
+		if (!doc.selectionChanged || doc.inheritSelection) return saved;
+		return `${saved} ${await live.use(doc.active ?? DEFAULT_LIVE_PERSONA, target, beforeSelectionWrite)}`;
 	}
 	const personas: Record<string, PersonaDefinition> = {};
 	const renames = new Map<string, string>();

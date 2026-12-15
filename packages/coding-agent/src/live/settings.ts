@@ -3,6 +3,7 @@
  * settings-panel order; `config/all-settings.ts` registers every domain.
  */
 import { register, type ScopeLike } from "../config/registry";
+import { type LivePersonaState, validateLivePersonaState } from "./personas";
 import { DEFAULT_LIVE_MODEL, LIVE_MODEL_OPTIONS } from "./protocol";
 import { DEFAULT_LIVE_VOICE, LIVE_VOICE_OPTIONS } from "./voices";
 
@@ -39,7 +40,17 @@ export const cfgLiveVoice = register({
 	},
 });
 
-/** Selected live persona by name; definitions live in `neopi-live-personas.json` (see `./personas`). */
+/** Each scope owns its definitions; consumers resolve whole definitions by name, not by field. */
+export const cfgLivePersonaDefinitions = register({
+	id: "live.personaDefinitions",
+	type: "record",
+	default: { personas: {} } as LivePersonaState,
+	validate(value) {
+		if (value !== undefined) validateLivePersonaState(value);
+	},
+});
+
+/** Selected live persona by name, independent of definition ownership. */
 export const cfgLivePersona = register({
 	id: "live.persona",
 	type: "string",
