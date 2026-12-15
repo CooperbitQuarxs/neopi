@@ -2281,7 +2281,11 @@ export class SessionManager {
 	}
 
 	#appendToSessionFile(entry: SessionEntry): void {
-		if (this.#released || this.#deletedJournal || !this.#persist || !this.#sessionFile) return;
+		if (this.#released || !this.#persist || !this.#sessionFile) return;
+		if (this.#deletedJournal) {
+			this.#diskFailure ??= this.#deletedJournal;
+			return;
+		}
 		if (this.#atomicEntryBatch) {
 			this.#fileIsCurrent = false;
 			this.#rewriteRequired = true;
@@ -2388,9 +2392,13 @@ export class SessionManager {
 			}
 		} catch (err) {
 			if (this.#storage instanceof FileSessionStorage && isEnoent(err) && this.#sessionFile) {
-				// Only a move can authorize rebuilding the source for reconciliation.
-				// A deletion must survive subsequent appends and close-time recovery.
-				if (!(this.#agentRegistry ?? AgentRegistry.global()).isTranscriptMoveActive(this.#sessionFile, true)) {
+				// A missing leaf in a surviving directory is recoverable. Require
+				// absence at publication so a racing replacement always wins.
+				// Only a move may rebuild a missing ancestor for reconciliation.
+				if (
+					!fs.existsSync(path.dirname(this.#sessionFile)) &&
+					!(this.#agentRegistry ?? AgentRegistry.global()).isTranscriptMoveActive(this.#sessionFile, true)
+				) {
 					this.#closeWriterEventually();
 					this.#diskEpoch++;
 					this.#deletedJournal = this.#noteDiskFailure(err);
@@ -3048,10 +3056,21 @@ export class SessionManager {
 	/** Delete a session file and its artifact directory. ENOENT is treated as success. */
 	async dropSession(sessionPath: string): Promise<void> {
 		await this.#drainAndCloseWriter();
+		// Distinguish an intentional drop from an unexpectedly missing file,
+		// including appends racing artifact cleanup after the unlink.
+		const dropping =
+			this.#storage instanceof FileSessionStorage && this.#sessionFile === path.resolve(sessionPath)
+				? Object.assign(new Error(`Session deleted: ${sessionPath}`), { code: "ENOENT" })
+				: undefined;
+		if (dropping) this.#deletedJournal = dropping;
 		try {
 			await this.#storage.deleteSessionWithArtifacts(sessionPath);
 		} catch (err) {
-			if (!isEnoent(err)) throw err;
+			if (!isEnoent(err)) {
+				if (dropping && this.#deletedJournal === dropping && this.#storage.existsSync(sessionPath))
+					this.#deletedJournal = undefined;
+				throw err;
+			}
 		}
 	}
 

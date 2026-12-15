@@ -720,6 +720,28 @@ describe("SessionManager.moveTo", () => {
 		}
 	});
 
+	it("rebuilds a missing journal in its surviving directory after a hot append", async () => {
+		const manager = SessionManager.create(cwdA);
+		try {
+			await manager.ensureOnDisk();
+			const file = manager.getSessionFile()!;
+			manager.appendMessage({ role: "user", content: "before unlink", timestamp: 1 });
+			await manager.flush();
+			fs.unlinkSync(file);
+			manager.appendMessage({ role: "user", content: "after unlink", timestamp: 2 });
+			await manager.flush();
+			expect(manager.getSessionFile()).toBe(file);
+			const entries = await loadEntriesFromFile(file);
+			expect(getHeader(entries)?.id).toBe(manager.getSessionId());
+			const messages = entries.flatMap(entry =>
+				entry.type === "message" && entry.message.role === "user" ? [entry.message.content] : [],
+			);
+			expect(messages).toEqual(["before unlink", "after unlink"]);
+		} finally {
+			await manager.close();
+		}
+	});
+
 	it.each(["new", "resume"] as const)(
 		"persists fresh entries after a late append to a dropped session (%s)",
 		async transition => {
