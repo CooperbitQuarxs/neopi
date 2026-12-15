@@ -1804,10 +1804,11 @@ export class SessionManager {
 
 		if (this.#writer?.isOpen()) return this.#writer;
 
-		this.#writer = this.#storage.openWriter(this.#sessionFile, {
-			flags: "a",
-			onError: err => this.#noteDiskFailure(err),
-		});
+		const options = { flags: "a" as const, onError: (err: Error) => this.#noteDiskFailure(err) };
+		this.#writer =
+			this.#storage instanceof FileSessionStorage
+				? this.#storage.openWriter(this.#sessionFile, { ...options, existingOnly: true })
+				: this.#storage.openWriter(this.#sessionFile, options);
 		return this.#writer;
 	}
 
@@ -2209,10 +2210,9 @@ export class SessionManager {
 		// appendMessage/appendCustomEntry without try/catch. A later entry retries
 		// all in-memory state through a full rewrite. File writers apply each line
 		// to the OS page cache before return.
-		// A mid-close writer leaves `#writer` undefined, so `#appendWriter` simply
-		// opens a fresh append handle and the entry still lands.
+		let writer: SessionStorageWriter | undefined;
 		try {
-			const writer = this.#appendWriter();
+			writer = this.#appendWriter();
 			const sessionId = this.#sessionId;
 			const sessionFile = this.#sessionFile;
 			const line = this.#lineFor(entry);
@@ -2239,6 +2239,14 @@ export class SessionManager {
 					});
 			}
 		} catch (err) {
+			if (!writer && this.#storage instanceof FileSessionStorage && isEnoent(err)) {
+				// No descriptor survived to follow a directory rename. Publish
+				// the complete journal, but only while the path is still absent.
+				// The header lets transcript rebind recognize and reconcile it.
+				this.#expectedDiskSize = null;
+				this.#rewriteSynchronously();
+				return;
+			}
 			this.#fileIsCurrent = false;
 			this.#rewriteRequired = true;
 			this.#noteDiskFailure(err);

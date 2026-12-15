@@ -133,6 +133,8 @@ export interface SubagentTranscriptReservation {
 export interface SubagentTranscriptSelection {
 	token: number;
 	existed: boolean;
+	/** Current location of this exact selection after committed moves. */
+	getFile(): string;
 	release: () => void;
 }
 
@@ -663,11 +665,12 @@ export class AgentRegistry implements AgentRegistryApi {
 
 	watchTranscriptTarget(file: string): SubagentTranscriptSelection {
 		const token = ++this.#transcriptSelectionToken;
-		const existed = fs.existsSync(file);
-		this.#transcriptSelections.set(token, { file, existed });
+		const selected = { file, existed: fs.existsSync(file) };
+		this.#transcriptSelections.set(token, selected);
 		return {
 			token,
-			existed,
+			existed: selected.existed,
+			getFile: () => selected.file,
 			release: () => {
 				this.#transcriptSelections.delete(token);
 			},

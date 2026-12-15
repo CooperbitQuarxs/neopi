@@ -16624,14 +16624,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	async #switchSession(
-		sessionPath: string | undefined,
+		requestedSessionPath: string | undefined,
 		options?: SessionSwitchOptions,
 		selection?: SubagentTranscriptSelection,
 	): Promise<boolean> {
-		const queued = this.#enterSessionTransition(() => this.#switchSession(sessionPath, options, selection));
+		const queued = this.#enterSessionTransition(() => this.#switchSession(requestedSessionPath, options, selection));
 		if (queued) return queued;
-		// A reload targets the current transcript when its turn runs, not when it queued.
-		sessionPath ??= this.sessionFile;
+		// Read explicit selections after any queued moves; reloads bind to the current transcript.
+		let sessionPath = selection?.getFile() ?? requestedSessionPath ?? this.sessionFile;
 		if (sessionPath === undefined) return false;
 		const explicitModel = options?.model;
 		if (explicitModel && !this.#modelRegistry.hasConfiguredAuth(explicitModel)) {
@@ -16667,7 +16667,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		await this.sessionManager.flush();
 		// Do not hold placement while aborting: an inline task must be able to
 		// finish its own transcript/result work before the old turn stops.
-		if (!switchingToDifferentSession) sessionPath = this.sessionManager.getSessionFile() ?? sessionPath;
+		if (!selection && !switchingToDifferentSession) sessionPath = this.sessionManager.getSessionFile() ?? sessionPath;
 		using transcriptPlacement = new DisposableStack();
 		const reservation = this.sessionManager.reserveTranscript(sessionPath, selection?.token);
 		const placement =
@@ -16677,10 +16677,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						throw error;
 					})
 				: reservation;
-		const selectionMoved =
-			selection?.existed &&
-			placement?.targetFile !== undefined &&
-			placement.targetFile !== path.resolve(sessionPath);
 		if (placement) {
 			const turn = sessionTransitionTurnScope.getStore()?.turns.get(this);
 			if (turn) turn.transcriptPlacement = placement;
@@ -16774,6 +16770,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// The file may be reloaded at the same path with a different latest contract (or the
 			// switch rolled back via restoreState); re-read it on the next model call either way.
 			this.#sessionInit = undefined;
+			// Compare with the original request, not the path already rebased at preflight.
+			const selectionMoved =
+				requestedSessionPath !== undefined && sessionPath !== path.resolve(requestedSessionPath);
 			const movedWhileDraining = previousSessionState.sessionFile !== previousSessionFile;
 			await this.sessionManager.setSessionFile(
 				sessionPath,

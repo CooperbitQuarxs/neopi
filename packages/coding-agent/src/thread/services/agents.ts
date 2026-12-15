@@ -28,7 +28,7 @@ import { PromptDroppedError, SessionBusyError } from "../../session/agent-sessio
 import type { WorkerThreadLink } from "../protocol";
 import { installPeerBridge } from "../peer-agent-session";
 import { RemoteAgentSession, SessionHostClient } from "../remote-agent-session";
-import { registerRpcError, type RpcServe } from "../rpc";
+import { registerRpcError, type RpcServe, rpcSync } from "../rpc";
 import type { ThreadService, WorkerPeer } from "../services";
 import { holdRemoteSession, onLocalSessionRegistered, releaseRemoteSession } from "../session-directory";
 import {
@@ -293,7 +293,7 @@ function serveRegistry(bridge: MainSessionBridge): RpcServe<AgentRegistry, Agent
 		},
 		watchTranscriptTarget: (registry, file) => {
 			const selection = registry.watchTranscriptTarget(file);
-			return { ...selection, release: bridge.track(selection.release) };
+			return { ...selection, getFile: rpcSync(selection.getFile), release: bridge.track(selection.release) };
 		},
 		resolveSubagentParent: (registry, parentId, parentFile) => registry.resolveSubagentParent(parentId, parentFile),
 		isTranscriptMoveActive: (registry, source) => registry.isTranscriptMoveActive(source),

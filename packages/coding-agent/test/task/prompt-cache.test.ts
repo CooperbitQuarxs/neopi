@@ -18,12 +18,13 @@ import { isCurrentSessionRosterRef } from "@oh-my-pi/pi-coding-agent/registry/pe
 import * as sdk from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { SessionInUseError } from "@oh-my-pi/pi-coding-agent/session/session-lease";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import * as settingsStream from "@oh-my-pi/pi-coding-agent/session/settings-stream-fn";
 import type { TaskTool } from "@oh-my-pi/pi-coding-agent/task";
 import * as discovery from "@oh-my-pi/pi-coding-agent/task/discovery";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
-import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
+import { readLines, TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import { localSession } from "../helpers/local-session";
 
 describe("task sibling prompt-cache routing", () => {
@@ -868,10 +869,15 @@ describe("task sibling prompt-cache routing", () => {
 		["reopens the moved transcript for two queued direct reloads", "direct"],
 		["reopens the moved transcript for two queued extension reloads", "extension"],
 		["loads a saved sibling queued behind a reload after the root moves", "switch"],
+		["checks a moved saved sibling's lease before invoking the switch hook or aborting", "locked"],
+		["does not open a blank transcript when the rebased saved sibling disappears", "missing"],
+		["keeps its own async jobs when an explicit reopen follows the moved current transcript", "current"],
 	] as const)("%s", async (_, entry) => {
 		using directory = TempDir.createSync("@omp-task-move-reload-");
 		const { authStorage, initialModel, requests, createParent, runTask, childFor } =
 			await createUnoptedTaskFixture(directory);
+		let holder: Bun.Subprocess<"ignore", "pipe", "pipe"> | undefined;
+		const finishJob = Promise.withResolvers<string>();
 		try {
 			const root = await createParent("before", initialModel);
 			await root.sessionManager.ensureOnDisk();
@@ -888,11 +894,43 @@ describe("task sibling prompt-cache routing", () => {
 			}
 			const source = child.sessionFile!;
 			const sessionId = child.sessionManager.getSessionId();
-			const selected = entry === "switch" ? await saveUnregisteredChild(root.sessionManager) : undefined;
+			const selected =
+				entry === "direct" || entry === "extension"
+					? undefined
+					: entry === "current"
+						? source
+						: await saveUnregisteredChild(root.sessionManager);
+			const jobManager = child.asyncJobManager;
+			let jobId: string | undefined;
+			if (entry === "current") {
+				const ownerId = child.getAgentId();
+				if (!jobManager || !ownerId) throw new Error("Expected an async job owner for the Task child");
+				jobId = jobManager.register("task", "Child's background work", () => finishJob.promise, {
+					ownerId,
+					foreground: true,
+				});
+				expect(jobManager.getJob(jobId)?.status).toBe("running");
+			}
+			const hookTargets: Array<string | undefined> = [];
+			if (selected !== undefined && entry !== "current") {
+				const extension = await loadExtensionFromFactory(
+					pi =>
+						pi.on("session_before_switch", async event => {
+							hookTargets.push(event.targetSessionFile);
+							if (entry === "missing" && hookTargets.length === 2 && event.targetSessionFile) {
+								await fs.promises.unlink(event.targetSessionFile);
+							}
+						}),
+					directory.path(),
+					new EventBus(),
+					new ExtensionRuntime(),
+				);
+				await child.extensionRunner!.addExtensions([extension]);
+			}
 			const draining = Promise.withResolvers<void>();
 			const finishDrain = Promise.withResolvers<void>();
 			const abort = child.abort.bind(child);
-			vi.spyOn(child, "abort").mockImplementationOnce(async (...args) => {
+			const abortSpy = vi.spyOn(child, "abort").mockImplementationOnce(async (...args) => {
 				draining.resolve();
 				await finishDrain.promise;
 				return abort(...args);
@@ -901,23 +939,67 @@ describe("task sibling prompt-cache routing", () => {
 			const first = reload();
 			await Promise.race([draining.promise, first]);
 			const second = selected === undefined ? reload() : child.switchSession(selected);
+			let destination: string;
+			let target: string;
 			try {
 				await root.sessionManager.moveTo(directory.path(), directory.join("after"));
+				const movedRoot = root.sessionManager.getArtifactsDir()!;
+				destination = path.join(movedRoot, path.basename(source));
+				target = selected === undefined ? destination : path.join(movedRoot, path.basename(selected));
+				if (entry === "locked") {
+					holder = Bun.spawn(
+						["bun", path.join(import.meta.dir, "../session/fixtures/hold-session-lease.ts"), target],
+						{
+							env: { ...Bun.env, PI_CODING_AGENT_DIR: directory.path() },
+							stdin: "ignore",
+							stdout: "pipe",
+							stderr: "pipe",
+						},
+					);
+					const lines = readLines(holder.stdout, AbortSignal.timeout(5_000));
+					try {
+						expect(new TextDecoder().decode((await lines.next()).value)).toBe("held");
+					} finally {
+						await lines.return(undefined);
+					}
+				}
 				expect(reopen).not.toHaveBeenCalled();
 			} finally {
 				finishDrain.resolve();
 				await Promise.allSettled([first, second]);
 			}
-			const [, switched] = await Promise.all([first, second]);
-
-			const movedRoot = root.sessionManager.getArtifactsDir()!;
-			const destination = path.join(movedRoot, path.basename(source));
-			const target = selected === undefined ? destination : path.join(movedRoot, path.basename(selected));
+			await first;
+			if (entry === "locked") {
+				await expect(second).rejects.toMatchObject({
+					name: SessionInUseError.name,
+					pid: holder!.pid,
+					sessionFile: target,
+				});
+				expect(hookTargets).toEqual([source]);
+				expect(abortSpy).toHaveBeenCalledTimes(1);
+				expect(reopen.mock.calls.map(([file]) => file)).toEqual([destination]);
+				expect(child.sessionFile).toBe(destination);
+				return;
+			}
+			if (selected !== undefined && entry !== "current") expect(hookTargets).toEqual([source, target]);
+			if (entry === "missing") {
+				await expect(second).rejects.toThrow("the session file holds no entries");
+				expect(child.sessionFile).toBe(destination);
+				expect(child.sessionManager.getSessionId()).toBe(sessionId);
+				expect(await Bun.file(target).exists()).toBe(false);
+				expect(await Bun.file(selected!).exists()).toBe(false);
+				return;
+			}
+			const switched = await second;
 			expect(reopen.mock.calls.map(([file]) => file)).toEqual([destination, target]);
 			expect(child.sessionFile).toBe(target);
-			if (selected === undefined) {
+			if (selected === undefined || entry === "current") {
 				expect(child.sessionManager.getSessionId()).toBe(sessionId);
 				expect(await Bun.file(target).text()).toContain("Review Child.");
+				if (entry === "current") {
+					expect(switched).toBe(true);
+					expect(jobManager!.getJob(jobId!)?.status).toBe("running");
+				}
 			} else {
 				expect(switched).toBe(true);
 				expect(child.sessionManager.getBranch()).toContainEqual(
@@ -930,6 +1012,9 @@ describe("task sibling prompt-cache routing", () => {
 			}
 			expect(await Bun.file(source).exists()).toBe(false);
 		} finally {
+			finishJob.resolve("Child's background work finished");
+			holder?.kill("SIGKILL");
+			await holder?.exited;
 			await Promise.all(sessions.splice(0).map(session => session.dispose()));
 			authStorage.close();
 		}
