@@ -108,6 +108,7 @@ import {
 import { isLocalAgentSession } from "../session/agent-session-handle";
 import type { AgentSessionDisposeOptions } from "../session/agent-session-types";
 import { type ArtifactManagerApi, writeArtifact } from "../session/artifacts";
+import type { SessionDefinitionsRoot } from "./session-definitions";
 import { ASYNC_RESULT_MESSAGE_TYPE } from "../session/async-job-delivery";
 import type { AuthStorage } from "../session/auth-storage";
 import { type CostCapRefusal, CostCapError, type CostGateApi } from "../session/cost-gate";
@@ -687,6 +688,8 @@ export interface ExecutorOptions {
 	 * artifacts directory (no per-subagent subdir).
 	 */
 	parentArtifactManager?: ArtifactManagerApi;
+	/** Root conversation owning Session-scope definitions, pinned by the dispatcher (see `pinSessionDefinitionsRoot`). */
+	sessionDefinitionsRoot?: () => SessionDefinitionsRoot;
 	parentHindsightSessionState?: HindsightSessionStateApi;
 	parentMnemopiSessionState?: MnemopiSessionStateApi;
 	/**
@@ -5892,6 +5895,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					parentHindsightSessionState: options.parentHindsightSessionState,
 					parentMnemopiSessionState: options.parentMnemopiSessionState,
 					parentTaskPrefix: id,
+					sessionDefinitionsRoot: options.sessionDefinitionsRoot,
 					asyncJobManager: options.asyncJobManager,
 					parentAgentId: options.parentAgentId,
 					agentId: id,
