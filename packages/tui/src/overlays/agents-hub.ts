@@ -83,6 +83,7 @@ export interface HubAgent extends AgentDefinitionDraft {
 	/** Where the definition that wins this name lives, when it is not this one. */
 	overriddenBy?: AgentDefinitionScope | "plugin" | "bundled";
 	disabled: boolean;
+	globallyDisabled?: boolean;
 	/** File-local activation is independent of the name-based global ban. */
 	scopeEnabled?: boolean;
 	/** `task.agentModelOverrides[name]` as a comma-joined pattern list. */
@@ -150,6 +151,7 @@ function definitionDraft(agent: HubAgent): AgentDefinitionDraft {
 		plugin: _plugin,
 		overriddenBy: _overriddenBy,
 		disabled: _disabled,
+		globallyDisabled: _globallyDisabled,
 		scopeEnabled: _scopeEnabled,
 		overrideModel: _overrideModel,
 		prewalkOverride: _prewalkOverride,
@@ -610,13 +612,28 @@ export class AgentsHubComponent implements Component, ScopeView {
 		return this.#allAgents.filter(candidate => candidate.name === agent.name);
 	}
 
+	#clearGlobalBan(): void {
+		const agent = this.#selectedAgent();
+		if (!agent?.globallyDisabled || this.isLocked || this.#disposed) return;
+		this.#deps.setAgentDisabled(agent.name, { disabled: false });
+		for (const row of this.#namesakes(agent)) {
+			row.globallyDisabled = false;
+			row.disabled = row.scopeEnabled === false;
+		}
+		this.#notice = null;
+		this.#requestRender();
+	}
+
 	#toggleAgent(agent: HubAgent): void {
 		if (agent.scope && agent.filePath) {
 			if (this.#canRetargetDraft()) void this.#toggleScopedAgent(agent, agent.scope);
 			return;
 		}
 		const disabled = !agent.disabled;
-		for (const namesake of this.#namesakes(agent)) namesake.disabled = disabled || namesake.scopeEnabled === false;
+		for (const namesake of this.#namesakes(agent)) {
+			namesake.globallyDisabled = disabled;
+			namesake.disabled = disabled || namesake.scopeEnabled === false;
+		}
 		agent.disabled = disabled;
 		this.#deps.setAgentDisabled(agent.name, { disabled });
 		this.#notice = `${agent.name} ${agent.disabled ? t("overlays.agents_hub.notice_disabled") : t("overlays.agents_hub.notice_enabled")}`;
@@ -1038,7 +1055,7 @@ export class AgentsHubComponent implements Component, ScopeView {
 				definitionPath: agent?.scope ? agent.filePath : undefined,
 				copy: agent
 					? {
-							source: this.#definitionScope,
+							source: agent.scope,
 							save: scope => this.#copyDefinition(agent, scope, destinations),
 						}
 					: undefined,
@@ -1188,6 +1205,10 @@ export class AgentsHubComponent implements Component, ScopeView {
 				this.#viewport.reveal();
 			}
 			this.#requestRender();
+			return;
+		}
+		if (matchesKey(data, "b")) {
+			this.#clearGlobalBan();
 			return;
 		}
 		if (matchesKey(data, COPY_SCOPE_KEY)) {
@@ -1883,6 +1904,9 @@ export class AgentsHubComponent implements Component, ScopeView {
 		}
 		const agent = this.#selectedAgent();
 		switch (pick.act) {
+			case "clear-ban":
+				this.#clearGlobalBan();
+				return;
 			case "copy":
 				if (!this.#assigning && !this.#help.open) this.#copySelected();
 				return;
@@ -1959,6 +1983,9 @@ export class AgentsHubComponent implements Component, ScopeView {
 					keys: ["enter"],
 					primary: true,
 				},
+				...(agent?.globallyDisabled && !locked && !this.#search.focused
+					? [{ id: "clear-ban", label: t("overlays.agents_hub.clear_ban"), keys: ["b"] }]
+					: []),
 				...(agent && !locked && !this.#search.focused
 					? [{ id: "copy", label: copyScopeLabel(), keys: [COPY_SCOPE_KEY] }]
 					: []),
@@ -2436,6 +2463,7 @@ export class AgentsHubComponent implements Component, ScopeView {
 			];
 		}
 		return [
+			agent?.globallyDisabled && !locked ? { keys: ["b"], label: t("overlays.agents_hub.clear_ban") } : undefined,
 			copy,
 			newAgent,
 			peer,

@@ -34,9 +34,8 @@ export interface SpawnSpec {
 	advisor?: string;
 }
 
-// A quoted type can contain spaces and spec punctuation. Also accept the generated copy suffix verbatim.
+// A quoted type can contain spaces and spec punctuation. Unquoted assignment text is literal.
 const quotedType = /^@?("(?:[^"\\]|\\.)*")/;
-const copiedType = /^@?[\w.-]+(?: \(copy\)(?: [0-9]+)?)+(?=$|[\s@:\[;])/;
 
 export function formatSpawnType(name: string): string {
 	return /^[\w.-]+$/.test(name) ? name : JSON.stringify(name);
@@ -46,7 +45,7 @@ export function formatSpawnType(name: string): string {
 export function parseSpawnArguments(input: string): { spec: string; assignment: string } | undefined {
 	const text = input.trimStart().replace(/^agent\s+(?=\S)/, "");
 	if (!text) return;
-	const typeLength = (quotedType.exec(text) ?? copiedType.exec(text))?.[0].length ?? 0;
+	const typeLength = quotedType.exec(text)?.[0].length ?? 0;
 	const tail = text.slice(typeLength).search(/\s/);
 	const space = tail < 0 ? -1 : typeLength + tail;
 	return space < 0
@@ -55,12 +54,15 @@ export function parseSpawnArguments(input: string): { spec: string; assignment: 
 }
 
 export function parseSpawnSpec(spec: string): SpawnSpec {
-	const token = quotedType.exec(spec) ?? copiedType.exec(spec);
-	const displayName: string | undefined = token
-		? token[1]
-			? JSON.parse(token[1])
-			: token[0].replace(/^@/, "")
-		: undefined;
+	const token = quotedType.exec(spec);
+	let displayName: string | undefined;
+	if (token) {
+		try {
+			displayName = JSON.parse(token[1]!);
+		} catch {
+			throw new Error("Invalid quoted agent type in /spawn. Use JSON string escapes inside double quotes.");
+		}
+	} else if (/^@?"/.test(spec)) throw new Error("Unclosed quoted agent type in /spawn.");
 	// Parse modifiers with the same grammar for every type; quoted punctuation belongs to the name.
 	if (token) spec = `agent${spec.slice(token[0].length)}`;
 	if (/\s/.test(spec)) throw new Error("Quote multi-word agent types in /spawn.");

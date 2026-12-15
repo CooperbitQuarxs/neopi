@@ -1042,7 +1042,16 @@ export class SelectorController {
 					inheritToTasks: false,
 				});
 			}
-			return { active: currentPersonalityName(this.ctx.settings), entries, definitionSnapshot: own };
+			const active = currentPersonalityName(this.ctx.settings);
+			return {
+				active:
+					isBuiltinPersonality(active) ||
+					listCustomPersonalities(this.ctx.settings).some(item => item.name === active)
+						? active
+						: undefined,
+				entries,
+				definitionSnapshot: own,
+			};
 		};
 		const save = async (doc: PersonaConfigDoc, at = scope): Promise<string> => {
 			validateTarget();
@@ -1077,6 +1086,7 @@ export class SelectorController {
 				doc.entries.some(
 					entry =>
 						entry.builtinContent === undefined &&
+						(entry.scopedCopy || entry.originalName) &&
 						selected.includes(entry.name) &&
 						!current.some(item => item.name === entry.name),
 				)

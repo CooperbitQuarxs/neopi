@@ -306,6 +306,8 @@ describe("ChainConfigOverlayComponent", () => {
 		press(ENTER); // + New chain
 		retype("Draft");
 		press(ENTER, ESC); // create chain (dirty), back to list
+		expect(plain(harness.overlay.render(138))).toContain("Close discards changes");
+		expect(plain(harness.overlay.render(138))).not.toContain("Esc close");
 		press("\x13", "c");
 		harness.overlay.handleNativeEvent({ type: "select", key: "scope/tabs", item: "session" });
 		expect(harness.overlay.menuHistoryBlockedReason(undefined)).toContain("Unsaved changes");

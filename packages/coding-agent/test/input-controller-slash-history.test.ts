@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
+import * as fs from "node:fs/promises";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
 import { createMockModel, type MockResponse, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
@@ -404,6 +405,54 @@ describe("input controller — slash command history (#3148)", () => {
 });
 
 describe("input controller — post-processing chain controls (#629)", () => {
+	it.each(["linked Project TOML", "retired Project YAML"])(
+		"runs the correct Polish owner after migration with %s",
+		async scenario => {
+			await using temp = await TempDir.create("@chain-owner-");
+			const before = beginSettingsTest();
+			try {
+				const agentDir = temp.join("agent");
+				setAgentDir(agentDir);
+				const cwd = temp.join("project");
+				await Bun.write(temp.join("project", ".git", "HEAD"), "ref: refs/heads/main\n");
+				const roster = (name: string, prompt: string) =>
+					`[[chains]]\nname="${name}"\nsteps=[{name="s",prompt="${prompt}"}]\n`;
+				await Bun.write(temp.join("agent", "CHAINS.toml"), roster("Polish", "User"));
+				const project = temp.join("project", "CHAINS.toml");
+				if (scenario === "linked Project TOML") {
+					await Bun.write(temp.join("dotfile"), roster("Polish", "Project"));
+					await fs.symlink(temp.join("dotfile"), project);
+				} else {
+					await Bun.write(project, roster("Other", "Project"));
+					await Bun.write(
+						temp.join("project", "CHAINS.yml"),
+						"chains: [{name: Polish, steps: [{name: s, prompt: retired}]}]\n",
+					);
+				}
+				await chainConfig.migrateChains(cwd, agentDir);
+				await initTheme();
+				await Settings.init({ inMemory: true, cwd });
+				const { ctx, onInputCallback } = makeCtx();
+				const submit = setupChainSubmit(ctx);
+				Object.assign(ctx, { settings: Settings.instance });
+				Object.assign(ctx.sessionManager, { getCwd: () => cwd });
+				Object.assign(ctx.session, {
+					getSessionDefinitionsDir: () => undefined,
+					agent: { state: { messages: [], tools: [] } },
+					modelRegistry: { getAvailable: () => [] },
+				});
+				vi.spyOn(chainRunner, "runChain").mockImplementation(async chain => chain.steps[0]!.prompt);
+				cfgChainingActive.set(Settings.instance, "Polish");
+				await submit.submit("draft");
+				expect(onInputCallback).toHaveBeenCalledWith(
+					expect.objectContaining({ text: scenario === "linked Project TOML" ? "Project" : "User" }),
+				);
+			} finally {
+				restoreSettingsTestState(before);
+			}
+		},
+	);
+
 	it("uses the current Session roster for one-shot and automatic sends without selecting a lone copy", async () => {
 		await using temp = await TempDir.create("@chain-send-");
 		const before = beginSettingsTest();

@@ -225,7 +225,8 @@ it.each([
 	["agent task@task", { spec: "task@task", assignment: "" }],
 	["task@task", { spec: "task@task", assignment: "" }],
 	["scout", { spec: "scout", assignment: "" }],
-	["scout (copy) 2:low Look around", { spec: "scout (copy) 2:low", assignment: "Look around" }],
+	["task (copy) the draft", { spec: "task", assignment: "(copy) the draft" }],
+	['"scout (copy) 2":low Look around', { spec: '"scout (copy) 2":low', assignment: "Look around" }],
 	['"Code reviewer (copy)"@slow Inspect', { spec: '"Code reviewer (copy)"@slow', assignment: "Inspect" }],
 	[" \tscout   Inspect the source.", { spec: "scout", assignment: "Inspect the source." }],
 	[
@@ -285,6 +286,10 @@ it("round-trips agent copies through /spawn completion, assignment splitting and
 		path.join(ownDir, "agents", "scout (copy) 2.md"),
 		"---\nname: scout (copy) 2\ndescription: Session scout.\nscopeEnabled: true\ntools: read\n---\nScout here.",
 	);
+	await Bun.write(
+		path.join(ownDir, "agents", "literal.md"),
+		"---\nname: scout@slow\ndescription: Literal agent.\n---\nLiteral.",
+	);
 	const command = lookupBuiltinSlashCommand("spawn");
 	const choices = await command?.getTuiArgumentCompletions?.("scout (", f.runtime);
 	expect(choices).toEqual([expect.objectContaining({ value: '"scout (copy) 2"' })]);
@@ -292,7 +297,10 @@ it("round-trips agent copies through /spawn completion, assignment splitting and
 	const input = parseSpawnArguments(`${choices![0].value}@slow:low Inspect the source.`)!;
 	expect(input.assignment).toBe("Inspect the source.");
 	expect(launcher.resolveSpec(input.spec)).toMatchObject({ type: "scout (copy) 2", tools: ["read"] });
-	expect(launcher.resolveSpec("scout (copy) 2@slow:low").type).toBe("scout (copy) 2");
+	expect(() => launcher.resolveSpec("scout (copy) 2@slow:low")).toThrow("Quote multi-word");
+	expect(launcher.resolveSpec("scout@slow").type).toBe("scout");
+	expect(launcher.resolveSpec('"scout@slow"').type).toBe("scout@slow");
+	expect(() => launcher.resolveSpec('"bad\\q"')).toThrow("Invalid quoted agent type");
 });
 
 it("offers and resolves the launching session's private agent definitions", async () => {

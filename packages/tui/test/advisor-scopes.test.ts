@@ -577,6 +577,21 @@ describe("advisor file scopes", () => {
 		expect(f.disk.get(f.files[0].path)?.advisors).toEqual([]);
 	});
 
+	it("keeps the saved target preview after discarding a copy rename", async () => {
+		const f = fixture();
+		f.action("confirm");
+		await settle();
+		f.press("c");
+		await settle();
+		f.press("\r");
+		await settle();
+		f.press("\x15", "Unsaved", "\r", "\x1b", "\x1b");
+		await settle();
+		expect(f.files[1].doc).toEqual(f.disk.get(f.files[1].path)!);
+		expect(strip(f.overlay)).toContain("User (copy)");
+		expect(strip(f.overlay)).not.toContain("Unsaved");
+	});
+
 	it("excludes all Project files when copying from a nested Project roster", async () => {
 		const f = fixture();
 		f.overlay.handleInput(NEXT_SCOPE);

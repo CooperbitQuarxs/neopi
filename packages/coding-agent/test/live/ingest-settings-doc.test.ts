@@ -135,6 +135,26 @@ describe("live ingest persona documents", () => {
 });
 
 describe("live ingest settings resolution and notifications", () => {
+	test("permits an explicit narrower override of the selected live persona", async () => {
+		const settings = Settings.isolated();
+		const target = { settings, scope: "project" } as const;
+		const feature = createLivePersonaFeature(settings);
+		await feature.saveAll("global", { personas: { iris: { instructions: "User" } } });
+		await feature.use("iris");
+		const doc = await loadPersonaConfigDoc("live", "unused", target);
+		doc.entries.push({
+			name: "iris",
+			content: "Project",
+			mode: "replace",
+			sourceKind: "inline",
+			path: "",
+			literal: "",
+			inheritToTasks: false,
+		});
+		await savePersonaConfigDoc("live", doc, {} as PersonaHost, target);
+		expect(livePersonaLayer(settings, "project").personas.iris?.instructions).toBe("Project");
+	});
+
 	test("does not pin inherited built-ins, custom definitions, or selection when saving an unrelated edit", async () => {
 		const settings = Settings.isolated();
 		const target = { settings, scope: "session" } as const;

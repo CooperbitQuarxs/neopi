@@ -8,7 +8,7 @@ export const COPY_SCOPE_KEY = "c";
 export const copyScopeLabel = () => t("overlaysModel.advisorConfig.copyToScope");
 export const copyScopeHint = () => t("overlaysModel.advisorConfig.copyHint");
 
-export function copyScopeTargets(source: SettingsFileScope): SelectItem[] {
+export function copyScopeTargets(source?: SettingsFileScope): SelectItem[] {
 	return SETTINGS_FILE_SCOPES.filter(scope => scope !== source).map(value => ({ value, label: scopeLabel(value) }));
 }
 

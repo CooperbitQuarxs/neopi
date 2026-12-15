@@ -417,14 +417,15 @@ export class AdvisorScopeOverlayComponent implements Component, ScopeView {
 					copy.parkedCopy = true;
 					doc.advisors.push(copy);
 					await this.#write(target, doc);
-					const index = target.doc.advisors.findIndex(entry => entry.id === copy.id);
+					const draft = await this.#cb.loadFile(targetPath);
+					const index = draft.advisors.findIndex(entry => entry.id === copy.id);
 					if (index < 0) throw new Error(t("overlaysModel.advisorScopes.copyDestinationMissing"));
 					return () => {
 						this.#editor?.leaveMenu();
 						this.#scope = fileViewScope(target.scope);
 						this.#list = this.#buildList();
 						this.#list.setSelectedValue(target.path);
-						this.#openFile(target, target.doc);
+						this.#openFile(target, draft);
 						this.#editor?.renameCopy(index);
 					};
 				},

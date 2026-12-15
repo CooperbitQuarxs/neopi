@@ -1258,7 +1258,9 @@ export class SessionAdvisors {
 		return (
 			this.#advisorConfigs === undefined ||
 			(this.#advisorConfigs.length > 0 &&
-				this.#advisorConfigs.every(config => config.parkedCopy && config.enabled === false))
+				this.#advisorConfigs.every(
+					config => config.parkedCopy && config.enabled === false && !config.suppressImplicitDefault,
+				))
 		);
 	}
 
@@ -1284,7 +1286,19 @@ export class SessionAdvisors {
 		const descriptors: AdvisorRuntimeDescriptor[] = [];
 		const usedSlugs = new Set<string>();
 		const sessionKind = this.#host.agentKind?.() ?? "main";
-		for (const config of roster) {
+		// Assign existing seats their stable slugs before any parked copies, regardless of file order.
+		const isActive = (config: AdvisorConfig) =>
+			this.#operatorAdvisors.has(config) ||
+			(selected
+				? config.id !== undefined &&
+					selected.has(config.id) &&
+					advisorVisibleToActivationSet(activation.scope, config.sourceScope)
+				: config.enabled !== false);
+		const inactiveCopy = (config: AdvisorConfig) => !!config.parkedCopy && !isActive(config);
+		const ordered = roster.some(inactiveCopy)
+			? roster.toSorted((a, b) => Number(inactiveCopy(a)) - Number(inactiveCopy(b)))
+			: roster;
+		for (const config of ordered) {
 			if (
 				(config.scope === "main" && sessionKind !== "main") ||
 				(config.scope === "subagent" && sessionKind !== "sub")
@@ -1301,14 +1315,7 @@ export class SessionAdvisors {
 				usedSlugs.add(slug);
 			}
 			const operatorLaunched = this.#operatorAdvisors.has(config);
-			const active =
-				operatorLaunched ||
-				(selected
-					? config.id !== undefined &&
-						selected.has(config.id) &&
-						advisorVisibleToActivationSet(activation.scope, config.sourceScope)
-					: config.enabled !== false);
-			if (!active) {
+			if (!isActive(config)) {
 				this.#advisorStatuses.set(slug, { name: config.name, status: "paused" });
 				continue;
 			}

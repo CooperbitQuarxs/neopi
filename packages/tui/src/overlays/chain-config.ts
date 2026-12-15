@@ -848,7 +848,9 @@ export class ChainConfigOverlayComponent implements Component, ScopeView {
 			list,
 			this.#pendingDeleteChain !== null
 				? t("overlaysModel.chainConfig.confirmDeleteHint")
-				: t("overlaysModel.chainConfig.listFooter"),
+				: this.#dirty
+					? t("overlaysModel.chainConfig.dirtyListFooter")
+					: t("overlaysModel.chainConfig.listFooter"),
 			selectedValue,
 		);
 	}

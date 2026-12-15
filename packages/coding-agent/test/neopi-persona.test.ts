@@ -148,6 +148,7 @@ describe("NeoPi personas", () => {
 				const copy = {
 					...source.entries.find(entry => entry.name === "guide")!,
 					name: "guide (copy)",
+					scopedCopy: true as const,
 					originalName: undefined,
 				};
 				draft.entries.push(copy);
@@ -168,6 +169,47 @@ describe("NeoPi personas", () => {
 				expect(await personas.apply(BASE, moved)).toEqual(["Original"]);
 			},
 		);
+
+		it("allows a deliberate Project definition to override an active User persona", async () => {
+			const h = scoped("override", { cwd: path.join(dir, "repo") });
+			const personas = personaFeature();
+			await personas.create("guide", inline("User"), h);
+			await personas.use("guide", h);
+			const doc = await loadPersonaConfigDoc("persona", h.sessionId, undefined, { ...h, scope: "project" });
+			doc.entries.push({
+				name: "guide",
+				content: "Project",
+				mode: "replace",
+				sourceKind: "inline",
+				path: "",
+				literal: "",
+				inheritToTasks: false,
+			});
+			await savePersonaConfigDoc("persona", doc, h, undefined, undefined, "project");
+			expect(await personas.apply(BASE, h)).toEqual(["Project"]);
+		});
+		it("does not reserve a dangling selection in another conversation", async () => {
+			const h = scoped("new", { cwd: path.join(dir, "repo") });
+			await new PersonaStore(path.join(dir, "neopi-persona.json")).write({
+				schemaVersion: 1,
+				personas: {},
+				sessionPersonas: { old: "guide (copy)" },
+			});
+			const doc = await loadPersonaConfigDoc("persona", h.sessionId, undefined, { ...h, scope: "project" });
+			expect(doc.reservedSelections).not.toContain("guide (copy)");
+			doc.entries.push({
+				name: "guide (copy)",
+				scopedCopy: true,
+				content: "Project",
+				mode: "replace",
+				sourceKind: "inline",
+				path: "",
+				literal: "",
+				inheritToTasks: false,
+			});
+			await savePersonaConfigDoc("persona", doc, h, undefined, undefined, "project");
+			expect(await personaFeature().instructions("guide (copy)", h)).toBe("Project");
+		});
 
 		it("rejects a stale copy when another editor claims its target name", async () => {
 			const h = scoped("copy", { cwd: path.join(dir, "repo") });

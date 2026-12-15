@@ -152,6 +152,8 @@ export interface PersonaSaveOptions {
 	storeDestination?: string | null;
 	/** Compare the roster loaded by the editor inside the same lock as the replacement. */
 	expectedDefinitions?: unknown;
+	/** New copies must remain inactive, unlike a deliberate same-name override. */
+	copyNames?: ReadonlySet<string>;
 	beforeWrite?: () => void;
 }
 
@@ -526,7 +528,7 @@ export function createPersonaFeature(
 			active,
 			activeScope,
 			reservedSelections: only
-				? reservedSelections(state, location, only === "project" && sharedProject ? "global" : only)
+				? reservedSelections(state, location, only === "project" && sharedProject ? "global" : only, all)
 				: undefined,
 			storeDestination,
 			warning: warnings.get(id),
@@ -624,6 +626,7 @@ export function createPersonaFeature(
 		state: PersonaState,
 		location: SessionPersonaLocation,
 		scope: PersonaDefinitionScope,
+		layers: readonly Override[],
 		includeCurrent = true,
 	): string[] {
 		const names = new Set<string>();
@@ -637,7 +640,7 @@ export function createPersonaFeature(
 				if (redirect.to && (redirect.scope === "global" || redirect.project === project)) names.add(redirect.to);
 			}
 		}
-		return [...names];
+		return [...names].filter(name => layers.some(layer => Object.hasOwn(layer.personas, name)));
 	}
 
 	/** This session's redirects judged at `location`: User ones and its live project's. */
@@ -1135,9 +1138,13 @@ export function createPersonaFeature(
 					if (options?.expectedDefinitions !== undefined) {
 						if (!Bun.deepEquals(before, options.expectedDefinitions))
 							throw new Error("Persona definitions changed; reopen /persona before saving.");
-						for (const name of reservedSelections(state, host, scope, keepSelection)) {
-							if (!Object.hasOwn(before, name) && Object.hasOwn(personas, name))
-								throw new Error(`Persona '${name}' is already selected; choose another name.`);
+						if (options.copyNames?.size || renames.size) {
+							const protectedNames = new Set([...(options.copyNames ?? []), ...renames.values()]);
+							const { order } = await layers(host, { scope, personas: before });
+							for (const name of reservedSelections(state, host, scope, order, keepSelection)) {
+								if (!Object.hasOwn(before, name) && protectedNames.has(name))
+									throw new Error(`Persona '${name}' is already selected; choose another name.`);
+							}
 						}
 					}
 					for (const [name, definition] of Object.entries(personas)) {

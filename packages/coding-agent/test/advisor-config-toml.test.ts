@@ -36,12 +36,14 @@ describe("WATCHDOG.toml sibling", () => {
 		"keeps parked IDs available until explicit activation clears the marker in %s",
 		async filename => {
 			const file = path.join(project, filename);
+			await Bun.write(path.join(agentDir, "WATCHDOG.yml"), "enabled: false\n");
 			await Bun.write(file, "");
 			const doc = await loadWatchdogConfigFile(file);
 			doc.advisors.push({ name: "default (copy)", enabled: false, parkedCopy: true });
 			await saveWatchdogConfigFile(file, doc);
 			const runtime = async () => advisorRosterForRuntime(await discoverAdvisorConfigs(project, agentDir));
 			expect(await runtime()).toMatchObject([{ id: doc.advisors[0]!.id, enabled: false, parkedCopy: true }]);
+			expect((await runtime())?.[0]?.suppressImplicitDefault).not.toBe(true);
 			const renamed = await loadWatchdogConfigFile(file);
 			renamed.advisors[0]!.name = "Reviewer";
 			await saveWatchdogConfigFile(file, renamed);

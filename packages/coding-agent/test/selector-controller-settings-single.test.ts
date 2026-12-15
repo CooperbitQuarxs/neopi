@@ -17,7 +17,12 @@ import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/inp
 import { CustomEditor } from "@oh-my-pi/pi-tui/prompt/custom-editor";
 import { TspHarness } from "../../tui/test/native/tsp-harness";
 import * as personaConfig from "@oh-my-pi/pi-coding-agent/neopi/persona-config";
-import { cfgCodexResetsAutoRedeem5h, cfgPersonality } from "@oh-my-pi/pi-coding-agent/session/settings";
+import {
+	cfgCodexResetsAutoRedeem5h,
+	cfgPersonality,
+	cfgCustomPersonalities,
+} from "@oh-my-pi/pi-coding-agent/session/settings";
+import { reservedPersonaSelections } from "@oh-my-pi/pi-coding-agent/neopi/persona-config";
 import * as activityClient from "@oh-my-pi/pi-coding-agent/stats/activity-client";
 import * as settingsReload from "@oh-my-pi/pi-coding-agent/control/settings-reload";
 import { SessionEnvironment } from "@oh-my-pi/pi-coding-agent/session/environment";
@@ -555,6 +560,15 @@ describe("single-instance menus", () => {
 		await executeBuiltinSlashCommand(command, { ctx });
 		await mounted;
 		expect(opened).toHaveBeenCalledWith(scope);
+	});
+
+	it("releases personality copy names after all definitions are removed", () => {
+		const isolated = Settings.isolated();
+		isolated.writeScopeValue(cfgCustomPersonalities, { guide: "User" }, "global");
+		isolated.writeScopeValue(cfgPersonality, "guide", "project");
+		expect(reservedPersonaSelections(isolated, "personality")).toContain("guide");
+		isolated.writeScopeValue(cfgCustomPersonalities, {}, "global");
+		expect(reservedPersonaSelections(isolated, "personality")).not.toContain("guide");
 	});
 
 	it("opens Personality from the Model tab as a link and applies only in the pinned scope", async () => {

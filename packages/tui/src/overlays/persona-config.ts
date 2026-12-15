@@ -101,6 +101,8 @@ export interface PersonaConfigEntry {
 	name: string;
 	/** Name the entry has on disk; undefined for entries created in this overlay. */
 	originalName?: string;
+	/** Copy transactions reserve selected names; explicit new definitions may shadow wider layers. */
+	scopedCopy?: true;
 	definitionScope?: string;
 	/** Immutable bundled entry (the live `default`); may be cloned, never edited. */
 	builtin?: boolean;
@@ -1193,6 +1195,7 @@ export class PersonaConfigOverlayComponent implements Component {
 				}
 				const copy = structuredClone(source);
 				delete copy.originalName;
+				copy.scopedCopy = true;
 				delete copy.definitionScope;
 				delete copy.builtin;
 				delete copy.builtinContent;
@@ -1808,9 +1811,10 @@ export class PersonaConfigOverlayComponent implements Component {
 			const name = value.trim();
 			if (name && name !== entry.name) {
 				if (
-					this.#doc.active === name ||
-					this.#doc.reservedSelections?.includes(name) ||
-					this.#cb.copyScope?.reservedNames?.().includes(name)
+					(entry.originalName || entry.scopedCopy) &&
+					(this.#doc.active === name ||
+						this.#doc.reservedSelections?.includes(name) ||
+						this.#cb.copyScope?.reservedNames?.().includes(name))
 				) {
 					this.#flash(t("overlaysModel.personaConfig.selectionConflict"));
 					return;

@@ -322,6 +322,7 @@ export function createAgentsHubDeps(
 								? (winnerScope ?? (winner.source === "bundled" ? ("bundled" as const) : ("plugin" as const)))
 								: undefined,
 						disabled: agent.scopeEnabled === false || disabled.has(agent.name),
+						globallyDisabled: disabled.has(agent.name),
 						overrideModel: (Array.isArray(override) ? override.join(",") : override)?.trim() || undefined,
 						prewalkOverride: prewalkOverrides[agent.name]?.trim() || undefined,
 						advisorOverride: advisorOverrides[agent.name]?.trim() || undefined,
@@ -450,7 +451,9 @@ export function createAgentsHubDeps(
 				const loaded = original && loadedDocuments.get(original);
 				if (!loaded || original?.scope !== scope) throw new Error("Reopen /agents before changing activation.");
 				if (operation === "enable" && cfgTaskDisabledAgents.get(settings).includes(loaded.name))
-					throw new Error(`"${loaded.name}" is globally disabled by task.disabledAgents. Choose another name.`);
+					throw new Error(
+						`"${loaded.name}" is globally disabled by task.disabledAgents. Press b on its /agents row to clear the global ban.`,
+					);
 				// A toggle must not persist derived defaults or incidental changes to the editor draft.
 				definition = loaded;
 			}

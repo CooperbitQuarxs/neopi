@@ -65,6 +65,28 @@ describe("CHAINS.toml sibling", () => {
 		]);
 	});
 
+	it.each(["symlink", "link"] as const)("follows a User TOML %s in discovery and the editor", async kind => {
+		const target = path.join(root, "dotfile");
+		const file = path.join(agentDir, "CHAINS.toml");
+		await Bun.write(target, '[[chains]]\nname="Linked"\nsteps=[{name="s",prompt="mine"}]\n');
+		await fs[kind](target, file);
+		const editor = chainEditorFiles(
+			{ agentDir, projectDir: project },
+			() => {},
+			async () => {},
+			() => "",
+		);
+		expect((await discoverChains(project, agentDir)).chains[0]?.name).toBe("Linked");
+		const doc = await editor.loadDoc("user");
+		expect(doc.chains[0]?.name).toBe("Linked");
+		if (kind === "symlink") {
+			doc.chains[0]!.name = "Edited";
+			await editor.save("user", doc);
+			expect((await fs.lstat(file)).isSymbolicLink()).toBe(true);
+			expect(await Bun.file(target).text()).toContain("Edited");
+		}
+	});
+
 	it("skips invalid TOML with a warning and never falls back to the YAML beside it", async () => {
 		await Bun.write(
 			path.join(project, "CHAINS.yml"),
@@ -158,7 +180,7 @@ describe("CHAINS.toml sibling", () => {
 		});
 	});
 
-	it("imports both siblings in place and preserves distinct collisions exactly once", async () => {
+	it("retires both YAML siblings next to authoritative TOML even after deleting the last chain", async () => {
 		const file = path.join(agentDir, "CHAINS.toml");
 		await Bun.write(
 			file,
@@ -177,13 +199,12 @@ describe("CHAINS.toml sibling", () => {
 		);
 		const cwd = path.dirname(nested);
 		const notices = await Promise.all([migrateChains(cwd, agentDir), migrateChains(cwd, agentDir)]);
-		expect(notices.join(" ")).toContain("A (migrated) 2");
+		expect(notices.join(" ")).not.toContain("migrated");
 		expect(await chainProjectDirectory(cwd, agentDir, project)).toBe(nested);
 		const data = await Bun.file(file).text();
 		expect(data).toStartWith("# own\nfuture = 4");
 		const owner = await loadChainsConfigFile(file);
-		expect(owner.chains.map(chain => chain.name)).toEqual(["A", "A (migrated)", "A (migrated) 2"]);
-		expect(owner.chains[1]?.steps[0]).toEqual({ name: "s", prompt: "legacy", enabled: false, systemPrompt: "" });
+		expect(owner.chains.map(chain => chain.name)).toEqual(["A"]);
 		expect((await discoverChains(cwd, agentDir)).chains[0]?.steps[0]?.prompt).toBe("project");
 		expect((await discoverChains(project, agentDir)).chains[0]?.steps[0]?.prompt).toBe("canonical");
 		// Simulate interruption between publishing and completion.
@@ -207,10 +228,10 @@ describe("CHAINS.toml sibling", () => {
 		await Bun.write(path.join(project, "CHAINS.yml"), yaml);
 		const file = path.join(project, "CHAINS.toml");
 		await Bun.write(file, "chains = [\n");
-		expect(await migrateChains(project, agentDir)).toContain("import failed");
+		expect(await migrateChains(project, agentDir)).toBeUndefined();
 		await expect(saveChainsConfigFile(file, { chains: [] })).rejects.toThrow();
 		expect(await Bun.file(file).text()).toBe("chains = [\n");
-		expect(await Bun.file(`${file}.imported`).exists()).toBe(false);
+		expect(await Bun.file(`${file}.imported`).exists()).toBe(true);
 	});
 
 	it("keeps the last legacy definition selected and preserves the shadowed steps", async () => {
@@ -342,10 +363,8 @@ describe("CHAINS.toml sibling", () => {
 		},
 	);
 
-	it.each([false, true])("imports unknown tools losslessly with an existing TOML sibling: %s", async existing => {
+	it("imports unknown legacy tools losslessly when no TOML exists", async () => {
 		const file = path.join(project, "CHAINS.toml");
-		if (existing)
-			await Bun.write(file, '[[chains]]\nname="Current"\nsteps=[{name="s",prompt="current",tools=["obsolete"]}]\n');
 		await Bun.write(
 			path.join(project, "CHAINS.yml"),
 			"chains: [{name: Legacy, steps: [{name: s, prompt: keep, tools: [read, stale]}]}]\n",
@@ -356,7 +375,6 @@ describe("CHAINS.toml sibling", () => {
 		expect(runtime.warnings.join(" ")).toContain("stale");
 		const doc = await loadChainsConfigFile(file);
 		expect(doc.chains.find(c => c.name === "Legacy")?.steps[0]?.tools).toEqual(["read", "stale"]);
-		if (existing) expect(doc.chains.find(c => c.name === "Current")?.steps[0]?.tools).toEqual(["obsolete"]);
 		for (const chain of doc.chains) chain.steps[0]!.tools = ["read"];
 		await saveChainsConfigFile(file, doc);
 		expect((await discoverChains(project, agentDir)).warnings).toEqual([]);

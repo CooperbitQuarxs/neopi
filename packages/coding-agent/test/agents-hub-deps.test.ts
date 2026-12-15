@@ -151,10 +151,11 @@ describe("agents hub scoped definitions", () => {
 		expect(renamed.disabled).toBe(true);
 		cfgTaskDisabledAgents.set(f.settings, ["review"]);
 		await expect(f.deps.saveDefinition("session", renamed, renamed, undefined, "enable")).rejects.toThrow(
-			/globally disabled/,
+			/globally disabled.*Press b/,
 		);
 		expect(cfgTaskDisabledAgents.get(f.settings)).toEqual(["review"]);
-		cfgTaskDisabledAgents.set(f.settings, []);
+		expect((await f.deps.loadAgents()).find(agent => agent.filePath === target)?.globallyDisabled).toBe(true);
+		f.deps.setAgentDisabled("review", { disabled: false });
 		await f.deps.saveDefinition("session", renamed, renamed, undefined, "enable");
 		const rows = (await f.deps.loadAgents()).filter(agent => agent.name === "review");
 		expect(rows.map(agent => [agent.scope, agent.disabled])).toEqual([

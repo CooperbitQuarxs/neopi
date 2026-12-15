@@ -305,8 +305,7 @@ export async function createAgentLauncher(session: AgentSession): Promise<AgentL
 	return {
 		presets,
 		resolveSpec(spec) {
-			// The launcher passes the exact display name back, including names containing spaces.
-			const parsed: SpawnSpec = defaults.has(spec) ? { type: spec } : parseSpawnSpec(spec);
+			const parsed = parseSpawnSpec(spec);
 			const base = defaults.get(parsed.type);
 			if (!base)
 				throw new Error(

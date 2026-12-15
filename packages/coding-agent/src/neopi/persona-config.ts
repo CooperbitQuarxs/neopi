@@ -16,6 +16,7 @@ import {
 	defaultLiveInstructions,
 	type LivePersonaDefinition,
 	livePersonaLayer,
+	resolveLivePersonaState,
 	type LivePersonaData,
 } from "../live/personas";
 import { cfgLivePersona } from "../live/settings";
@@ -31,6 +32,7 @@ import {
 	personaFeature,
 	sessionPersonaLocation,
 } from "./persona";
+import { listPersonalityNames } from "./personality-settings";
 
 /** Editor variant: system-prompt personas, or live voice personas (`/live configure`). */
 export type PersonaScope = "persona" | "live";
@@ -129,7 +131,7 @@ function entry(fields: Partial<PersonaConfigEntry> & { name: string }): PersonaC
 	};
 }
 
-/** A dormant or inherited selection must not spring to life when the copy lands. */
+/** Only still-defined selections reserve names for inactive copies. */
 export function reservedPersonaSelections(settings: Settings, variant: "live" | "personality"): string[] {
 	const setting = variant === "live" ? cfgLivePersona : cfgPersonality;
 	const names = [setting.get(settings)];
@@ -137,7 +139,15 @@ export function reservedPersonaSelections(settings: Settings, variant: "live" | 
 		const name = settings.readScopeValue(setting, scope);
 		if (typeof name === "string") names.push(name);
 	}
-	return names;
+	const defined =
+		variant === "live"
+			? new Set([
+					DEFAULT_LIVE_PERSONA,
+					CODEX_LIVE_PERSONA,
+					...Object.keys(resolveLivePersonaState(settings).personas),
+				])
+			: new Set(listPersonalityNames(settings));
+	return names.filter(name => defined.has(name));
 }
 
 function liveDefinitionSnapshot(data: LivePersonaData) {
@@ -194,7 +204,7 @@ export async function loadPersonaConfigDoc(
 				inheritToTasks: definition.inheritToTasks === true,
 			});
 		}),
-		active: data.active,
+		active: data.activeScope ? data.active : undefined,
 		reservedSelections: data.reservedSelections,
 		...(data.active && !data.items.some(item => item.active) ? { inheritSelection: true as const } : {}),
 		definitionSnapshot: Object.fromEntries(data.items.map(item => [item.name, item.definition])),
@@ -232,7 +242,7 @@ export async function savePersonaConfigDoc(
 		const originals = new Map(current.items.map(item => [item.name, item]));
 		const selected = reservedPersonaSelections(settings, "live");
 		for (const item of doc.entries) {
-			if (!originals.has(item.name) && selected.includes(item.name)) {
+			if ((item.scopedCopy || item.originalName) && !originals.has(item.name) && selected.includes(item.name)) {
 				throw new Error(t("overlaysModel.personaConfig.selectionConflict"));
 			}
 			if (Object.hasOwn(personas, item.name)) throw new Error(`Duplicate live persona: ${item.name}`);
@@ -282,6 +292,7 @@ export async function savePersonaConfigDoc(
 		keepSelection: doc.selectionChanged !== true,
 		storeDestination: doc.storeDestination,
 		expectedDefinitions: doc.definitionSnapshot,
+		copyNames: new Set(doc.entries.filter(item => item.scopedCopy && !item.originalName).map(item => item.name)),
 		beforeWrite: beforeSelectionWrite,
 	});
 	doc.definitionSnapshot = personas;

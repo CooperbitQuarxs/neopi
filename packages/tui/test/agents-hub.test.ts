@@ -283,6 +283,30 @@ describe("AgentsHub layout", () => {
 		hub.dispose();
 	});
 
+	test.each(["keyboard", "native"])("%s clears a global ban without enabling a parked file", async input => {
+		const settings = new TestSettings();
+		settings.lists.set("task.disabledAgents", ["dev", "other"]);
+		const agent: HubAgent = {
+			name: "dev",
+			description: "",
+			systemPrompt: "",
+			source: "project",
+			scope: "project",
+			filePath: "/project/dev.md",
+			disabled: true,
+			globallyDisabled: true,
+			scopeEnabled: false,
+		};
+		const { hub, strip } = await createHub(settings, { loadAgents: async () => [agent] });
+		expect(strip()).toContain("Clear global ban");
+		if (input === "keyboard") hub.handleInput("b");
+		else hub.handleNativeEvent({ type: "action", key: "", act: "clear-ban", mods: [] });
+		expect(settings.lists.get("task.disabledAgents")).toEqual(["other"]);
+		expect(agent.disabled).toBe(true);
+		expect(strip()).not.toContain("Clear global ban");
+		hub.dispose();
+	});
+
 	test("a settings toggle for a fileless definition reaches the same name in every scope", async () => {
 		const settings = new TestSettings();
 		const { hub } = await createHub(settings, {
@@ -889,6 +913,40 @@ describe("AgentsHub peer panes", () => {
 		hub.handleInput("!");
 		hub.handleInput("\r");
 		expect(hub.navigationSnapshot().create?.definition.description).toBe("Development agent!");
+		hub.dispose();
+	});
+
+	test.each(["bundled", "plugin"])("a %s source can copy into the currently displayed Project scope", async origin => {
+		const source: HubAgent = {
+			name: "base",
+			description: "",
+			systemPrompt: "original",
+			source: origin === "bundled" ? "bundled" : "project",
+			plugin: origin === "plugin",
+			disabled: false,
+		};
+		const agents = [source];
+		const { hub } = await createHub(new TestSettings(), {
+			loadAgents: async () => [...agents],
+			saveDefinition: async (scope, draft) => {
+				const filePath = "/project/base-copy.md";
+				agents.push({
+					...draft,
+					name: "base (copy)",
+					scope,
+					source: scope,
+					filePath,
+					disabled: true,
+					scopeEnabled: false,
+				});
+				return filePath;
+			},
+		});
+		hub.handleInput("c");
+		hub.handleNativeEvent({ type: "activate", key: "", item: "project" });
+		await timers.setImmediate();
+		expect(agents[1]?.scope).toBe("project");
+		expect(hub.navigationSnapshot().create?.definition.name).toBe("base (copy)");
 		hub.dispose();
 	});
 

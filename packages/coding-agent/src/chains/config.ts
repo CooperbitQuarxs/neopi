@@ -133,12 +133,17 @@ export interface DiscoveredChains {
 	warnings: string[];
 }
 
-/** Never follow a definition leaf into a different owner, including a dangling link. */
-async function readFile(file: string, checkConfigOwner = false): Promise<string | undefined> {
+/** Session leaves and migration records must not alias another file. */
+async function readFile(file: string, checkConfigOwner = false, allowLinks = false): Promise<string | undefined> {
 	try {
-		const stat = await fs.lstat(file);
-		if (!stat.isFile() || stat.nlink !== 1) throw new Error(`${file}: expected an unaliased regular file`);
-		if (checkConfigOwner) await checkOwner(file);
+		const stat = allowLinks ? await fs.stat(file) : await fs.lstat(file);
+		if (!stat.isFile() || (!allowLinks && stat.nlink !== 1))
+			throw new Error(`${file}: expected an unaliased regular file`);
+		if (checkConfigOwner) {
+			await checkOwner(file);
+			if (allowLinks && (await (await createSessionPathGuard())(await realTarget(file))))
+				throw new Error(`Not a User or Project chain file: ${file}`);
+		}
 		const read = await readBoundedText(file, undefined);
 		if ("rejected" in read) throw new Error(`${file}: ${read.rejected.kind}`);
 		return read.content;
@@ -185,7 +190,7 @@ export async function discoverChains(cwd: string, agentDir?: string, sessionDir?
 		}
 		let doc: ChainsConfigDoc;
 		try {
-			const source = await readFile(file, file !== sessionFile);
+			const source = await readFile(file, file !== sessionFile, file !== sessionFile);
 			if (source === undefined) continue;
 			doc = parseChainsText(source, file);
 		} catch (error) {
@@ -231,7 +236,7 @@ export async function chainProjectDirectory(cwd: string, agentDir: string, fallb
 /** Load a single unmerged editor document. Only absence is an empty file. */
 export async function loadChainsConfigFile(file: string): Promise<ChainsConfigDoc> {
 	if (path.basename(file) !== CHAINS_FILE_NAME) throw new Error(`Expected ${CHAINS_FILE_NAME}: ${file}`);
-	const source = await readFile(file);
+	const source = await readFile(file, false, true);
 	return source === undefined ? { chains: [] } : parseChainsText(source, file, "editor");
 }
 
@@ -262,7 +267,7 @@ export async function saveChainsConfigFile(
 	revision?: ChainRevision,
 	assertTarget?: () => void,
 ): Promise<void> {
-	if (path.basename(file) !== CHAINS_FILE_NAME) throw new Error(`Expected ${CHAINS_FILE_NAME}: ${file}`);
+	if (!revision && path.basename(file) !== CHAINS_FILE_NAME) throw new Error(`Expected ${CHAINS_FILE_NAME}: ${file}`);
 	await fs.mkdir(path.dirname(file), { recursive: true });
 	await withFileLock(file, async () => {
 		if (revision && (await realTarget(file)) !== revision.file) throw new Error(`Chain file redirected: ${file}`);
@@ -290,6 +295,14 @@ export async function saveChainsConfigFile(
 		if (revision) revision.source = output;
 		delete doc.warnings;
 	});
+}
+
+async function editorDestination(file: string, sessionRoot?: string): Promise<string> {
+	const owner = await checkOwner(file, sessionRoot);
+	if (sessionRoot !== undefined) return owner;
+	const target = await realTarget(owner);
+	if (await (await createSessionPathGuard())(target)) throw new Error(`Not a User or Project chain file: ${file}`);
+	return target;
 }
 
 /** A menu owns its destinations and revisions. Never retarget a dirty draft to a new session or alias. */
@@ -327,8 +340,8 @@ export function chainEditorFiles(
 					return { chains: [] };
 				}
 			}
-			const target = await checkOwner(file, root);
-			const source = await readFile(target);
+			const target = await editorDestination(file, root);
+			const source = await readFile(target, false, scope !== "session");
 			pin(scope, target, source);
 			return source === undefined ? { chains: [] } : parseChainsText(source, target, "editor");
 		},
@@ -338,7 +351,7 @@ export function chainEditorFiles(
 			if (!revision) throw new Error("Load this scope before saving chains.");
 			const file = chainsConfigFilePath(scope, dirs);
 			const write = async (root?: string) => {
-				const target = await checkOwner(file, root);
+				const target = await editorDestination(file, root);
 				if (target !== revision.file) throw new Error(`Chain directory changed: ${file}`);
 				const original = revision.source === undefined ? [] : parseChainsText(revision.source, file).chains;
 				await saveChainsConfigFile(target, doc, revision, () => {
@@ -441,6 +454,16 @@ async function releaseRetiredMask(file: string): Promise<void> {
 	});
 }
 
+async function exists(file: string): Promise<boolean> {
+	try {
+		await fs.lstat(file);
+		return true;
+	} catch (error) {
+		if (isEnoent(error)) return false;
+		throw error;
+	}
+}
+
 /** A completion record survives intentional deletion of the last chain or the entire TOML file. */
 async function planImport(
 	file: string,
@@ -449,6 +472,21 @@ async function planImport(
 ): Promise<ChainImport | undefined> {
 	const marker = await readFile(`${file}.imported`, true);
 	if (marker === IMPORTED) return;
+	// The base reader ignored both YAML siblings beside TOML. Only a recorded
+	// interrupted migration may merge into an existing TOML roster.
+	if (marker === undefined && (await exists(file))) {
+		const dir = path.dirname(file);
+		if (!(await exists(path.join(dir, "CHAINS.yml"))) && !(await exists(path.join(dir, "CHAINS.yaml")))) return;
+		if (!locked) {
+			const target = await checkOwner(file);
+			await withFileLock(target, async () => {
+				if ((await checkOwner(file)) !== target) throw new Error(`Chain import directory changed: ${file}`);
+				if ((await exists(file)) && !(await exists(`${file}.imported`)))
+					await writeFileAtomically(`${file}.imported`, IMPORTED, { noReplace: true });
+			});
+		}
+		return;
+	}
 	if (marker !== undefined && pendingImportNames(marker, file).length && !locked && filenames.length > 1)
 		await releaseRetiredMask(file);
 	const directory = path.dirname(file);
@@ -539,6 +577,9 @@ export async function migrateChains(cwd: string, agentDir: string): Promise<stri
 			if (!current) return;
 			if (current.source !== source || current.content !== content)
 				throw new Error(`${file} changed during chain migration. Restart to retry.`);
+			// Write retry intent before publishing even when the failed sibling had no parseable names.
+			if (filenames.length === 1 && !(await exists(`${target}.imported`)))
+				await writeFileAtomically(`${target}.imported`, PENDING + "[]", { noReplace: true });
 			if (content !== source) await writeFileAtomically(target, content, { noReplace: source === undefined });
 			const marker = filenames.length === 1 ? path.join(path.dirname(target), filenames[0]!) : target;
 			const record = `${marker}.imported`;

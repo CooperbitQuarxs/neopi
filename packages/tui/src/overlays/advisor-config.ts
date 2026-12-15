@@ -88,6 +88,8 @@ export interface AdvisorConfig {
 	id?: string;
 	/** Discovery metadata, never serialized as part of an advisor entry. */
 	sourceScope?: AdvisorConfigScope;
+	/** Runtime-only: parked copies must not undo an all-files-off gate. */
+	suppressImplicitDefault?: boolean;
 	name: string;
 	/** Model selector with an optional `:level` thinking suffix, resolved like any other model override. */
 	model?: string;
@@ -237,6 +239,7 @@ export function cloneAdvisorConfig(advisor: AdvisorConfig, existing: readonly Ad
 	const copy = structuredClone(advisor);
 	copy.id = crypto.randomUUID();
 	delete copy.sourceScope;
+	delete copy.suppressImplicitDefault;
 	copy.name = scopeCopyName(
 		copy.name,
 		existing.map(entry => entry.name),

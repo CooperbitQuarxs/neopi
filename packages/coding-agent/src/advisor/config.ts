@@ -406,6 +406,7 @@ export async function discoverAdvisorConfigs(
 	const sources = new Map<string, { path: string; scope: AdvisorConfigScope }>();
 	const sharedParts: string[] = [];
 	let sharedMaxNotesPerUpdate: number | undefined;
+	let hasEnabledRoster = false;
 	const warnings: string[] = [];
 	const warn = (message: string, context?: Record<string, unknown>): void => {
 		warnings.push(message);
@@ -439,6 +440,10 @@ export async function discoverAdvisorConfigs(
 		for (const message of docWarnings) warn(message, { path: item.path });
 		if (enabled !== undefined) files[index].enabled = enabled;
 		if (enabled === false) continue;
+		// A newly created destination containing only parked copies does not open
+		// an otherwise closed file gate. Explicitly enabled or empty files still do.
+		if (enabled === true || !entries.length || entries.some(entry => !entry.parkedCopy || entry.enabled !== false))
+			hasEnabledRoster = true;
 
 		if (instructions?.trim()) {
 			const expanded = (await expandAtImports(instructions, item.path)).trim();
@@ -481,6 +486,9 @@ export async function discoverAdvisorConfigs(
 		}
 	}
 
+	if (!hasEnabledRoster && files.some(file => file.enabled === false)) {
+		for (const advisor of advisors.values()) advisor.suppressImplicitDefault = true;
+	}
 	return {
 		advisors: [...advisors.values()],
 		sources,
@@ -1138,6 +1146,14 @@ export async function saveWatchdogConfigFile(
 ): Promise<void> {
 	const storedBaseline = watchdogBaselines.get(doc);
 	const baseline = storedBaseline?.filePath === filePath ? storedBaseline : undefined;
+	// Preserve an existing empty file's contribution to the implicit default when its first row is parked.
+	if (
+		((baseline?.sourceWasPresent && !baseline.doc.advisors.length) || watchdogRepairDocs.has(doc)) &&
+		doc.enabled === undefined &&
+		doc.advisors.length &&
+		doc.advisors.every(row => row.parkedCopy && row.enabled === false)
+	)
+		doc.enabled = true;
 	if (!options?.advisorField) ensureAdvisorIds(doc);
 	const toml = isTomlConfigPath(filePath);
 	await withFileLock(filePath, async () => {

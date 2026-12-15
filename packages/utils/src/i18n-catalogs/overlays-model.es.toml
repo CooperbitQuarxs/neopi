@@ -1258,6 +1258,7 @@
 "overlaysModel.chainConfig.error" = "Configuración de cadenas: {error}"
 "overlaysModel.chainConfig.heading" = "Configuración de cadenas{unsaved}{preview}"
 "overlaysModel.chainConfig.listFooter" = "Enter/Espacio editar · Supr×2 eliminar · Esc cerrar"
+"overlaysModel.chainConfig.dirtyListFooter" = "Enter/Espacio editar · Supr×2 eliminar · Cerrar descarta cambios"
 "overlaysModel.chainConfig.listHintSuffix" = " · / filtrar · ? ayuda"
 "overlaysModel.chainConfig.listNavigation" = "{navigation} · {footer} · / buscar"
 "overlaysModel.chainConfig.missingSteps" = "La cadena «{name}» no tiene pasos. Agrega uno antes de guardar."

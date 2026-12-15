@@ -1258,6 +1258,7 @@
 "overlaysModel.chainConfig.error" = "Chain config: {error}"
 "overlaysModel.chainConfig.heading" = "Chain configuration{unsaved}{preview}"
 "overlaysModel.chainConfig.listFooter" = "Enter/Space edit · Del×2 removes · Esc close"
+"overlaysModel.chainConfig.dirtyListFooter" = "Enter/Space edit · Del×2 removes · Close discards changes"
 "overlaysModel.chainConfig.listHintSuffix" = " · / filter · ? help"
 "overlaysModel.chainConfig.listNavigation" = "{navigation} · {footer} · / search"
 "overlaysModel.chainConfig.missingSteps" = "Chain \"{name}\" has no steps — add one before saving."
