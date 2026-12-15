@@ -39,10 +39,12 @@ const registeredDefinitionsRoots = new WeakMap<AgentRef, () => SessionDefinition
 
 // Authority belongs to a concrete registration, not an agent id or a path alias.
 const registeredOwners = new WeakMap<AgentRef, number>();
+const pendingStrandedParents = new WeakMap<AgentRef, WeakRef<AgentRef>>();
 const strandedWriters = new WeakMap<
 	AgentRef,
 	{
 		file: string;
+		sessionId: string;
 		writer: WeakRef<AgentSessionHandle>;
 		owner: WeakRef<AgentSessionHandle>;
 	}
@@ -58,7 +60,8 @@ export function isStrandedWriter(ref: AgentRef, root: AgentRef): boolean {
 		proof.owner.deref() === root.session &&
 		proof.writer.deref() === ref.session &&
 		proof.file === ref.sessionFile &&
-		ref.session.sessionManager.getSessionFile() === proof.file
+		ref.session.sessionManager.getSessionFile() === proof.file &&
+		ref.session.sessionManager.getSessionId() === proof.sessionId
 	);
 }
 
@@ -471,19 +474,9 @@ export class AgentRegistry implements AgentRegistryApi {
 		Object.defineProperty(ref, kMintedRef, { value: true });
 		const owner = parent?.kind === "main" ? parent.generation : parent && registeredOwners.get(parent);
 		if (owner !== undefined) registeredOwners.set(ref, owner);
-		if (parent && ref.session && ref.sessionFile) {
-			const proof = strandedWriters.get(parent);
-			if (
-				proof &&
-				parent.session &&
-				parent.session === proof.writer.deref() &&
-				parent.sessionFile === proof.file &&
-				parent.session.sessionManager.getSessionFile() === proof.file &&
-				isInTranscriptTree(proof.file, ref.sessionFile) &&
-				proof.file !== ref.sessionFile
-			) {
-				strandedWriters.set(ref, { ...proof, writer: new WeakRef(ref.session), file: ref.sessionFile });
-			}
+		if (parent && strandedWriters.has(parent)) {
+			if (ref.session) this.#inheritStrandedWriter(ref, parent);
+			else pendingStrandedParents.set(ref, new WeakRef(parent));
 		}
 		const root =
 			input.sessionDefinitionsRoot ??
@@ -676,6 +669,29 @@ export class AgentRegistry implements AgentRegistryApi {
 		ref.activity = gist;
 	}
 
+	#inheritStrandedWriter(ref: AgentRef, parent: AgentRef): void {
+		const root = this.rootOf(parent.id);
+		const file = ref.sessionFile;
+		if (
+			!root ||
+			this.#refs.get(parent.id) !== parent ||
+			!isStrandedWriter(parent, root) ||
+			!ref.session ||
+			!file ||
+			ref.session.sessionManager.getSessionFile() !== file ||
+			!parent.sessionFile ||
+			parent.sessionFile === file ||
+			!isInTranscriptTree(parent.sessionFile, file)
+		)
+			return;
+		strandedWriters.set(ref, {
+			owner: strandedWriters.get(parent)!.owner,
+			writer: new WeakRef(ref.session),
+			file,
+			sessionId: ref.session.sessionManager.getSessionId(),
+		});
+	}
+
 	attachSession(
 		id: string,
 		session: AgentSessionHandle,
@@ -695,6 +711,11 @@ export class AgentRegistry implements AgentRegistryApi {
 			}
 			ref.sessionFile = sessionFile;
 		}
+		// SDK creation registers a null session first. Only that registration's
+		// original parent may confer its proof, and only on the first attachment.
+		const parent = pendingStrandedParents.get(ref)?.deref();
+		pendingStrandedParents.delete(ref);
+		if (parent) this.#inheritStrandedWriter(ref, parent);
 		ref.lastActivity = Date.now();
 		return true;
 	}
@@ -783,7 +804,7 @@ export class AgentRegistry implements AgentRegistryApi {
 			original: file,
 			file,
 			verifyIdentity,
-			sessionId: verifyIdentity ? readSessionHeaderIdSync(file) : undefined,
+			sessionId: verifyIdentity ? readSessionHeaderIdSync(file, "regular") : undefined,
 		};
 		this.#transcriptSelections.set(token, selected);
 		return {
@@ -837,7 +858,7 @@ export class AgentRegistry implements AgentRegistryApi {
 			const next = moved.get(selected.file) ?? movedTranscriptPath(source, destination, selected.file);
 			if (!next) continue;
 			selected.file = next;
-			if (selected.verifyIdentity) selected.sessionId ??= readSessionHeaderIdSync(next);
+			if (selected.verifyIdentity) selected.sessionId ??= readSessionHeaderIdSync(next, "regular");
 		}
 		const destinations = new Set(moved.values());
 
@@ -847,7 +868,7 @@ export class AgentRegistry implements AgentRegistryApi {
 			const live = ref.session?.sessionManager?.getSessionFile?.();
 			if (live && live === sessionFile && collisions.has(live) && ownerSessionFile === source && ref.session) {
 				const root = this.rootOf(ref.id);
-				const id = readSessionHeaderIdSync(live);
+				const id = readSessionHeaderIdSync(live, "regular");
 				if (
 					id &&
 					root?.session &&
@@ -858,6 +879,7 @@ export class AgentRegistry implements AgentRegistryApi {
 				) {
 					strandedWriters.set(ref, {
 						file: live,
+						sessionId: id,
 						writer: new WeakRef(ref.session),
 						owner: new WeakRef(root.session),
 					});

@@ -5212,6 +5212,13 @@ async function runWithTranscriptPlacement(options: ExecutorOptions): Promise<Sin
 	const subtaskSessionFile = options.artifactsDir ? path.join(options.artifactsDir, `${id}.jsonl`) : undefined;
 	let resultFile = subtaskSessionFile;
 	let resultTranscript: SubagentTranscriptSelection | undefined;
+	let lifecycleFile = subtaskSessionFile;
+	const trackResultTranscript = (file: string) => {
+		resultFile = file;
+		if (resultTranscript?.getFile() === file) return;
+		resultTranscript?.release();
+		resultTranscript = registry.watchTranscriptTarget(file);
+	};
 
 	const settings = options.settings ?? Settings.isolated();
 	// Prewalk selection is pure settings/agent data; resolve it before the child's
@@ -5359,7 +5366,9 @@ async function runWithTranscriptPlacement(options: ExecutorOptions): Promise<Sin
 		subagentEventBus: options.subagentEventBus,
 		parentToolCallId: options.parentToolCallId,
 		detached: options.detached,
-		sessionFile: subtaskSessionFile,
+		get sessionFile() {
+			return lifecycleFile;
+		},
 		softRequestBudget,
 		softRequestBudgetNotice,
 		maxRuntimeMs,
@@ -5994,6 +6003,9 @@ async function runWithTranscriptPlacement(options: ExecutorOptions): Promise<Sin
 				);
 				closeUnadoptedSessionManager = undefined;
 				({ session, modelFallbackMessage } = await awaitAbortable(sessionPromise));
+				// Pin the exact run before releasing startup placement. Queued IRC
+				// delivery can outlast a move before the roster sees `started`.
+				if (subtaskSessionFile) trackResultTranscript(subtaskSessionFile);
 				startupTranscript.dispose();
 				// Stash the sibling family candidate once the child session exists,
 				// independent of its initial model, so a later model change (retry
@@ -6098,7 +6110,8 @@ async function runWithTranscriptPlacement(options: ExecutorOptions): Promise<Sin
 				reviveSession = createWarmSubagentReviver(reviveCapture);
 			}
 
-			// Emit lifecycle start event
+			// Progress and terminal frames share this dispatch-time identity.
+			lifecycleFile = resultTranscript?.getFile() ?? subtaskSessionFile;
 			lifecycle = startRunLifecycle(options.eventBus, options.subagentEventBus, {
 				id,
 				runToken,
@@ -6111,7 +6124,7 @@ async function runWithTranscriptPlacement(options: ExecutorOptions): Promise<Sin
 				description: options.description,
 				parentToolCallId: options.parentToolCallId,
 				detached: options.detached,
-				sessionFile: subtaskSessionFile,
+				sessionFile: lifecycleFile,
 				index,
 			});
 
@@ -6344,10 +6357,7 @@ async function runWithTranscriptPlacement(options: ExecutorOptions): Promise<Sin
 			if (session) {
 				monitor.captureSalvage(session);
 				const liveFile = subtaskSessionFile && session.sessionManager?.getSessionFile?.();
-				if (liveFile) {
-					resultFile = liveFile;
-					resultTranscript = registry.watchTranscriptTarget(liveFile);
-				}
+				if (liveFile) trackResultTranscript(liveFile);
 				if (options.keepAlive !== false) {
 					attachIrcWakeTurnMonitor(session, wakeOptions);
 				}
@@ -6363,15 +6373,7 @@ async function runWithTranscriptPlacement(options: ExecutorOptions): Promise<Sin
 					cleanupDeadlineAt,
 					onRelease: options.onRelease,
 					root: ownerRoot,
-					onDisposingTranscript: subtaskSessionFile
-						? file => {
-								resultFile = file;
-								if (resultTranscript?.getFile() !== file) {
-									resultTranscript?.release();
-									resultTranscript = registry.watchTranscriptTarget(file);
-								}
-							}
-						: undefined,
+					onDisposingTranscript: subtaskSessionFile ? trackResultTranscript : undefined,
 					onCleanupDeferred: completion => {
 						deferredSessionShutdown = completion;
 						deferCleanup(completion);

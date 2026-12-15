@@ -11,6 +11,8 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
+import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
+import { RpcSubagentRegistry, resolveOwnedLiveSubagent } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-subagents";
 import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
@@ -21,7 +23,7 @@ import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionInUseError } from "@oh-my-pi/pi-coding-agent/session/session-lease";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import * as settingsStream from "@oh-my-pi/pi-coding-agent/session/settings-stream-fn";
-import type { TaskTool } from "@oh-my-pi/pi-coding-agent/task";
+import { TASK_SUBAGENT_LIFECYCLE_CHANNEL, type TaskTool } from "@oh-my-pi/pi-coding-agent/task";
 import * as discovery from "@oh-my-pi/pi-coding-agent/task/discovery";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { readLines, TempDir, withTimeout } from "@oh-my-pi/pi-utils";
@@ -633,10 +635,11 @@ describe("task sibling prompt-cache routing", () => {
 				slowMode,
 			),
 		);
-		async function createParent(lineage: string, model: Model, explicitKey?: string) {
+		async function createParent(lineage: string, model: Model, explicitKey?: string, subagentEventBus?: EventBus) {
 			const { session } = await sdk.createAgentSession({
 				agentId: `CacheParent${Bun.randomUUIDv7()}`,
 				cwd: directory.path(),
+				subagentEventBus,
 				agentDir: directory.path(),
 				authStorage,
 				modelRegistry,
@@ -684,6 +687,46 @@ describe("task sibling prompt-cache routing", () => {
 			childFor,
 		};
 	}
+
+	it("#1052 binds RPC controls to the moved child when queued IRC delays started", async () => {
+		using directory = TempDir.createSync("@omp-task-move-rpc-");
+		const { authStorage, initialModel, createParent, runTask } = await createUnoptedTaskFixture(directory);
+		const events = new EventBus();
+		const roster = new RpcSubagentRegistry(events, () => {});
+		try {
+			const root = await createParent("before", initialModel, undefined, events);
+			await root.sessionManager.ensureOnDisk();
+			const registry = AgentRegistry.global();
+			const bus = IrcBus.global();
+			const sync = registry.syncSessionStatus.bind(registry);
+			let movedFile: string | undefined;
+			let startedFile: string | undefined;
+			let controlled = false;
+			vi.spyOn(registry, "syncSessionStatus").mockImplementationOnce((id, child) => {
+				bus.park({ from: root.getAgentId()!, to: id, body: "queued" });
+				vi.spyOn(child, "deliverIrcMessage").mockImplementationOnce(async () => {
+					await root.sessionManager.moveTo(directory.path(), directory.join("after"));
+					movedFile = child.sessionManager.getSessionFile();
+					return "injected";
+				});
+				return sync(id, child);
+			});
+			events.on(TASK_SUBAGENT_LIFECYCLE_CHANNEL, () => {
+				const snapshot = roster.getSubagents()[0];
+				if (!snapshot) return;
+				startedFile = snapshot.sessionFile;
+				controlled = !!resolveOwnedLiveSubagent(roster, snapshot.id);
+			});
+			await runTask(root.getToolByName("task") as TaskTool, "Child");
+			expect(movedFile).toBeDefined();
+			expect(startedFile).toBe(movedFile);
+			expect(controlled).toBe(true);
+		} finally {
+			roster.dispose();
+			await Promise.all(sessions.splice(0).map(session => session.dispose()));
+			authStorage.close();
+		}
+	});
 
 	it("keeps a live child and its next grandchild writing under the moved root", async () => {
 		using directory = TempDir.createSync("@omp-task-move-");

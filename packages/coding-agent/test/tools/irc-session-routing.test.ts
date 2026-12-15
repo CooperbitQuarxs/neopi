@@ -404,12 +404,23 @@ describe("session-addressed IRC", () => {
 					displayName: "Nested",
 					parentId: ref.id,
 					sessionFile: grandchild.getSessionFile(),
-					session: { sessionManager: grandchild } as unknown as AgentSessionHandle,
+					session: null,
 				});
+				const handle = { sessionManager: grandchild } as unknown as AgentSessionHandle;
+				expect(registry.attachSession(nested.id, handle, grandchild.getSessionFile(), nested)).toBe(true);
 				expect(bus.canSendFromSession(root, nested.id)).toBe(true);
 			} finally {
 				await grandchild.close();
 			}
+			const original = await Bun.file(source).text();
+			const childId = child.getSessionId();
+			await Bun.write(source, original.replace(childId, "replacement"));
+			await child.setSessionFile(source);
+			expect(child.getSessionId()).toBe("replacement");
+			expect(bus.canSendFromSession(root, ref.id)).toBe(false);
+			await Bun.write(source, original);
+			await child.setSessionFile(source);
+			expect(bus.canSendFromSession(root, ref.id)).toBe(true);
 			const other = vi.spyOn(manager, "getSessionId").mockReturnValue("other-conversation");
 			expect(bus.canSendFromSession(root, ref.id)).toBe(false);
 			other.mockRestore();

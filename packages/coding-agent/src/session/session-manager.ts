@@ -1656,6 +1656,7 @@ export class SessionManager {
 				return next;
 			};
 			const following: Promise<void>[] = [];
+			const refusals: Array<() => void> = [];
 			for (const ref of registry.list()) {
 				if (ref.sessionFile) relocated(ref.sessionFile);
 				const session = ref.session;
@@ -1672,6 +1673,7 @@ export class SessionManager {
 					}
 					continue;
 				}
+				const sessionId = session.sessionManager.getSessionId?.();
 				following.push(
 					(async () => {
 						try {
@@ -1679,11 +1681,28 @@ export class SessionManager {
 						} catch (error) {
 							logger.warn("Could not repoint a moved subagent transcript", { error: String(error) });
 						}
-						if (session.sessionManager.getSessionFile() !== next) placement.refused.push(file);
+						// Check after all writers settle: an exiting worker detaches its
+						// mirror and parks the exact registration before revival can run.
+						refusals.push(() => {
+							if (session.sessionManager.getSessionFile() === next) return;
+							const current = registry.get(ref.id);
+							if (
+								current?.generation === ref.generation &&
+								current.status === "parked" &&
+								!current.session &&
+								current.sessionFile === file &&
+								sessionId &&
+								!this.#storage.existsSync(file) &&
+								readSessionHeaderIdSync(next, "regular") === sessionId
+							)
+								return;
+							placement.refused.push(file);
+						});
 					})(),
 				);
 			}
 			await Promise.all(following);
+			for (const resolveRefusal of refusals) resolveRefusal();
 			for (const file of placement.refused) transcripts.delete(file);
 		}
 		this.#publishTranscriptRelocation?.();

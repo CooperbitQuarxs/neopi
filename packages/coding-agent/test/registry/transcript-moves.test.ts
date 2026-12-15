@@ -1,7 +1,37 @@
 import { expect, it } from "bun:test";
 import * as path from "node:path";
+import { TempDir } from "@oh-my-pi/pi-utils";
 import { AgentRegistry } from "../../src/registry/agent-registry";
 import type { AgentSessionHandle } from "../../src/session/agent-session-handle";
+
+it.skipIf(process.platform === "win32")("captures a selected FIFO without waiting for a writer", () => {
+	using directory = TempDir.createSync("transcript-selection-");
+	const fifo = path.resolve(directory.join("selected.jsonl"));
+	expect(Bun.spawnSync(["mkfifo", fifo]).exitCode).toBe(0);
+	// A synchronous FIFO open would block the test runner itself. Bound it
+	// in another process; no writer ever connects.
+	const probe = Bun.spawnSync(
+		[
+			process.execPath,
+			"-e",
+			`
+			import { AgentRegistry } from "../../src/registry/agent-registry";
+			const registry = new AgentRegistry();
+			const selection = registry.watchTranscriptTarget(process.env.TEST_TRANSCRIPT_FIFO, true);
+			console.log(selection.existed);
+			selection.release();
+		`,
+		],
+		{
+			cwd: import.meta.dir,
+			env: { ...process.env, TEST_TRANSCRIPT_FIFO: fifo },
+			timeout: 4000,
+			killSignal: "SIGKILL",
+		},
+	);
+	expect(probe.exitCode, probe.stderr.toString()).toBe(0);
+	expect(probe.stdout.toString().trim()).toBe("true");
+});
 
 it("follows exact committed transcript moves, including an inverse move", async () => {
 	const registry = new AgentRegistry();

@@ -213,6 +213,8 @@ A directory merge never overwrites an occupied child slot. A live child left
 there keeps writing at the source and retains IRC access for its owning
 conversation. For entries actually moved, a late append that recreated the
 old file is reconciled into the destination before the writer rebind completes.
+Only empty source directories are removed. On systems using `flock`, the
+lock files stay in place so other processes keep locking the same inode.
 A refused rebind does not redirect the writer's registry entry to a foreign file.
 Queued saved-session switches follow the selected file and fail rather than
 creating a replacement when the moved transcript disappears.

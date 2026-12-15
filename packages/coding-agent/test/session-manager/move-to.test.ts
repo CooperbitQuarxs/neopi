@@ -738,7 +738,54 @@ describe("SessionManager.moveTo", () => {
 		}
 	});
 
-	it.each(["placed", "copied", "collision", "refused", "rejected"] as const)(
+	const persistentGates = process.platform !== "linux" && process.platform !== "win32";
+
+	it.each(["intact", "foreign"] as const)(
+		"#1052 parks an exiting writer at its verified transcript (%s)",
+		async scenario => {
+			const parent = SessionManager.create(cwdA);
+			const registry = new AgentRegistry();
+			parent.setAgentRegistry(registry);
+			await parent.ensureOnDisk();
+			const child = SessionManager.create(cwdA, parent.getArtifactsDir()!);
+			await child.ensureOnDisk();
+			const source = child.getSessionFile()!;
+			const target = path.join(cwdB, path.basename(parent.getArtifactsDir()!), path.basename(source));
+			const selection = registry.watchTranscriptTarget(source);
+			const ref = registry.register({
+				id: "Child",
+				displayName: "Child",
+				kind: "sub",
+				sessionFile: source,
+				session: {
+					sessionManager: child,
+					async relocateTranscript() {
+						if (scenario === "foreign") await Bun.write(target, '{"type":"session","id":"foreign"}\n');
+						registry.detachSession("Child", ref);
+						registry.setStatus("Child", "parked", ref);
+						throw new Error("worker exited before rebind acknowledgement");
+					},
+				} as unknown as AgentSessionHandle,
+			});
+			try {
+				await parent.moveTo(cwdB, cwdB);
+				expect(ref.status).toBe("parked");
+				expect(ref.session).toBeNull();
+				expect(fs.existsSync(source)).toBe(false);
+				expect(getHeader(await loadEntriesFromFile(target))?.id).toBe(
+					scenario === "foreign" ? "foreign" : child.getSessionId(),
+				);
+				const expected = scenario === "foreign" ? source : target;
+				expect(ref.sessionFile).toBe(expected);
+				expect(selection.getFile()).toBe(expected);
+			} finally {
+				selection.release();
+				await Promise.all([parent.close(), child.close()]);
+			}
+		},
+	);
+
+	it.each(["placed", "gate", "copied", "collision", "refused", "rejected"] as const)(
 		"#1052 reconciles an append during the final root rewrite (%s)",
 		async scenario => {
 			const storage = new FileSessionStorage();
@@ -753,11 +800,14 @@ describe("SessionManager.moveTo", () => {
 			const destination = path.join(cwdB, path.basename(oldRoot));
 			const target = path.join(destination, "nested", path.basename(source));
 			const spill = spillPath(destination, "17");
-			const merge = scenario === "placed" || scenario === "copied" || scenario === "collision";
+			const merge =
+				scenario === "placed" || scenario === "gate" || scenario === "copied" || scenario === "collision";
 			if (merge) await Bun.write(spill, "unrelated destination spill");
 			const foreign = `${JSON.stringify({ type: "session", id: "foreign" })}\n`;
 			if (scenario === "collision") await Bun.write(target, foreign);
 			const sibling = path.join(oldRoot, "nested", "survivor.txt");
+			const gate = path.join(path.dirname(source), `.${path.basename(source)}.lock.os`);
+			let gateHandle: fsp.FileHandle | undefined;
 			const rename = fs.promises.rename.bind(fs.promises);
 			const link = fs.promises.link.bind(fs.promises);
 			const crossDevice =
@@ -799,6 +849,7 @@ describe("SessionManager.moveTo", () => {
 					await child.flush();
 					expect(await Bun.file(source).text()).toContain("late row");
 					if (scenario === "copied") await Bun.write(sibling, "concurrent writer");
+					if (scenario === "gate") gateHandle = await fsp.open(gate, "a");
 					if (scenario === "refused") await Bun.write(target, foreign);
 				}
 				await write(file, body, options);
@@ -806,7 +857,7 @@ describe("SessionManager.moveTo", () => {
 			try {
 				await parent.moveTo(cwdB, cwdB);
 				expect(appended).toBe(true);
-				const expected = scenario === "placed" || scenario === "copied" ? target : source;
+				const expected = scenario === "placed" || scenario === "gate" || scenario === "copied" ? target : source;
 				expect((await Bun.file(expected).text()).match(/late row/g)).toHaveLength(1);
 				expect(child.getSessionFile()).toBe(expected);
 				expect(ref.sessionFile).toBe(expected);
@@ -816,8 +867,11 @@ describe("SessionManager.moveTo", () => {
 					expect(await Bun.file(sibling).text()).toBe("concurrent writer");
 					expect(await Bun.file(source).exists()).toBe(false);
 				}
-				if (scenario === "placed") {
-					expect(fs.existsSync(oldRoot)).toBe(false);
+				if (scenario === "placed" || scenario === "gate") {
+					expect(fs.existsSync(source)).toBe(false);
+					if (gateHandle) expect((await fsp.stat(gate)).ino).toBe((await gateHandle.stat()).ino);
+					else if (persistentGates) expect(fs.existsSync(gate)).toBe(true);
+					else expect(fs.existsSync(oldRoot)).toBe(false);
 					await parent.moveTo(cwdA, path.dirname(oldRoot));
 					expect(child.getSessionFile()).toBe(source);
 					expect(selection.getFile()).toBe(source);
@@ -825,6 +879,7 @@ describe("SessionManager.moveTo", () => {
 				}
 				if (scenario === "collision" || scenario === "refused") expect(await Bun.file(target).text()).toBe(foreign);
 			} finally {
+				await gateHandle?.close();
 				crossDevice?.mockRestore();
 				copy?.mockRestore();
 				selection.release();
@@ -905,7 +960,9 @@ describe("SessionManager.moveTo", () => {
 					),
 				).toBe(true);
 				expect(fs.existsSync(oldChildFile)).toBe(false);
-				expect(fs.existsSync(oldArtifacts)).toBe(false);
+				if (persistentGates) {
+					expect(fs.existsSync(path.join(oldArtifacts, `.${path.basename(oldChildFile)}.lock.os`))).toBe(true);
+				} else expect(fs.existsSync(oldArtifacts)).toBe(false);
 			} finally {
 				finishMove.resolve();
 				await Promise.allSettled([move]);
