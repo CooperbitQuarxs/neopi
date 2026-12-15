@@ -188,7 +188,60 @@ describe("NeoPi personas", () => {
 			await savePersonaConfigDoc("persona", doc, h, undefined, undefined, "project");
 			expect(await personas.apply(BASE, h)).toEqual(["Project"]);
 		});
-		it("does not reserve a dangling selection in another conversation", async () => {
+		it.each(["removed", "moved"])(
+			"keeps an unresolved %s Project selection inactive after c → Project → Esc",
+			async reason => {
+				const previous = scoped("moving", { cwd: path.join(dir, "from") });
+				const h = reason === "removed" ? previous : scoped("moving", { cwd: path.join(dir, "to") });
+				const personas = personaFeature();
+				await personas.create("guide (copy)", inline("Previous"), { ...previous, scope: "project" });
+				await personas.use("guide (copy)", previous);
+				if (reason === "removed")
+					await new PersonaStore(path.join(dir, "from", ".omp", "neopi-persona.json")).write({
+						schemaVersion: 1,
+						personas: {},
+						sessionPersonas: {},
+					});
+				await personas.create("guide", inline("User"), host("author"));
+				invalidations = 0;
+				entries.length = 0;
+				const theme = await getThemeByName("dark");
+				if (!theme) throw new Error("Missing dark theme");
+				setThemeInstance(theme);
+				let scope: "global" | "project" | "session" = "global";
+				const load = (at: typeof scope) =>
+					loadPersonaConfigDoc("persona", h.sessionId, undefined, { ...h, scope: at });
+				const source = await load("global");
+				expect(source.active).toBeUndefined();
+				const renamed = Promise.withResolvers<void>();
+				const overlay = new PersonaConfigOverlayComponent({} as TUI, { variant: "persona" }, source, {
+					loadScope: load,
+					editingScope: () => scope,
+					save: doc => savePersonaConfigDoc("persona", doc, h, undefined, undefined, scope),
+					copyScope: {
+						load,
+						save: (doc, at) => savePersonaConfigDoc("persona", doc, h, undefined, undefined, at),
+						commit: at => {
+							scope = at;
+							renamed.resolve();
+						},
+					},
+					close: () => {},
+					requestRender: () => {},
+				});
+				overlay.handleInput("c");
+				overlay.handleInput("\r");
+				await renamed.promise;
+				overlay.handleInput("\x1b");
+				expect(overlay.navigationSnapshot().context.screen).toBe("detail");
+				expect((await load("project")).entries.map(e => e.name)).toEqual(["guide (copy) 2"]);
+				expect(invalidations).toBe(0);
+				expect(entries).toHaveLength(0);
+				expect(await personas.apply(BASE, h)).toBeUndefined();
+			},
+		);
+
+		it("leaves an abandoned selection in another project inactive without reserving its name", async () => {
 			const h = scoped("new", { cwd: path.join(dir, "repo") });
 			await new PersonaStore(path.join(dir, "neopi-persona.json")).write({
 				schemaVersion: 1,
@@ -209,7 +262,30 @@ describe("NeoPi personas", () => {
 			});
 			await savePersonaConfigDoc("persona", doc, h, undefined, undefined, "project");
 			expect(await personaFeature().instructions("guide (copy)", h)).toBe("Project");
+			expect(
+				await personaFeature().apply(BASE, scoped("old", { cwd: path.join(dir, "unrelated") })),
+			).toBeUndefined();
 		});
+
+		it.each(["copy", "rename"])(
+			"rejects a stale %s matching this session's unresolved raw selection under lock",
+			async action => {
+				const h = scoped("moving", { cwd: path.join(dir, "to") });
+				const personas = personaFeature();
+				await personas.create("source", inline("Source"), { ...h, scope: "project" });
+				const doc = await loadPersonaConfigDoc("persona", h.sessionId, undefined, { ...h, scope: "project" });
+				const previous = scoped("moving", { cwd: path.join(dir, "from") });
+				await personas.create("reserved", inline("Previous"), { ...previous, scope: "project" });
+				await personas.use("reserved", previous);
+				if (action === "copy")
+					doc.entries.push({ ...doc.entries[0]!, originalName: undefined, scopedCopy: true, name: "reserved" });
+				else doc.entries[0]!.name = "reserved";
+				await expect(savePersonaConfigDoc("persona", doc, h, undefined, undefined, "project")).rejects.toThrow(
+					"already selected",
+				);
+				expect(await personas.apply(BASE, h)).toBeUndefined();
+			},
+		);
 
 		it("rejects a stale copy when another editor claims its target name", async () => {
 			const h = scoped("copy", { cwd: path.join(dir, "repo") });

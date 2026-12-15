@@ -274,7 +274,9 @@ async function chainWriteDestination({ file, scope, dirs }: ChainRevision, empty
 		const sibling = chainsConfigFilePath(other, dirs);
 		const otherLeaf = path.join(await realTarget(path.dirname(sibling)), CHAINS_FILE_NAME);
 		if (leaf === otherLeaf || (!removeLink && file === (await realTarget(otherLeaf))))
-			throw new Error(`${scope} and ${other} refer to the same chain file.`);
+			throw new Error(
+				`${scope} and ${other} refer to the same chain file. Check the links at ${logical} and ${sibling}.`,
+			);
 	}
 	return removeLink ? leaf : file;
 }
@@ -341,7 +343,9 @@ export function chainEditorFiles(
 		assertTarget();
 		for (const [other, revision] of revisions) {
 			if (other !== scope && revision.file === file)
-				throw new Error(`${scope} and ${other} refer to the same chain file.`);
+				throw new Error(
+					`${scope} and ${other} refer to the same chain file. Check the links at ${chainsConfigFilePath(scope, dirs)} and ${chainsConfigFilePath(other, dirs)}.`,
+				);
 		}
 		revisions.set(scope, { file, source, scope, dirs });
 	};

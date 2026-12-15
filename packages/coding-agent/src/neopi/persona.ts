@@ -621,7 +621,7 @@ export function createPersonaFeature(
 		return Object.hasOwn(personas, name) ? { scope: "global", definition: personas[name] } : undefined;
 	}
 
-	/** Other conversations resolve ordinary selections by name, including pending rename targets. */
+	/** A copy must not bind this conversation’s raw selection or pending redirects, even after a move. */
 	function reservedSelections(
 		state: PersonaState,
 		location: SessionPersonaLocation,
@@ -635,12 +635,20 @@ export function createPersonaFeature(
 			if (!includeCurrent && id === location.sessionId) continue;
 			if (scope === "session" && id !== location.sessionId) continue;
 			// sessionSources records the last resolution, not the current cwd after a move.
-			names.add(name);
+			const reserve = (candidate: string) => {
+				if (id === location.sessionId || layers.some(layer => Object.hasOwn(layer.personas, candidate)))
+					names.add(candidate);
+			};
+			reserve(name);
 			for (const redirect of state.redirects?.[id] ?? []) {
-				if (redirect.to && (redirect.scope === "global" || redirect.project === project)) names.add(redirect.to);
+				if (
+					redirect.to &&
+					(id === location.sessionId || redirect.scope === "global" || redirect.project === project)
+				)
+					reserve(redirect.to);
 			}
 		}
-		return [...names].filter(name => layers.some(layer => Object.hasOwn(layer.personas, name)));
+		return [...names];
 	}
 
 	/** This session's redirects judged at `location`: User ones and its live project's. */
