@@ -4,7 +4,7 @@
 
 ### Breaking Changes
 
-- Persona and live persona definitions migrate once to their owning scopes. After migration, updates and rollback refuse builds that cannot read the new layout ([#1051](https://github.com/PsychedelicShayna/neopi/issues/1051)).
+- Persona and live persona definitions migrate once to their owning scopes. Updates and rollback refuse builds that cannot read the new layout across profiles ([#1051](https://github.com/PsychedelicShayna/neopi/issues/1051)).
 - Ctrl+C cancels active work without clearing drafts or quitting (including pending asks, [#303](https://github.com/PsychedelicShayna/neopi/issues/303)); Esc navigates, Ctrl+D opens the Agent Menu from an empty startup or main composer, forward-deletes in a draft, or force-exits during committed teardown (including final process cleanup). Delete forward-deletes, and Alt+U redoes in Vim Normal mode ([#629](https://github.com/PsychedelicShayna/neopi/issues/629)). Ctrl+D still moves half a page down in Vim menus and pickers and forward-deletes in ordinary text fields.
 - Renamed the fork to NeoPi and its executable to `npi`; existing `.omp` configuration and provider compatibility remain unchanged.
 - Vim navigation across menus, pickers and viewers is now opt-in through the existing `tui.vimMode` setting (off by default), alongside modal prompt and search editing; enable **Vim Navigation and Editing** in `/settings`.

@@ -4,7 +4,7 @@ import * as path from "node:path";
 import { readFile, realpath, rename, stat, unlink, writeFile } from "node:fs/promises";
 import { basename } from "node:path";
 import { createInterface } from "node:readline/promises";
-import { normalizeProfileName, resolveProfileEnv, setProfile } from "@oh-my-pi/pi-utils/dirs";
+import { getBaseConfigRoot, normalizeProfileName, resolveProfileEnv, setProfile } from "@oh-my-pi/pi-utils/dirs";
 import { t } from "@oh-my-pi/pi-utils/i18n";
 import {
 	defaultUpdateChannel,
@@ -25,7 +25,7 @@ import {
 export async function checkLocalDefinitionLayout(candidate: string): Promise<void> {
 	const agentDir = getAgentDir();
 	await using isolated = await fs.mkdtempDisposable(path.join(os.tmpdir(), "npi-layout-probe-"));
-	await checkDefinitionLayout(path.resolve(candidate), agentDir, isolated.path);
+	await checkDefinitionLayout(path.resolve(candidate), agentDir, isolated.path, getBaseConfigRoot());
 }
 
 export type UpdateChannel = "stable" | "nightly";
@@ -76,6 +76,7 @@ interface UpdateState {
 export interface UpdateOptions {
 	executablePath?: string;
 	agentDir?: string;
+	baseConfigRoot?: string;
 	fetcher?: typeof fetch;
 	version?: string;
 	gitSha?: string;
@@ -274,6 +275,7 @@ async function applyRelease(
 	await installRelease(target, {
 		executablePath: executable,
 		agentDir: options.agentDir ?? getAgentDir(),
+		baseConfigRoot: options.baseConfigRoot ?? getBaseConfigRoot(),
 		fetcher: options.fetcher,
 		onInstalled: async result => {
 			const info = await stat(executable);

@@ -24,6 +24,7 @@ interface InstalledRelease {
 
 interface InstallOptions {
 	agentDir?: string;
+	baseConfigRoot?: string;
 	executablePath?: string;
 	fetcher?: typeof fetch;
 	platform?: NodeJS.Platform;
@@ -286,13 +287,32 @@ async function probeVersion(executable: string, release: InstallRelease, home: s
 		throw new Error(`NeoPi --version startup check failed for ${executable}`);
 }
 
-export async function checkDefinitionLayout(executable: string, agentDir: string, home: string): Promise<void> {
-	const floor = await definitionLayoutFloor(agentDir);
+export async function checkDefinitionLayout(
+	executable: string,
+	agentDir: string,
+	home: string,
+	baseConfigRoot?: string,
+): Promise<void> {
+	// Profiles share the executable, even when rollback is invoked from a fresh profile.
+	const agents = new Set([agentDir]);
+	if (baseConfigRoot) {
+		agents.add(path.join(baseConfigRoot, "agent"));
+		const profiles = path.join(baseConfigRoot, "profiles");
+		const entries = await fs.readdir(profiles, { withFileTypes: true }).catch(error => {
+			if (hasCode(error, "ENOENT")) return [];
+			throw error;
+		});
+		for (const entry of entries) {
+			if (entry.isDirectory() || entry.isSymbolicLink()) agents.add(path.join(profiles, entry.name, "agent"));
+		}
+	}
+	let floor = 0;
+	for (const dir of agents) floor = Math.max(floor, await definitionLayoutFloor(dir));
 	if (!floor) return;
 	const support = await probe(executable, "--definition-layout-version", home).catch(() => "");
 	if (!/^[1-9]\d*$/.test(support) || !Number.isSafeInteger(Number(support)) || Number(support) < floor)
 		throw new Error(
-			`Refusing update or rollback: this profile requires definition layout ${floor}. Choose a newer NeoPi build; the existing binary was not replaced.`,
+			`Refusing update or rollback: a profile requires definition layout ${floor}. Choose a newer NeoPi build; the existing binary was not replaced.`,
 		);
 }
 
@@ -672,7 +692,7 @@ export async function installRelease(release: InstallRelease, options: InstallOp
 		const home = path.join(directory, "home");
 		await fs.mkdir(home, { mode: 0o700 });
 		await probeVersion(staged, release, home);
-		if (options.agentDir) await checkDefinitionLayout(staged, options.agentDir, home);
+		if (options.agentDir) await checkDefinitionLayout(staged, options.agentDir, home, options.baseConfigRoot);
 		if (
 			(await canonicalTarget(target)) !== target ||
 			!sameFile(originalStat, await regularFile(target)) ||

@@ -75,6 +75,8 @@ describe("NeoPi command completion", () => {
 			verb: "clone",
 			args: ["iris (migrated) 2", "fern (copy) (copy) 3"],
 		});
+		expect(parsePersonaCommand("clone iris (migrated) 2fern").args).toEqual(["iris (migrated)", "2fern"]);
+		expect(parsePersonaCommand('clone iris (migrated) "2"').args).toEqual(["iris (migrated)", "2"]);
 	});
 
 	it("keeps clone open for the new name", async () => {

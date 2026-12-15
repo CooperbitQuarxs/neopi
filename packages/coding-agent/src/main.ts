@@ -32,7 +32,7 @@ import { fuzzyFilter } from "@oh-my-pi/pi-tui/fuzzy";
 import chalk from "@oh-my-pi/pi-utils/chalk";
 import { reset as resetCapabilities } from "./capability";
 import { readChatModeEntry, resolveChatMode } from "./chat/chat-mode";
-import { migrateDefinitions } from "./neopi/definition-migration";
+import { migrateDefinitions, migrateWorkspaceDefinitions } from "./neopi/definition-migration";
 import { consumeDeferredInput, isDeferredSubmissionActive } from "./neopi/defer";
 import { loadLaunchProfileMemory } from "./neopi/launch-profile";
 import {
@@ -631,6 +631,8 @@ async function loadTrustedSessionExtensions(
  */
 export function createAcpSessionFactory(args: AcpSessionFactoryOptions): AcpSessionFactory {
 	return async (cwd, factoryOptions) => {
+		const notice = await migrateWorkspaceDefinitions(args.settings, cwd);
+		if (notice) process.stderr.write(`${notice}\n`);
 		const nextSettings = await args.settings.cloneForCwd(cwd);
 		const nextSessionManager = SessionManager.create(cwd, args.sessionDir);
 		const agentId = `acp:${nextSessionManager.getSessionId()}`;
@@ -2388,6 +2390,13 @@ export async function runRootCommand(
 		// id from UUID-shaped values owned by later extension flags.
 		normalizeContinueSessionArgs(parsedArgs, rawArgs);
 
+		// A legacy Session Persona may be the only reason a transcript is
+		// resumable. Publish before both continueRecent and the read-only picker.
+		const definitionCwd = cwd;
+		const migrationNotice = deps.settings
+			? undefined
+			: await migrateDefinitions(settingsInstance, cwd, undefined, parsedArgs.sessionDir);
+
 		// Resolve native resume/fork flags or import one foreign transcript into a
 		// fresh persisted NeoPi session before constructing the AgentSession.
 		const explicitSessionSelection = Boolean(
@@ -2645,12 +2654,15 @@ export async function runRootCommand(
 			if (isInteractive) notifs.push({ kind: "warn", message: warning });
 			else writeStartupWarning(warning);
 		};
-		if (!deps.settings) {
-			const notice = await migrateDefinitions(settingsInstance, cwd, sessionManager?.getArtifactsDir() ?? undefined);
-			if (notice) {
-				if (isInteractive) notifs.push({ kind: "info", message: notice });
-				else process.stderr.write(`${notice}\n`);
-			}
+		const artifacts = sessionManager?.getArtifactsDir() ?? undefined;
+		const workspaceNotice =
+			!deps.settings && (cwd !== definitionCwd || artifacts)
+				? await migrateWorkspaceDefinitions(settingsInstance, cwd, artifacts)
+				: undefined;
+		const notice = [migrationNotice, workspaceNotice].filter(Boolean).join(" ");
+		if (notice) {
+			if (isInteractive) notifs.push({ kind: "info", message: notice });
+			else process.stderr.write(`${notice}\n`);
 		}
 		// The CLI moved SQLite onto OFD locks before any store opened; without them a
 		// read of a live store elsewhere in this process can corrupt it (issue #15586).

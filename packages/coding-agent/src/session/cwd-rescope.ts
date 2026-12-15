@@ -1,6 +1,7 @@
 import type { Settings } from "../config/settings";
 import { clearClaudePluginRootsCache } from "../discovery/helpers";
 import { rebindMemoryBackendForCwd } from "../hindsight/backend";
+import { migrateWorkspaceDefinitions } from "../neopi/definition-migration";
 import { discoverTitleSystemPromptFile, resolvePromptInput } from "../system-prompt";
 import type { AgentSession } from "./agent-session";
 
@@ -19,6 +20,8 @@ export async function rescopeSessionToCwd(
 	cwd: string,
 ): Promise<void> {
 	if (settings) {
+		const notice = await migrateWorkspaceDefinitions(settings, cwd);
+		if (notice) process.stderr.write(`${notice}\n`);
 		await settings.reloadForCwd(cwd);
 		// The reload fired the memory scope hooks; complete the rebind before the move
 		// commits so the next prompt cannot recall or retain against the source project.
