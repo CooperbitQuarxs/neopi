@@ -346,6 +346,8 @@ describe("session-addressed IRC", () => {
 
 	it("routes direct and everyone IRC to a file-backed child across /move and its later grandchild", async () => {
 		using temp = TempDir.createSync("irc-session-move-");
+		const rebindReached = Promise.withResolvers<void>();
+		const releaseRebind = Promise.withResolvers<void>();
 		const manager = SessionManager.create(temp.path(), temp.join("before"));
 		const { bus, registry, root, send, list } = fixture(undefined, manager);
 		manager.setAgentRegistry(registry);
@@ -353,13 +355,24 @@ describe("session-addressed IRC", () => {
 		try {
 			await manager.ensureOnDisk();
 			const sessionFile = await persistChildTranscript(manager, "nested");
+			let liveFile = sessionFile;
 			const child = registry.register({
 				id: "Child",
 				kind: "sub",
 				displayName: "Child",
 				parentId: root.id,
 				sessionFile,
-				session: { deliverIrcMessage } as unknown as AgentSessionHandle,
+				session: {
+					deliverIrcMessage,
+					sessionManager: { getSessionFile: () => liveFile },
+					// A worker rebind returns asynchronously after the root path changed.
+					relocateTranscript: async (_source: string, destination: string) => {
+						rebindReached.resolve();
+						await releaseRebind.promise;
+						liveFile = destination;
+						return true;
+					},
+				} as unknown as AgentSessionHandle,
 			});
 			const origin: SessionIrcOrigin = { ...peer, actingId: peer.primaryId, role: "primary" };
 			const payload = { actingId: peer.primaryId, to: root.id, body: "Hello" };
@@ -376,10 +389,40 @@ describe("session-addressed IRC", () => {
 				expect(deliver.mock.calls.map(([message]) => message.group)).toEqual([undefined, "everyone"]);
 			};
 			await exercise("before");
+			const rootFile = manager.getSessionFile()!;
+			const destination = path.resolve(temp.join("after"), path.basename(rootFile));
+			expect(child.ownerSessionFile).toBe(rootFile);
+
+			// Without an active move, an old-tree child of the same conversation stays unauthorized.
+			const elsewhere = vi.spyOn(manager, "getSessionFile").mockReturnValue(destination);
+			deliverIrcMessage.mockClear();
+			await expect(bus.sendToSession("Child", peer.sessionId, "no move")).rejects.toThrow("not authorized");
+			expect(await bus.receiveSessionMessage(root, origin, { ...payload, target: { peer: "Child" } })).toMatchObject(
+				{ outcome: "failed" },
+			);
+			expect(deliverIrcMessage).not.toHaveBeenCalled();
+			elsewhere.mockRestore();
+
 			const sessionId = manager.getSessionId();
 			const newCwd = temp.join("project");
 			await fs.mkdir(newCwd);
-			await manager.moveTo(newCwd, temp.join("after"));
+			const moving = manager.moveTo(newCwd, temp.join("after"));
+			try {
+				await Promise.race([
+					rebindReached.promise,
+					moving.then(() => {
+						throw new Error("/move finished without repointing the child transcript");
+					}),
+				]);
+				expect(manager.getSessionFile()).toBe(destination);
+				expect(child.sessionFile).toBe(sessionFile);
+				expect(registry.isTranscriptMoveActive(rootFile)).toBe(true);
+				await exercise("worker rebind");
+			} finally {
+				releaseRebind.resolve();
+				await moving;
+			}
+			expect(registry.isTranscriptMoveActive(rootFile)).toBe(false);
 			expect(manager.getSessionId()).toBe(sessionId);
 			expect(await Bun.file(sessionFile).exists()).toBe(false);
 			const movedChild = path.join(manager.getArtifactsDir()!, "nested", path.basename(sessionFile));

@@ -732,54 +732,124 @@ describe("task sibling prompt-cache routing", () => {
 		}
 	});
 
-	it.each(["/new", "fork", "reload"] as const)("runs a child's %s after its in-flight move", async operation => {
-		using directory = TempDir.createSync("@omp-task-move-new-");
+	it.each(["/new", "fork", "entry fork", "reload", "switch"] as const)(
+		"runs a child's %s after its in-flight move",
+		async operation => {
+			using directory = TempDir.createSync("@omp-task-move-new-");
+			const { authStorage, initialModel, requests, createParent, runTask, childFor } =
+				await createUnoptedTaskFixture(directory);
+			try {
+				const root = await createParent("before", initialModel);
+				const manager = root.sessionManager;
+				await manager.ensureOnDisk();
+				await runTask(root.getToolByName("task") as TaskTool, "Child");
+				const childSession = childFor(requests.at(-1)?.sessionId);
+				const child = childSession.sessionManager;
+				const oldChild = child.getSessionFile()!;
+				const oldRoot = manager.getArtifactsDir()!;
+				let selected: string | undefined;
+				if (operation === "switch") {
+					const saved = SessionManager.create(directory.path(), oldRoot);
+					try {
+						saved.appendMessage({ role: "user", content: "Previously saved sibling", timestamp: Date.now() });
+						await saved.ensureOnDisk();
+						selected = saved.getSessionFile();
+					} finally {
+						await saved.close();
+					}
+				}
+				const moving = Promise.withResolvers<void>();
+				const continueMove = Promise.withResolvers<void>();
+				const rename = fs.promises.rename.bind(fs.promises);
+				const paused = vi.spyOn(fs.promises, "rename").mockImplementation(async (from, to) => {
+					await rename(from, to);
+					if (from === oldRoot) {
+						moving.resolve();
+						await continueMove.promise;
+					}
+				});
+				const move = manager.moveTo(directory.path(), directory.join("after"));
+				await moving.promise;
+				const reachedPlacement = Promise.withResolvers<void>();
+				const registry = AgentRegistry.global();
+				const reserve = registry.reserveSubagentTranscript.bind(registry);
+				const watched = vi.spyOn(registry, "reserveSubagentTranscript").mockImplementation((...args) => {
+					if (args[0] === childSession.getAgentId()) reachedPlacement.resolve();
+					return reserve(...args);
+				});
+				const entry = child.getBranch().find(row => row.type === "message" && row.message.role === "user");
+				const transition = (() => {
+					switch (operation) {
+						case "/new":
+							return child.newSession();
+						case "fork":
+							return child.fork({ copyArtifacts: true });
+						case "entry fork":
+							return childSession.fork(entry!.id);
+						case "reload":
+							return childSession.reload();
+						case "switch":
+							return childSession.switchSession(selected!);
+					}
+				})();
+				try {
+					await Promise.race([reachedPlacement.promise, transition]);
+					expect(child.getSessionFile()).toBe(oldChild);
+				} finally {
+					continueMove.resolve();
+					await Promise.allSettled([move, transition]);
+					paused.mockRestore();
+					watched.mockRestore();
+				}
+				await move;
+				await transition;
+				const newFile = child.getSessionFile()!;
+				expect(newFile).not.toBe(oldChild);
+				expect(path.dirname(newFile)).toBe(manager.getArtifactsDir()!);
+				if (operation === "reload") expect(path.basename(newFile)).toBe(path.basename(oldChild));
+				expect(await Bun.file(newFile).exists()).toBe(true);
+				if (operation === "switch") {
+					expect(path.basename(newFile)).toBe(path.basename(selected!));
+					expect(await Bun.file(newFile).text()).toContain("Previously saved sibling");
+					expect(await Bun.file(selected!).exists()).toBe(false);
+				}
+			} finally {
+				await Promise.all(sessions.splice(0).map(session => session.dispose()));
+				authStorage.close();
+			}
+		},
+	);
+
+	it("can move a child before its pending turn drain finishes a reload", async () => {
+		using directory = TempDir.createSync("@omp-task-move-drain-");
 		const { authStorage, initialModel, requests, createParent, runTask, childFor } =
 			await createUnoptedTaskFixture(directory);
 		try {
 			const root = await createParent("before", initialModel);
-			const manager = root.sessionManager;
-			await manager.ensureOnDisk();
+			await root.sessionManager.ensureOnDisk();
 			await runTask(root.getToolByName("task") as TaskTool, "Child");
-			const childSession = childFor(requests.at(-1)?.sessionId);
-			const child = childSession.sessionManager;
-			const oldChild = child.getSessionFile()!;
-			const oldRootFile = manager.getSessionFile()!;
-			const moving = Promise.withResolvers<void>();
-			const continueMove = Promise.withResolvers<void>();
-			const rename = fs.promises.rename.bind(fs.promises);
-			const paused = vi.spyOn(fs.promises, "rename").mockImplementation(async (from, to) => {
-				if (from === oldRootFile) {
-					moving.resolve();
-					await continueMove.promise;
-				}
-				await rename(from, to);
+			const child = childFor(requests.at(-1)?.sessionId);
+			const draining = Promise.withResolvers<void>();
+			const finishDrain = Promise.withResolvers<void>();
+			const placement = vi.spyOn(AgentRegistry.global(), "reserveSubagentTranscript");
+			const abort = child.abort.bind(child);
+			vi.spyOn(child, "abort").mockImplementationOnce(async (...args) => {
+				expect(placement).not.toHaveBeenCalled();
+				draining.resolve();
+				await finishDrain.promise;
+				return abort(...args);
 			});
-			const move = manager.moveTo(directory.path(), directory.join("after"));
-			await moving.promise;
-			const transition =
-				operation === "/new"
-					? child.newSession()
-					: operation === "fork"
-						? child.fork({ copyArtifacts: true })
-						: childSession.reload();
+			const reload = child.reload();
+			await Promise.race([draining.promise, reload]);
+			const move = root.sessionManager.moveTo(directory.path(), directory.join("after"));
 			try {
-				const nextTurn = Promise.withResolvers<void>();
-				setImmediate(nextTurn.resolve);
-				await nextTurn.promise;
-				expect(child.getSessionFile()).toBe(oldChild);
+				await move;
 			} finally {
-				continueMove.resolve();
-				await Promise.allSettled([move, transition]);
-				paused.mockRestore();
+				finishDrain.resolve();
+				await Promise.allSettled([move, reload]);
 			}
-			await move;
-			await transition;
-			const newFile = child.getSessionFile()!;
-			expect(newFile).not.toBe(oldChild);
-			expect(path.dirname(newFile)).toBe(manager.getArtifactsDir()!);
-			if (operation === "reload") expect(path.basename(newFile)).toBe(path.basename(oldChild));
-			expect(await Bun.file(newFile).exists()).toBe(true);
+			await reload;
+			expect(path.dirname(child.sessionManager.getSessionFile()!)).toBe(root.sessionManager.getArtifactsDir()!);
 		} finally {
 			await Promise.all(sessions.splice(0).map(session => session.dispose()));
 			authStorage.close();

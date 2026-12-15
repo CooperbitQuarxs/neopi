@@ -372,7 +372,16 @@ export class IrcBus implements IrcBusApi {
 		const rootFile = manager?.getSessionFile();
 		const sessionId = manager?.getSessionId();
 		const sameConversation = sessionId !== undefined && ref.ownerSessionId === sessionId;
-		if (rootFile && ref.sessionFile) return sessionFileBelongsToRoot(ref.sessionFile, rootFile);
+		if (rootFile && ref.sessionFile) {
+			if (sessionFileBelongsToRoot(ref.sessionFile, rootFile)) return true;
+			// /move publishes the root's new path before rebasing its tree; until then children still name the old tree.
+			return (
+				sameConversation &&
+				ref.ownerSessionFile !== undefined &&
+				this.#registry.isTranscriptMoveActive(ref.ownerSessionFile) &&
+				sessionFileBelongsToRoot(ref.sessionFile, ref.ownerSessionFile)
+			);
+		}
 		return sameConversation;
 	}
 

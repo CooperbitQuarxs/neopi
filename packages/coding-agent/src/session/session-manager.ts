@@ -1484,9 +1484,15 @@ export class SessionManager {
 	}
 
 	/** A caller that can roll back a switch holds this from snapshot through commit or restoration. */
-	reserveTranscript(): SubagentTranscriptReservation | Promise<SubagentTranscriptReservation> | undefined {
+	reserveTranscript(
+		targetFile?: string,
+	): SubagentTranscriptReservation | Promise<SubagentTranscriptReservation> | undefined {
 		if (this.#agentId && this.#sessionFile) {
-			return this.#agentRegistry?.reserveSubagentTranscript(this.#agentId, this.#sessionFile);
+			return this.#agentRegistry?.reserveSubagentTranscript(
+				this.#agentId,
+				this.#sessionFile,
+				targetFile === undefined ? undefined : path.resolve(targetFile),
+			);
 		}
 	}
 
@@ -1552,7 +1558,7 @@ export class SessionManager {
 			}
 		}
 		this.#publishTranscriptRelocation?.();
-		registry.rebaseSessionFiles(source, destination, [...transcripts]);
+		registry.rebaseSessionFiles(source, destination, [...transcripts], artifactsRenamed);
 	}
 
 	async #drainAndCloseWriter(): Promise<void> {
@@ -2640,12 +2646,18 @@ export class SessionManager {
 		}
 	}
 	/** Switch to a different session file (resume / branch). */
-	async setSessionFile(sessionFile: string, placement?: SubagentTranscriptReservation): Promise<void> {
+	async setSessionFile(
+		sessionFile: string,
+		placement?: SubagentTranscriptReservation,
+		throwIfMissing?: boolean,
+	): Promise<void> {
 		using ownedPlacement = new DisposableStack();
-		const reloading = path.resolve(sessionFile) === this.#sessionFile;
-		const reservation = placement ? undefined : this.reserveTranscript();
-		if (reservation) ownedPlacement.defer((reservation instanceof Promise ? await reservation : reservation).release);
-		await this.#setSessionFile(reloading ? (this.#sessionFile ?? sessionFile) : sessionFile);
+		const reservation = placement ? undefined : this.reserveTranscript(sessionFile);
+		const owned = reservation instanceof Promise ? await reservation : reservation;
+		if (owned) ownedPlacement.defer(owned.release);
+		await this.#setSessionFile(placement?.targetFile ?? owned?.targetFile ?? sessionFile, undefined, {
+			throwIfMissing,
+		});
 	}
 
 	async #setSessionFile(
@@ -2675,7 +2687,7 @@ export class SessionManager {
 					`Cannot resume session "${resolvedSessionFile}": the session header is missing or malformed. The file was not modified.`,
 				);
 			}
-			// Strict opens (persisted-task revival) must not adopt an empty file.
+			// Revival and a switch to a saved transcript must not adopt an empty file.
 			if (loaded.entries.length === 0 && options?.throwIfMissing) {
 				throw new Error(
 					`Cannot resume session "${resolvedSessionFile}": the session file holds no entries. The file was not modified.`,
@@ -2770,9 +2782,12 @@ export class SessionManager {
 	 * behind when the user quits, so it keeps the ordinary lazy gate and writes
 	 * once it has content.
 	 */
-	async newSession(options?: NewSessionOptions): Promise<string | undefined> {
+	async newSession(
+		options?: NewSessionOptions,
+		preReserved?: SubagentTranscriptReservation,
+	): Promise<string | undefined> {
 		using placement = new DisposableStack();
-		const reservation = this.reserveTranscript();
+		const reservation = preReserved ? undefined : this.reserveTranscript();
 		if (reservation) placement.defer((reservation instanceof Promise ? await reservation : reservation).release);
 		await this.#drainAndCloseWriter();
 		const sessionFile = this.#resetToNewSession(options);

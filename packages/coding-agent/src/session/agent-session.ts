@@ -16533,21 +16533,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			throw new Error(`No API key for ${explicitModel.provider}/${explicitModel.id}`);
 		}
 		using _transition = this.#beginSessionTransition();
-		const startingFile = this.sessionManager.getSessionFile();
-		using transcriptPlacement = new DisposableStack();
-		const reservation = this.sessionManager.reserveTranscript();
-		const placement = reservation instanceof Promise ? await reservation : reservation;
-		if (placement) transcriptPlacement.defer(placement.release);
 		const previousSessionFile = this.sessionManager.getSessionFile();
-		// A reload queued behind a move must read the new location, not reopen the vacated path.
-		if (
-			previousSessionFile &&
-			startingFile &&
-			previousSessionFile !== startingFile &&
-			path.resolve(sessionPath) === path.resolve(startingFile)
-		) {
-			sessionPath = previousSessionFile;
-		}
 		const switchingToDifferentSession = previousSessionFile
 			? path.resolve(previousSessionFile) !== path.resolve(sessionPath)
 			: true;
@@ -16566,6 +16552,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				return false;
 			}
 		}
+		const hadTarget =
+			this.#agentKind === "sub" && switchingToDifferentSession && (await Bun.file(sessionPath).exists());
 
 		this.#disconnectFromAgent();
 		await this.abort({ goalReason: "internal" });
@@ -16575,6 +16563,22 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#flushExcludedRows();
 		// Flush pending writes before switching so restore snapshots reflect committed state.
 		await this.sessionManager.flush();
+		// Do not hold placement while aborting: an inline task must be able to
+		// finish its own transcript/result work before the old turn stops.
+		if (!switchingToDifferentSession) sessionPath = this.sessionManager.getSessionFile() ?? sessionPath;
+		using transcriptPlacement = new DisposableStack();
+		const reservation = this.sessionManager.reserveTranscript(sessionPath);
+		const placement =
+			reservation instanceof Promise
+				? await reservation.catch(error => {
+						this.#reconnectToAgent();
+						throw error;
+					})
+				: reservation;
+		if (placement) {
+			transcriptPlacement.defer(placement.release);
+			sessionPath = placement.targetFile ?? sessionPath;
+		}
 		const previousSessionState = this.sessionManager.captureState();
 		// Keep owning the current file until this switch settles: a rollback
 		// restores it, and another process must not take it in the gap.
@@ -16659,7 +16663,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// The file may be reloaded at the same path with a different latest contract (or the
 			// switch rolled back via restoreState); re-read it on the next model call either way.
 			this.#sessionInit = undefined;
-			await this.sessionManager.setSessionFile(sessionPath, placement);
+			const movedWhileDraining = previousSessionState.sessionFile !== previousSessionFile;
+			await this.sessionManager.setSessionFile(sessionPath, placement, hadTarget && movedWhileDraining);
 			await this.settings.attachSessionFile(this.sessionManager.getSessionFile());
 			this.#bash.markSessionTransition(bashTransition);
 			const newCwd = this.sessionManager.getCwd();
@@ -17082,7 +17087,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		leafId: string | null,
 		options?: { copyArtifacts?: boolean; requireIdleFor?: string },
 	): Promise<boolean> {
-		const previousSessionFile = this.sessionFile;
 		const requireIdleFor = options?.requireIdleFor;
 		if (requireIdleFor) this.#assertIdleForSnapshot(requireIdleFor);
 		let skipConversationRestore = false;
@@ -17130,6 +17134,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			await this.#suspendChroniclerForTransition();
 			advisorRecordersDetached = true;
 			await this.#advisors.drainAndDetachRecorders();
+			using transcriptPlacement = new DisposableStack();
+			const reservation = this.sessionManager.reserveTranscript();
+			const placement = reservation instanceof Promise ? await reservation : reservation;
+			if (placement) transcriptPlacement.defer(placement.release);
 			const previousState = this.sessionManager.captureState();
 			using _previousLease = this.sessionManager.retainLease();
 			try {
@@ -17139,7 +17147,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				if (!leafId) {
 					const title = this.sessionManager.getSessionName();
 					const titleSource = this.sessionManager.titleSource;
-					await this.sessionManager.newSession({ parentSession: previousSessionFile });
+					await this.sessionManager.newSession({ parentSession: previousState.sessionFile }, placement);
 					if (title) await this.sessionManager.setSessionName(title, titleSource);
 				} else {
 					this.sessionManager.createBranchedSession(leafId, { copyArtifacts: options?.copyArtifacts });
@@ -17154,6 +17162,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			} finally {
 				this.#bash.finishSessionTransition(bashTransition, sessionTransitioned);
 			}
+			transcriptPlacement.dispose();
 			this.#prunedTerminalFailure = undefined;
 			this.#clearSessionScopedToolState();
 			this.#rehydrateCheckpointRewindState();
@@ -17173,7 +17182,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				await this.#extensionRunner.emit({
 					type: "session_branch",
 					reason,
-					previousSessionFile,
+					previousSessionFile: previousState.sessionFile,
 				});
 			}
 
@@ -17273,6 +17282,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			await this.#suspendChroniclerForTransition();
 			advisorRecordersDetached = true;
 			await this.#advisors.drainAndDetachRecorders();
+			using transcriptPlacement = new DisposableStack();
+			const reservation = this.sessionManager.reserveTranscript();
+			if (reservation)
+				transcriptPlacement.defer((reservation instanceof Promise ? await reservation : reservation).release);
 			const previousState = this.sessionManager.captureState();
 			using _previousLease = this.sessionManager.retainLease();
 			try {
@@ -17293,6 +17306,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			} finally {
 				this.#bash.finishSessionTransition(bashTransition, sessionTransitioned);
 			}
+			transcriptPlacement.dispose();
 
 			this.#prunedTerminalFailure = undefined;
 			this.#clearSessionScopedToolState();
@@ -17319,7 +17333,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				await this.#extensionRunner.emit({
 					type: "session_branch",
 					reason: "btw",
-					previousSessionFile,
+					previousSessionFile: previousState.sessionFile,
 				});
 			}
 

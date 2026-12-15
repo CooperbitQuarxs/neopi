@@ -177,16 +177,29 @@ export class RemoteAgentRegistry implements AgentRegistryApi {
 		return this.#remote.call("beginTranscriptMove", source);
 	}
 
-	reserveSubagentTranscript(parentId: string, parentFile: string): Promise<SubagentTranscriptReservation> {
-		return this.#remote.call("reserveSubagentTranscript", parentId, parentFile);
+	reserveSubagentTranscript(
+		parentId: string,
+		parentFile: string,
+		targetFile?: string,
+	): Promise<SubagentTranscriptReservation> {
+		return this.#remote.call("reserveSubagentTranscript", parentId, parentFile, targetFile);
 	}
 
 	resolveSubagentParent(parentId: string, parentFile: string): string {
 		return this.#remote.callSync("resolveSubagentParent", parentId, parentFile);
 	}
 
-	rebaseSessionFiles(source: string, destination: string, transcripts: readonly (readonly [string, string])[]): void {
-		this.#remote.callSync("rebaseSessionFiles", source, destination, transcripts);
+	isTranscriptMoveActive(source: string): boolean {
+		return this.#remote.callSync("isTranscriptMoveActive", source);
+	}
+
+	rebaseSessionFiles(
+		source: string,
+		destination: string,
+		transcripts: readonly (readonly [string, string])[],
+		artifactsRenamed?: boolean,
+	): void {
+		this.#remote.callSync("rebaseSessionFiles", source, destination, transcripts, artifactsRenamed);
 	}
 
 	get(id: string): AgentRef | undefined {

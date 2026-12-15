@@ -287,13 +287,14 @@ function serveRegistry(bridge: MainSessionBridge): RpcServe<AgentRegistry, Agent
 		detachSession: (registry, id, expected) => registry.detachSession(id, expected),
 		unregister: (registry, id, expected) => registry.unregister(id, expected),
 		beginTranscriptMove: async (registry, source) => bridge.track(await registry.beginTranscriptMove(source)),
-		reserveSubagentTranscript: async (registry, parentId, parentFile) => {
-			const reservation = await registry.reserveSubagentTranscript(parentId, parentFile);
-			return { parentFile: reservation.parentFile, release: bridge.track(reservation.release) };
+		reserveSubagentTranscript: async (registry, parentId, parentFile, targetFile) => {
+			const reservation = await registry.reserveSubagentTranscript(parentId, parentFile, targetFile);
+			return { ...reservation, release: bridge.track(reservation.release) };
 		},
 		resolveSubagentParent: (registry, parentId, parentFile) => registry.resolveSubagentParent(parentId, parentFile),
-		rebaseSessionFiles: (registry, source, destination, transcripts) =>
-			registry.rebaseSessionFiles(source, destination, transcripts),
+		isTranscriptMoveActive: (registry, source) => registry.isTranscriptMoveActive(source),
+		rebaseSessionFiles: (registry, source, destination, transcripts, artifactsRenamed) =>
+			registry.rebaseSessionFiles(source, destination, transcripts, artifactsRenamed),
 		get: (registry, id) => registry.get(id),
 		list: registry => registry.list(),
 		listVisibleTo: (registry, id) => registry.listVisibleTo(id),
