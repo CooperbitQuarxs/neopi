@@ -266,6 +266,44 @@ describe("CHAINS.toml sibling", () => {
 		expect(await migrateChains(project, agentDir)).toBeUndefined();
 	});
 
+	it.each(["deleted", "completed"] as const)(
+		"releases a %s preferred mask on restart without another import",
+		async disposition => {
+			const legacy = path.join(project, "CHAINS.yml");
+			const marker = path.join(project, "CHAINS.toml.imported");
+			await Bun.write(
+				path.join(agentDir, "CHAINS.toml"),
+				'[[chains]]\nname="Polish"\nsteps=[{name="s",prompt="user"}]\n',
+			);
+			await Bun.write(
+				legacy,
+				"chains:\n  - name: Polish\n    steps: [{name: s, prompt: active}]\n  - name: Broken\n",
+			);
+			expect(await migrateChains(project, agentDir)).toContain("no valid steps");
+			expect((await discoverChains(project, agentDir)).chains).toEqual([]);
+			const pending = await Bun.file(marker).text();
+			if (disposition === "deleted") {
+				await fs.unlink(legacy);
+				// An unreadable source is not an absent one, even across repeated launches.
+				await fs.mkdir(legacy);
+				expect(await migrateChains(project, agentDir)).toContain("import failed");
+				expect(await Bun.file(marker).text()).toBe(pending);
+				expect((await discoverChains(project, agentDir)).chains).toEqual([]);
+				await fs.rmdir(legacy);
+			} else {
+				// Interrupt a successful per-source migration before its owner mask is released.
+				await Bun.write(`${legacy}.imported`, "chains-v1\n");
+			}
+			expect(await migrateChains(project, agentDir)).toBeUndefined();
+			expect((await discoverChains(project, agentDir)).chains[0]?.steps[0]?.prompt).toBe("user");
+			expect(await Bun.file(path.join(project, "CHAINS.toml")).exists()).toBe(false);
+			const released = await fs.stat(marker);
+			expect(await migrateChains(project, agentDir)).toBeUndefined();
+			expect((await fs.stat(marker)).ino).toBe(released.ino);
+			expect((await discoverChains(project, agentDir)).chains[0]?.steps[0]?.prompt).toBe("user");
+		},
+	);
+
 	it.each([false, true])(
 		"keeps canonical edits on preferred recovery (broken secondary: %s)",
 		async brokenSecondary => {

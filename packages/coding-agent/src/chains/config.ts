@@ -417,11 +417,40 @@ async function maskPendingPreferred(file: string): Promise<void> {
 	});
 }
 
+/** A pending mask is retry state, not a permanent override. Recheck the source under
+ * the owner lock: only a completed import or a missing leaf releases its names. */
+async function releaseRetiredMask(file: string): Promise<void> {
+	const target = await checkOwner(file);
+	await withFileLock(target, async () => {
+		if ((await checkOwner(file)) !== target) throw new Error(`Chain import directory changed: ${file}`);
+		const record = `${target}.imported`;
+		const marker = await readFile(record, true);
+		if (marker === undefined || marker === IMPORTED || !pendingImportNames(marker, target).length) return;
+		const preferred = path.join(path.dirname(target), "CHAINS.yml");
+		const completed = await readFile(`${preferred}.imported`, true);
+		if (completed !== IMPORTED) {
+			if (completed !== undefined) throw new Error(`Unexpected chain import record: ${preferred}.imported`);
+			try {
+				await fs.lstat(preferred);
+				return;
+			} catch (error) {
+				if (!isEnoent(error)) throw error;
+			}
+		}
+		await writeFileAtomically(record, PENDING + "[]");
+	});
+}
+
 /** A completion record survives intentional deletion of the last chain or the entire TOML file. */
-async function planImport(file: string, filenames: readonly string[]): Promise<ChainImport | undefined> {
+async function planImport(
+	file: string,
+	filenames: readonly string[],
+	locked = false,
+): Promise<ChainImport | undefined> {
 	const marker = await readFile(`${file}.imported`, true);
 	if (marker === IMPORTED) return;
-	if (marker !== undefined) pendingImportNames(marker, file);
+	if (marker !== undefined && pendingImportNames(marker, file).length && !locked && filenames.length > 1)
+		await releaseRetiredMask(file);
 	const directory = path.dirname(file);
 	const inputs: Record<string, unknown>[] = [];
 	for (const filename of filenames) {
@@ -506,7 +535,7 @@ export async function migrateChains(cwd: string, agentDir: string): Promise<stri
 		const { file: target, source, content, count, renamed } = plan;
 		await withFileLock(target, async () => {
 			if ((await checkOwner(file)) !== target) throw new Error(`Chain import directory changed: ${file}`);
-			const current = await planImport(file, filenames);
+			const current = await planImport(file, filenames, true);
 			if (!current) return;
 			if (current.source !== source || current.content !== content)
 				throw new Error(`${file} changed during chain migration. Restart to retry.`);
