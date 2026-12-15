@@ -397,7 +397,7 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 			const held = fs.fstatSync(this.#fd);
 			if (held.nlink > 0) return held.size;
 			// A rename preserves a link. An unlink does not: reopen by name or
-			// let existing-only callers recover the journal on ENOENT.
+			// let the manager distinguish a move from deletion on ENOENT.
 		}
 		let nextFd: number;
 		try {
@@ -830,6 +830,11 @@ export class FileSessionStorage implements SessionStorage {
 			osGate = this.#acquireOsPublishLock(fpath, gatePath);
 		} catch (err) {
 			if (err instanceof SessionLockError) throw err;
+			// A deleted tree cannot host a flock gate. Do not recreate it for
+			// an unlinked writer; a linked descriptor may still be following a move.
+			if (!landed() && !fs.existsSync(path.dirname(lockPath))) {
+				throw Object.assign(new Error(`Session directory disappeared: ${fpath}`), { code: "ENOENT" });
+			}
 			this.ensureDirSync(path.dirname(lockPath));
 			osGate = this.#acquireOsPublishLock(fpath, gatePath);
 		}

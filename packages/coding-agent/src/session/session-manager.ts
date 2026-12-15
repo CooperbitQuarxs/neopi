@@ -427,12 +427,16 @@ async function relocateArtifactsDirectory(
 }
 
 /** A split can recreate the whole old directory chain. Never follow a symlink in it. */
-function splitDirectories(root: string, file: string): string[] | undefined {
+function splitDirectories(root: string, file: string, allowMissing = false): string[] | undefined {
 	const relative = relativePathWithinNormalizedRoot(root, file);
 	if (!relative) return undefined;
 	const directories = [root];
 	for (const part of relative.split(path.sep).slice(0, -1)) directories.push(path.join(directories.at(-1)!, part));
-	for (const dir of directories) if (!fs.lstatSync(dir, { throwIfNoEntry: false })?.isDirectory()) return undefined;
+	for (const dir of directories) {
+		const stat = fs.lstatSync(dir, { throwIfNoEntry: false });
+		if (!stat && allowMissing) break;
+		if (!stat?.isDirectory()) return undefined;
+	}
 	return directories;
 }
 
@@ -1559,6 +1563,9 @@ export class SessionManager {
 				await tail;
 			} while (tail !== this.#diskTail);
 			if (this.#released || !this.#persist || this.#sessionFile !== source) return false;
+			// The carried inode can now be somebody's backup. Retire it even
+			// when a replacement prevents us from adopting the destination.
+			this.#closeWriterEventually();
 
 			const storage = this.#storage;
 			const sourceStat =
@@ -1568,15 +1575,34 @@ export class SessionManager {
 			const split =
 				sourceStat?.isFile() &&
 				(!oldRoot || splitDirectories(oldRoot, source)) &&
-				readSessionHeaderIdSync(source) === this.#sessionId
+				readSessionHeaderIdSync(source, "regular-no-follow") === this.#sessionId
 					? sourceStat
 					: undefined;
 			const destinationStat =
 				storage instanceof FileSessionStorage ? fs.lstatSync(destination, { throwIfNoEntry: false }) : undefined;
-			if (destinationStat && (!destinationStat.isFile() || readSessionHeaderIdSync(destination) !== this.#sessionId))
+			if (
+				destinationStat &&
+				(!destinationStat.isFile() || readSessionHeaderIdSync(destination, "regular-no-follow") !== this.#sessionId)
+			) {
+				try {
+					if (sourceStat ? !split : !oldRoot || !splitDirectories(oldRoot, source, true)) {
+						throw new Error(`Cannot recover moved transcript at ${source}`);
+					}
+					this.#adoptLease(undefined);
+					this.#syncLease();
+					if (!split) {
+						// No split survived. Rebuild only into an absent source; a
+						// concurrent claimant must not be overwritten.
+						this.#expectedDiskSize = null;
+						this.#rewriteSynchronously();
+						if (this.#diskFailure) throw this.#diskFailure;
+					}
+				} catch (error) {
+					this.seal();
+					this.#noteDiskFailure(error);
+				}
 				return false;
-
-			this.#closeWriterEventually();
+			}
 			this.#sessionFile = destination;
 			this.#sessionDir = path.dirname(destination);
 			this.#artifactManager = null;
@@ -1676,26 +1702,55 @@ export class SessionManager {
 				const sessionId = session.sessionManager.getSessionId?.();
 				following.push(
 					(async () => {
+						let rejected = false;
 						try {
 							if (await session.relocateTranscript(file, next, from)) return;
 						} catch (error) {
+							rejected = true;
 							logger.warn("Could not repoint a moved subagent transcript", { error: String(error) });
+							// A failed handle can leave a reachable local writer behind.
+							// Recover it only when the exact registration still owns the
+							// carried file and no source split may be newer.
+							const current = registry.get(ref.id);
+							if (
+								current?.generation === ref.generation &&
+								current.session === session &&
+								session.sessionManager instanceof SessionManager &&
+								sessionId &&
+								!this.#storage.existsSync(file) &&
+								readSessionHeaderIdSync(next, "regular-no-follow") === sessionId
+							) {
+								try {
+									if (await session.sessionManager.relocateTranscript(file, next, from)) return;
+								} catch (recoveryError) {
+									logger.warn("Could not recover local transcript writer", { error: String(recoveryError) });
+								}
+							}
 						}
 						// Check after all writers settle: an exiting worker detaches its
 						// mirror and parks the exact registration before revival can run.
 						refusals.push(() => {
 							if (session.sessionManager.getSessionFile() === next) return;
 							const current = registry.get(ref.id);
+							const sameWriter = current?.generation === ref.generation && current.session === session;
 							if (
 								current?.generation === ref.generation &&
-								current.status === "parked" &&
-								!current.session &&
+								((current.status === "parked" && !current.session) || (rejected && sameWriter)) &&
 								current.sessionFile === file &&
 								sessionId &&
 								!this.#storage.existsSync(file) &&
 								readSessionHeaderIdSync(next, "regular-no-follow") === sessionId
 							)
 								return;
+							if (
+								!rejected &&
+								sameWriter &&
+								sessionId &&
+								readSessionHeaderIdSync(file, "regular-no-follow") === sessionId &&
+								this.#storage.existsSync(next) &&
+								readSessionHeaderIdSync(next, "regular-no-follow") !== sessionId
+							)
+								placement.collisions.push(file);
 							placement.refused.push(file);
 						});
 					})(),
@@ -2328,10 +2383,15 @@ export class SessionManager {
 					});
 			}
 		} catch (err) {
-			if (this.#storage instanceof FileSessionStorage && isEnoent(err)) {
-				// No linked descriptor survived to follow a directory rename. Publish
-				// the complete journal, but only while the path is still absent.
-				// The header lets transcript rebind recognize and reconcile it.
+			if (this.#storage instanceof FileSessionStorage && isEnoent(err) && this.#sessionFile) {
+				// Only a move can authorize rebuilding the source for reconciliation.
+				// A deletion must survive subsequent appends and close-time recovery.
+				if (!(this.#agentRegistry ?? AgentRegistry.global()).isTranscriptMoveActive(this.#sessionFile, true)) {
+					this.#closeWriterEventually();
+					this.seal();
+					this.#noteDiskFailure(err);
+					return;
+				}
 				this.#expectedDiskSize = null;
 				this.#rewriteSynchronously();
 				return;

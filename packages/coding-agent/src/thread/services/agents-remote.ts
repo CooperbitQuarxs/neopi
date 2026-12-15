@@ -203,8 +203,8 @@ export class RemoteAgentRegistry implements AgentRegistryApi {
 		return this.#remote.callSync("resolveSubagentParent", parentId, parentFile);
 	}
 
-	isTranscriptMoveActive(source: string): boolean {
-		return this.#remote.callSync("isTranscriptMoveActive", source);
+	isTranscriptMoveActive(source: string, includeAncestors?: boolean): boolean {
+		return this.#remote.callSync("isTranscriptMoveActive", source, includeAncestors);
 	}
 
 	rebaseSessionFiles(

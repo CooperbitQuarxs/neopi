@@ -720,21 +720,29 @@ describe("SessionManager.moveTo", () => {
 		}
 	});
 
-	it("#1052 republishes the journal when the open append descriptor lost its last link", async () => {
-		const manager = SessionManager.create(cwdA);
+	it.each(["hot", "cold"] as const)("#1052 never resurrects a deleted session tree (%s writer)", async state => {
+		const storage = new FileSessionStorage();
+		const parent = SessionManager.create(cwdA, undefined, storage);
+		await parent.ensureOnDisk();
+		const artifacts = parent.getArtifactsDir()!;
+		const manager = SessionManager.create(cwdA, artifacts, storage);
 		try {
 			await manager.ensureOnDisk();
-			manager.appendMessage({ role: "user", content: "first row", timestamp: 1 });
+			if (state === "hot") manager.appendMessage({ role: "user", content: "first row", timestamp: 1 });
 			await manager.flush();
 			const file = manager.getSessionFile()!;
-			await fsp.unlink(file);
+			await parent.close();
+			await storage.deleteSessionWithArtifacts(parent.getSessionFile()!);
+			expect(fs.existsSync(artifacts)).toBe(false);
 			manager.appendMessage({ role: "user", content: "second row", timestamp: 2 });
-			await manager.flush();
-			const saved = await Bun.file(file).text();
-			expect(saved).toContain("first row");
-			expect(saved).toContain("second row");
+			await expect(manager.flush()).rejects.toMatchObject({ code: "ENOENT" });
+			manager.appendMessage({ role: "user", content: "third row", timestamp: 3 });
+			await expect(manager.flush()).rejects.toMatchObject({ code: "ENOENT" });
+			expect(fs.existsSync(file)).toBe(false);
+			expect(fs.existsSync(artifacts)).toBe(false);
 		} finally {
-			await manager.close();
+			await manager.close().catch(() => undefined);
+			await parent.close();
 		}
 	});
 
@@ -790,7 +798,7 @@ describe("SessionManager.moveTo", () => {
 		},
 	);
 
-	it.each(["placed", "gate", "copied", "collision", "refused", "rejected"] as const)(
+	it.each(["placed", "gate", "copied", "copied-hot", "collision", "refused", "rejected"] as const)(
 		"#1052 reconciles an append during the final root rewrite (%s)",
 		async scenario => {
 			const storage = new FileSessionStorage();
@@ -801,12 +809,17 @@ describe("SessionManager.moveTo", () => {
 			const oldRoot = parent.getArtifactsDir()!;
 			const child = SessionManager.create(cwdA, path.join(oldRoot, "nested"));
 			await child.ensureOnDisk(); // No append descriptor: ENOENT republishes the entire journal.
+			child.setAgentRegistry(registry, "Child");
+			if (scenario === "copied-hot") {
+				child.appendMessage({ role: "user", content: "first row", timestamp: 1 });
+				await child.flush();
+			}
 			const source = child.getSessionFile()!;
 			const destination = path.join(cwdB, path.basename(oldRoot));
 			const target = path.join(destination, "nested", path.basename(source));
 			const spill = spillPath(destination, "17");
-			const merge =
-				scenario === "placed" || scenario === "gate" || scenario === "copied" || scenario === "collision";
+			const copied = scenario === "copied" || scenario === "copied-hot";
+			const merge = scenario === "placed" || scenario === "gate" || copied || scenario === "collision";
 			if (merge) await Bun.write(spill, "unrelated destination spill");
 			const foreign = `${JSON.stringify({ type: "session", id: "foreign" })}\n`;
 			if (scenario === "collision") await Bun.write(target, foreign);
@@ -815,21 +828,19 @@ describe("SessionManager.moveTo", () => {
 			let gateHandle: fsp.FileHandle | undefined;
 			const rename = fs.promises.rename.bind(fs.promises);
 			const link = fs.promises.link.bind(fs.promises);
-			const crossDevice =
-				scenario === "copied"
-					? spyOn(fs.promises, "rename").mockImplementation(async (from, to) => {
-							if (from === path.dirname(source))
-								throw Object.assign(new Error("different device"), { code: "EXDEV" });
-							await rename(from, to);
-						})
-					: undefined;
-			const copy =
-				scenario === "copied"
-					? spyOn(fs.promises, "link").mockImplementation(async (from, to) => {
-							if (from === source) throw Object.assign(new Error("different device"), { code: "EXDEV" });
-							await link(from, to);
-						})
-					: undefined;
+			const crossDevice = copied
+				? spyOn(fs.promises, "rename").mockImplementation(async (from, to) => {
+						if (from === path.dirname(source))
+							throw Object.assign(new Error("different device"), { code: "EXDEV" });
+						await rename(from, to);
+					})
+				: undefined;
+			const copy = copied
+				? spyOn(fs.promises, "link").mockImplementation(async (from, to) => {
+						if (from === source) throw Object.assign(new Error("different device"), { code: "EXDEV" });
+						await link(from, to);
+					})
+				: undefined;
 			const ref = registry.register({
 				id: "Child",
 				displayName: "Child",
@@ -853,7 +864,7 @@ describe("SessionManager.moveTo", () => {
 					child.appendMessage({ role: "user", content: "late row", timestamp: 2 });
 					await child.flush();
 					expect(await Bun.file(source).text()).toContain("late row");
-					if (scenario === "copied") await Bun.write(sibling, "concurrent writer");
+					if (copied) await Bun.write(sibling, "concurrent writer");
 					if (scenario === "gate") gateHandle = await fsp.open(gate, "a");
 					if (scenario === "refused") await Bun.write(target, foreign);
 				}
@@ -862,13 +873,13 @@ describe("SessionManager.moveTo", () => {
 			try {
 				await parent.moveTo(cwdB, cwdB);
 				expect(appended).toBe(true);
-				const expected = scenario === "placed" || scenario === "gate" || scenario === "copied" ? target : source;
+				const expected = scenario === "placed" || scenario === "gate" || copied ? target : source;
 				expect((await Bun.file(expected).text()).match(/late row/g)).toHaveLength(1);
 				expect(child.getSessionFile()).toBe(expected);
 				expect(ref.sessionFile).toBe(expected);
 				expect(selection.getFile()).toBe(expected);
 				if (merge) expect(await Bun.file(spill).text()).toBe("unrelated destination spill");
-				if (scenario === "copied") {
+				if (copied) {
 					expect(await Bun.file(sibling).text()).toBe("concurrent writer");
 					expect(await Bun.file(source).exists()).toBe(false);
 				}
@@ -918,6 +929,7 @@ describe("SessionManager.moveTo", () => {
 			const oldChildFile = child.getSessionFile()!;
 			const registry = new AgentRegistry();
 			parent.setAgentRegistry(registry);
+			child.setAgentRegistry(registry, "Child");
 			registry.register({
 				id: "Child",
 				displayName: "Child",

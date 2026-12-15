@@ -63,7 +63,7 @@ function hasSameOwner(
 	snapshot: RpcSubagentSnapshot,
 ): boolean {
 	if (payload.parentToolCallId !== undefined && snapshot.parentToolCallId !== undefined) {
-		if (payload.parentToolCallId !== snapshot.parentToolCallId) return false;
+		return payload.parentToolCallId === snapshot.parentToolCallId;
 	}
 	if (payload.sessionFile !== undefined && snapshot.sessionFile !== undefined) {
 		return (

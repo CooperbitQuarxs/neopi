@@ -297,7 +297,8 @@ function serveRegistry(bridge: MainSessionBridge): RpcServe<AgentRegistry, Agent
 			return { ...selection, getFile: rpcSync(selection.getFile), release: bridge.track(selection.release) };
 		},
 		resolveSubagentParent: (registry, parentId, parentFile) => registry.resolveSubagentParent(parentId, parentFile),
-		isTranscriptMoveActive: (registry, source) => registry.isTranscriptMoveActive(source),
+		isTranscriptMoveActive: (registry, source, includeAncestors) =>
+			registry.isTranscriptMoveActive(source, includeAncestors),
 		rebaseSessionFiles: (registry, source, destination, transcripts, artifactsRenamed, placement) =>
 			registry.rebaseSessionFiles(source, destination, transcripts, artifactsRenamed, placement),
 		get: (registry, id) => registry.get(id),

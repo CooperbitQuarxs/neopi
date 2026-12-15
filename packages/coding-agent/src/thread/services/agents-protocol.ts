@@ -69,7 +69,7 @@ export type AgentRegistryProtocol = {
 		SubagentTranscriptSelection
 	>;
 	resolveSubagentParent: RpcMethod<[parentId: string, parentFile: string], string>;
-	isTranscriptMoveActive: RpcMethod<[source: string], boolean>;
+	isTranscriptMoveActive: RpcMethod<[source: string, includeAncestors?: boolean], boolean>;
 	rebaseSessionFiles: RpcMethod<
 		[
 			source: string,

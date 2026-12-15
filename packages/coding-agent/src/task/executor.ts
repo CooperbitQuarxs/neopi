@@ -3771,7 +3771,11 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 		const turnStartTime = Date.now();
 		const relay = Promise.withResolvers<void>();
 		session.trackIrcReply(relay.promise);
-		const sessionFile = AgentRegistry.global().get(id)?.sessionFile ?? options.sessionFile ?? undefined;
+		const sessionFile =
+			session.sessionManager.getSessionFile?.() ??
+			AgentRegistry.global().get(id)?.sessionFile ??
+			options.sessionFile ??
+			undefined;
 		// The parent receives this turn's outcome through an owner-routed job:
 		// ordinary async-result delivery, and what its `wait` blocks on. A
 		// parent wake owns the whole turn; a mid-turn parent request owns it only
@@ -3851,21 +3855,10 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 			onYieldAccepted: registerWakeJob,
 		});
 
-		const lifecycle = startRunLifecycle(options.eventBus, options.subagentEventBus, {
-			id,
-			runToken,
-			depth: options.taskDepth,
-			runKind: "wake",
-			model: session.model ? formatModelString(session.model) : undefined,
-			thinkingLevel: provisionalRunEffort(session),
-			agent: agent.name,
-			agentSource: agent.source,
-			description: options.description,
-			parentToolCallId: options.parentToolCallId,
-			detached: true,
-			sessionFile,
-			index,
-		});
+		const captured = sessionFile
+			? AgentRegistry.global().watchTranscriptTarget(sessionFile, false, { publish: runToken })
+			: undefined;
+		let lifecycle: RunLifecycle | undefined;
 		let unsubscribeTurn: () => void;
 		let ownerPrompted = false;
 		let unsubscribeParentSteer = () => {};
@@ -3873,6 +3866,21 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 			record.role === "user" ? record.attribution === "user" : record.role === "developer" && record.userInitiated,
 		);
 		try {
+			lifecycle = startRunLifecycle(options.eventBus, options.subagentEventBus, {
+				id,
+				runToken,
+				depth: options.taskDepth,
+				runKind: "wake",
+				model: session.model ? formatModelString(session.model) : undefined,
+				thinkingLevel: provisionalRunEffort(session),
+				agent: agent.name,
+				agentSource: agent.source,
+				description: options.description,
+				parentToolCallId: options.parentToolCallId,
+				detached: true,
+				sessionFile,
+				index,
+			});
 			turnMonitor.setActiveSession(session);
 			unsubscribeTurn = turnMonitor.attach(session);
 			unsubscribeParentSteer = session.subscribe(event => {
@@ -3884,10 +3892,10 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 		} catch (error) {
 			unsubscribeParentSteer();
 			turnMonitor.finish();
-			lifecycle.fallback();
+			captured?.release();
+			lifecycle?.fallback();
 			throw error;
 		}
-		const captured = sessionFile ? AgentRegistry.global().watchTranscriptTarget(sessionFile) : undefined;
 		return async turnError => {
 			try {
 				unsubscribeTurn();
@@ -4385,15 +4393,17 @@ async function driveFollowUpTurn(
 	// run's incremental-section flag and retry counters so this turn's guards
 	// evaluate against its own state, not stale accumulators.
 	resetYieldTurnState(session.getToolByName("yield"));
-	const ref = AgentRegistry.global().get(id);
-	const sessionFile = ref?.sessionFile ?? undefined;
+	const runToken = crypto.randomUUID();
+	const sessionFile =
+		session.sessionManager.getSessionFile?.() ?? AgentRegistry.global().get(id)?.sessionFile ?? undefined;
 	using capture = new DisposableStack();
-	const captured = sessionFile ? AgentRegistry.global().watchTranscriptTarget(sessionFile) : undefined;
+	const captured = sessionFile
+		? AgentRegistry.global().watchTranscriptTarget(sessionFile, false, { publish: runToken })
+		: undefined;
 	if (captured) capture.defer(captured.release);
 	const softRequestBudget = options.softRequestBudget ?? 0;
 	const softRequestBudgetNotice = options.softRequestBudgetNotice ?? softRequestBudget > 0;
 
-	const runToken = crypto.randomUUID();
 	const monitor = createSubagentRunMonitor({
 		cwd: session.sessionManager.getCwd(),
 		index,

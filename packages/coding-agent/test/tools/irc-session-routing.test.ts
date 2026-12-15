@@ -344,6 +344,69 @@ describe("session-addressed IRC", () => {
 		expect(deliver).toHaveBeenCalledTimes(1);
 	});
 
+	it.each(["vacant", "foreign", "rejected"] as const)(
+		"protects a hot writer at a late rebind (%s)",
+		async scenario => {
+			using temp = TempDir.createSync("irc-late-collision-");
+			const manager = SessionManager.create(temp.path(), temp.join("before"));
+			const { bus, registry, root } = fixture(undefined, manager);
+			manager.setAgentRegistry(registry);
+			await manager.ensureOnDisk();
+			const child = SessionManager.create(temp.path(), manager.getArtifactsDir()!);
+			child.setAgentRegistry(registry, "Child");
+			await child.ensureOnDisk();
+			child.appendMessage({ role: "user", content: "hot writer", timestamp: 1 });
+			await child.flush();
+			const source = child.getSessionFile()!;
+			const backup = temp.join("carried.jsonl");
+			const before = await Bun.file(source).text();
+			const foreign = '{"type":"session","id":"foreign"}\n';
+			const ref = registry.register({
+				id: "Child",
+				kind: "sub",
+				displayName: "Child",
+				parentId: root.id,
+				sessionFile: source,
+				session: {
+					sessionManager: child,
+					async relocateTranscript(from: string, to: string, oldRoot?: string) {
+						if (scenario === "rejected") throw new Error("worker handoff failed");
+						await fs.rename(to, backup);
+						await Bun.write(to, foreign);
+						if (scenario === "foreign") await Bun.write(from, foreign);
+						return child.relocateTranscript(from, to, oldRoot);
+					},
+				} as unknown as AgentSessionHandle,
+			});
+			const selection = registry.watchTranscriptTarget(source);
+			try {
+				await manager.moveTo(temp.path(), temp.join("after"));
+				const target = path.join(manager.getArtifactsDir()!, path.basename(source));
+				child.appendMessage({ role: "user", content: "after refusal", timestamp: 2 });
+				if (scenario === "foreign") {
+					await expect(child.flush()).rejects.toThrow();
+					expect(await Bun.file(source).text()).toBe(foreign);
+					expect(bus.canSendFromSession(root, ref.id)).toBe(false);
+				} else {
+					await child.flush();
+					const expected = scenario === "rejected" ? target : source;
+					expect(ref.sessionFile).toBe(expected);
+					expect(child.getSessionFile()).toBe(expected);
+					expect(selection.getFile()).toBe(expected);
+					expect((await Bun.file(expected).text()).match(/after refusal/g)).toHaveLength(1);
+					expect(bus.canSendFromSession(root, ref.id)).toBe(true);
+				}
+				if (scenario !== "rejected") {
+					expect(await Bun.file(backup).text()).toBe(before);
+					expect(await Bun.file(target).text()).toBe(foreign);
+				}
+			} finally {
+				selection.release();
+				await Promise.allSettled([child.close(), manager.close()]);
+			}
+		},
+	);
+
 	it("#1052 keeps a colliding live writer in its owning IRC conversation only", async () => {
 		using temp = TempDir.createSync("irc-session-collision-");
 		const manager = SessionManager.create(temp.path(), temp.join("before"));

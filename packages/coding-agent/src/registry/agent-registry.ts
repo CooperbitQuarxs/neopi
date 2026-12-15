@@ -378,8 +378,8 @@ export interface AgentRegistryApi {
 	): SubagentTranscriptSelection;
 	/** Follow only a recorded move of this exact path, unless the parent still writes it. */
 	resolveSubagentParent(parentId: string, parentFile: string): string;
-	/** Whether the root transcript at exactly `source` is mid-move: relocated, but its tree's refs not yet rebased. */
-	isTranscriptMoveActive(source: string): boolean;
+	/** Whether this root (or, optionally, a tree containing this transcript) is mid-move. */
+	isTranscriptMoveActive(source: string, includeAncestors?: boolean): boolean;
 	rebaseSessionFiles(
 		source: string,
 		destination: string,
@@ -848,8 +848,12 @@ export class AgentRegistry implements AgentRegistryApi {
 		return parentFile;
 	}
 
-	isTranscriptMoveActive(source: string): boolean {
-		return this.#transcriptMoves.has(source);
+	isTranscriptMoveActive(source: string, includeAncestors = false): boolean {
+		if (this.#transcriptMoves.has(source)) return true;
+		if (includeAncestors) {
+			for (const root of this.#transcriptMoves.keys()) if (isInTranscriptTree(root, source)) return true;
+		}
+		return false;
 	}
 
 	rebaseSessionFiles(
@@ -888,7 +892,7 @@ export class AgentRegistry implements AgentRegistryApi {
 			const live = ref.session?.sessionManager?.getSessionFile?.();
 			if (live && live === sessionFile && collisions.has(live) && ownerSessionFile === source && ref.session) {
 				const root = this.rootOf(ref.id);
-				const id = readSessionHeaderIdSync(live, "regular");
+				const id = readSessionHeaderIdSync(live, "regular-no-follow");
 				if (
 					id &&
 					root?.session &&
