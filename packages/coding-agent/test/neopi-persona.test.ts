@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
+import * as os from "node:os";
 import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import type { Model } from "@oh-my-pi/pi-ai";
@@ -15,7 +16,11 @@ import {
 	personaFeature,
 	sessionPersonaLocation,
 } from "@oh-my-pi/pi-coding-agent/neopi/persona";
-import { loadPersonaConfigDoc, savePersonaConfigDoc } from "@oh-my-pi/pi-coding-agent/neopi/persona-config";
+import {
+	loadPersonaConfigDoc,
+	runPersonaCommand,
+	savePersonaConfigDoc,
+} from "@oh-my-pi/pi-coding-agent/neopi/persona-config";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -275,6 +280,101 @@ describe("NeoPi personas", () => {
 				expect(Object.keys((await new PersonaStore(destination).peek()).personas).sort()).toEqual(names);
 				for (const root of roots)
 					expect(await Bun.file(path.join(root, "omomp-persona.json")).exists()).toBe(false);
+			},
+		);
+
+		it("preserves conflicting shared legacy stores byte for byte and reports their archive on /persona off", async () => {
+			const cwd = path.join(dir, "repo");
+			const h = scoped("editor", { cwd });
+			const project = path.join(cwd, ".omp");
+			const primary = path.join(dir, "neopi-persona.json");
+			const userLegacy = path.join(dir, "omomp-persona.json");
+			const projectLegacy = path.join(project, "omomp-persona.json");
+			const userRaw = `${JSON.stringify({ schemaVersion: 1, personas: { review: inline("User review") }, sessionPersonas: { editor: "review" } }, null, 4)}\n`;
+			const projectRaw = `${JSON.stringify({ schemaVersion: 1, personas: { review: inline("Project review") }, sessionPersonas: {} })}\n\n`;
+			await Bun.write(userLegacy, userRaw);
+			await Bun.write(projectLegacy, projectRaw);
+			await fs.symlink(primary, path.join(project, "neopi-persona.json"));
+			await Bun.write(`${projectLegacy}.migrated`, "previous archive, leave untouched");
+			const archivedProject = `${projectLegacy}.migrated.1`;
+
+			const notice = await runPersonaCommand({ verb: "off", args: [] }, h);
+			expect(notice).toContain("Persona off.");
+			expect(notice).toContain("'review'");
+			expect(notice).toContain(archivedProject);
+			expect(await Bun.file(`${userLegacy}.migrated`).text()).toBe(userRaw);
+			expect(await Bun.file(archivedProject).text()).toBe(projectRaw);
+			expect(await Bun.file(`${projectLegacy}.migrated`).text()).toBe("previous archive, leave untouched");
+			expect(await Bun.file(userLegacy).exists()).toBe(false);
+			expect(await Bun.file(projectLegacy).exists()).toBe(false);
+			expect(await new PersonaStore(primary).peek()).toEqual({
+				schemaVersion: 1,
+				personas: { review: inline("User review") },
+				sessionPersonas: {},
+			});
+		});
+
+		it("keeps a recoverable archive when one legacy store links to the other", async () => {
+			const cwd = path.join(dir, "repo");
+			const h = scoped("editor", { cwd });
+			const project = path.join(cwd, ".omp");
+			const primary = path.join(dir, "neopi-persona.json");
+			const userLegacy = path.join(dir, "omomp-persona.json");
+			const projectLegacy = path.join(project, "omomp-persona.json");
+			const raw = `${JSON.stringify({ schemaVersion: 1, personas: { review: inline("Shared review") }, sessionPersonas: {} })}\n`;
+			await Bun.write(userLegacy, raw);
+			await fs.mkdir(project, { recursive: true });
+			await fs.symlink(userLegacy, projectLegacy);
+			await fs.symlink(primary, path.join(project, "neopi-persona.json"));
+
+			expect(await runPersonaCommand({ verb: "off", args: [] }, h)).toBe("Persona off.");
+			expect(await Bun.file(`${userLegacy}.migrated`).text()).toBe(raw);
+			expect(await Bun.file(`${projectLegacy}.migrated`).text()).toBe(raw);
+			expect(await new PersonaStore(primary).peek()).toMatchObject({
+				personas: { review: inline("Shared review") },
+			});
+		});
+
+		it.each(["global", "project"] as const)(
+			"pins a shared %s legacy file source to the original file",
+			async legacyScope => {
+				await using workspace = await fs.mkdtempDisposable(path.join(os.tmpdir(), "persona-legacy-project-"));
+				const cwd = workspace.path;
+				const h = scoped("editor", { cwd });
+				const project = path.join(cwd, ".omp");
+				const user = path.join(dir, "neopi-persona.json");
+				const primary = path.join(legacyScope === "global" ? project : dir, "neopi-persona.json");
+				const legacyRoot = legacyScope === "global" ? dir : project;
+				const original = path.join(legacyRoot, "review.md");
+				await Bun.write(path.join(dir, "review.md"), "Profile instructions");
+				await Bun.write(path.join(project, "review.md"), "Project instructions");
+				const expectedText = await Bun.file(original).text();
+				await fs.symlink(primary, path.join(legacyScope === "global" ? dir : project, "neopi-persona.json"));
+				await new PersonaStore(path.join(legacyRoot, "omomp-persona.json")).write({
+					schemaVersion: 1,
+					personas: { review: { mode: "replace", source: { kind: "file", path: "review.md" } } },
+					sessionPersonas: {},
+				});
+
+				expect(await personaFeature().instructions("review", h)).toBe(expectedText);
+				const doc = await loadPersonaConfigDoc("persona", h.sessionId, undefined, { ...h, scope: "project" });
+				expect(doc.entries[0]?.path).toBe(original);
+				await savePersonaConfigDoc("persona", doc, h, undefined, undefined, "project");
+				expect((await new PersonaStore(user).peek()).personas.review?.source).toEqual({
+					kind: "file",
+					path: original,
+				});
+				await runPersonaCommand({ verb: "set", args: ["review"] }, h);
+				expect(await personaFeature().apply(BASE, h)).toEqual([expectedText]);
+				const elsewhere = { ...h, cwd: path.join(dir, "different-project") };
+				expect(await personaFeature().apply(BASE, elsewhere)).toEqual([expectedText]);
+				if (legacyScope === "project") {
+					const unrelated = path.join(project, "unrelated.md");
+					await Bun.write(unrelated, "Not imported");
+					await expect(personaFeature().fileInstructions(unrelated, "global", elsewhere)).rejects.toThrow(
+						/escapes profile agent root/,
+					);
+				}
 			},
 		);
 

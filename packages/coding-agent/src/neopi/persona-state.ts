@@ -17,6 +17,8 @@ export interface PersonaState {
 	schemaVersion: 1;
 	personas: Record<string, PersonaDefinition>;
 	sessionPersonas: Record<string, string>;
+	/** Original roots of absolute file paths imported into this User store from a shared legacy store. */
+	legacyFileRoots?: Record<string, string>;
 	/** Where each session's selection resolved when it last chose, settled or applied it. */
 	sessionSources?: Record<string, PersonaSelectionSource>;
 	/**
@@ -71,6 +73,7 @@ export function validatePersonaState(v: unknown): PersonaState {
 		!isRecord(v.personas) ||
 		!Object.values(v.personas).every(isPersona) ||
 		!isStringRecord(v.sessionPersonas) ||
+		(v.legacyFileRoots !== undefined && !isStringRecord(v.legacyFileRoots)) ||
 		(v.sessionSources !== undefined &&
 			!(
 				isRecord(v.sessionSources) &&
