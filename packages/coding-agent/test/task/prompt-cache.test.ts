@@ -10,6 +10,7 @@ import { buildParams as buildResponsesParams } from "@oh-my-pi/pi-ai/providers/o
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { isCurrentSessionRosterRef } from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
@@ -861,7 +862,7 @@ describe("task sibling prompt-cache routing", () => {
 		}
 	});
 
-	it("reopens the moved transcript for two queued child reloads", async () => {
+	it.each(["direct", "extension"] as const)("reopens the moved transcript for two queued %s reloads", async entry => {
 		using directory = TempDir.createSync("@omp-task-move-reload-");
 		const { authStorage, initialModel, requests, createParent, runTask, childFor } =
 			await createUnoptedTaskFixture(directory);
@@ -870,6 +871,15 @@ describe("task sibling prompt-cache routing", () => {
 			await root.sessionManager.ensureOnDisk();
 			await runTask(root.getToolByName("task") as TaskTool, "Child");
 			const child = childFor(requests.at(-1)?.sessionId);
+			let reload = child.reload.bind(child);
+			if (entry === "extension") {
+				const initialize = vi.spyOn(child.extensionRunner!, "initialize");
+				await initializeExtensions(child, { reportSendError: () => {}, reportRuntimeError: () => {} });
+				const actions = initialize.mock.calls[0]?.[2];
+				if (!actions) throw new Error("Expected extension command actions for the child");
+				reload = actions.reload;
+				initialize.mockRestore();
+			}
 			const source = child.sessionFile!;
 			const sessionId = child.sessionManager.getSessionId();
 			const draining = Promise.withResolvers<void>();
@@ -881,9 +891,9 @@ describe("task sibling prompt-cache routing", () => {
 				return abort(...args);
 			});
 			const reopen = vi.spyOn(child.sessionManager, "setSessionFile");
-			const first = child.reload();
+			const first = reload();
 			await Promise.race([draining.promise, first]);
-			const second = child.reload();
+			const second = reload();
 			try {
 				await root.sessionManager.moveTo(directory.path(), directory.join("after"));
 				expect(reopen).not.toHaveBeenCalled();

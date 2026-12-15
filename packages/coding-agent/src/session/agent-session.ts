@@ -16502,7 +16502,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	async reload(): Promise<void> {
 		if (!this.sessionFile) return;
-		if (!(await this.#switchSession(undefined))) throw new Error("Session reload cancelled");
+		if (!(await this.reloadCurrentSession()) && this.sessionFile) throw new Error("Session reload cancelled");
+	}
+
+	/** Reload through the transition queue; false if cancelled or there is no transcript. */
+	reloadCurrentSession(): Promise<boolean> {
+		return this.#switchSession(undefined);
 	}
 	/**
 	 * Switch to a different session file.
@@ -16531,7 +16536,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (queued) return queued;
 		// A reload targets the current transcript when its turn runs, not when it queued.
 		sessionPath ??= this.sessionFile;
-		if (sessionPath === undefined) return true;
+		if (sessionPath === undefined) return false;
 		const explicitModel = options?.model;
 		if (explicitModel && !this.#modelRegistry.hasConfiguredAuth(explicitModel)) {
 			throw new Error(`No API key for ${explicitModel.provider}/${explicitModel.id}`);
