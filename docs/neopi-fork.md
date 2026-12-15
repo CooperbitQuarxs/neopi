@@ -62,9 +62,9 @@ Before extension discovery, startup runs a one-time migration in the active agen
 
 Persona and loadout JSON writes are atomic and keep a `.bak` of the previous file. Loadouts still recognize the old file name.
 
-At startup NeoPi imports old Persona stores into the owning User, Project or Session directory and moves shared live personas into User settings. Project imports run when the project is first opened. Existing definitions win their names; imported collisions receive ` (migrated)` with a number if needed. The originals and older archives are not used as ongoing configuration. Back up your agent directory, project configuration and session artifacts before upgrading.
+At startup NeoPi imports old Persona stores into the owning User, Project or Session directory and moves shared live personas into User settings. Session imports happen before resume discovery, including `--session-dir`. Project imports run when the project is first opened, including through ACP, `/move` or resume. Missing Markdown prompts remain editable in `/persona`; the migration notice identifies the files to repair. Existing definitions win their names; imported collisions receive ` (migrated)` with a number if needed. Quote a numeric clone target to distinguish it from the suffix, e.g. `/persona clone iris (migrated) "2"`. The originals and older archives are not used as ongoing configuration. Back up your agent directory, project configuration and session artifacts before upgrading.
 
-The agent directory records the minimum definition layout in `definition-layout-version`. The release updater, source installer and installed nightly rollback helper refuse candidates that cannot report support for that layout, even if the package version is identical. A manual binary replacement bypasses those checks.
+The agent directory records the minimum definition layout in `definition-layout-version`. The release updater, source installer and installed nightly rollback helper require support for the highest layout used by the default profile, named profiles and the selected agent directory, even if the package version is identical. A manual binary replacement bypasses those checks.
 
 ### Personas
 

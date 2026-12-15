@@ -82,7 +82,9 @@ export interface ParsedPersonaCommand {
 }
 
 export function parsePersonaCommand(input: string): ParsedPersonaCommand {
-	const [verb = "", ...args] = input.trim().match(/\S+(?: \((?:copy|migrated)\)(?: [0-9]+)?)*/g) ?? [];
+	const [verb = "", ...args] = input.trim().match(/\S+(?: \((?:copy|migrated)\)(?: [0-9]+(?=\s|$))?)*/g) ?? [];
+	// Quoting a numeric clone target distinguishes it from a suffix on the source.
+	if (verb.toLowerCase() === "clone" && args[1]) args[1] = args[1].replace(/^"(\d+)"$/, "$1");
 	return { verb: verb.toLowerCase(), args };
 }
 

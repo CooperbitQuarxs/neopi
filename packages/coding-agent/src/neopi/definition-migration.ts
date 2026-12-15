@@ -1,9 +1,21 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { getProjectAgentDir, getSessionsDir, isEnoent, withFileLock } from "@oh-my-pi/pi-utils";
-import { DEFINITION_LAYOUT, DEFINITION_LAYOUT_FILE, definitionLayoutFloor } from "../cli/definition-layout";
-import type { Settings } from "../config/settings";
-import { type LivePersonaState, validateLivePersonaState } from "../live/personas";
+import { getProjectAgentDir, getSessionsDir, isEnoent, stableStringifyJson, withFileLock } from "@oh-my-pi/pi-utils";
+import {
+	DEFINITION_JOURNAL,
+	DEFINITION_LAYOUT,
+	DEFINITION_LAYOUT_FILE,
+	definitionLayoutFloor,
+	LIVE_MIGRATION_FILES,
+	LIVE_MIGRATION_OWNER,
+} from "../cli/definition-layout";
+import { Settings, settings as globalSettings } from "../config/settings";
+import {
+	livePersonaLayer,
+	type LivePersonaDefinition,
+	type LivePersonaState,
+	validateLivePersonaState,
+} from "../live/personas";
 import { cfgLivePersona, cfgLivePersonaDefinitions } from "../live/settings";
 import {
 	createSessionPathGuard,
@@ -47,10 +59,81 @@ function insert<T>(definitions: Record<string, T>, name: string, value: T): stri
 // distinguish its exact output from a new collision before planning a retry.
 interface Receipt {
 	done: string[];
-	pending?: { owner: string; digest: string };
+	pending?: { owner: string; digest: string; live?: LiveImport };
 }
+
+// Only fingerprint the imported subset: a later, unrelated config edit must
+// not turn an interrupted selection write into a second definition import.
+interface LiveImport {
+	names: string[];
+	codex: boolean;
+	defaultIngest: boolean;
+	active?: string;
+}
+
+function liveDigest(state: LivePersonaState, plan: LiveImport): string {
+	return digest([
+		plan.names.map(name => state.personas[name]),
+		plan.codex ? state.codex : null,
+		plan.defaultIngest ? state.defaultIngest : null,
+	]);
+}
+
+function mergeLive(state: LivePersonaState, sources: unknown[], interrupted?: LiveImport): LiveImport {
+	const plan: LiveImport = { names: [], codex: false, defaultIngest: false };
+	// A concurrent edit may have changed just one entry after publication.
+	// Reuse only intact assignments recorded by the interrupted import.
+	const remaining = new Set(interrupted?.names);
+	const assign = (name: string, definition: LivePersonaDefinition) => {
+		for (const previous of remaining) {
+			if (previous !== name && !previous.startsWith(`${name} (migrated)`)) continue;
+			if (!Bun.deepEquals(state.personas[previous], definition)) continue;
+			remaining.delete(previous);
+			plan.names.push(previous);
+			return previous;
+		}
+		const assigned = insert(state.personas, name, definition);
+		remaining.delete(assigned);
+		plan.names.push(assigned);
+		return assigned;
+	};
+	for (const source of sources) {
+		if (source === undefined) continue;
+		if (
+			!isRecord(source) ||
+			source.schemaVersion !== 1 ||
+			(source.active !== undefined && typeof source.active !== "string")
+		)
+			throw new Error("Invalid legacy live persona state");
+		if (!isRecord(source.personas)) throw new Error("Invalid legacy live persona definitions");
+		const { Codex, ...custom } = source.personas;
+		if (Codex !== undefined && source.codex !== undefined) insert(custom, "Codex (migrated)", Codex);
+		const old = validateLivePersonaState({
+			personas: custom,
+			defaultIngest: source.defaultIngest,
+			codex: source.codex ?? Codex,
+		});
+		if (old.defaultIngest && !state.defaultIngest) {
+			state.defaultIngest = old.defaultIngest;
+			plan.defaultIngest = true;
+		}
+		if (old.codex) {
+			if (!state.codex || (interrupted?.codex && !plan.codex && Bun.deepEquals(state.codex, old.codex))) {
+				state.codex = old.codex;
+				plan.codex = true;
+			} else assign("Codex (migrated)", old.codex);
+		}
+		for (const [name, def] of Object.entries(old.personas)) {
+			const assigned = assign(name, def);
+			if (source.active === name) plan.active ??= assigned;
+		}
+		plan.active ??= source.active;
+	}
+	return plan;
+}
+
 function digest(value: unknown): string {
-	return new Bun.CryptoHasher("sha256").update(JSON.stringify(value)).digest("hex");
+	return new Bun.CryptoHasher("sha256").update(stableStringifyJson(value)).digest("hex");
 }
 
 async function normalizeSources(
@@ -58,42 +141,77 @@ async function normalizeSources(
 	root: string,
 	kind: "User" | "Project" | "Session",
 	shared: boolean,
+	notices: string[],
 ) {
 	const session = kind === "Session";
-	for (const def of Object.values(state.personas)) {
+	for (const [name, def] of Object.entries(state.personas)) {
 		const source = def.source;
 		if (source.kind !== "file") continue;
 		const oldRoot = "legacyRoot" in source ? source.legacyRoot : undefined;
 		if (oldRoot === undefined && !shared) continue;
 		if (oldRoot !== undefined && (typeof oldRoot !== "string" || !path.isAbsolute(oldRoot)))
 			throw new Error("Invalid Persona source root");
-		const origin = await fs.realpath(oldRoot ?? root);
-		if (oldRoot !== undefined && kind !== "User" && origin !== (await fs.realpath(root)))
-			throw new Error(`Foreign Persona source root: ${origin}`);
-		const file = await fs.realpath(path.resolve(origin, source.path));
-		if (
-			!isWithin(file, origin) ||
-			(session && !isWithin(file, root)) ||
-			(await (
-				await createSessionPathGuard(session ? root : undefined)
-			)(file))
-		)
-			throw new Error(`Unsafe Persona source: ${file}`);
-		// A former shared store may be opened from a different project tomorrow.
-		// Snapshot only those cross-root prompts; ordinary file definitions stay live.
-		def.source = { kind: "inline", content: await Bun.file(file).text() };
+		const original = path.resolve(oldRoot ?? root, source.path);
+		try {
+			const origin = await fs.realpath(oldRoot ?? root);
+			if (oldRoot !== undefined && kind !== "User" && origin !== (await fs.realpath(root)))
+				throw new Error(`Foreign Persona source root: ${origin}`);
+			const file = await fs.realpath(original);
+			if (
+				!isWithin(file, origin) ||
+				(session && !isWithin(file, root)) ||
+				(await (
+					await createSessionPathGuard(session ? root : undefined)
+				)(file))
+			)
+				throw new Error(`Unsafe Persona source: ${file}`);
+			// A former shared store may be opened from a different project tomorrow.
+			def.source = { kind: "inline", content: await Bun.file(file).text() };
+		} catch (error) {
+			if (
+				!["ENOENT", "ENOTDIR", "EACCES", "EPERM", "EISDIR", "ELOOP"].includes(
+					(error as NodeJS.ErrnoException).code ?? "",
+				)
+			)
+				throw error;
+			// Keep the exact location editable. Normal file containment checks still
+			// apply on use; never silently bind a missing source to a different root.
+			def.source = { kind: "file", path: original };
+			notices.push(`${kind} persona ${name}: cannot read ${original}; repair its file in /persona`);
+		}
 	}
 }
 
-/** Run only at CLI startup, never from discovery, a picker or a prompt reader. */
+const initialized = new WeakSet<Settings>();
+
+/** Migrate only for hosts which opted into the startup cutover, not SDK or in-memory sessions. */
+export async function migrateWorkspaceDefinitions(settings: Settings, cwd: string, artifactsDir?: string) {
+	if (!initialized.has(settings === globalSettings ? Settings.instance : settings)) return;
+	return migrateOwners(settings, cwd, artifactsDir, undefined, false);
+}
+
+/** Run before session discovery; never from a picker or a prompt reader. */
 export async function migrateDefinitions(
 	settings: Settings,
 	cwd: string,
 	sessionDir?: string,
+	sessionSearchDir?: string,
+): Promise<string | undefined> {
+	const notice = await migrateOwners(settings, cwd, sessionDir, sessionSearchDir, true);
+	initialized.add(settings === globalSettings ? Settings.instance : settings);
+	return notice;
+}
+
+async function migrateOwners(
+	settings: Settings,
+	cwd: string,
+	sessionDir: string | undefined,
+	sessionSearchDir: string | undefined,
+	startup: boolean,
 ): Promise<string | undefined> {
 	const agent = settings.getAgentDir();
 	const marker = path.join(agent, DEFINITION_LAYOUT_FILE);
-	const journal = path.join(agent, "definition-migration.json");
+	const journal = path.join(agent, DEFINITION_JOURNAL);
 	await fs.mkdir(agent, { recursive: true });
 	return withFileLock(marker, async () => {
 		const floor = await definitionLayoutFloor(agent);
@@ -108,7 +226,14 @@ export async function migrateDefinitions(
 				(raw.pending !== undefined &&
 					(!isRecord(raw.pending) ||
 						typeof raw.pending.owner !== "string" ||
-						typeof raw.pending.digest !== "string")))
+						typeof raw.pending.digest !== "string" ||
+						(raw.pending.live !== undefined &&
+							(!isRecord(raw.pending.live) ||
+								!Array.isArray(raw.pending.live.names) ||
+								!raw.pending.live.names.every(name => typeof name === "string") ||
+								typeof raw.pending.live.codex !== "boolean" ||
+								typeof raw.pending.live.defaultIngest !== "boolean" ||
+								(raw.pending.live.active !== undefined && typeof raw.pending.live.active !== "string"))))))
 		)
 			throw new Error(`Invalid definition migration record: ${journal}`);
 		const receipt: Receipt = raw === undefined ? { done: [] } : (raw as unknown as Receipt);
@@ -118,20 +243,6 @@ export async function migrateDefinitions(
 			if (receipt.pending?.owner === owner) delete receipt.pending;
 			receipt.done.push(owner);
 			await save();
-		};
-		const publish = async (owner: string, value: unknown, write: () => Promise<void>) => {
-			if (receipt.pending && receipt.pending.owner !== owner)
-				throw new Error(`Finish the interrupted definition migration in ${receipt.pending.owner} first.`);
-			receipt.pending = { owner, digest: digest(value) };
-			await save();
-			await write();
-			await finish(owner);
-		};
-		const resumed = async (owner: string, value: unknown) => {
-			if (receipt.pending?.owner !== owner || receipt.pending.digest !== digest(value)) return false;
-			await finish(owner);
-			notices.push(`recovered ${owner}`);
-			return true;
 		};
 		// A crash must never leave data requiring a newer reader without its floor.
 		if (floor < DEFINITION_LAYOUT) await writeFileAtomically(marker, `${DEFINITION_LAYOUT}\n`);
@@ -149,33 +260,62 @@ export async function migrateDefinitions(
 			}
 			const destination = await realTarget(path.join(root, PERSONA_STATE_FILE));
 			const guard = await createSessionPathGuard(session ? root : undefined);
-			if ((await guard(destination)) || (await guard(await realTarget(owner))))
+			const source = await realTarget(owner);
+			if ((await guard(destination)) || (await guard(source)))
 				throw new Error(`Foreign Session persona store: ${root}`);
 			const shared = kind === "Project" && destination === userFile;
+			// Different scope paths can address the same old and new files.
+			const identity = JSON.stringify([destination, source]);
+			if (receipt.done.includes(identity)) {
+				await finish(owner);
+				return;
+			}
 			const previous = await readOptional(owner);
 			const current = await readOptional(destination);
 			if (current === undefined && previous === undefined) {
+				if (receipt.pending?.owner === owner)
+					throw new Error(`Missing interrupted Persona migration inputs: ${owner}`);
 				await finish(owner);
 				return;
 			}
 			const original = structuredClone(current);
 			const state = current === undefined ? emptyPersonaState() : validatePersonaState(current);
-			if (await resumed(owner, state)) return;
+			if (receipt.pending?.owner === owner && receipt.pending.digest === digest(state)) {
+				receipt.done.push(identity);
+				await finish(owner);
+				notices.push(`recovered ${owner}`);
+				return;
+			}
 			const before = digest(state);
-			await normalizeSources(state, root, kind, false);
-			if (previous !== undefined && (await realTarget(owner)) !== destination) {
+			await normalizeSources(state, root, kind, false, notices);
+			if (previous !== undefined && source !== destination) {
 				const old = validatePersonaState(previous);
-				await normalizeSources(old, root, kind, shared);
+				await normalizeSources(old, root, kind, shared, notices);
 				const names = new Map<string, string>();
 				for (const [name, def] of Object.entries(old.personas)) names.set(name, insert(state.personas, name, def));
 				for (const [id, name] of Object.entries(old.sessionPersonas))
 					if (!Object.hasOwn(state.sessionPersonas, id)) {
-						state.sessionPersonas[id] = names.get(name) ?? name;
-						if (old.sessionSources?.[id]) (state.sessionSources ??= {})[id] = old.sessionSources[id];
-						if (old.redirects?.[id]) (state.redirects ??= {})[id] = old.redirects[id];
+						const scope = kind === "User" ? "global" : kind === "Project" ? "project" : "session";
+						const selection = old.sessionSources?.[id];
+						const local = (layer: string, project?: string) =>
+							layer === scope && (scope !== "project" || project === root);
+						state.sessionPersonas[id] =
+							!selection || local(selection.scope, selection.project) ? (names.get(name) ?? name) : name;
+						if (selection) (state.sessionSources ??= {})[id] = selection;
+						const redirects = old.redirects?.[id];
+						if (redirects)
+							(state.redirects ??= {})[id] = redirects.map(r => ({
+								...r,
+								from: local(r.scope, r.project) ? (names.get(r.from) ?? r.from) : r.from,
+								to:
+									r.to !== null && (r.belowProject ? scope === "global" : local(r.scope, r.project))
+										? (names.get(r.to) ?? r.to)
+										: r.to,
+							}));
 					}
 			}
 			if (digest(state) === before) {
+				if (previous !== undefined) receipt.done.push(identity);
 				await finish(owner);
 				return;
 			}
@@ -184,81 +324,89 @@ export async function migrateDefinitions(
 					throw new Error(`Persona store changed during migration: ${destination}. Retry startup.`);
 				await writeFileAtomically(destination, `${JSON.stringify(state, null, 2)}\n`);
 			};
-			await publish(owner, state, () =>
-				session ? writeSessionDefinition(root, write) : withFileLock(destination, write),
-			);
+			if (receipt.pending && receipt.pending.owner !== owner)
+				throw new Error(`Finish the interrupted definition migration in ${receipt.pending.owner} first.`);
+			receipt.pending = { owner, digest: digest(state) };
+			await save();
+			if (session) await writeSessionDefinition(root, write);
+			else await withFileLock(destination, write);
+			if (previous !== undefined) receipt.done.push(identity);
+			await finish(owner);
 			notices.push(`${kind} personas (${Object.keys(state.personas).length})`);
 		};
-		const liveOwner = "User live personas";
-		if (!receipt.done.includes(liveOwner)) {
-			const sources = await Promise.all(
-				["neopi-live-personas.json", "omomp-live-personas.json"].map(file => readOptional(path.join(agent, file))),
-			);
-			if (sources.every(source => source === undefined)) await finish(liveOwner);
+		const liveOwner = LIVE_MIGRATION_OWNER;
+		if (startup && receipt.done.includes(liveOwner)) {
+			// Another launch may have committed after this instance loaded Settings.
+			await settings.recheckSettingsFiles();
+		} else if (startup) {
+			const sources = await Promise.all(LIVE_MIGRATION_FILES.map(file => readOptional(path.join(agent, file))));
+			if (sources.every(source => source === undefined) && receipt.pending?.owner !== liveOwner)
+				await finish(liveOwner);
 			else {
-				await settings.reloadFromDisk();
-				const state: LivePersonaState = structuredClone(
-					validateLivePersonaState(
-						settings.readScopeValue(cfgLivePersonaDefinitions, "global") ?? { personas: {} },
-					),
-				);
-				let active = settings.readScopeValue(cfgLivePersona, "global");
-				if (!(await resumed(liveOwner, { state, active }))) {
-					for (const source of sources) {
-						if (source === undefined) continue;
-						if (
-							!isRecord(source) ||
-							source.schemaVersion !== 1 ||
-							(source.active !== undefined && typeof source.active !== "string")
-						)
-							throw new Error("Invalid legacy live persona state");
-						if (!isRecord(source.personas)) throw new Error("Invalid legacy live persona definitions");
-						const { Codex, ...custom } = source.personas;
-						if (Codex !== undefined && source.codex !== undefined) insert(custom, "Codex (migrated)", Codex);
-						const old = validateLivePersonaState({
-							personas: custom,
-							defaultIngest: source.defaultIngest,
-							codex: source.codex ?? Codex,
-						});
-						if (old.defaultIngest && !state.defaultIngest) state.defaultIngest = old.defaultIngest;
-						if (old.codex) {
-							if (!state.codex) state.codex = old.codex;
-							else insert(state.personas, "Codex (migrated)", old.codex);
-						}
-						for (const [name, def] of Object.entries(old.personas)) {
-							const assigned = insert(state.personas, name, def);
-							if (active === undefined && source.active === name) active = assigned;
-						}
-						active ??= source.active;
+				if (receipt.pending && receipt.pending.owner !== liveOwner)
+					throw new Error(`Finish the interrupted definition migration in ${receipt.pending.owner} first.`);
+				for (;;) {
+					await settings.reloadFromDisk();
+					const state = structuredClone(livePersonaLayer(settings, "global"));
+					const pending = receipt.pending;
+					let plan = pending?.live;
+					if (!plan || pending?.digest !== liveDigest(state, plan)) {
+						if (sources.every(source => source === undefined))
+							throw new Error("Missing interrupted live persona migration inputs");
+						plan = mergeLive(state, sources, plan);
+						receipt.pending = { owner: liveOwner, digest: liveDigest(state, plan), live: plan };
+						await save();
+						const result = await settings.persistWithReceipt(() =>
+							settings.writeScopeValue(cfgLivePersonaDefinitions, state, "global"),
+						);
+						if (result.status === "conflict") continue;
+						await settings.reloadFromDisk();
+						if (!Bun.deepEquals(livePersonaLayer(settings, "global"), state))
+							throw new Error("Live persona definitions changed during migration. Retry startup.");
 					}
-					await publish(liveOwner, { state, active }, async () => {
-						settings.writeScopeValue(cfgLivePersonaDefinitions, state, "global");
-						if (active !== undefined) settings.writeScopeValue(cfgLivePersona, active, "global");
-						await settings.flush();
-					});
+					// Selection is a separate setting. Never publish it before the definitions,
+					// and never replace a newer explicit selection with the legacy default.
+					const active = plan.active;
+					if (active !== undefined && settings.readScopeValue(cfgLivePersona, "global") === undefined) {
+						const result = await settings.persistWithReceipt(() =>
+							settings.writeScopeValue(cfgLivePersona, active, "global"),
+						);
+						if (result.status === "conflict") continue;
+						await settings.reloadFromDisk();
+						if (settings.readScopeValue(cfgLivePersona, "global") !== active)
+							throw new Error("Live persona selection changed during migration. Retry startup.");
+					}
+					if (receipt.pending?.digest !== liveDigest(livePersonaLayer(settings, "global"), plan))
+						throw new Error("Live persona definitions changed during migration. Retry startup.");
+					await finish(liveOwner);
 					notices.push(`User live personas (${Object.keys(state.personas).length})`);
+					break;
 				}
 			}
 		}
-		await migratePersonas(agent, "User");
+		if (startup) await migratePersonas(agent, "User");
 		const project = getProjectAgentDir(cwd);
 		if (project !== agent) await migratePersonas(project, "Project");
 		const sessions = getSessionsDir(agent);
-		if (!receipt.done.includes(sessions)) {
-			const files = new Bun.Glob(`**/{${OLD_PERSONAS},${PERSONA_STATE_FILE}}`);
+		const scanSessions = async (directory: string, recursive: boolean) => {
+			if (receipt.done.includes(directory)) return;
+			const files = new Bun.Glob(`${recursive ? "**" : "*"}/{${OLD_PERSONAS},${PERSONA_STATE_FILE}}`);
 			if (
-				await fs.stat(sessions).catch(error => {
+				await fs.stat(directory).catch(error => {
 					if (!isEnoent(error)) throw error;
 				})
 			) {
-				for await (const file of files.scan({ cwd: sessions, absolute: true, dot: true, followSymlinks: false })) {
+				for await (const file of files.scan({ cwd: directory, absolute: true, dot: true, followSymlinks: false })) {
 					const root = await readSessionDefinitionDirectory(path.dirname(file));
 					if (root) await migratePersonas(root, "Session");
 				}
 			}
-			await finish(sessions);
-		}
-		if (sessionDir && !isWithin(sessionDir, sessions)) {
+			await finish(directory);
+		};
+		if (startup) await scanSessions(sessions, true);
+		if (sessionSearchDir && !isWithin(path.resolve(sessionSearchDir), sessions))
+			await scanSessions(path.resolve(sessionSearchDir), false);
+		if (sessionDir) {
 			const root = await readSessionDefinitionDirectory(sessionDir);
 			if (root) await migratePersonas(root, "Session");
 		}
