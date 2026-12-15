@@ -463,6 +463,51 @@ describe("agents hub scoped definitions", () => {
 		},
 	);
 
+	it.each(["neopi-persona.json", "omomp-persona.json", "neopi-persona.json.bak", "omomp-persona.json.bak"])(
+		"refuses a Session %s link through another project's store without removing it",
+		async fileName => {
+			const f = await fixture();
+			const owner = f.owner!;
+			await owner.ensureDefinitionTranscript();
+			const location = sessionPersonaLocation(owner);
+			const externalStore = path.join(f.root, "elsewhere", ".omp", "neopi-persona.json");
+			const dotfile = path.join(f.root, "dotfiles", "personas.json");
+			const raw = JSON.stringify({
+				schemaVersion: 1,
+				personas: { foreign: { mode: "replace", source: { kind: "inline", content: "Project X" } } },
+				sessionPersonas: {},
+			});
+			await Bun.write(dotfile, raw);
+			await fs.mkdir(path.dirname(externalStore), { recursive: true });
+			await fs.symlink(dotfile, externalStore);
+			await fs.mkdir(location.sessionDir!, { recursive: true });
+			if (fileName.endsWith(".bak")) await Bun.write(path.join(location.sessionDir!, "neopi-persona.json"), raw);
+			const link = path.join(location.sessionDir!, fileName);
+			await fs.symlink(externalStore, link);
+
+			const scope = { ...location, scope: "session" as const };
+			expect((await personaFeature().data(location.sessionId, scope)).items).toEqual([]);
+			await expect(
+				personaFeature().create(
+					"new",
+					{ mode: "replace", source: { kind: "inline", content: "Project Y" } },
+					scope,
+				),
+			).rejects.toThrow(/must use regular files/);
+			const file = owner.getSessionFile()!;
+			await owner.close();
+			expect(await fs.readlink(link)).toBe(externalStore);
+			expect(await fs.readlink(externalStore)).toBe(dotfile);
+			expect(await Bun.file(dotfile).text()).toBe(raw);
+			expect(await exists(file)).toBe(true);
+			const dir = path.dirname(file);
+			const picker = await listSessionsForPicker(dir, new FileSessionStorage(), new Set());
+			expect((await picker.complete).sessions).toEqual([]);
+			expect(await findMostRecentNonEmptySession(dir)).toBeNull();
+			f.deps.dispose?.();
+		},
+	);
+
 	it("keeps a fresh Session persona with its transcript and refuses a Project link into its artifacts", async () => {
 		const a = await fixture();
 		const b = await fixture({ root: a.root, sessionsDir: path.join(a.root, "sessions-b") });
@@ -835,7 +880,7 @@ describe("agents hub scoped definitions", () => {
 				await fs.symlink(target, link);
 				expect((await personas.data(loc.sessionId, { ...loc, scope: "session" })).items).toEqual([]);
 				await expect(personas.create("edit", inline("A only"), { ...loc, scope: "session" })).rejects.toThrow(
-					/another session's storage/,
+					/must use regular files/,
 				);
 				expect(await Bun.file(target).text()).toContain("B only");
 				expect(await fs.readlink(link)).toBe(target);
@@ -845,7 +890,7 @@ describe("agents hub scoped definitions", () => {
 		},
 	);
 
-	it("keeps external dotfiles readable and editable in Session scope", async () => {
+	it("allows external Session agent dotfiles but refuses external Session Persona stores", async () => {
 		const f = await fixture();
 		const owner = f.owner!;
 		await owner.ensureOnDisk();
@@ -866,19 +911,16 @@ describe("agents hub scoped definitions", () => {
 		expect(await Bun.file(agentFile).text()).toContain("Edited");
 		const personas = personaFeature();
 		const loc = sessionPersonaLocation(owner);
-		await personas.create(
-			"review",
-			{ mode: "replace", source: { kind: "inline", content: "Dotfile persona" } },
-			{
-				...loc,
-				scope: "session",
-			},
-		);
+		expect((await personas.data(loc.sessionId, { ...loc, scope: "session" })).items).toEqual([]);
+		await expect(
+			personas.create(
+				"review",
+				{ mode: "replace", source: { kind: "inline", content: "Dotfile persona" } },
+				{ ...loc, scope: "session" },
+			),
+		).rejects.toThrow(/must use regular files/);
 		expect(await fs.readlink(personaLink)).toBe(personaFile);
-		expect(await Bun.file(personaFile).text()).toContain("Dotfile persona");
-		expect((await personas.data(loc.sessionId, { ...loc, scope: "session" })).items.map(item => item.name)).toEqual([
-			"review",
-		]);
+		expect(JSON.parse(await Bun.file(personaFile).text()).personas).toEqual({});
 		f.deps.dispose?.();
 	});
 

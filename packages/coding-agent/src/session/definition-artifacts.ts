@@ -3,8 +3,6 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import {
 	frontmatterSidecarPath,
-	getAgentDir,
-	getProjectAgentDir,
 	getSessionsDir,
 	isEnoent,
 	isEnotdir,
@@ -122,61 +120,25 @@ function isOwnedAgentDefinition(file: string, ownRoot: string, sessionsRoot: str
 	return true;
 }
 
-const personaStoreNames = [PERSONA_STATE_FILE, LEGACY_PERSONA_STATE_FILE];
-
-/** A Session definition may not borrow a persistent User or Project store. */
-export function sessionPersonaPeerGuard(
-	ownRoot: string,
-	cwd?: string,
-	userPath = path.join(getAgentDir(), PERSONA_STATE_FILE),
-): (real: string) => boolean {
-	const peers = new Set<string>();
-	const canonicalPeer = (file: string) => {
-		try {
-			return personaTargetSync(file);
-		} catch {
-			return resolveEquivalentPath(file, { throughMissing: true });
-		}
-	};
-	for (const primary of [userPath, ...(cwd ? [path.join(getProjectAgentDir(cwd), PERSONA_STATE_FILE)] : [])]) {
-		for (const file of [primary, path.join(path.dirname(primary), LEGACY_PERSONA_STATE_FILE)]) {
-			const real = canonicalPeer(file);
-			for (const target of [file, real, `${file}.bak`, `${real}.bak`]) {
-				peers.add(target);
-				peers.add(canonicalPeer(target));
-			}
-		}
+/** The root is the canonical, owned artifact directory (or its verified prospective path). */
+export function sessionPersonaFiles(root: string) {
+	const destination = path.join(root, PERSONA_STATE_FILE);
+	const legacy = path.join(root, LEGACY_PERSONA_STATE_FILE);
+	const currentStat = syncFs.lstatSync(destination, { throwIfNoEntry: false });
+	const legacyStat = syncFs.lstatSync(legacy, { throwIfNoEntry: false });
+	for (const stat of [
+		currentStat,
+		legacyStat,
+		syncFs.lstatSync(`${destination}.bak`, { throwIfNoEntry: false }),
+		syncFs.lstatSync(`${legacy}.bak`, { throwIfNoEntry: false }),
+	]) {
+		if (stat && !stat.isFile()) return undefined;
 	}
-	return real => {
-		const leaf = path.basename(real);
-		if (
-			path.basename(path.dirname(real)) === ".omp" &&
-			personaStoreNames.some(name => leaf === name || leaf === `${name}.bak`)
-		)
-			return true;
-		return !isWithin(real, ownRoot) && peers.has(real);
-	};
+	return !currentStat && legacyStat ? { destination, source: legacy, legacy } : { destination, source: destination };
 }
 
-/** Follow a dangling store link before deciding whether the legacy store can be used. */
-function personaTargetSync(file: string, hops = 0): string {
-	try {
-		return syncFs.realpathSync(file);
-	} catch (error) {
-		if (!isEnoent(error) || hops >= 40) throw error;
-		let link: string;
-		try {
-			link = syncFs.readlinkSync(file);
-		} catch (error) {
-			if (!isEnoent(error) && (error as NodeJS.ErrnoException).code !== "EINVAL") throw error;
-			return resolveEquivalentPath(file, { throughMissing: true });
-		}
-		return personaTargetSync(path.resolve(path.dirname(file), link), hops + 1);
-	}
-}
-
-/** Explicit definitions count as content for both draft cleanup and resume. */
-export function hasSessionDefinitions(sessionFile: string, cwd?: string): boolean {
+/** Explicit definitions count as content for resume. */
+export function hasSessionDefinitions(sessionFile: string): boolean {
 	const artifacts = artifactsDirectoryFor(sessionFile);
 	if (!artifacts) return false;
 	let root: string;
@@ -214,19 +176,15 @@ export function hasSessionDefinitions(sessionFile: string, cwd?: string): boolea
 	} catch (error) {
 		if (!isAbsent(error) && (error as NodeJS.ErrnoException).code !== "ELOOP") throw error;
 	}
-	const peerPersona = sessionPersonaPeerGuard(root, cwd);
-	for (const name of personaStoreNames) {
-		try {
-			const persona = personaTargetSync(path.join(root, name));
-			if (isForeignSessionPathSync(persona, root, sessionsRoot) || peerPersona(persona)) return false;
-			if (!syncFs.statSync(persona).isFile()) return false;
-			const state = validatePersonaState(JSON.parse(syncFs.readFileSync(persona, "utf8")));
-			return Object.keys(state.personas).length > 0;
-		} catch (error) {
-			if (!isAbsent(error)) throw error;
-		}
+	const files = sessionPersonaFiles(root);
+	if (!files) return false;
+	try {
+		const state = validatePersonaState(JSON.parse(syncFs.readFileSync(files.source, "utf8")));
+		return Object.keys(state.personas).length > 0;
+	} catch (error) {
+		if (isAbsent(error)) return false;
+		throw error;
 	}
-	return false;
 }
 
 export async function isSessionTranscript(filePath: string): Promise<boolean> {

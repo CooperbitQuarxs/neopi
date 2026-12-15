@@ -126,6 +126,8 @@ export interface PersonaConfigDoc {
 	inheritSelection?: true;
 	/** Only an explicit ordinary Persona selection (including Off) is persisted as a new selection. */
 	selectionChanged?: true;
+	/** Canonical destination loaded by the ordinary Persona editor; kept with draft history. */
+	storeDestination?: string | null;
 }
 
 export interface PersonaConfigCallbacks {

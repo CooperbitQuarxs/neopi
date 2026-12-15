@@ -38,7 +38,7 @@ import {
 	createSessionPathGuard,
 	readSessionDefinitionDirectory,
 	realTarget,
-	sessionPersonaPeerGuard,
+	sessionPersonaFiles,
 	writeSessionDefinition,
 } from "../session/definition-artifacts";
 import type { SessionManager } from "../session/session-manager";
@@ -137,6 +137,8 @@ export interface PersonaData {
 	/** Scope the selection resolves to; absent when it resolves nowhere. */
 	activeScope?: PersonaDefinitionScope;
 	warning?: string;
+	/** Canonical store for a scoped draft; null means the store couldn't be authorized. */
+	storeDestination?: string | null;
 }
 
 export interface PersonaSaveOptions {
@@ -144,6 +146,8 @@ export interface PersonaSaveOptions {
 	scope?: PersonaDefinitionScope;
 	/** Leave this session's selection as it is instead of applying `active`. */
 	keepSelection?: boolean;
+	/** Refuse to write if this draft's canonical destination has changed. */
+	storeDestination?: string | null;
 }
 
 export interface PersonaFeature {
@@ -240,6 +244,17 @@ export function createPersonaFeature(
 		legacy?: string;
 	}
 
+	interface PersistentFiles {
+		global?: PersonaFiles;
+		project?: PersonaFiles;
+		sharedProject: boolean;
+		otherLegacy?: PersonaFiles;
+	}
+
+	interface LoadedUserState extends PersistentFiles {
+		state: PersonaState;
+	}
+
 	async function scopeFiles(
 		scope: PersonaDefinitionScope,
 		location: PersonaLocation | undefined,
@@ -247,20 +262,17 @@ export function createPersonaFeature(
 		writing = false,
 	): Promise<PersonaFiles | undefined> {
 		const requested = scopePath(scope, location);
-		if (!requested || (scope === "session" && !ownSession)) return;
-		const target = ownSession ? nodePath.join(ownSession, nodePath.basename(requested)) : nodePath.resolve(requested);
-		const foreignSession = await createSessionPathGuard(ownSession);
-		const peer = ownSession
-			? sessionPersonaPeerGuard(ownSession, location?.cwd ?? getProjectDir(), store.path)
-			: undefined;
-		const authorized = async (real: string) => !peer?.(real) && !(await foreignSession(real));
+		if (!requested) return;
+		if (scope === "session") return ownSession ? sessionPersonaFiles(ownSession) : undefined;
+		const target = nodePath.resolve(requested);
+		const authorized = await createSessionPathGuard();
 		const destination = await realTarget(target);
-		if (!(await authorized(destination))) return;
-		if (writing && !(await authorized(await realTarget(`${destination}.bak`)))) return;
+		if (await authorized(destination)) return;
+		if (writing && (await authorized(await realTarget(`${destination}.bak`)))) return;
 		if (await Bun.file(destination).exists()) return { destination, source: destination };
 		const legacy = legacyPath(target);
 		const source = await realTarget(legacy);
-		if (!(await authorized(source))) return;
+		if (await authorized(source)) return;
 		return (await Bun.file(source).exists()) ? { destination, source, legacy } : { destination, source: destination };
 	}
 
@@ -279,26 +291,46 @@ export function createPersonaFeature(
 
 	const invalidStore = (scope: PersonaDefinitionScope) =>
 		new Error(
-			`The ${scope === "global" ? "User" : scope === "project" ? "Project" : "Session"} persona store resolves into another session's storage${scope === "session" ? " or a User or Project persona store" : ""}.`,
+			scope === "session"
+				? "The Session persona store must use regular files in this conversation's own artifact directory, not links to another session or any other store."
+				: `The ${scope === "global" ? "User" : "Project"} persona store resolves into another session's storage.`,
 		);
 
-	async function loadUserState(location?: PersonaLocation) {
-		const files = await scopeFiles("global", location);
-		return { files, state: await peekState(files) };
+	async function persistentFiles(location?: PersonaLocation, writingUser = false): Promise<PersistentFiles> {
+		const [user, project] = await Promise.all([
+			scopeFiles("global", location, undefined, writingUser),
+			scopeFiles("project", location),
+		]);
+		const sharedProject = user !== undefined && user.destination === project?.destination;
+		// A missing shared primary falls back to User's legacy file first, then Project's.
+		const global = sharedProject && !user.legacy && project?.legacy ? project : user;
+		const otherLegacy =
+			sharedProject && user.legacy && project?.legacy && project.legacy !== user.legacy ? project : undefined;
+		return { global, project, sharedProject, otherLegacy };
+	}
+
+	async function loadUserState(location?: PersonaLocation): Promise<LoadedUserState> {
+		const files = await persistentFiles(location);
+		return { ...files, state: await peekUserState(files) };
+	}
+
+	async function peekUserState(files: PersistentFiles): Promise<PersonaState> {
+		const state = await peekState(files.global);
+		if (files.otherLegacy && files.otherLegacy.source !== files.global?.source) {
+			const other = await peekState(files.otherLegacy);
+			state.personas = { ...other.personas, ...state.personas };
+		}
+		return state;
 	}
 
 	const readUserState = async (location?: PersonaLocation) => (await loadUserState(location)).state;
-
-	const sharesUserStore = (user?: PersonaFiles, project?: PersonaFiles) =>
-		user !== undefined && user.destination === project?.destination;
 
 	async function storeScope(
 		scope: PersonaDefinitionScope,
 		location?: PersonaLocation,
 	): Promise<PersonaDefinitionScope> {
 		if (scope !== "project") return scope;
-		const [user, project] = await Promise.all([scopeFiles("global", location), scopeFiles("project", location)]);
-		return sharesUserStore(user, project) ? "global" : scope;
+		return (await persistentFiles(location)).sharedProject ? "global" : scope;
 	}
 
 	async function readScope(
@@ -319,10 +351,12 @@ export function createPersonaFeature(
 		scope: "project" | "session",
 		personas: Record<string, PersonaDefinition>,
 		location: PersonaLocation | undefined,
+		storeDestination?: string | null,
 	): Promise<void> {
 		const write = async (root?: string) => {
 			const files = await scopeFiles(scope, location, root, true);
 			if (!files) throw invalidStore(scope);
+			assertDraftDestination(storeDestination, files.destination);
 			const state = await peekState(files);
 			state.personas = personas;
 			await saveState(files, state);
@@ -335,17 +369,12 @@ export function createPersonaFeature(
 		}
 	}
 
-	async function layers(
-		location: PersonaLocation | undefined,
-		override?: Override,
-		user?: { files?: PersonaFiles; state: PersonaState },
-	) {
-		const [global, project, session] = await Promise.all([
+	async function layers(location: PersonaLocation | undefined, override?: Override, user?: LoadedUserState) {
+		const [global, session] = await Promise.all([
 			user ?? loadUserState(location),
-			scopeFiles("project", location),
 			override?.scope === "session" ? override.personas : readScope("session", location),
 		]);
-		const sharedProject = sharesUserStore(global.files, project);
+		const { project, sharedProject } = global;
 		const ownedProject = sharedProject
 			? {}
 			: override?.scope === "project"
@@ -357,6 +386,33 @@ export function createPersonaFeature(
 			{ scope: "session", personas: session },
 		] satisfies Override[];
 		return { order, sharedProject };
+	}
+
+	/** A first save can create the Session directory, but must never follow a new link. */
+	async function sessionDraft(location: PersonaLocation): Promise<{
+		destination?: string | null;
+		files?: PersonaFiles;
+	}> {
+		const dir = location.sessionDir;
+		if (!dir) return {};
+		const own = await readSessionDefinitionDirectory(dir);
+		if (own) {
+			const files = sessionPersonaFiles(own);
+			return { destination: files?.destination ?? null, files };
+		}
+		const artifact = await fs.lstat(dir).catch(error => {
+			if (!isEnoent(error)) throw error;
+			return undefined;
+		});
+		if (artifact && !artifact.isDirectory()) return { destination: null };
+		const prospective = nodePath.join(await realTarget(nodePath.dirname(dir)), nodePath.basename(dir));
+		return { destination: sessionPersonaFiles(prospective)?.destination ?? null };
+	}
+
+	function assertDraftDestination(expected: string | null | undefined, current: string | null | undefined) {
+		if (expected !== undefined && (expected === null || expected !== current)) {
+			throw new Error("The Persona store changed; reopen /persona before saving.");
+		}
 	}
 
 	async function resolve(
@@ -422,9 +478,22 @@ export function createPersonaFeature(
 
 	async function data(id: string, options?: PersonaScopeOptions): Promise<PersonaData> {
 		const location = { ...options, sessionId: id };
-		const user = await loadUserState(location);
+		const [user, draft] = await Promise.all([
+			loadUserState(location),
+			options?.scope === "session" && location.sessionDir ? sessionDraft(location) : undefined,
+		]);
 		const { state } = user;
-		const { order: all, sharedProject } = await layers(location, undefined, user);
+		const only = options?.scope;
+		const storeDestination =
+			only === "session"
+				? draft?.destination
+				: only
+					? ((only === "project" ? user.project : user.global)?.destination ?? null)
+					: undefined;
+		const session = draft
+			? { scope: "session" as const, personas: (await peekState(draft.files)).personas }
+			: undefined;
+		const { order: all, sharedProject } = await layers(location, session, user);
 		const { name: active } = await selected(state, location, layerDefiner(all));
 		const effective = new Map<string, Resolved>();
 		for (const { scope, personas } of all) {
@@ -439,7 +508,6 @@ export function createPersonaFeature(
 					: undefined
 				: effective.get(active)?.scope
 			: undefined;
-		const only = options?.scope;
 		const items = only
 			? ordered(
 					all.find(layer => layer.scope === (only === "project" && sharedProject ? "global" : only))?.personas ??
@@ -461,6 +529,7 @@ export function createPersonaFeature(
 			})),
 			active,
 			activeScope,
+			storeDestination,
 			warning: warnings.get(id),
 		};
 	}
@@ -479,15 +548,27 @@ export function createPersonaFeature(
 	async function withUserState<T>(
 		location: PersonaLocation | undefined,
 		fn: (state: PersonaState, save: () => Promise<void>) => Promise<T>,
+		storeDestination?: string | null,
 	): Promise<T> {
-		const initial = await scopeFiles("global", location, undefined, true);
+		const { global: initial } = await persistentFiles(location, true);
 		if (!initial) throw invalidStore("global");
+		assertDraftDestination(storeDestination, initial.destination);
 		await fs.mkdir(nodePath.dirname(initial.destination), { recursive: true });
 		return withFileLock(initial.destination, async () => {
-			const files = await scopeFiles("global", location, undefined, true);
+			const stores = await persistentFiles(location, true);
+			const files = stores.global;
+			assertDraftDestination(storeDestination, files?.destination);
 			if (!files || files.destination !== initial.destination) throw invalidStore("global");
-			const state = await peekState(files);
-			return fn(state, () => saveState(files, state));
+			const state = await peekUserState(stores);
+			return fn(state, async () => {
+				await saveState(files, state);
+				if (stores.otherLegacy?.legacy) {
+					await fs.unlink(stores.otherLegacy.legacy).catch(error => {
+						if (!isEnoent(error)) throw error;
+					});
+					delete stores.otherLegacy;
+				}
+			});
 		});
 	}
 
@@ -1013,7 +1094,19 @@ export function createPersonaFeature(
 			return `Cloned persona '${from}' to '${name}'.`;
 		},
 		async saveAll(personas, renames, active, host, options) {
-			const scope = await storeScope(options?.scope ?? "global", host);
+			const requested = options?.scope ?? "global";
+			const pinnedDestination = options?.storeDestination;
+			const locate = async () => {
+				if (requested === "session") {
+					if (pinnedDestination !== undefined)
+						assertDraftDestination(pinnedDestination, (await sessionDraft(host)).destination);
+					return requested;
+				}
+				const { global, project, sharedProject } = await persistentFiles(host);
+				assertDraftDestination(pinnedDestination, (requested === "project" ? project : global)?.destination);
+				return requested === "project" && sharedProject ? "global" : requested;
+			};
+			const scope = await locate();
 			const keepSelection = options?.keepSelection === true;
 			for (const [name, definition] of Object.entries(personas)) {
 				validName(name);
@@ -1026,78 +1119,84 @@ export function createPersonaFeature(
 			if (!keepSelection && active !== undefined && !Object.hasOwn(personas, active))
 				throw new Error(`Unknown persona: ${active}`);
 			const id = host.sessionId;
-			const { selection, previous, next } = await withUserState(host, async (state, save) => {
-				const { name: previousName, followedUserRename } = await selected(state, host);
-				const wasPinned =
-					pinnedAt(state.sessionSources?.[id], host) || belowProjectRedirect(state, host) !== undefined;
-				const previous = await resolveSelection(previousName, host, wasPinned);
-				const before = scope === "global" ? state.personas : await readScope(scope, host);
-				const removed = removedNames(before, personas, renames);
-				const override: Override = { scope, personas };
-				let selection = keepSelection ? previousName : active;
-				if (keepSelection && previousName !== undefined) {
-					selection =
-						scope === "global" && !wasPinned && removed.has(previousName)
-							? await ownUserRemoval(state, host, previousName, removed.get(previousName) ?? null, override)
-							: previous?.scope === scope
-								? (renames.get(previousName) ?? previousName)
-								: previousName;
-				}
-				// A User pin follows its definition's rename; a removed Project definition falls to User.
-				const fallback =
-					keepSelection &&
-					selection !== undefined &&
-					(wasPinned ||
-						(scope === "project" &&
-							previous?.scope === "project" &&
-							selection === previousName &&
-							!Object.hasOwn(personas, selection)));
-				const resolvedNext = await resolveSelection(selection, host, fallback, override);
-				const next =
-					keepSelection &&
-					scope === "project" &&
-					previous?.scope === "project" &&
-					selection !== previousName &&
-					resolvedNext?.scope === "session"
-						? undefined
-						: resolvedNext;
-				// A kept selection that resolved nowhere here was not this save's to clear.
-				if (!next && !(keepSelection && !previous && selection === previousName)) selection = undefined;
-
-				const pinned = fallback && next?.scope === "global";
-				const ownUserRename =
-					scope === "global" &&
-					previous?.scope === "global" &&
-					previousName !== undefined &&
-					selection !== undefined &&
-					selection !== previousName &&
-					selection === renames.get(previousName);
-				const carryPin = keepSelection && (ownUserRename || (followedUserRename && selection === previousName));
-				if (scope === "global") {
-					redirectSelections(state, id, removed, { scope: "global" });
-					state.personas = personas;
-					select(
-						state,
-						id,
-						selection,
-						sourceAt(state, host, selection, next, pinned, carryPin),
-						projectRoot(host),
-					);
-					await save();
-				} else {
-					await writeScope(scope, personas, host);
-					if (scope === "project") {
-						const project = projectRoot(host);
-						const renamed = new Map([...removed].filter(([, to]) => to !== null));
-						const deleted = new Set([...removed].filter(([, to]) => to === null).map(([from]) => from));
-						redirectSelections(state, id, renamed, { scope: "project", project });
-						const below = redirectProjectDeletions(state, id, deleted, project);
-						if ((renamed.size > 0 && state.redirects) || below) await save();
+			const { selection, previous, next } = await withUserState(
+				host,
+				async (state, save) => {
+					const { name: previousName, followedUserRename } = await selected(state, host);
+					const wasPinned =
+						pinnedAt(state.sessionSources?.[id], host) || belowProjectRedirect(state, host) !== undefined;
+					const previous = await resolveSelection(previousName, host, wasPinned);
+					const before = scope === "global" ? state.personas : await readScope(scope, host);
+					const removed = removedNames(before, personas, renames);
+					const override: Override = { scope, personas };
+					let selection = keepSelection ? previousName : active;
+					if (keepSelection && previousName !== undefined) {
+						selection =
+							scope === "global" && !wasPinned && removed.has(previousName)
+								? await ownUserRemoval(state, host, previousName, removed.get(previousName) ?? null, override)
+								: previous?.scope === scope
+									? (renames.get(previousName) ?? previousName)
+									: previousName;
 					}
-					await persistSelection(save, state, host, selection, pinned, carryPin);
-				}
-				return { selection, previous, next };
-			});
+					// A User pin follows its definition's rename; a removed Project definition falls to User.
+					const fallback =
+						keepSelection &&
+						selection !== undefined &&
+						(wasPinned ||
+							(scope === "project" &&
+								previous?.scope === "project" &&
+								selection === previousName &&
+								!Object.hasOwn(personas, selection)));
+					const resolvedNext = await resolveSelection(selection, host, fallback, override);
+					const next =
+						keepSelection &&
+						scope === "project" &&
+						previous?.scope === "project" &&
+						selection !== previousName &&
+						resolvedNext?.scope === "session"
+							? undefined
+							: resolvedNext;
+					// A kept selection that resolved nowhere here was not this save's to clear.
+					if (!next && !(keepSelection && !previous && selection === previousName)) selection = undefined;
+
+					const pinned = fallback && next?.scope === "global";
+					const ownUserRename =
+						scope === "global" &&
+						previous?.scope === "global" &&
+						previousName !== undefined &&
+						selection !== undefined &&
+						selection !== previousName &&
+						selection === renames.get(previousName);
+					const carryPin = keepSelection && (ownUserRename || (followedUserRename && selection === previousName));
+					if (pinnedDestination !== undefined && (await locate()) !== scope)
+						throw new Error("The Persona store changed; reopen /persona before saving.");
+					if (scope === "global") {
+						redirectSelections(state, id, removed, { scope: "global" });
+						state.personas = personas;
+						select(
+							state,
+							id,
+							selection,
+							sourceAt(state, host, selection, next, pinned, carryPin),
+							projectRoot(host),
+						);
+						await save();
+					} else {
+						await writeScope(scope, personas, host, pinnedDestination);
+						if (scope === "project") {
+							const project = projectRoot(host);
+							const renamed = new Map([...removed].filter(([, to]) => to !== null));
+							const deleted = new Set([...removed].filter(([, to]) => to === null).map(([from]) => from));
+							redirectSelections(state, id, renamed, { scope: "project", project });
+							const below = redirectProjectDeletions(state, id, deleted, project);
+							if ((renamed.size > 0 && state.redirects) || below) await save();
+						}
+						await persistSelection(save, state, host, selection, pinned, carryPin);
+					}
+					return { selection, previous, next };
+				},
+				scope === "global" ? pinnedDestination : undefined,
+			);
 
 			const promptChanged = !sameResolution(previous, next);
 			if (promptChanged) {

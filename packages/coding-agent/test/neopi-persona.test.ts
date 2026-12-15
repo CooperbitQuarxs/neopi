@@ -19,6 +19,9 @@ import { loadPersonaConfigDoc, savePersonaConfigDoc } from "@oh-my-pi/pi-coding-
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import type { TUI } from "@oh-my-pi/pi-tui";
+import { PersonaConfigOverlayComponent } from "@oh-my-pi/pi-tui/overlays/persona-config";
+import { getThemeByName, setThemeInstance } from "@oh-my-pi/pi-tui/theme";
 import { getAgentDir, setAgentDir } from "@oh-my-pi/pi-utils";
 
 const BASE = ["BASE-PROMPT with {{slot}}"];
@@ -215,6 +218,95 @@ describe("NeoPi personas", () => {
 			).toEqual(["private"]);
 			await personas.edit("private", inline("Owner edit"), { ...ownerLocation, scope: owner });
 			expect((await new PersonaStore(target).peek()).personas).toEqual({ private: inline("Owner edit") });
+		});
+
+		it("refuses a Project editor draft when its store is repointed to User before save", async () => {
+			const cwd = path.join(dir, "repo");
+			const h = scoped("editor", { cwd });
+			const project = path.join(cwd, ".omp", "neopi-persona.json");
+			const user = path.join(dir, "neopi-persona.json");
+			const original = path.join(dir, "dotfiles", "project.json");
+			await personaFeature().create("user", inline("User"), h);
+			await new PersonaStore(original).write({
+				schemaVersion: 1,
+				personas: { review: inline("Project") },
+				sessionPersonas: {},
+			});
+			await fs.mkdir(path.dirname(project), { recursive: true });
+			await fs.symlink(original, project);
+			const doc = await loadPersonaConfigDoc("persona", h.sessionId, undefined, { ...h, scope: "project" });
+			expect(doc.entries.map(entry => entry.name)).toEqual(["review"]);
+			doc.entries[0]!.content = "Unsaved";
+			const before = await Promise.all([Bun.file(user).text(), Bun.file(original).text()]);
+			await fs.unlink(project);
+			await fs.symlink(user, project);
+			await expect(savePersonaConfigDoc("persona", doc, h, undefined, undefined, "project")).rejects.toThrow(
+				/The Persona store changed/,
+			);
+			expect(await Promise.all([Bun.file(user).text(), Bun.file(original).text()])).toEqual(before);
+		});
+
+		it.each(["User", "Project", "both"])(
+			"adopts the %s legacy definitions of a shared store on write",
+			async origin => {
+				const cwd = path.join(dir, "repo");
+				const h = scoped("editor", { cwd });
+				const projectRoot = path.join(cwd, ".omp");
+				const destination = path.join(dir, "shared", "personas.json");
+				await fs.mkdir(path.dirname(destination), { recursive: true });
+				for (const base of [dir, projectRoot]) {
+					await fs.mkdir(base, { recursive: true });
+					await fs.symlink(destination, path.join(base, "neopi-persona.json"));
+				}
+				const roots = origin === "both" ? [dir, projectRoot] : [origin === "User" ? dir : projectRoot];
+				for (const root of roots) {
+					await new PersonaStore(path.join(root, "omomp-persona.json")).write({
+						schemaVersion: 1,
+						personas: { [root === dir ? "user" : "project"]: inline("Legacy content") },
+						sessionPersonas: {},
+					});
+				}
+				const doc = await loadPersonaConfigDoc("persona", h.sessionId, undefined, { ...h, scope: "project" });
+				const names = roots.map(root => (root === dir ? "user" : "project")).sort();
+				expect(doc.entries.map(entry => entry.name)).toEqual(names);
+				expect(await Bun.file(destination).exists()).toBe(false);
+				for (const root of roots) expect(await Bun.file(path.join(root, "omomp-persona.json")).exists()).toBe(true);
+				await savePersonaConfigDoc("persona", doc, h, undefined, undefined, "project");
+				expect(Object.keys((await new PersonaStore(destination).peek()).personas).sort()).toEqual(names);
+				for (const root of roots)
+					expect(await Bun.file(path.join(root, "omomp-persona.json")).exists()).toBe(false);
+			},
+		);
+
+		it("marks a shared Project row active and Space turns the persona off", async () => {
+			const cwd = path.join(dir, "repo");
+			const h = scoped("editor", { cwd });
+			const project = path.join(cwd, ".omp", "neopi-persona.json");
+			await personaFeature().create("review", inline("Shared"), h);
+			await personaFeature().use("review", h);
+			await fs.mkdir(path.dirname(project), { recursive: true });
+			await fs.symlink(path.join(dir, "neopi-persona.json"), project);
+			const doc = await loadPersonaConfigDoc("persona", h.sessionId, undefined, { ...h, scope: "project" });
+			const loaded = await getThemeByName("dark");
+			if (!loaded) throw new Error("Missing dark theme");
+			setThemeInstance(loaded);
+			const done = Promise.withResolvers<string>();
+			const overlay = new PersonaConfigOverlayComponent({} as TUI, { variant: "persona" }, doc, {
+				save: async draft => {
+					const saving = savePersonaConfigDoc("persona", draft, h, undefined, undefined, "project");
+					void saving.then(done.resolve, done.reject);
+					return saving;
+				},
+				editingScope: () => "project",
+				close: () => {},
+				requestRender: () => {},
+			});
+			expect(doc.active).toBe("review");
+			expect(doc.inheritSelection).toBeUndefined();
+			overlay.handleInput(" ");
+			overlay.handleInput("s");
+			expect(await done.promise).toContain("active: off");
+			expect(await personaFeature().apply(BASE, h)).toBeUndefined();
 		});
 
 		it.each(["shared dotfile", "same path"] as const)("treats the User and Project %s as one store", async kind => {

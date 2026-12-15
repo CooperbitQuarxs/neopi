@@ -172,7 +172,8 @@ export async function loadPersonaConfigDoc(
 			});
 		}),
 		active: data.active,
-		...(data.active && data.activeScope !== definitionScope ? { inheritSelection: true as const } : {}),
+		...(data.active && !data.items.some(item => item.active) ? { inheritSelection: true as const } : {}),
+		storeDestination: data.storeDestination,
 	};
 }
 
@@ -227,6 +228,7 @@ export async function savePersonaConfigDoc(
 	return personaFeature().saveAll(personas, renames, doc.active, host, {
 		scope: definitionScope,
 		keepSelection: doc.selectionChanged !== true,
+		storeDestination: doc.storeDestination,
 	});
 }
 
