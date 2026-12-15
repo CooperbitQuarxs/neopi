@@ -987,9 +987,13 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		return { batchEnabled: this.#isBatchEnabled(), steps: cfgTaskSteps.get(this.session.settings) };
 	}
 
-	#roster() {
+	#roster(surface: "description" | "example") {
 		const policy = resolveSpawnPolicy(this.session.getSessionSpawns());
-		const sessionAgents = this.session.advertisedSessionAgents?.() ?? this.session.getSessionAgents?.() ?? [];
+		// Tagged models remain addressable, but only the user may choose one.
+		const sessionAgents =
+			surface === "description"
+				? (this.session.advertisedSessionAgents?.() ?? this.session.getSessionAgents?.() ?? [])
+				: [];
 		const disabled = cfgTaskDisabledAgents.get(this.session.settings);
 		const agents =
 			policy.enabled &&
@@ -1014,7 +1018,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 
 	get examples(): readonly ToolCallExample[] {
 		const { batchEnabled, steps } = this.#callShape();
-		const { agents, policy } = this.#roster();
+		const { agents, policy } = this.#roster("example");
 		const worker =
 			agents.find(agent => agent.name === "scout") ??
 			agents.find(agent => agent.name === policy.defaultAgent) ??
@@ -1093,7 +1097,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 
 	/** Dynamic description that reflects current task settings and the session's current discovery key. */
 	get description(): string {
-		const { agents, hasModelMentions, policy } = this.#roster();
+		const { agents, hasModelMentions, policy } = this.#roster("description");
 		const planMode = this.session.getPlanModeState?.()?.enabled === true;
 		const isolationEnabled = cfgTaskIsolationEnabled.get(this.session.settings);
 		const perCallModel = perCallModelEnabled(this.session.settings, "task");
