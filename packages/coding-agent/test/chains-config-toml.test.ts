@@ -229,6 +229,34 @@ describe("CHAINS.toml sibling", () => {
 		expect(chains.find(c => c.name === "Polish (migrated) 2")?.steps[0]?.prompt).toBe("sibling");
 	});
 
+	it("reserves active .yml names during sibling fallback and restores the selected chain on repair", async () => {
+		const preferred = path.join(project, "CHAINS.yml");
+		const good =
+			"chains:\n  - name: Polish\n    steps: [{name: s, prompt: active}]\n  - name: Polish (migrated)\n    steps: [{name: s, prompt: reserved}]\n";
+		const broken = good + "  - name: Broken\n";
+		await Bun.write(preferred, broken);
+		await Bun.write(
+			path.join(project, "CHAINS.yaml"),
+			"chains:\n  - name: Polish\n    steps: [{name: s, prompt: sibling}]\n  - name: Other\n    steps: [{name: s, prompt: usable}]\n",
+		);
+		const notice = await migrateChains(project, agentDir);
+		expect(notice).toContain("no valid steps");
+		expect(notice).toContain("Polish (migrated) 2");
+		expect(await Bun.file(preferred).text()).toBe(broken);
+		expect(await Bun.file(`${preferred}.imported`).exists()).toBe(false);
+		const selected = "Polish";
+		const partial = await discoverChains(project, agentDir);
+		expect(partial.chains.find(chain => chain.name === selected)).toBeUndefined();
+		expect(partial.chains.find(chain => chain.name === "Other")?.steps[0]?.prompt).toBe("usable");
+		await Bun.write(preferred, good);
+		await migrateChains(project, agentDir);
+		const repaired = await discoverChains(project, agentDir);
+		expect(repaired.chains.find(chain => chain.name === selected)?.steps[0]?.prompt).toBe("active");
+		expect(repaired.chains.find(chain => chain.name === "Polish (migrated)")?.steps[0]?.prompt).toBe("reserved");
+		expect(repaired.chains.find(chain => chain.name === "Polish (migrated) 2")?.steps[0]?.prompt).toBe("sibling");
+		expect(await migrateChains(project, agentDir)).toBeUndefined();
+	});
+
 	it.each([false, true])("imports unknown tools losslessly with an existing TOML sibling: %s", async existing => {
 		const file = path.join(project, "CHAINS.toml");
 		if (existing)

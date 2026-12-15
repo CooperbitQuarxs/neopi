@@ -356,6 +356,26 @@ interface ChainImport {
 
 const IMPORTED = "chains-v1\n";
 
+/** A rejected .yml may still have supplied running chains. Protect those names until repair,
+ * without importing a lossy projection or treating the failed source as complete. */
+async function pendingPreferredNames(directory: string): Promise<Set<string>> {
+	const file = path.join(directory, "CHAINS.yml");
+	const names = new Set<string>();
+	try {
+		if ((await readFile(`${file}.imported`, true)) === IMPORTED) return names;
+		const yaml = await readFile(file, true);
+		if (yaml === undefined) return names;
+		const doc: unknown = Bun.YAML.parse(yaml);
+		if (doc && typeof doc === "object" && !Array.isArray(doc)) {
+			for (const chain of parseChainsDoc(doc as Record<string, unknown>, file, "preflight").chains)
+				names.add(chain.name);
+		}
+	} catch {
+		// The preferred source's own import reports unreadable or malformed YAML.
+	}
+	return names;
+}
+
 /** A completion record survives intentional deletion of the last chain or the entire TOML file. */
 async function planImport(file: string, filenames: readonly string[]): Promise<ChainImport | undefined> {
 	const marker = await readFile(`${file}.imported`, true);
@@ -382,6 +402,8 @@ async function planImport(file: string, filenames: readonly string[]): Promise<C
 	const source = await readFile(target);
 	const current = source === undefined ? {} : parseSettingsToml(source, target);
 	const reserved = new Set<string>();
+	const pending =
+		filenames.length === 1 && filenames[0] === "CHAINS.yaml" ? await pendingPreferredNames(directory) : undefined;
 	const lists = [current, ...inputs].map(doc => {
 		const parsed = parseChainsDoc(doc, file, "preflight");
 		if (parsed.warnings?.length) throw new Error(parsed.warnings.join("; "));
@@ -416,7 +438,7 @@ async function planImport(file: string, filenames: readonly string[]): Promise<C
 		let candidate = name;
 		let number = 1;
 		// Replay after publication but before completion finds the identical entry in its assigned slot.
-		while (byName.has(candidate) || (candidate !== name && reserved.has(candidate))) {
+		while (byName.has(candidate) || pending?.has(candidate) || (candidate !== name && reserved.has(candidate))) {
 			const existing = byName.get(candidate);
 			if (existing && isDeepStrictEqual(existing, { ...entry, name: candidate })) break;
 			candidate = `${name} (migrated)${number === 1 ? "" : ` ${number}`}`;
