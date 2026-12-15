@@ -931,13 +931,20 @@ pub struct RevealedLine {
 	pub text: String,
 }
 
+/// A separate, fully displayed fixture: never suggest replacing a real unseen
+/// row.
+pub(super) const ANCHOR_EXAMPLE: &str = "\nExample only, after reading [demo.txt#5BF9] and \
+                                         `1:hello`:\n*** Begin Patch\n[demo.txt#5BF9]\nPUT \
+                                         1.=1:\n+Hello\n*** End Patch";
+
 /// A wide unseen anchor cannot be safely promoted by a column-capped reveal.
 pub fn wide_unseen_lines_message(section_path: &str, unseen_lines: &[u32]) -> String {
 	let ranges = format_line_ranges(unseen_lines);
 	let selector = ranges.replace(", ", ",");
 	format!(
-		"This edit anchors to lines {ranges} of {section_path} that were not fully displayed. Read \
-		 `{section_path}:{selector}:raw` for their full content, then re-issue the edit."
+		"Read `{section_path}:{selector}:raw` for the full text, then `{section_path}:{selector}` \
+		 for the current header and line numbers. Retry with those anchors. Lines {ranges} were not \
+		 fully displayed."
 	)
 }
 
@@ -948,9 +955,9 @@ pub fn unverified_wide_lines_message(section_path: &str, wide_lines: &[u32]) -> 
 	let ranges = format_line_ranges(wide_lines);
 	let selector = ranges.replace(", ", ",");
 	format!(
-		"This edit anchors to lines {ranges} of {section_path}, which exceed the display column \
-		 cap, and no retained read shows them in full. Read `{section_path}:{selector}:raw` for \
-		 their full content, then re-issue the edit."
+		"Read `{section_path}:{selector}:raw` for the full text, then `{section_path}:{selector}` \
+		 for the current header and line numbers. Retry with those anchors. Lines {ranges} exceed \
+		 the display cap and no retained read shows them in full."
 	)
 }
 
@@ -982,39 +989,27 @@ pub fn unseen_lines_message(
 	reveal: &UnseenLinesReveal,
 ) -> String {
 	let ranges = format_line_ranges(unseen_lines);
-	let selector = ranges.replace(", ", ",");
-	let header = format!(
-		"This edit anchors to lines {ranges} of {section_path} that \
-		 {HL_FILE_PREFIX}{section_path}{HL_FILE_HASH_SEP}{tag}{HL_FILE_SUFFIX} never displayed (it \
-		 showed a partial range, a search hit, or a folded summary)."
-	);
-	if reveal.lines.is_empty() {
-		return format!(
-			"{header} Re-read them in full first with a ranged read like `{section_path}:{selector}` \
-			 — it skips summarization and mints a fresh tag (a plain re-read just re-folds them) — \
-			 then re-issue the edit."
-		);
-	}
-	let preview = reveal
-		.lines
-		.iter()
-		.map(|r| format!("  {}", format_numbered_line(r.line, &r.text)))
-		.collect::<Vec<_>>()
-		.join("\n");
+	let header = format!("{HL_FILE_PREFIX}{section_path}{HL_FILE_HASH_SEP}{tag}{HL_FILE_SUFFIX}");
+	let mut message = if reveal.lines.is_empty() || reveal.truncated {
+		let selector = ranges.replace(", ", ",");
+		format!(
+			"Read `{section_path}:{selector}` in full. Retry with the returned header and line \
+			 numbers. {header} never displayed lines {ranges} in full."
+		)
+	} else {
+		format!(
+			"Check the rows below. If correct, retry with {header} and the same line numbers; \
+			 otherwise re-read the intended range and use its anchors. The original read never \
+			 displayed lines {ranges}."
+		)
+	};
 	if reveal.truncated {
-		return format!(
-			"{header} Preview of the actual file content at the first {} unseen \
-			 line(s):\n{preview}\nThe range exceeds the inline preview cap — re-read the remainder \
-			 with `{section_path}:{selector}` before re-issuing the edit.",
-			reveal.lines.len()
-		);
+		message.push_str(" Partial preview only:");
 	}
-	format!(
-		"{header} Actual file content at those lines:\n{preview}\nVerify the content matches what \
-		 you intend to touch, then re-issue the edit with the same \
-		 {HL_FILE_PREFIX}path{HL_FILE_HASH_SEP}tag{HL_FILE_SUFFIX} header — a straight retry now \
-		 succeeds without a re-read. If the content does NOT match, fix your line numbers."
-	)
+	for row in &reveal.lines {
+		let _ = write!(message, "\n  {}", format_numbered_line(row.line, &row.text));
+	}
+	message
 }
 
 /// [`unseen_lines_message`]'s fallback for a stale tag.
@@ -1039,11 +1034,9 @@ pub fn stale_unseen_lines_message(
 	let live_header =
 		format!("{HL_FILE_PREFIX}{section_path}{HL_FILE_HASH_SEP}{live_tag}{HL_FILE_SUFFIX}");
 	format!(
-		"This edit anchors to lines {ranges} of {section_path} that \
-		 {HL_FILE_PREFIX}{section_path}{HL_FILE_HASH_SEP}{tag}{HL_FILE_SUFFIX} never displayed in \
-		 full. The file has changed since that tag: those lines are now lines {live_ranges}, under \
-		 {live_header}. Read `{section_path}:{selector}{raw}` for their full content, then re-issue \
-		 the edit under {live_header} with current line numbers."
+		"Read `{section_path}:{selector}{raw}` in full. Retry under {live_header} with current line \
+		 numbers ({live_ranges}). The old tag #{tag} never displayed lines {ranges} in full; the \
+		 file changed."
 	)
 }
 
@@ -1186,10 +1179,8 @@ mod tests {
 			unseen_lines_message("src/foo.ts", &[5, 6, 7, 10], "AB12", &UnseenLinesReveal::default());
 		assert_eq!(
 			msg_empty,
-			"This edit anchors to lines 5-7, 10 of src/foo.ts that [src/foo.ts#AB12] never displayed \
-			 (it showed a partial range, a search hit, or a folded summary). Re-read them in full \
-			 first with a ranged read like `src/foo.ts:5-7,10` — it skips summarization and mints a \
-			 fresh tag (a plain re-read just re-folds them) — then re-issue the edit."
+			"Read `src/foo.ts:5-7,10` in full. Retry with the returned header and line numbers. \
+			 [src/foo.ts#AB12] never displayed lines 5-7, 10 in full."
 		);
 
 		// Non-empty reveal, not truncated
@@ -1200,11 +1191,9 @@ mod tests {
 		let msg_reveal = unseen_lines_message("src/foo.ts", &[5], "AB12", &reveal);
 		assert_eq!(
 			msg_reveal,
-			"This edit anchors to lines 5 of src/foo.ts that [src/foo.ts#AB12] never displayed (it \
-			 showed a partial range, a search hit, or a folded summary). Actual file content at \
-			 those lines:\n  5:let x = 1;\nVerify the content matches what you intend to touch, then \
-			 re-issue the edit with the same [path#tag] header — a straight retry now succeeds \
-			 without a re-read. If the content does NOT match, fix your line numbers."
+			"Check the rows below. If correct, retry with [src/foo.ts#AB12] and the same line \
+			 numbers; otherwise re-read the intended range and use its anchors. The original read \
+			 never displayed lines 5.\n  5:let x = 1;"
 		);
 
 		// Truncated reveal
@@ -1215,10 +1204,9 @@ mod tests {
 		let msg_trunc = unseen_lines_message("src/foo.ts", &[5, 6], "AB12", &reveal_trunc);
 		assert_eq!(
 			msg_trunc,
-			"This edit anchors to lines 5-6 of src/foo.ts that [src/foo.ts#AB12] never displayed (it \
-			 showed a partial range, a search hit, or a folded summary). Preview of the actual file \
-			 content at the first 1 unseen line(s):\n  5:let x = 1;\nThe range exceeds the inline \
-			 preview cap — re-read the remainder with `src/foo.ts:5-6` before re-issuing the edit."
+			"Read `src/foo.ts:5-6` in full. Retry with the returned header and line numbers. \
+			 [src/foo.ts#AB12] never displayed lines 5-6 in full. Partial preview only:\n  5:let x = \
+			 1;"
 		);
 	}
 

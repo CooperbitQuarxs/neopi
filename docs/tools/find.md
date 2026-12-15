@@ -36,7 +36,7 @@ Internal URLs are searched in place: the native listing and lexical scan and the
 
 `find.hitThreshold` (a number above 0, up to 1; unset keeps `0.20`) sets τ, the verified-passage probability a file needs before it is reported as a hit, which is also the floor for the line ranges listed. It applies to the tool and to `omp find`. The default suits TypeSafe Jev. Decision models calibrate differently, and a judge whose probabilities run higher on unrelated passages needs a higher τ to keep the same precision.
 
-Use `find` first when the implementing location is unknown. Use `grep` for known literals, regexes, or symbols, and `glob` for names. Scope a known subsystem and batch related questions. Scores below about `0.4` are weak evidence: widen the description or use `grep` before concluding absence. The tool has no hidden-file option; the CLI's `--hidden` is not a tool parameter.
+Use `find` first when available and the implementing location is unknown. Use `grep` for known literals, regexes, or symbols, and `glob` for names. Scope a known subsystem and batch related questions. Scores below about `0.4` are weak evidence: widen the description or use `grep` before concluding absence. The tool has no hidden-file option; the CLI's `--hidden` is not a tool parameter.
 
 ## Outputs
 
@@ -47,8 +47,8 @@ Use `find` first when the implementing location is unknown. Use `grep` for known
    - when anything failed: `failures:` followed by up to five distinct phase-prefixed failure messages
 - No hits: `no hits for "query" (τ 0.20)` plus the footer; the result is marked `useless`.
 - Some judge requests failed: a `partial: F of R judge requests failed; unjudged files may still match` line follows the header.
-- The 20 s budget ran out during verification after at least one hit was verified: the hits verified so far are returned, followed by ``partial: timed out after 20.0s with V of P passages verified; unverified files may still match. Narrow `path` for a complete search.``; `coverage` is `partial`, `details.timeout` holds `verified` and `passages`, and the renderer shows `timed out, V/P passages verified`.
-- Every judge request failed (for example no judge configured, or the provider rejects the account): the header reads `find unavailable for "query": all R judge requests failed, nothing was judged. This is not evidence of absence; use grep.` and the result is an error. `omp find` prints the same status and exits 1.
+- On timeout, narrow `path` or use `grep` if available. A partial result keeps verified hits and reports the phase or verified passage count (`details.timeout`); timing out before a result is available raises a tool error.
+- No judge available or every judge request failed: the tool reports the failure, not a normal miss. Use `grep` for lexical search if available. Any unranked literal matches are from files already read, not a separate `grep` call or evidence of full coverage.
 - When `path` narrows the search, the header reads `N hit(s) for "query" in <dir>/ …` and the renderer shows `in <dir>/`.
 - `details`: `query`, `keywords` (lexical keywords used), `threshold`, `hits` (`rel` as a readable host path or URL, `nameScore`, `contentScore`, merged `ranges` with `start`/`end`/`p`/`snippet`, `linesSeen`, `truncated`), `coverage` (`complete`, `partial`, or `unavailable`, from `stats.failed` vs `stats.requests`, and `partial` when the budget cut verification short; also in `omp find --json`), `stats` (`failed` counts failed judge requests, `unanswered` counts unusable answers), `timeout` (set when the budget cut verification short), `elapsedMs`, `cwd` (hyperlink base), and `scopePath` (display form of `path`, absent when searching the cwd).
 - Streaming: phase progress (`lexical scan`, `filename ranking 64/128`, `verifying 8 passages in 5 files`, …) is emitted through `onUpdate` and shown in the transcript header while the call runs.
@@ -80,8 +80,8 @@ Each judged phase drains through a dispatcher with 16 requests in flight before 
 ## Errors
 
 - `ToolError` for an empty `query`, a `path` that does not exist (`Path not found: …`) or is neither a file nor a directory, a URL `:start-end` selector, or a session without a model registry.
-- Judge failures are not thrown: a failed request leaves its entries unjudged (filename and verification) or routes them onward as unknown (sketch scoring, so an outage never prunes). Failures are listed in the footer; the result becomes an error only when every request failed.
-- ``find timed out after 20.0s at "<phase>", before any hit was verified. Narrow `path` to a smaller tree, or use grep.`` when the `FIND_TIMEOUT_MS` (20 s) wall-clock budget elapses with nothing verified; `<phase>` is the last progress message (`lexical scan`, `filename ranking 64/128`, …). A caller abort is rethrown as-is, not converted.
+- Judge failures are not thrown: a failed request leaves its entries unjudged (filename and verification) or routes them onward as unknown (sketch scoring, so an outage never prunes). Failures are listed in the footer. When every judge request fails, the tool returns `isError: true` and `omp find` exits 1.
+- ``find timed out after 20.0s at "<phase>", before any file was judged. Narrow `path`.`` when the `FIND_TIMEOUT_MS` (20 s) wall-clock budget elapses before a result is available; `<phase>` is the last progress message (`lexical scan`, `filename ranking 64/128`, …). The message suggests `grep` only when available. A caller abort is rethrown as-is, not converted.
 
 ## Notes
 

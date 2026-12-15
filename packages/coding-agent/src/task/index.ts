@@ -23,7 +23,7 @@ import type {
 	AgentToolUpdateCallback,
 	ToolSpeculationPolicy,
 } from "@oh-my-pi/pi-agent-core";
-import type { Usage } from "@oh-my-pi/pi-ai";
+import type { ToolCallExample, Usage } from "@oh-my-pi/pi-ai";
 import { $env, isRecord, logger } from "@oh-my-pi/pi-utils";
 import { renderPromptAsset } from "@oh-my-pi/pi-utils/prompt-assets";
 import type { ToolSession } from "..";
@@ -167,11 +167,10 @@ export {
 
 interface TaskDescriptionOptions {
 	cwd: string;
-	agents: AgentDefinition[];
-	sessionAgents: readonly AgentDefinition[];
+	agents: readonly AgentDefinition[];
+	hasModelMentions: boolean;
 	isolationEnabled: boolean;
 	applyIsolatedChanges: boolean;
-	disabledAgents: string[];
 	batchEnabled: boolean;
 	effortEnabled: boolean;
 	effortMode: "replacement" | "legacy";
@@ -183,24 +182,14 @@ interface TaskDescriptionOptions {
 	asyncEnabled: boolean;
 	ircEnabled: boolean;
 	asyncGuidance: string;
-	parentSpawns: string;
+	defaultAgent: string;
 	routingPolicies?: { selector: string; model: string; effort: string; boundary: string }[];
 }
 
 /** Render the tool description from a cached agent list and current settings. */
 function renderDescription(options: TaskDescriptionOptions): string {
-	const spawnPolicy = resolveSpawnPolicy(options.parentSpawns);
-	const spawningDisabled = !spawnPolicy.enabled;
-	const agents = [...options.agents, ...options.sessionAgents];
-	let filteredAgents =
-		options.disabledAgents.length > 0 ? agents.filter(agent => !options.disabledAgents.includes(agent.name)) : agents;
-	if (spawningDisabled) {
-		filteredAgents = [];
-	} else if (spawnPolicy.allowedAgents !== null) {
-		const allowed = new Set(spawnPolicy.allowedAgents);
-		filteredAgents = filteredAgents.filter(agent => allowed.has(agent.name));
-	}
-	const renderedAgents = filteredAgents.map(agent => ({
+	const spawningDisabled = options.agents.length === 0;
+	const renderedAgents = options.agents.map(agent => ({
 		name: agent.name,
 		description: `${agent.description}\nHarness: ${agent.harness ?? "omp"}`,
 		readOnly: isReadOnlyAgent(agent),
@@ -208,7 +197,7 @@ function renderDescription(options: TaskDescriptionOptions): string {
 		// Marked only while `task.structured` is off; with it on, every agent's result is structured.
 		structured: !options.structured && agent.structured === true,
 	}));
-	const scoutAvailable = isScoutSpawnable(options.disabledAgents, options.parentSpawns);
+	const scoutAvailable = options.agents.some(agent => agent.name === "scout");
 	return renderPromptAsset(
 		"tools/task.md",
 		taskDescriptionTemplate,
@@ -216,7 +205,9 @@ function renderDescription(options: TaskDescriptionOptions): string {
 			agents: renderedAgents,
 			scoutAvailable,
 			spawningDisabled,
-			defaultAgent: spawnPolicy.defaultAgent,
+			defaultAgent: options.agents.some(agent => agent.name === options.defaultAgent)
+				? options.defaultAgent
+				: undefined,
 			steps: options.steps,
 			hasStructuredAgents: renderedAgents.some(agent => agent.structured),
 			asyncGuidance: options.asyncGuidance,
@@ -231,7 +222,7 @@ function renderDescription(options: TaskDescriptionOptions): string {
 			structured: options.structured,
 			asyncEnabled: options.asyncEnabled,
 			hasBlockingAgents: renderedAgents.some(agent => agent.blocking),
-			hasModelMentions: options.sessionAgents.length > 0,
+			hasModelMentions: options.hasModelMentions,
 			ircEnabled: options.ircEnabled,
 			routingPolicies: options.routingPolicies,
 		},
@@ -847,6 +838,8 @@ function formatApprovalSteps(steps: unknown): string[] {
 // Tool Class
 // ═══════════════════════════════════════════════════════════════════════════
 
+const NO_TASK_EXAMPLES: readonly ToolCallExample[] = [];
+
 /**
  * Task tool - Delegate tasks to specialized agents.
  *
@@ -990,17 +983,82 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		},
 	};
 
+	#callShape() {
+		return { batchEnabled: this.#isBatchEnabled(), steps: cfgTaskSteps.get(this.session.settings) };
+	}
+
+	#roster(surface: "description" | "example") {
+		const policy = resolveSpawnPolicy(this.session.getSessionSpawns());
+		// Tagged models remain addressable, but only the user may choose one.
+		const sessionAgents =
+			surface === "description"
+				? (this.session.advertisedSessionAgents?.() ?? this.session.getSessionAgents?.() ?? [])
+				: [];
+		const disabled = cfgTaskDisabledAgents.get(this.session.settings);
+		const agents =
+			policy.enabled &&
+			canSpawnAtDepth(cfgTaskMaxRecursionDepth.get(this.session.settings), this.session.taskDepth ?? 0)
+				? [...advertisedDiscoveredAgents(this.session), ...sessionAgents].filter(
+						({ name }) =>
+							name !== this.#blockedAgent &&
+							!disabled.includes(name) &&
+							(policy.allowedAgents === null || policy.allowedAgents.includes(name)),
+					)
+				: [];
+		return { agents, hasModelMentions: sessionAgents.length > 0, policy };
+	}
+
+	// Keep the registration stable between requests; the append-only prompt cache keys examples by identity.
+	#example?: {
+		batchEnabled: boolean;
+		steps: boolean;
+		selector?: string;
+		plain: readonly ToolCallExample[];
+	};
+
+	get examples(): readonly ToolCallExample[] {
+		const { batchEnabled, steps } = this.#callShape();
+		const { agents, policy } = this.#roster("example");
+		const worker =
+			agents.find(agent => agent.name === "scout") ??
+			agents.find(agent => agent.name === policy.defaultAgent) ??
+			agents[0];
+		if (!worker) return NO_TASK_EXAMPLES;
+		const selector = worker.name === policy.defaultAgent ? undefined : worker.name;
+		const cached = this.#example;
+		if (cached && cached.batchEnabled === batchEnabled && cached.steps === steps && cached.selector === selector) {
+			return cached.plain;
+		}
+		const item = {
+			...(steps
+				? { steps: ["Locate the parser entry point.", "Cite its callers with file and line."] }
+				: { task: "Locate the parser entry point and cite its callers." }),
+			solutionSpace: "One fixed lookup.",
+			...(selector && { agent: selector }),
+		};
+		const call = batchEnabled ? { context: "Read-only inspection.", tasks: [item] } : item;
+		const plain = [{ call }] as const;
+		this.#example = { batchEnabled, steps, selector, plain };
+		return plain;
+	}
+
+	examplesForIntent(intentField?: string): readonly ToolCallExample[] {
+		const examples = this.examples;
+		return intentField && examples[0]
+			? [{ call: { [intentField]: "Mapping parser ownership", ...examples[0].call } }]
+			: examples;
+	}
+
 	get parameters(): TaskToolSchemaInstance {
 		const planMode = this.session.getPlanModeState?.()?.enabled === true;
 		const isolationEnabled = !planMode && cfgTaskIsolationEnabled.get(this.session.settings);
 		return getTaskSchema({
 			isolationEnabled,
-			batchEnabled: this.#isBatchEnabled(),
+			...this.#callShape(),
 			effortEnabled: cfgTaskEnableEffort.get(this.session.settings),
 			effortMode: cfgEffortPolicyMode.get(this.session.settings),
 			evalToolsEnabled: evalToolsEnabled(this.session),
 			structured: this.#isStructured(),
-			steps: cfgTaskSteps.get(this.session.settings),
 			perCallModel: perCallModelEnabled(this.session.settings, "task"),
 			defaultAgent: this.#defaultAgent(),
 		});
@@ -1039,9 +1097,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 
 	/** Dynamic description that reflects current task settings and the session's current discovery key. */
 	get description(): string {
-		const disabledAgents = cfgTaskDisabledAgents.get(this.session.settings);
-		const agents = advertisedDiscoveredAgents(this.session);
-		const sessionAgents = this.session.advertisedSessionAgents?.() ?? this.session.getSessionAgents?.() ?? [];
+		const { agents, hasModelMentions, policy } = this.#roster("description");
 		const planMode = this.session.getPlanModeState?.()?.enabled === true;
 		const isolationEnabled = cfgTaskIsolationEnabled.get(this.session.settings);
 		const perCallModel = perCallModelEnabled(this.session.settings, "task");
@@ -1057,22 +1113,20 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		return renderDescription({
 			cwd: this.session.cwd,
 			agents,
-			sessionAgents,
+			hasModelMentions,
 			isolationEnabled: !planMode && isolationEnabled,
 			applyIsolatedChanges: cfgTaskIsolationApply.get(this.session.settings),
-			disabledAgents,
-			batchEnabled: this.#isBatchEnabled(),
+			...this.#callShape(),
 			effortEnabled: cfgTaskEnableEffort.get(this.session.settings),
 			effortMode: cfgEffortPolicyMode.get(this.session.settings),
 			perCallModelEnabled: perCallModel,
 			perCallModelAdvertisement,
 			evalToolsEnabled: evalToolsEnabled(this.session),
 			structured: this.#isStructured(),
-			steps: cfgTaskSteps.get(this.session.settings),
 			asyncEnabled: cfgAsyncEnabled.get(this.session.settings),
 			ircEnabled: isIrcEnabled(this.session.settings, this.session.taskDepth ?? 0),
 			asyncGuidance: this.delegationGuidance,
-			parentSpawns: this.session.getSessionSpawns() ?? "*",
+			defaultAgent: policy.defaultAgent,
 			routingPolicies: Object.entries(cfgRoutingPolicies.get(this.session.settings)).flatMap(([name, policy]) =>
 				Object.keys(policy.slots).map(slot => {
 					const fields = fillRoutingPolicy(this.session.settings, { policy: name, slot });

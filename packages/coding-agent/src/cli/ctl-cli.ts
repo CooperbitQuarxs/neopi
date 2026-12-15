@@ -14,6 +14,8 @@ import type { ControlSnapshot } from "../control/types";
 export interface CtlIo {
 	stdout: (text: string) => void;
 	stderr: (text: string) => void;
+	/** The caller cannot await its own command; stdout carries only a receipt. */
+	dispatched?: () => void;
 }
 
 const processIo: CtlIo = {
@@ -213,6 +215,7 @@ export async function ctlRpc(
 				)
 				.finally(() => client.close());
 			response = { command: command.type, success: true, data: { dispatched: true } };
+			ioScope.getStore()?.dispatched?.();
 		} else {
 			response = await untilAborted(signal, request);
 		}

@@ -78,7 +78,7 @@
    "snapshots": [{"path": "seen.txt", "seenLines": [1]}],
    "policy": {"enforceSeenLines": true},
    "args": {"input": "[seen.txt#{{tag:seen.txt}}]\nPUT 2.=2:\n+TWO"},
-   "expect": {"error": "anchors to lines 2", "writes": 0}
+   "expect": {"error": "never displayed lines 2", "writes": 0}
   },
   {
    "name": "applies an edit anchored on a displayed line",

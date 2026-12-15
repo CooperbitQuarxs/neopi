@@ -4,7 +4,7 @@
 
 import * as os from "node:os";
 import * as path from "node:path";
-import type { AgentTool } from "@oh-my-pi/pi-agent-core";
+import { type AgentTool, normalizeTools } from "@oh-my-pi/pi-agent-core";
 import type { Model, ToolExample, TSchema } from "@oh-my-pi/pi-ai";
 import { renderToolInventory } from "@oh-my-pi/pi-ai/dialect";
 import type { DelegationBias } from "@oh-my-pi/pi-catalog/compat/delegation";
@@ -77,7 +77,15 @@ import {
 	cfgPersonality,
 	cfgSystemPromptTemplates,
 } from "./session/settings";
-import { cfgOvnfsPath, cfgTaskBatch, cfgTaskCrossInstance, cfgTaskEager, cfgTaskMaxConcurrency } from "./task/settings";
+import {
+	cfgOvnfsPath,
+	cfgTaskBatch,
+	cfgTaskDisabledAgents,
+	cfgTaskCrossInstance,
+	cfgTaskEager,
+	cfgTaskMaxConcurrency,
+	cfgTaskSteps,
+} from "./task/settings";
 import {
 	cfgAsyncEnabled,
 	cfgOutEnabled,
@@ -123,6 +131,8 @@ export const cfgSystemPromptInputs = combine({
 	browserRelayUrl: cfgBrowserRelayUrl,
 	taskEager: cfgTaskEager,
 	taskBatch: cfgTaskBatch,
+	taskDisabledAgents: cfgTaskDisabledAgents,
+	taskSteps: cfgTaskSteps,
 	taskMaxConcurrency: cfgTaskMaxConcurrency,
 	// Separate-checkout guidance names the ovnfs command.
 	ovnfsPath: cfgOvnfsPath,
@@ -516,6 +526,7 @@ export type SystemPromptToolMetadataProjection =
 	  }
 	| {
 			mode: "full";
+			intentField?: string;
 			overrides?: Partial<Record<string, Partial<SystemPromptToolMetadata>>>;
 	  };
 
@@ -558,8 +569,13 @@ export function projectSystemPromptToolMetadata(
 		if (projection.mode === "full") {
 			const descriptionValue = override?.description ?? tool.description;
 			metadataEntry.description = typeof descriptionValue === "string" ? descriptionValue : "";
-			metadataEntry.parameters = tool.parameters;
-			metadataEntry.examples = tool.examples;
+			// Intent-aware examples and their signatures must use the same wire decision.
+			// Keep the original prose: the inline inventory renders examples itself.
+			const declaration = tool.examplesForIntent
+				? (normalizeTools([tool], { injectIntent: !!projection.intentField })?.[0] ?? tool)
+				: tool;
+			metadataEntry.parameters = declaration.parameters;
+			metadataEntry.examples = declaration.examples;
 		}
 		if ((override?.readsSkillUris ?? toolReadsSkillUris(tool)) === true) metadataEntry.readsSkillUris = true;
 

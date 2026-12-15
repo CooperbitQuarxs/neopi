@@ -11,15 +11,21 @@
 | --- | --- | --- | --- |
 | op | string | yes | `list`, `state`, `send`, `input`, `steer`, `follow_up`, `abort`, `esc`, `slash`, `action`, `keys`, `dialogs`, `dialog_answer`, `settings`, or `rpc` |
 | target | string | no | Instance id, id prefix, session id, tmux pane (`%3`), `pid:<pid>`, title, or working directory. Omit or pass `self` for your session; ignored by `list`. |
-| text | string | no | Prompt, slash command, or settings path |
-| actionId | string | no | Keybinding id for `action` |
-| dialogId | string | no | Dialog to settle |
-| answer | unknown | no | Typed dialog answer |
-| rpcType | string | no | RPC command name when `op` is `rpc` |
-| params | object | no | Extra RPC parameters |
+| text | string | no | Text for `send`, `input`, `steer`, `follow_up`, `slash`, one key for `keys`, or an optional path for `settings` (approval status if omitted) |
+| actionId | string | no | Keybinding id for `action`; falls back to `text` |
+| dialogId | string | no | `dialog_answer`: ID from `dialogs` |
+| answer | unknown | no | `dialog_answer`: typed answer, e.g. `{"index":0}`, text or `"cancel"` |
+| rpcType | string | no | `rpc` command name; defaults to `get_state` |
+| params | object | no | `rpc` fields; defaults to `{}` |
 
 ## Outputs
-A text block with the target's JSON response. For `state`, `session` includes `model` (`provider` and `id`), `thinkingLevel`, `fastModeEnabled`, `fastModeActive`, `sessionName`, and `sessionFile` when available. `rpc get_state` also exposes the full state, including dump fields.
+The target's JSON response stays in its own text block. Diagnostics, if any, are separate. The last block and `details.status` report the outcome:
+
+- `dispatched`: submission only. Self-targeted `abort`, `esc`, `input`, `slash`, `send` and their RPC forms (including `abort_and_restore_queue` and `abort_and_prompt`) cannot wait for their own turn to yield.
+- `completed`: the control operation succeeded. Queued work or a new turn may still be running.
+- `failed`: the operation or transport failed (`isError: true`). `details.exitCode` carries the CLI result; stderr alone is not a failure.
+
+For `state`, `session` includes `model` (`provider` and `id`), `thinkingLevel`, `fastModeEnabled`, `fastModeActive`, `sessionName`, and `sessionFile` when available. `rpc get_state` also exposes the full state, including dump fields.
 
 Use `rpc get_last_assistant_text` for the last visible reply, `rpc get_messages` for the live transcript, or `read` on `session.sessionFile` for the persisted journal. An in-memory session has no journal to read.
 
