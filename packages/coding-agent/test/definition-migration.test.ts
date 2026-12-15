@@ -3,13 +3,13 @@ import { promises as atomicFs } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { getSessionsDir } from "@oh-my-pi/pi-utils";
+import { getSessionsDir, withFileLock } from "@oh-my-pi/pi-utils";
 import { DEFINITION_LAYOUT, definitionLayoutFloor } from "../src/cli/definition-layout";
 import { claimDefinitionLayout } from "../src/cli/update-install";
 import { Settings } from "../src/config/settings";
 import { normalizeLiveIngestSettings } from "../src/live/ingest-settings";
 import { createLivePersonaFeature, defaultLiveInstructions, resolveSelectedLivePersona } from "../src/live/personas";
-import { cfgLivePersonaDefinitions } from "../src/live/settings";
+import { cfgLivePersona, cfgLivePersonaDefinitions } from "../src/live/settings";
 import { migrateDefinitions } from "../src/neopi/definition-migration";
 import { createPersonaFeature, type PersonaDefinition, PersonaStore } from "../src/neopi/persona";
 import { listCustomPersonalitiesForScope } from "../src/neopi/personality-settings";
@@ -203,6 +203,41 @@ test("a retry after publication reuses each imported assignment despite unrelate
 		unrelated: inline("new"),
 	});
 });
+
+test("a completed Project receipt needs no destination lock on a later launch", async () => {
+	await using tmp = await fs.mkdtempDisposable(path.join(os.tmpdir(), "definition-completed-"));
+	const { cwd, settings } = await fixture(tmp.path);
+	const project = path.join(cwd, ".omp");
+	await Bun.write(path.join(project, "omomp-persona.json"), store("first"));
+	await migrateDefinitions(settings, cwd);
+	await withFileLock(path.join(project, "neopi-persona.json"), async () => {
+		expect(await migrateDefinitions(settings, cwd)).toBeUndefined();
+	});
+});
+
+test.each(["my friend", "Codex", "default", "unrelated"])(
+	"rebinds only an exact invalid legacy Live selection: %s",
+	async choice => {
+		await using tmp = await fs.mkdtempDisposable(path.join(os.tmpdir(), "definition-live-selection-"));
+		const { cwd, settings, agentDir } = await fixture(tmp.path);
+		await Bun.write(
+			path.join(agentDir, "omomp-live-personas.json"),
+			JSON.stringify({
+				schemaVersion: 1,
+				active: "other",
+				personas: { "my friend": { instructions: "imported" }, other: { instructions: "other" } },
+			}),
+		);
+		settings.writeScopeValue(cfgLivePersona, choice, "global");
+		await settings.flush();
+		await migrateDefinitions(settings, cwd);
+		const durable = await Settings.loadReadOnly({ cwd, agentDir });
+		if (choice === "my friend") {
+			const { active, state } = resolveSelectedLivePersona(durable);
+			expect(state.personas[active]?.instructions).toBe("imported");
+		} else expect(durable.readScopeValue(cfgLivePersona, "global")).toBe(choice);
+	},
+);
 
 test("invalid hand-edited legacy Live names keep both definitions and follow the renamed selection", async () => {
 	await using tmp = await fs.mkdtempDisposable(path.join(os.tmpdir(), "definition-live-name-"));

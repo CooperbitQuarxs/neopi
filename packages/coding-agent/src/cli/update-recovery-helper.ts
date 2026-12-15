@@ -56,10 +56,28 @@ function LayoutFloor($bases, $agents) {
   }
   return $floor
 }
-function ClaimLayout($root) {
-  $null = [IO.Directory]::CreateDirectory($root)
+function CanonicalLayoutRoot([string]$root) {
+  # Resolve-Path leaves junctions and linked ancestors intact. Walk through
+  # their targets using the filesystem provider available in PowerShell 5.1.
+  $dir = [IO.Directory]::CreateDirectory($root)
+  $suffix = [Collections.Generic.Stack[string]]::new()
+  $links = 0
+  while ($dir.Parent) {
+    if ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+      $dest = (Get-Item -LiteralPath $dir.FullName -Force).Target
+      if (-not $dest -or ++$links -gt 64) { throw "Cannot resolve layout root: $root" }
+      $dir = [IO.DirectoryInfo]::new([IO.Path]::Combine($dir.Parent.FullName, [string]$dest))
+    } else {
+      $suffix.Push($dir.Name)
+      $dir = $dir.Parent
+    }
+  }
+  $resolved = $dir.FullName
+  foreach ($part in $suffix) { $resolved = [IO.Path]::Combine($resolved, $part) }
+  return $resolved
+}
+function ClaimLayout($root, $token) {
   $guard = Join-Path $root '.definition-layout-lock'
-  $token = $PID.ToString() + '-' + [Guid]::NewGuid().ToString() + '.owner'
   $staging = $guard + '.claim-' + [Guid]::NewGuid().ToString()
   $null = New-Item -ItemType Directory -Path $staging
   try {
@@ -73,6 +91,8 @@ function ClaimLayout($root) {
           $item = Get-Item -LiteralPath $guard -Force
           if (-not $item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Unsafe definition layout lock' }
           $owners = @(Get-ChildItem -LiteralPath $guard -Force)
+          # Another spelling of this same directory (e.g. an 8.3 alias).
+          if ($owners.Count -eq 1 -and $owners[0].Name -ceq $token) { return }
           if ($owners.Count -eq 1 -and $owners[0].Name -match '^(\d+)-[a-f0-9-]+\.owner$') {
             $ownerPid = [int]$Matches[1]
             if ($ownerPid -gt 0 -and -not (Get-Process -Id $ownerPid -ErrorAction SilentlyContinue)) {
@@ -139,10 +159,14 @@ try {
         $agents = @($env:PI_CODING_AGENT_DIR, $j.layout.agentDir)
         $roots = @($bases)
         foreach ($agent in $agents) { if ($agent) { $roots += AgentLayoutRoot $agent } }
+        $canonical = [Collections.Generic.SortedSet[string]]::new([StringComparer]::Ordinal)
+        foreach ($root in $roots) { $null = $canonical.Add((CanonicalLayoutRoot $root)) }
+        $token = $PID.ToString() + '-' + [Guid]::NewGuid().ToString() + '.owner'
         $leases = @()
         try {
-          foreach ($root in ($roots | ForEach-Object { [IO.Path]::GetFullPath($_) } | Sort-Object -Unique)) {
-            $leases += ClaimLayout $root
+          foreach ($root in $canonical) {
+            $lease = ClaimLayout $root $token
+            if ($lease) { $leases += $lease }
           }
           $floor = LayoutFloor $bases $agents
           if ($floor -gt 0 -and ($j.layout.originalSha256 -cne $j.windows.originalSha256 -or $j.layout.originalSupport -notmatch '^[1-9][0-9]*$' -or [long]$j.layout.originalSupport -lt $floor)) {

@@ -1148,6 +1148,35 @@ describe.skipIf(process.platform === "win32")("release executable installation",
 		expect(await transactions()).toEqual([]);
 	});
 
+	it.skipIf(!process.env.NPI_TEST_PWSH)("independent recovery claims aliased layout roots only once", async () => {
+		const manifest = await interruptBelowFloor(true);
+		const journal = await Bun.file(manifest).json();
+		const base = path.join(directory, "config");
+		await fs.mkdir(base);
+		await fs.rename(path.join(directory, "profiles"), path.join(base, "profiles"));
+		await fs.symlink(".", path.join(directory, "alias"));
+		await fs.symlink("alias/config", path.join(directory, "linked"));
+		journal.layout.baseConfigRoot = base;
+		journal.layout.agentDir = path.join(base, "agent");
+		await Bun.write(manifest, JSON.stringify(journal));
+		const helper = `${target}.recover.ps1`;
+		await Bun.write(helper, WINDOWS_RECOVERY_HELPER);
+		const child = Bun.spawnSync([process.env.NPI_TEST_PWSH!, "-NoProfile", "-NonInteractive", "-File", helper], {
+			cwd: directory,
+			env: {
+				...process.env,
+				HOME: directory,
+				USERPROFILE: directory,
+				PI_CONFIG_DIR: "linked",
+				PI_CODING_AGENT_DIR: path.join(directory, "alias", "config", "agent"),
+			},
+		});
+		expect({ code: child.exitCode, stderr: child.stderr.toString() }).toEqual({ code: 0, stderr: "" });
+		expect(await Bun.file(target).text()).toBe(COMPATIBLE);
+		expect(await Bun.file(`${target}.old`).text()).toBe(ORIGINAL);
+		expect(await fs.readdir(base)).toEqual(["profiles"]);
+	});
+
 	it.skipIf(!process.env.NPI_TEST_PWSH).each([false, true])(
 		"independent recovery never restores below the named floor (compatible staged image: %s)",
 		async compatible => {
