@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { chmod, copyFile, mkdir, mkdtemp, readFile, rename, rm, unlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DEFINITION_LAYOUT } from "../src/cli/definition-layout";
 import { checkForAutomaticUpdate, runNeoPiUpdate, type UpdateOptions } from "../src/cli/neopi-updater";
 import { persistUpdateChannel } from "../src/cli/update-config";
 import { claimDefinitionLayout } from "../src/cli/update-install";
@@ -81,7 +82,7 @@ test.skipIf(process.platform !== "linux")(
 		await writeFile(previous, f.initial, { mode: 0o755 });
 		const named = join(f.root, ".omp", "profiles", "named", "agent");
 		await mkdir(named, { recursive: true });
-		await writeFile(join(named, "definition-layout-version"), "1\n");
+		await writeFile(join(named, "definition-layout-version"), `${DEFINITION_LAYOUT}\n`);
 		const run = () =>
 			Bun.spawnSync(["bash", helper], {
 				env: {
@@ -95,9 +96,9 @@ test.skipIf(process.platform !== "linux")(
 			});
 		const rejected = run();
 		expect(rejected.exitCode).toBe(1);
-		expect(rejected.stderr.toString()).toContain("requires definition layout 1");
+		expect(rejected.stderr.toString()).toContain(`requires definition layout ${DEFINITION_LAYOUT}`);
 		expect(await readFile(current, "utf8")).toBe(launch);
-		const compatible = "#!/bin/sh\necho 1\n";
+		const compatible = `#!/bin/sh\necho ${DEFINITION_LAYOUT}\n`;
 		await writeFile(previous, compatible);
 		{
 			await using _publication = await claimDefinitionLayout(named);

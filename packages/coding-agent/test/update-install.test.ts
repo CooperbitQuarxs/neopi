@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, spyOn, vi } from "bun:test
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { DEFINITION_LAYOUT } from "../src/cli/definition-layout";
 import {
 	claimDefinitionLayout,
 	claimDefinitionPublication,
@@ -16,6 +17,7 @@ const VERSION = "18.18.8";
 const ORIGINAL = "#!/bin/sh\nprintf '18.18.7\\n'\n";
 const PREVIOUS = "#!/bin/sh\nprintf '18.18.6\\n'\n";
 const BINARY = `#!/bin/sh\n[ "$PI_CODING_AGENT_DIR" = "$HOME/agent" ] || exit 9\nprintf '${VERSION}\\n'\n`;
+const COMPATIBLE = `#!/bin/sh\nif [ "$1" = --definition-layout-version ]; then echo ${DEFINITION_LAYOUT}; else echo ${VERSION}; fi\n`;
 const encoder = new TextEncoder();
 
 interface Fixture {
@@ -139,9 +141,20 @@ describe.skipIf(process.platform === "win32")("release executable installation",
 		expect((await fs.readdir(lock))[0]).toStartWith(`${process.pid}-`);
 	});
 
+	it("a default-profile swap blocks publication through a final agent-directory symlink", async () => {
+		const agent = path.join(directory, "agent");
+		const alias = path.join(directory, "profile-link");
+		await fs.mkdir(agent);
+		await fs.symlink(agent, alias);
+		await using _swap = await claimDefinitionLayout(agent, directory);
+		await expect(claimDefinitionPublication(alias, undefined, directory)).rejects.toThrow(
+			"Timed out waiting for definition layout",
+		);
+	});
+
 	it("a launch reaching publication after a floor-zero rollback checks the installed reader", async () => {
 		await expect(claimDefinitionPublication(directory, target)).rejects.toThrow("installed NeoPi binary");
-		await Bun.write(target, "#!/bin/sh\necho 1\n");
+		await Bun.write(target, COMPATIBLE);
 		await using _publisher = await claimDefinitionPublication(directory, target);
 	});
 
@@ -163,17 +176,21 @@ describe.skipIf(process.platform === "win32")("release executable installation",
 					libc: "glibc",
 					onInstalled: async () => {
 						await using _publication = await claimDefinitionLayout(named);
-						await Bun.write(marker, "1\n");
+						await Bun.write(marker, `${DEFINITION_LAYOUT}\n`);
 						throw new Error("interrupted after publication");
 					},
 				}),
 			).rejects.toThrow("Refusing recovery");
 			const pending = await transactions();
 			expect(pending).toHaveLength(1);
+			const manifest = path.join(directory, pending[0]!, "manifest.json");
+			expect(await Bun.file(manifest).json()).toMatchObject({ version: 2 });
 			const images = await fs.readdir(path.join(directory, pending[0]!));
 			const spawn = spyOn(Bun, "spawn");
 			try {
-				await expect(recoverPendingUpdate(target)).rejects.toThrow("requires definition layout 1");
+				await expect(recoverPendingUpdate(target)).rejects.toThrow(
+					`requires definition layout ${DEFINITION_LAYOUT}`,
+				);
 				expect(spawn).not.toHaveBeenCalled();
 			} finally {
 				spawn.mockRestore();
@@ -185,8 +202,65 @@ describe.skipIf(process.platform === "win32")("release executable installation",
 		},
 	);
 
+	it.each(["linux", "win32"] as const)(
+		"retains a verified %s upgrade outside replay and permits a forward update",
+		async platform => {
+			const agentDir = path.join(directory, "agent");
+			const name = platform === "win32" ? "npi-windows-x64.exe" : "npi-linux-x64";
+			const install = async (binary: string, onInstalled?: () => Promise<void>) => {
+				const { release, fetcher } = fixture(name, binary);
+				await installRelease(release, {
+					executablePath: target,
+					agentDir,
+					baseConfigRoot: directory,
+					fetcher,
+					platform,
+					arch: "x64",
+					libc: "glibc",
+					onInstalled,
+				});
+			};
+			// Interrupt before the refusal checkpoint so the next launch performs replay.
+			const rename = fs.rename;
+			const injection = spyOn(fs, "rename").mockImplementation(async (from, to) => {
+				if (
+					path.basename(String(from)) === "manifest.tmp" &&
+					(await Bun.file(String(from)).json()).phase === "retained"
+				)
+					throw failure("checkpoint interrupted");
+				await rename(from, to);
+			});
+			await expect(
+				install(COMPATIBLE, async () => {
+					await Bun.write(path.join(agentDir, "definition-layout-version"), `${DEFINITION_LAYOUT}\n`);
+					throw new Error("after replacement");
+				}),
+			).rejects.toThrow("checkpoint interrupted");
+			injection.mockRestore();
+			const spawn = spyOn(Bun, "spawn");
+			try {
+				expect((await recoverPendingUpdate(target)).join(" ")).toContain("Kept the verified compatible");
+				expect(spawn).not.toHaveBeenCalled();
+			} finally {
+				spawn.mockRestore();
+			}
+			expect(await transactions()).toEqual([]);
+			expect(await recoverPendingUpdate(target)).toEqual([]);
+			const retained = (await fs.readdir(directory)).find(file => file.startsWith("npi.retained-update-"))!;
+			expect(await Bun.file(path.join(directory, retained, "original")).text()).toBe(ORIGINAL);
+			expect(await Bun.file(path.join(directory, retained, "manifest.json")).json()).toMatchObject({
+				version: 2,
+				phase: "retained",
+			});
+			expect(await Bun.file(`${target}.old`).exists()).toBe(false);
+			expect(await Bun.file(target).text()).toBe(COMPATIBLE);
+			await install(`${COMPATIBLE}# forward\n`);
+			expect(await Bun.file(target).text()).toBe(`${COMPATIBLE}# forward\n`);
+		},
+	);
+
 	it("allows a verified compatible original to recover after first floor publication", async () => {
-		const original = "#!/bin/sh\necho 1\n";
+		const original = COMPATIBLE;
 		await Bun.write(target, original);
 		const { release, fetcher } = fixture();
 		await expect(
@@ -198,7 +272,7 @@ describe.skipIf(process.platform === "win32")("release executable installation",
 				arch: "x64",
 				libc: "glibc",
 				onInstalled: async () => {
-					await Bun.write(path.join(directory, "definition-layout-version"), "1\n");
+					await Bun.write(path.join(directory, "definition-layout-version"), `${DEFINITION_LAYOUT}\n`);
 					throw new Error("persistence failed");
 				},
 			}),
@@ -825,6 +899,69 @@ describe.skipIf(process.platform === "win32")("release executable installation",
 			expect(await Bun.file(`${target}.new`).exists()).toBe(false);
 			expect(await transactions()).toEqual([]);
 			expect(await recoverPendingUpdate(target)).toEqual([]);
+		},
+	);
+
+	async function interruptBelowFloor(compatible: boolean): Promise<string> {
+		await terminateAt("old-moved");
+		const manifest = path.join(directory, (await transactions())[0]!, "manifest.json");
+		const journal = await Bun.file(manifest).json();
+		const agentDir = path.join(directory, "agent");
+		await Bun.write(
+			path.join(directory, "profiles", "named", "agent", "definition-layout-version"),
+			`${DEFINITION_LAYOUT}\n`,
+		);
+		journal.layout = {
+			agentDir,
+			baseConfigRoot: directory,
+			originalSupport: 0,
+			originalSha256: journal.windows.originalSha256,
+		};
+		if (compatible) {
+			await Bun.write(`${target}.new`, COMPATIBLE);
+			journal.windows.sha256 = new Bun.CryptoHasher("sha256").update(COMPATIBLE).digest("hex");
+			journal.layout.installed = { sha256: journal.windows.sha256, support: DEFINITION_LAYOUT };
+		}
+		await Bun.write(manifest, JSON.stringify(journal));
+		return manifest;
+	}
+
+	it("fences legacy Windows replay when neither image proves layout support", async () => {
+		const manifest = await interruptBelowFloor(false);
+		await expect(recoverPendingUpdate(target)).rejects.toThrow("No verified compatible installed image");
+		expect(await Bun.file(manifest).json()).toMatchObject({ version: 2 });
+		expect(await Bun.file(target).exists()).toBe(false);
+		expect(await Bun.file(`${target}.old`).text()).toBe(ORIGINAL);
+		expect(await Bun.file(`${target}.new`).text()).toBe(BINARY);
+	});
+
+	it("fills a missing Windows target with only the verified compatible staged image", async () => {
+		await interruptBelowFloor(true);
+		expect((await recoverPendingUpdate(target)).join(" ")).toContain("Kept the verified compatible");
+		expect(await Bun.file(target).text()).toBe(COMPATIBLE);
+		expect(await transactions()).toEqual([]);
+	});
+
+	it.skipIf(!process.env.NPI_TEST_PWSH).each([false, true])(
+		"independent recovery never restores below the named floor (compatible staged image: %s)",
+		async compatible => {
+			const manifest = await interruptBelowFloor(compatible);
+			const helper = `${target}.recover.ps1`;
+			await Bun.write(helper, WINDOWS_RECOVERY_HELPER);
+			const child = Bun.spawnSync([process.env.NPI_TEST_PWSH!, "-NoProfile", "-NonInteractive", "-File", helper], {
+				cwd: directory,
+				env: {
+					...process.env,
+					HOME: directory,
+					USERPROFILE: directory,
+					PI_CODING_AGENT_DIR: path.join(directory, "agent"),
+				},
+			});
+			expect(child.exitCode).toBe(compatible ? 0 : 1);
+			expect(await Bun.file(manifest).json()).toMatchObject({ version: 2 });
+			expect(await Bun.file(`${target}.old`).text()).toBe(ORIGINAL);
+			if (compatible) expect(await Bun.file(target).text()).toBe(COMPATIBLE);
+			else expect(await Bun.file(target).exists()).toBe(false);
 		},
 	);
 

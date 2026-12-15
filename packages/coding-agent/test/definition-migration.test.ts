@@ -3,7 +3,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { getSessionsDir } from "@oh-my-pi/pi-utils";
-import { definitionLayoutFloor } from "../src/cli/definition-layout";
+import { DEFINITION_LAYOUT, definitionLayoutFloor } from "../src/cli/definition-layout";
 import { claimDefinitionLayout } from "../src/cli/update-install";
 import { Settings } from "../src/config/settings";
 import { normalizeLiveIngestSettings } from "../src/live/ingest-settings";
@@ -92,7 +92,7 @@ test("startup imports each owner once, even when two launches race; current name
 		}
 		expect(notices.filter(Boolean)).toHaveLength(1);
 		expect(notices.find(Boolean)).toContain("Session personas");
-		expect(await definitionLayoutFloor(agentDir)).toBe(1);
+		expect(await definitionLayoutFloor(agentDir)).toBe(DEFINITION_LAYOUT);
 		expect(await feature.instructions("guide", { cwd, sessionDir })).toBe("session");
 		expect(await feature.instructions("guide", { cwd })).toBe("project");
 		expect(await feature.instructions("guide", { cwd: tmp.path })).toBe("current");
@@ -311,7 +311,7 @@ test("a checked replacement excludes first floor publication even in a newly cre
 		expect(await Bun.file(path.join(named, "neopi-persona.json")).exists()).toBe(false);
 	}
 	await migrateDefinitions(await Settings.loadIsolated({ agentDir: named, cwd }), cwd);
-	expect(await definitionLayoutFloor(named)).toBe(1);
+	expect(await definitionLayoutFloor(named)).toBe(DEFINITION_LAYOUT);
 });
 
 test("shared Project and User paths import a linked legacy store once from the User root", async () => {
