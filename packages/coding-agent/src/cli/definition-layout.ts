@@ -2,7 +2,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 
 // Nightlies can share a package version. Probe the candidate's reader, never its semver.
-export const DEFINITION_LAYOUT = 1;
+export const DEFINITION_LAYOUT = 2;
 export const DEFINITION_LAYOUT_FILE = "definition-layout-version";
 
 export async function definitionLayoutFloor(agentDir: string): Promise<number> {

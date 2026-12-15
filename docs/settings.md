@@ -111,7 +111,6 @@ Every YAML configuration file NeoPi reads may have a TOML file of the same name 
 | `--config` / `PI_CONFIG_FILES` overlay `X.yml`                                                           | `X.toml`; a `.toml` overlay path is also accepted directly         | Per top-level key                                      |
 | `models.yml` / `models.yaml`, including relocated paths                                                  | `models.toml`                                                      | Whole file                                             |
 | `WATCHDOG.yml` / `WATCHDOG.yaml`                                                                         | `WATCHDOG.toml`                                                    | Whole file                                             |
-| `CHAINS.yml`                                                                                             | `CHAINS.toml`                                                      | Whole file                                             |
 | `keybindings.yml` / `keybindings.yaml` / legacy `keybindings.json`                                       | `keybindings.toml`                                                 | Whole file                                             |
 | `lsp.yml`, `.lsp.yml`, `dap.yml`, `.dap.yml` (and `.yaml`), plus plugin `lspServers` files               | `lsp.toml`, `.lsp.toml`, `dap.toml`, `.dap.toml`                   | Whole file                                             |
 | `secrets.yml`                                                                                            | `secrets.toml`, with the rule list under `secrets` (`[[secrets]]`) | Whole file                                             |
@@ -122,6 +121,8 @@ Cross-location precedence is unchanged: user before project, ancestors before th
 Invalid TOML fails closed. It is reported like invalid YAML for that file, and the YAML beside it is never used instead. "Invalid" means rejected by Bun's TOML reader, which accepts some malformed input such as an unclosed `[[table]` header. Editor, menu and RPC saves write the TOML file when it exists, through the same lock, atomic replacement and conflict checks as the YAML save, and leave YAML bytes untouched. A legacy JSON-to-YAML migration does not run when a TOML sibling exists. The explicit-null `[__npi]` convention above applies to every family.
 
 A frontmatter sidecar that is invalid, unreadable, or shared by both `X.md` and `X.mdc` skips that file with a warning instead of using its YAML fence. Saves from the agents hub, `npi agents unpack --force` and managed skills write metadata to an existing sidecar and only the body to the markdown file.
+
+Prompt chains are TOML-only. Startup imports older chain rosters into `CHAINS.toml` in their owning directory. The editor can create this file, including under the current session’s artifacts.
 
 For `WATCHDOG.toml` and `CHAINS.toml`, an editor save rewrites only an edited `advisors` or `chains` list, as `[[advisors]]` or `[[chains]]` tables at the end of the file; comments inside that list are not kept, while other keys and comments keep their bytes. An editor never recreates a TOML roster that was deleted while it was open.
 

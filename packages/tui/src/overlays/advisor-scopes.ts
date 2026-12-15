@@ -370,8 +370,12 @@ export class AdvisorScopeOverlayComponent implements Component, ScopeView {
 			candidate => candidate.path === value && fileViewScope(candidate.scope) === this.#scope,
 		);
 		if (!file) return;
-		const previous = this.navigationSnapshot();
 		const doc = await this.#cb.loadFile(file.path);
+		this.#openFile(file, doc);
+	}
+
+	#openFile(file: AdvisorConfigFile, doc: WatchdogConfigDoc): void {
+		const previous = this.navigationSnapshot();
 		this.#editorEntries = {
 			path: file.path,
 			entries: doc.advisors.map(ref => ({ ref, base: structuredClone(ref) })),
@@ -410,8 +414,20 @@ export class AdvisorScopeOverlayComponent implements Component, ScopeView {
 					const target = this.#files.find(source => source.path === targetPath);
 					if (!target) throw new Error(t("overlaysModel.advisorScopes.copyDestinationMissing"));
 					const doc = await this.#cb.loadFile(targetPath);
-					doc.advisors.push(cloneAdvisorConfig(advisor, doc.advisors));
+					const copy = cloneAdvisorConfig(advisor, doc.advisors);
+					copy.enabled = false;
+					doc.advisors.push(copy);
 					await this.#write(target, doc);
+					const index = target.doc.advisors.findIndex(entry => entry.id === copy.id);
+					if (index < 0) throw new Error(t("overlaysModel.advisorScopes.copyDestinationMissing"));
+					return () => {
+						this.#editor?.leaveMenu();
+						this.#scope = fileViewScope(target.scope);
+						this.#list = this.#buildList();
+						this.#list.setSelectedValue(target.path);
+						this.#openFile(target, target.doc);
+						this.#editor?.renameCopy(index);
+					};
 				},
 				openConfigFile: this.#cb.openFile
 					? async () => {

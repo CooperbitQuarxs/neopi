@@ -176,6 +176,17 @@ export function hasSessionDefinitions(sessionFile: string): boolean {
 		if (isAbsent(error)) return false;
 		throw error;
 	}
+	const chainsFile = path.join(root, "CHAINS.toml");
+	const chainsStat = syncFs.lstatSync(chainsFile, { throwIfNoEntry: false });
+	if (chainsStat?.isFile() && chainsStat.nlink === 1) {
+		try {
+			const { chains } = parseSettingsToml(syncFs.readFileSync(chainsFile, "utf8"));
+			if (Array.isArray(chains) && chains.length > 0) return true;
+		} catch {
+			// A broken chain file must not hide other definitions or allow cleanup to discard it.
+			return true;
+		}
+	}
 	const sessionsRoot = resolveEquivalentPath(getSessionsDir(), { throughMissing: true });
 	try {
 		const ownAgents = path.join(root, "agents");

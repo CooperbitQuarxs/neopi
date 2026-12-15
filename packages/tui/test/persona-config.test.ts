@@ -989,7 +989,7 @@ describe("standalone personality editor", () => {
 				},
 			},
 		);
-		h.press("c");
+		h.press(ENTER, DOWN, DOWN, ENTER);
 		await Bun.sleep(0);
 		expect(requested).toBe("friendly-copy");
 		expect(doc.entries[1]?.content).toBe("First line\nSecond line");
@@ -1157,76 +1157,222 @@ it("removing the active scoped persona saves definitions without explicitly turn
 	expect(await saved.promise).toMatchObject({ entries: [], inheritSelection: true });
 });
 
-it("copies an ordinary persona on demand after switching scopes", async () => {
-	let scope: SettingsFileScope = "global";
-	const settled = Promise.withResolvers<void>();
-	const original = entry("work", { mode: "append", inheritToTasks: true });
-	const h = makeOverlay(
-		{ entries: [original] },
-		"persona",
-		{},
-		{
-			editingScope: () => scope,
-			requestRender: () => {
-				if ((scope as SettingsFileScope) === "project" && !h.overlay.blocksMenuHistory) settled.resolve();
+describe.each(["persona", "personality", "live"] as const)("%s copy to another scope", variant => {
+	it("saves an independent inactive definition before opening its name, and Esc keeps it", async () => {
+		let scope: SettingsFileScope = "global";
+		const original = entry("work", {
+			definitionScope: "global",
+			...(variant === "persona" ? { mode: "append" as const, inheritToTasks: true } : { builtin: true }),
+			...(variant === "personality" ? { builtinContent: "preset" } : {}),
+			...(variant === "live"
+				? {
+						editableBuiltin: true,
+						liveModel: "model",
+						liveVoice: "voice",
+						sources: [{ key: "context", label: "Context", kind: "boolean" as const, value: true }],
+						sourcesRaw: { nested: { value: 1 } },
+					}
+				: {}),
+		});
+		const before = structuredClone(original);
+		const target: PersonaConfigDoc = { entries: [entry("work (copy)")], active: "work", inheritSelection: true };
+		const writes: PersonaConfigDoc[] = [];
+		const gate = Promise.withResolvers<string>();
+		const started = Promise.withResolvers<void>();
+		const renamed = Promise.withResolvers<void>();
+		let saving = false;
+		const h = makeOverlay(
+			{ entries: [original], active: "work" },
+			variant,
+			{},
+			{
+				editingScope: () => scope,
+				requestRender: () => {
+					if (saving && h.overlay.navigationSnapshot().context.screen === "name") renamed.resolve();
+				},
+				loadScope: async () => {
+					throw new Error("must not switch before save");
+				},
+				copyScope: {
+					load: async () => target,
+					reservedNames: () => ["work (copy) 2"],
+					save: async (doc, at) => {
+						expect(at).toBe("session");
+						writes.push(structuredClone(doc));
+						started.resolve();
+						return gate.promise;
+					},
+					commit: next => {
+						scope = next;
+					},
+				},
 			},
-			loadScope: async next => {
-				scope = next;
-				return { entries: [] };
+		);
+		h.press("y", "p");
+		expect(h.overlay.navigationSnapshot().context.screen).toBe("list");
+		h.press("c");
+		expect(h.overlay.blocksMenuHistory).toBe(true);
+		h.overlay.handleNativeEvent({ type: "select", key: "scope/tabs", item: "session" });
+		expect(scope).toBe("global");
+		if (variant === "live") h.overlay.handleNativeEvent({ type: "activate", key: "list", item: "session" });
+		else h.press(DOWN, ENTER);
+		await started.promise;
+		h.press(ENTER, ESC, "\x13");
+		expect(writes).toHaveLength(1);
+		expect(writes[0]).toMatchObject({ active: "work", inheritSelection: true });
+		expect(writes[0]?.selectionChanged).toBeUndefined();
+		const copied = writes[0]!.entries[1]!;
+		expect(copied.name).toBe("work (copy) 3");
+		expect(copied.content).toBe(original.content);
+		for (const key of ["originalName", "builtin", "builtinContent", "editableBuiltin", "definitionScope"])
+			expect(copied).not.toHaveProperty(key);
+		if (variant === "persona") expect(copied).toMatchObject({ mode: "append", inheritToTasks: true });
+		if (variant === "live") {
+			expect(copied).toMatchObject({ liveModel: "model", liveVoice: "voice", sourcesRaw: original.sourcesRaw });
+			expect(target.entries[1]?.sources?.[0]).not.toBe(original.sources?.[0]);
+			expect(target.entries[1]?.sourcesRaw).not.toBe(original.sourcesRaw);
+		}
+		expect(scope).toBe("global");
+		saving = true;
+		gate.resolve("saved");
+		await renamed.promise;
+		expect(h.overlay.navigationSnapshot()).toMatchObject({
+			scope: "session",
+			dirty: false,
+			context: { screen: "name", entryIndex: 1 },
+			content: { value: copied.name },
+		});
+		h.press("\x15", "work", ENTER);
+		expect(h.overlay.navigationSnapshot().context.screen).toBe("name");
+		h.press(ESC);
+		expect(h.overlay.navigationSnapshot()).toMatchObject({
+			dirty: false,
+			context: { screen: "detail", entryIndex: 1 },
+		});
+		expect(target.entries[1]?.name).toBe(copied.name);
+		h.press(ENTER, "\x15", "custom", ENTER, "s");
+		expect(h.saved[0]?.entries[1]).toMatchObject({ name: "custom", originalName: copied.name });
+		expect(h.saved[0]?.active).toBe("work");
+		expect(original).toEqual(before);
+	});
+
+	it("does not write a temporary session or redirect it to Project", async () => {
+		const settled = Promise.withResolvers<void>();
+		let loads = 0;
+		let copying = false;
+		const h = makeOverlay(
+			{ entries: [entry("work")] },
+			variant,
+			{},
+			{
+				editingScope: () => "global",
+				temporarySession: true,
+				requestRender: () => {
+					if (copying && !h.overlay.blocksMenuHistory) settled.resolve();
+				},
+				loadScope: async () => ({ entries: [] }),
+				copyScope: {
+					load: async () => {
+						loads++;
+						return { entries: [] };
+					},
+					save: async () => "saved",
+					commit: () => {},
+				},
 			},
-		},
-	);
-	h.press("y", "\x13");
-	await settled.promise;
-	expect(h.overlay.navigationSnapshot().doc.entries).toEqual([]);
-	h.press("p", ENTER);
-	expect(h.overlay.navigationSnapshot().doc.entries).toMatchObject([
-		{ name: "work", mode: "append", content: "work text", inheritToTasks: true },
-	]);
-	expect(h.saved).toHaveLength(0);
+		);
+		copying = true;
+		h.press("c", DOWN, ENTER);
+		await settled.promise;
+		expect(h.frame()).toContain(t("overlaysModel.personaConfig.copyUnavailable"));
+		expect(loads).toBe(0);
+		expect(h.overlay.navigationSnapshot().scope).toBe("global");
+	});
+
+	it("keeps dirty and Settings-linked drafts pinned", () => {
+		for (const pinned of [false, true]) {
+			let loads = 0;
+			const h = makeOverlay(
+				{ entries: [entry("work")] },
+				variant,
+				{},
+				{
+					editingScope: () => "global",
+					returnToSettings: pinned,
+					loadScope: async () => ({ entries: [] }),
+					copyScope: {
+						load: async () => {
+							loads++;
+							return { entries: [] };
+						},
+						save: async () => "saved",
+						commit: () => {},
+					},
+				},
+			);
+			if (!pinned) h.press(SPACE);
+			h.press("c");
+			expect(h.overlay.blocksMenuHistory).toBe(false);
+			expect(h.overlay.navigationSnapshot()).toMatchObject({ scope: "global", dirty: !pinned });
+			expect(loads).toBe(0);
+		}
+	});
 });
 
-it("materializes the origin file when copying a persona from Project to User", async () => {
+it.each(["success", "read", "write"] as const)("copies an origin file as inline content (%s)", async outcome => {
 	let scope: SettingsFileScope = "project";
 	const original = entry("work", { content: "", path: "prompt.md", sourceKind: "file" });
-	let onRender: (() => void) | undefined;
+	const writes: PersonaConfigDoc[] = [];
+	const finished = Promise.withResolvers<void>();
+	let copying = false;
 	const h = makeOverlay(
 		{ entries: [original] },
 		"persona",
 		{},
 		{
-			editingScope: () => scope,
-			requestRender: () => onRender?.(),
-			loadScope: async next => {
-				scope = next;
-				return { entries: [entry("work", { content: "Different user instructions" })] };
+			requestRender: () => {
+				if (copying && !h.overlay.blocksMenuHistory) finished.resolve();
 			},
+			editingScope: () => scope,
+			loadScope: async () => ({ entries: [] }),
 			readFileSource: async (path, from) => {
 				expect(path).toBe("prompt.md");
 				expect(from).toBe("project");
+				if (outcome === "read") throw new Error("unreadable");
 				return "Project instructions";
+			},
+			copyScope: {
+				load: async () => ({ entries: [entry("work")] }),
+				save: async doc => {
+					if (outcome === "write") throw new Error("denied");
+					writes.push(doc);
+					return "saved";
+				},
+				commit: next => {
+					scope = next;
+				},
 			},
 		},
 	);
-	const loaded = Promise.withResolvers<void>();
-	onRender = () => {
-		if (!h.overlay.blocksMenuHistory && scope === "global") loaded.resolve();
-	};
-	h.press("y", "\x1b[115;6u");
-	await loaded.promise;
-	const pasted = Promise.withResolvers<void>();
-	onRender = () => {
-		if (!h.overlay.blocksMenuHistory && h.overlay.navigationSnapshot().context.screen === "name") pasted.resolve();
-	};
-	h.press("p");
-	await pasted.promise;
-	h.press(ENTER);
-	expect(h.overlay.navigationSnapshot().doc.entries[1]).toMatchObject({
-		name: "work-copy",
-		sourceKind: "inline",
-		path: "",
-		content: "Project instructions",
-	});
+	h.press("c", ESC);
+	expect(h.overlay.blocksMenuHistory).toBe(false);
+	copying = true;
+	h.press("c", ENTER);
+	await finished.promise;
+	if (outcome === "success") {
+		expect<SettingsFileScope>(scope).toBe("global");
+		expect(writes[0]?.entries[1]).toMatchObject({
+			name: "work (copy)",
+			sourceKind: "inline",
+			path: "",
+			content: "Project instructions",
+		});
+	} else {
+		expect(scope).toBe("project");
+		expect(writes).toEqual([]);
+		expect(h.frame()).toContain(outcome === "read" ? "unreadable" : "denied");
+	}
+	expect(original).toMatchObject({ sourceKind: "file", path: "prompt.md", content: "" });
 });
 
 it("opens a highlighted personality directly in the external editor", async () => {

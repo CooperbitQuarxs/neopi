@@ -4,6 +4,9 @@
  * voice personas for `/live configure`.
  */
 import type { PersonaConfigDoc, PersonaConfigEntry } from "@oh-my-pi/pi-tui/overlays/persona-config";
+import { SETTINGS_FILE_SCOPES } from "@oh-my-pi/pi-tui/overlays/settings-defs";
+import { t } from "@oh-my-pi/pi-utils/i18n";
+import { cfgPersonality } from "../session/settings";
 import type { Settings, SettingsScope } from "../config/settings";
 import { liveIngestSettingsFromFields, liveIngestSourceFields } from "../live/ingest-settings";
 import {
@@ -124,6 +127,17 @@ function entry(fields: Partial<PersonaConfigEntry> & { name: string }): PersonaC
 	};
 }
 
+/** A dormant or inherited selection must not spring to life when the copy lands. */
+export function reservedPersonaSelections(settings: Settings, variant: "live" | "personality"): string[] {
+	const setting = variant === "live" ? cfgLivePersona : cfgPersonality;
+	const names = [setting.get(settings)];
+	for (const scope of SETTINGS_FILE_SCOPES) {
+		const name = settings.readScopeValue(setting, scope);
+		if (typeof name === "string") names.push(name);
+	}
+	return names;
+}
+
 function liveDefinitionSnapshot(data: LivePersonaData) {
 	return data.items.map(({ active: _active, ...definition }) => definition);
 }
@@ -180,6 +194,7 @@ export async function loadPersonaConfigDoc(
 		}),
 		active: data.active,
 		...(data.active && !data.items.some(item => item.active) ? { inheritSelection: true as const } : {}),
+		definitionSnapshot: Object.fromEntries(data.items.map(item => [item.name, item.definition])),
 		storeDestination: data.storeDestination,
 	};
 }
@@ -212,7 +227,11 @@ export async function savePersonaConfigDoc(
 		const layer = livePersonaLayer(settings, target);
 		const personas: Record<string, LivePersonaDefinition> = {};
 		const originals = new Map(current.items.map(item => [item.name, item]));
+		const selected = reservedPersonaSelections(settings, "live");
 		for (const item of doc.entries) {
+			if (!originals.has(item.name) && selected.includes(item.name)) {
+				throw new Error(t("overlaysModel.personaConfig.selectionConflict"));
+			}
 			if (Object.hasOwn(personas, item.name)) throw new Error(`Duplicate live persona: ${item.name}`);
 			const ingest = liveIngestSettingsFromFields(item.sources, item.sourcesRaw);
 			// Keep the raw form of untouched entries. In particular, never pin inherited built-ins.
@@ -255,11 +274,15 @@ export async function savePersonaConfigDoc(
 		);
 		if (item.originalName && item.originalName !== item.name) renames.set(item.originalName, item.name);
 	}
-	return personaFeature().saveAll(personas, renames, doc.active, host, {
+	const saved = await personaFeature().saveAll(personas, renames, doc.active, host, {
 		scope: definitionScope,
 		keepSelection: doc.selectionChanged !== true,
 		storeDestination: doc.storeDestination,
+		expectedDefinitions: doc.definitionSnapshot,
+		beforeWrite: beforeSelectionWrite,
 	});
+	doc.definitionSnapshot = personas;
+	return saved;
 }
 
 /** Content a new entry starts from in the editor. */

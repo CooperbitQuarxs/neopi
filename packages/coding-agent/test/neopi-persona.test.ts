@@ -133,6 +133,37 @@ describe("NeoPi personas", () => {
 			return { ...host(sessionId), cwd, sessionDir };
 		};
 
+		it("rejects a stale copy when another editor claims its target name", async () => {
+			const h = scoped("copy", { cwd: path.join(dir, "repo") });
+			const personas = personaFeature();
+			await personas.create("work", inline("User"), h);
+			await personas.use("work", h);
+			const draft = await loadPersonaConfigDoc("persona", h.sessionId, undefined, { ...h, scope: "project" });
+			const source = await loadPersonaConfigDoc("persona", h.sessionId, undefined, { ...h, scope: "global" });
+			draft.entries.push({ ...source.entries[0]!, name: "work (copy)", originalName: undefined });
+			await personas.create("work (copy)", inline("Other editor"), { ...h, scope: "project" });
+			await expect(savePersonaConfigDoc("persona", draft, h, undefined, undefined, "project")).rejects.toThrow(
+				/definitions changed/,
+			);
+			expect(await personas.instructions("work (copy)", h)).toBe("Other editor");
+			expect(await personas.apply(BASE, h)).toEqual(["User"]);
+		});
+
+		it("does not shadow a newly active name while saving a copied persona's rename", async () => {
+			const h = scoped("rename", { cwd: path.join(dir, "repo") });
+			const personas = personaFeature();
+			await personas.create("work", inline("User"), h);
+			await personas.create("work (copy)", inline("Project"), { ...h, scope: "project" });
+			const draft = await loadPersonaConfigDoc("persona", h.sessionId, undefined, { ...h, scope: "project" });
+			draft.entries[0]!.name = "work";
+			await personas.use("work", h);
+			await expect(savePersonaConfigDoc("persona", draft, h, undefined, undefined, "project")).rejects.toThrow(
+				/already selected/,
+			);
+			expect(await personas.instructions("work (copy)", h)).toBe("Project");
+			expect(await personas.apply(BASE, h)).toEqual(["User"]);
+		});
+
 		it("stores each scope in its own file and resolves session > project > global", async () => {
 			const statePath = path.join(dir, "neopi-persona.json");
 			const cwd = path.join(dir, "repo");

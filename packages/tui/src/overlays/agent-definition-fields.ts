@@ -379,6 +379,11 @@ export interface AgentEditorDeps {
 		scope: AgentDefinitionScope,
 		options?: { asCopy?: boolean },
 	) => Promise<void>;
+	/** Copy the persisted source; return the transition into its newly loaded, inactive destination. */
+	copy?: {
+		source: AgentDefinitionScope;
+		save: (scope: AgentDefinitionScope) => Promise<() => void>;
+	};
 	/** Deletes the file backing the edited definition; absent when there is none. */
 	remove?: () => Promise<void>;
 	/** Opens a fresh draft with this name, for a `spawns` target that does not exist yet. */

@@ -1,6 +1,7 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { getProjectAgentDir, getSessionsDir, isEnoent, withFileLock } from "@oh-my-pi/pi-utils";
+import { migrateChains } from "../chains/config";
 import { DEFINITION_LAYOUT, DEFINITION_LAYOUT_FILE, definitionLayoutFloor } from "../cli/definition-layout";
 import type { Settings } from "../config/settings";
 import { type LivePersonaState, validateLivePersonaState } from "../live/personas";
@@ -261,6 +262,8 @@ export async function migrateDefinitions(
 			const root = await readSessionDefinitionDirectory(sessionDir);
 			if (root) await migratePersonas(root, "Session");
 		}
+		const chains = await migrateChains(cwd, agent);
+		if (chains) notices.push(chains);
 		return notices.length ? `Migrated definitions: ${notices.join("; ")}.` : undefined;
 	});
 }

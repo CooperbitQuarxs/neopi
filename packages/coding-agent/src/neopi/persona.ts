@@ -147,6 +147,9 @@ export interface PersonaSaveOptions {
 	keepSelection?: boolean;
 	/** Refuse to write if this draft's canonical destination has changed. */
 	storeDestination?: string | null;
+	/** Compare the roster loaded by the editor inside the same lock as the replacement. */
+	expectedDefinitions?: unknown;
+	beforeWrite?: () => void;
 }
 
 export interface PersonaFeature {
@@ -1099,6 +1102,17 @@ export function createPersonaFeature(
 						pinnedAt(state.sessionSources?.[id], host) || belowProjectRedirect(state, host) !== undefined;
 					const previous = await resolveSelection(previousName, host, wasPinned);
 					const before = scope === "global" ? state.personas : await readScope(scope, host);
+					if (options?.expectedDefinitions !== undefined) {
+						if (!Bun.deepEquals(before, options.expectedDefinitions))
+							throw new Error("Persona definitions changed; reopen /persona before saving.");
+						if (
+							keepSelection &&
+							previousName &&
+							!Object.hasOwn(before, previousName) &&
+							Object.hasOwn(personas, previousName)
+						)
+							throw new Error(`Persona '${previousName}' is already selected; choose another name.`);
+					}
 					const removed = removedNames(before, personas, renames);
 					const override: Override = { scope, personas };
 					let selection = keepSelection ? previousName : active;
@@ -1142,6 +1156,7 @@ export function createPersonaFeature(
 					const carryPin = keepSelection && (ownUserRename || (followedUserRename && selection === previousName));
 					if (pinnedDestination !== undefined && (await locate()) !== scope)
 						throw new Error("The Persona store changed; reopen /persona before saving.");
+					options?.beforeWrite?.();
 					if (scope === "global") {
 						redirectSelections(state, id, removed, { scope: "global" });
 						state.personas = personas;

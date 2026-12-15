@@ -1,6 +1,8 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import type { Model, ServiceTier } from "@oh-my-pi/pi-ai";
+import { scopeCopyName } from "@oh-my-pi/pi-tui/components/copy-to-scope";
 import type { AgentDefinitionDestinations, AgentsHubDeps } from "@oh-my-pi/pi-tui/overlays/agents-hub";
 import type { AuthorGenerationDeps } from "@oh-my-pi/pi-tui/overlays/author-generation";
 import type {
@@ -10,7 +12,13 @@ import type {
 } from "@oh-my-pi/pi-tui/overlays/agent-definition-fields";
 import { agentDefinitionFieldSchema } from "@oh-my-pi/pi-tui/overlays/agent-definition-fields";
 import { shortenPath } from "@oh-my-pi/pi-tui/render/render-utils";
-import { frontmatterSidecarPath, getAgentDir, isEnoent, saveFrontmatterFile } from "@oh-my-pi/pi-utils";
+import {
+	frontmatterSidecarPath,
+	getAgentDir,
+	isEnoent,
+	parseFrontmatterFile,
+	saveFrontmatterFile,
+} from "@oh-my-pi/pi-utils";
 import { listNamedAdvisors } from "../advisor/config";
 import type { EffectiveExtensionRoots } from "../capability/types";
 import { getConfigDirs } from "../config";
@@ -66,6 +74,7 @@ export type ScopedAgentsHubDeps = Omit<AgentsHubDeps, "saveDefinition"> & {
 		definition: AgentDefinitionDraft,
 		original?: Parameters<AgentsHubDeps["saveDefinition"]>[2],
 		destinations?: AgentDefinitionDestinations,
+		operation?: Parameters<AgentsHubDeps["saveDefinition"]>[4],
 	) => Promise<string>;
 	/** Throw unless Save and Delete could change `filePath`; call before opening it in an external editor. */
 	assertDefinitionWritable: (filePath: string, destinations?: AgentDefinitionDestinations) => Promise<void>;
@@ -219,6 +228,7 @@ export function createAgentsHubDeps(
 	};
 	// Inspection runs on every keystroke; it reads the last discovery and advisor catalog instead of rescanning.
 	let knownAgents: readonly (AgentDefinitionDraft & { source: string })[] = [];
+	const loadedDocuments = new WeakMap<AgentDefinitionDraft, AgentDefinitionDraft>();
 	let advisorCache: readonly NamedAgentAdvisor[] | undefined;
 	const listAdvisors = async () => {
 		const advisors = await listNamedAdvisors(cwd, getAgentDir(), editorContext?.sessionDir());
@@ -271,6 +281,7 @@ export function createAgentsHubDeps(
 		browserSource: createModelBrowserSource(settings, sessionServiceTier),
 		sessionScopeAvailable: () => sessionDir() !== undefined,
 		loadAgents: async () => {
+			editorContext?.assertTarget?.();
 			const discovery = await discover();
 			lastDirs = scopeDirs(discovery);
 			lastRealDirs = Object.fromEntries(
@@ -300,7 +311,7 @@ export function createAgentsHubDeps(
 					const winner = effective.get(agent.name);
 					const scope = agent.source === "bundled" ? undefined : ownedScope(agent.filePath);
 					const winnerScope = winner && winner.source !== "bundled" ? ownedScope(winner.filePath) : undefined;
-					return {
+					const row = {
 						...agent,
 						...definition,
 						scope,
@@ -309,13 +320,16 @@ export function createAgentsHubDeps(
 							winner && winner !== agent
 								? (winnerScope ?? (winner.source === "bundled" ? ("bundled" as const) : ("plugin" as const)))
 								: undefined,
-						disabled: disabled.has(agent.name),
+						disabled: agent.scopeEnabled === false || disabled.has(agent.name),
 						overrideModel: (Array.isArray(override) ? override.join(",") : override)?.trim() || undefined,
 						prewalkOverride: prewalkOverrides[agent.name]?.trim() || undefined,
 						advisorOverride: advisorOverrides[agent.name]?.trim() || undefined,
 					};
+					if (agent.source !== "bundled") loadedDocuments.set(row, definition);
+					return row;
 				}),
 			);
+			editorContext?.assertTarget?.();
 			knownAgents = loaded;
 			return loaded;
 		},
@@ -428,12 +442,22 @@ export function createAgentsHubDeps(
 			editorContext?.assertTarget?.();
 		},
 		dispose: () => generator.dispose(),
-		saveDefinition: async (scope, definition, original, destinations = lastRealDirs) => {
+		saveDefinition: async (scope, definition, original, destinations = lastRealDirs, operation) => {
+			const copying = operation === "copy";
+			if (copying && (!original || original.scope === scope)) throw new Error("Choose another scope to copy into.");
+			if (operation === "enable" || operation === "disable") {
+				const loaded = original && loadedDocuments.get(original);
+				if (!loaded || original?.scope !== scope) throw new Error("Reopen /agents before changing activation.");
+				if (operation === "enable" && cfgTaskDisabledAgents.get(settings).includes(loaded.name))
+					throw new Error(`"${loaded.name}" is globally disabled by task.disabledAgents. Choose another name.`);
+				// A toggle must not persist derived defaults or incidental changes to the editor draft.
+				definition = loaded;
+			}
 			if (destinations[scope] === null) throw unavailablePin(scope);
 			if (/[\\/\0]/.test(definition.name))
 				throw new Error("Agent names cannot contain path separators or NUL characters.");
-			const raw = serializeAgentDefinitionDocument(definition);
-			parseAgentDefinitionDocument(raw);
+			if (operation && (!definition.name.trim() || definition.name !== definition.name.trim()))
+				throw new Error("An agent name is required and cannot start or end with whitespace.");
 			if (scope === "session") {
 				// Materialize before authorizing: the checks below then see the transcript's final layout.
 				editorContext?.assertTarget?.();
@@ -460,10 +484,76 @@ export function createAgentsHubDeps(
 				throw new Error(
 					`The ${scope} agents directory changed since ${original.name} was loaded; reopen /agents before saving.`,
 				);
-			const filePath = existing ?? path.join(targetDir, `${definition.name}.md`);
+			let filePath = existing ?? path.join(targetDir, `${definition.name}.md`);
 			const write = async () => {
-				await writableScope(filePath, discovery, destinations, existing ? original?.name : undefined);
-				if (!existing) {
+				if (copying) {
+					const occupied = new Set([
+						...(discovery.candidates ?? discovery.agents).map(agent => agent.name),
+						...loadBundledAgents().map(agent => agent.name),
+						...cfgTaskDisabledAgents.get(settings),
+					]);
+					const base = definition.name;
+					// A rename leaves its original file name occupied. Skip those files and orphan sidecars
+					// without reading a potentially redirected directory before the write guard runs.
+					for (;;) {
+						const name = scopeCopyName(base, occupied);
+						filePath = path.join(targetDir, `${name}.md`);
+						await writableScope(filePath, discovery, destinations);
+						const sidecar = frontmatterSidecarPath(filePath);
+						if (!(await exists(filePath)) && !(sidecar && (await exists(sidecar)))) {
+							definition = { ...definition, name };
+							break;
+						}
+						occupied.add(name);
+					}
+				} else {
+					await writableScope(filePath, discovery, destinations, existing ? original?.name : undefined);
+				}
+				// The first write includes the inactive flag. Renaming never touches a name-based setting
+				// shared by other scopes, and a raw draft cannot accidentally reactivate a parked copy.
+				const scopeEnabled = operation ? operation === "enable" : original?.scopeEnabled;
+				if (scopeEnabled !== undefined) definition = Object.assign({}, definition, { scopeEnabled });
+				if (
+					original?.filePath &&
+					original.source !== "bundled" &&
+					(operation || original.scopeEnabled !== undefined)
+				) {
+					const source = original.filePath;
+					const listed = (discovery.candidates ?? discovery.agents).some(agent => agent.filePath === source);
+					const text = listed ? await Bun.file(source).text() : undefined;
+					const current = text !== undefined ? parseAgentDefinitionDocument(text, source) : undefined;
+					if (text === undefined || !current || !isDeepStrictEqual(loadedDocuments.get(original), current))
+						throw new Error(`Agent changed since it was loaded: ${shortenPath(source)}. Reopen /agents.`);
+					if (operation === "enable" || operation === "disable") {
+						// Space edits only activation. Keep comments, keys, body bytes and sidecar ownership intact.
+						const { frontmatter, body, sidecarPath } = parseFrontmatterFile(source, text, { rawKeys: true });
+						const key = Object.hasOwn(frontmatter, "scope-enabled") ? "scope-enabled" : "scopeEnabled";
+						const enabled = operation === "enable";
+						let document = text;
+						if (!sidecarPath) {
+							document = Object.hasOwn(frontmatter, key)
+								? text.replace(/^(["']?scope(?:Enabled|-enabled)["']?\s*:\s*)(?:true|false)\b/m, `$1${enabled}`)
+								: text.replace(/^(---[ \t]*)(\r?\n)/m, `$1$2scopeEnabled: ${enabled}$2`);
+							if (
+								!isDeepStrictEqual(parseAgentDefinitionDocument(document), {
+									...current,
+									scopeEnabled: enabled,
+								})
+							)
+								throw new Error(`Cannot safely edit activation in ${shortenPath(source)}.`);
+						}
+						editorContext?.assertTarget?.();
+						await saveFrontmatterFile(source, {
+							frontmatter: { ...frontmatter, [key]: enabled },
+							body,
+							document,
+						});
+						return;
+					}
+				}
+				const raw = serializeAgentDefinitionDocument(definition);
+				parseAgentDefinitionDocument(raw);
+				if (!existing && !copying) {
 					const sidecar = frontmatterSidecarPath(filePath);
 					for (const target of [filePath, sidecar]) {
 						if (target && (await exists(target)))
@@ -486,6 +576,12 @@ export function createAgentsHubDeps(
 					);
 				editorContext?.assertTarget?.();
 				await fs.mkdir(targetDir, { recursive: true });
+				editorContext?.assertTarget?.();
+				if (copying) {
+					// Never truncate another writer's newly created copy, even after the checks above.
+					await fs.writeFile(filePath, raw, { flag: "wx" });
+					return;
+				}
 				// A TOML sidecar beside an existing file receives the metadata; the Markdown keeps its fence.
 				await saveFrontmatterFile(filePath, {
 					frontmatter: agentDefinitionMetadata(definition),
@@ -496,6 +592,7 @@ export function createAgentsHubDeps(
 			if (scope === "session") await writeSessionDefinition(path.dirname(targetDir), write);
 			else await write();
 			await refresh();
+			editorContext?.assertTarget?.();
 			return filePath;
 		},
 	};

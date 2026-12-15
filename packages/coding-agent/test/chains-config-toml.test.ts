@@ -3,7 +3,16 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { parseSettingsToml } from "@oh-my-pi/pi-utils/settings-toml";
-import { chainsConfigFilePath, discoverChains, loadChainsConfigFile, saveChainsConfigFile } from "../src/chains/config";
+import {
+	chainEditorFiles,
+	chainProjectDirectory,
+	chainsConfigFilePath,
+	discoverChains,
+	loadChainsConfigFile,
+	migrateChains,
+	saveChainsConfigFile,
+} from "../src/chains/config";
+import { hasSessionDefinitions } from "../src/session/definition-artifacts";
 
 describe("CHAINS.toml sibling", () => {
 	let root = "";
@@ -44,8 +53,8 @@ describe("CHAINS.toml sibling", () => {
 			'[[chains]]\nname = "polish"\nsteps = [{ name = "user", prompt = "u" }]\n[[chains]]\nname = "solo"\nsteps = [{ name = "x", prompt = "x" }]\n',
 		);
 		await Bun.write(
-			path.join(project, "CHAINS.yml"),
-			"chains:\n  - name: polish\n    steps:\n      - name: project\n        prompt: p\n",
+			path.join(project, "CHAINS.toml"),
+			'[[chains]]\nname = "polish"\nsteps = [{ name = "project", prompt = "p" }]\n',
 		);
 
 		const { chains } = await discoverChains(project, agentDir);
@@ -110,12 +119,18 @@ describe("CHAINS.toml sibling", () => {
 	it("refuses to recreate a TOML file deleted after the editor resolved it", async () => {
 		const tomlFile = path.join(project, "CHAINS.toml");
 		await Bun.write(tomlFile, '[[chains]]\nname = "old"\nsteps = [{ name = "s", prompt = "p" }]\n');
-		const filePath = chainsConfigFilePath("project", { projectDir: project, agentDir });
+		const editor = chainEditorFiles(
+			{ projectDir: project, agentDir },
+			() => {},
+			async () => {},
+			() => "",
+		);
+		await editor.loadDoc("project");
 		await fs.rm(tomlFile);
 
 		await expect(
-			saveChainsConfigFile(filePath, { chains: [{ name: "c", steps: [{ name: "s", prompt: "p" }] }] }),
-		).rejects.toThrow("no longer exists");
+			editor.save("project", { chains: [{ name: "c", steps: [{ name: "s", prompt: "p" }] }] }),
+		).rejects.toThrow("changed");
 		expect(await Bun.file(tomlFile).exists()).toBe(false);
 	});
 
@@ -132,17 +147,121 @@ describe("CHAINS.toml sibling", () => {
 		expect(await Bun.file(yamlFile).text()).toBe(yamlBytes);
 	});
 
-	it("keeps YAML-only path, load, and save unchanged and creates no TOML file", async () => {
+	it("creates only TOML on the first User save", async () => {
 		const filePath = chainsConfigFilePath("user", { projectDir: project, agentDir });
-		expect(filePath).toBe(path.join(agentDir, "CHAINS.yml"));
+		expect(filePath).toBe(path.join(agentDir, "CHAINS.toml"));
 		await saveChainsConfigFile(filePath, { chains: [{ name: "c", steps: [{ name: "s", prompt: "p" }] }] });
 
-		expect(await Bun.file(filePath).text()).toBe(
-			"chains:\n  - name: c\n    steps:\n      - name: s\n        prompt: p\n",
-		);
-		expect(await Bun.file(path.join(agentDir, "CHAINS.toml")).exists()).toBe(false);
+		expect(await Bun.file(path.join(agentDir, "CHAINS.yml")).exists()).toBe(false);
 		expect(await loadChainsConfigFile(filePath)).toEqual({
 			chains: [{ name: "c", steps: [{ name: "s", prompt: "p" }] }],
 		});
+	});
+
+	it("imports both siblings in place and preserves distinct collisions exactly once", async () => {
+		const file = path.join(agentDir, "CHAINS.toml");
+		await Bun.write(
+			file,
+			'# own\nfuture = 4\n[[chains]]\nname = "A"\nsteps = [{ name = "s", prompt = "canonical" }]\n',
+		);
+		const yaml = "chains:\n  - name: A\n    steps: [{ name: s, prompt: legacy, enabled: false, systemPrompt: '' }]\n";
+		await Bun.write(path.join(agentDir, "CHAINS.yml"), yaml);
+		await Bun.write(
+			path.join(agentDir, "CHAINS.yaml"),
+			`${yaml}  - name: A\n    steps: [{ name: s, prompt: third }]\n`,
+		);
+		const nested = path.join(project, "lib", ".omp");
+		await Bun.write(
+			path.join(nested, "CHAINS.yml"),
+			"chains:\n  - name: A\n    steps: [{ name: s, prompt: project }]\n",
+		);
+		const cwd = path.dirname(nested);
+		const notices = await Promise.all([migrateChains(cwd, agentDir), migrateChains(cwd, agentDir)]);
+		expect(notices.join(" ")).toContain("A (migrated) 2");
+		expect(await chainProjectDirectory(cwd, agentDir, project)).toBe(nested);
+		const data = await Bun.file(file).text();
+		expect(data).toStartWith("# own\nfuture = 4");
+		const owner = await loadChainsConfigFile(file);
+		expect(owner.chains.map(chain => chain.name)).toEqual(["A", "A (migrated)", "A (migrated) 2"]);
+		expect(owner.chains[1]?.steps[0]).toEqual({ name: "s", prompt: "legacy", enabled: false, systemPrompt: "" });
+		expect((await discoverChains(cwd, agentDir)).chains[0]?.steps[0]?.prompt).toBe("project");
+		expect((await discoverChains(project, agentDir)).chains[0]?.steps[0]?.prompt).toBe("canonical");
+		// Simulate interruption between publishing and completion.
+		await fs.unlink(`${file}.imported`);
+		await migrateChains(cwd, agentDir);
+		expect(await Bun.file(file).text()).toBe(data);
+		await fs.unlink(file);
+		await Bun.write(path.join(agentDir, "CHAINS.yml"), "invalid: [");
+		expect(await migrateChains(cwd, agentDir)).toBeUndefined();
+		expect(await Bun.file(file).exists()).toBe(false);
+		expect((await discoverChains(project, agentDir)).chains).toEqual([]);
+	});
+
+	it("preflights every owner without replacing broken TOML or dropping a malformed chain", async () => {
+		const yaml = "chains:\n  - name: a\n    steps: [{ name: s, prompt: ok }]\n";
+		await Bun.write(path.join(agentDir, "CHAINS.yml"), yaml);
+		await Bun.write(path.join(project, "CHAINS.yml"), "chains: [{name: broken}]");
+		await expect(migrateChains(project, agentDir)).rejects.toThrow("no valid steps");
+		expect(await Bun.file(path.join(agentDir, "CHAINS.toml")).exists()).toBe(false);
+		await Bun.write(path.join(project, "CHAINS.yml"), yaml);
+		const file = path.join(project, "CHAINS.toml");
+		await Bun.write(file, "chains = [\n");
+		await expect(migrateChains(project, agentDir)).rejects.toThrow();
+		await expect(saveChainsConfigFile(file, { chains: [] })).rejects.toThrow();
+		expect(await Bun.file(file).text()).toBe("chains = [\n");
+		expect(await Bun.file(`${file}.imported`).exists()).toBe(false);
+	});
+
+	it("materializes the owned transcript and resolves the latest Session roster after a move", async () => {
+		const sessionDir = path.join(root, "session");
+		const transcript = `${sessionDir}.jsonl`;
+		const dirs = { agentDir, projectDir: project, sessionDir };
+		const editor = chainEditorFiles(
+			dirs,
+			() => {},
+			async () => {
+				await Bun.write(transcript, '{"type":"session","id":"a"}\n');
+			},
+			() => "",
+		);
+		const doc = await editor.loadDoc("session");
+		expect(await Bun.file(transcript).exists()).toBe(false);
+		doc.chains.push({ name: "one", steps: [{ name: "first", prompt: "session" }] });
+		await editor.save("session", doc);
+		expect(hasSessionDefinitions(transcript)).toBe(true);
+		await saveChainsConfigFile(chainsConfigFilePath("project", dirs), {
+			chains: [{ name: "one", steps: [{ name: "first", prompt: "project" }] }],
+		});
+		expect((await discoverChains(project, agentDir, sessionDir)).chains).toEqual(doc.chains);
+		const moved = path.join(root, "moved");
+		await fs.rename(transcript, `${moved}.jsonl`);
+		await fs.rename(sessionDir, moved);
+		expect((await discoverChains(project, agentDir, moved)).chains).toEqual(doc.chains);
+		expect((await discoverChains(project, agentDir, sessionDir)).chains[0]?.steps[0]?.prompt).toBe("project");
+		await fs.symlink(moved, sessionDir, "dir");
+		await expect(editor.loadDoc("session")).rejects.toThrow();
+		await expect(editor.save("session", { chains: [] })).rejects.toThrow();
+		expect((await discoverChains(project, agentDir, sessionDir)).chains[0]?.steps[0]?.prompt).toBe("project");
+		expect((await discoverChains(project, agentDir, moved)).chains).toEqual(doc.chains);
+	});
+
+	it("refuses unavailable Session, stale, selected-name and redirected writes", async () => {
+		const editor = chainEditorFiles(
+			{ projectDir: project, agentDir },
+			() => {},
+			async () => {},
+			() => "active",
+		);
+		await expect(editor.loadDoc("session")).rejects.toThrow("session");
+		const doc = await editor.loadDoc("project");
+		doc.chains.push({ name: "active", steps: [{ name: "step", prompt: "reserved" }] });
+		await expect(editor.save("project", doc)).rejects.toThrow("active");
+		const file = path.join(project, "CHAINS.toml");
+		expect(await Bun.file(file).exists()).toBe(false);
+		await Bun.write(file, "future = 1\n");
+		await expect(editor.save("project", doc)).rejects.toThrow("changed");
+		await fs.symlink(file, path.join(agentDir, "CHAINS.toml"));
+		await expect(editor.loadDoc("user")).rejects.toThrow();
+		expect(await Bun.file(file).text()).toBe("future = 1\n");
 	});
 });

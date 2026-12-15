@@ -20,7 +20,8 @@ import {
 	BUILTIN_SLASH_COMMANDS,
 	lookupBuiltinSlashCommand,
 } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
-import { getProjectDir, removeWithRetries, setProjectDir, TempDir } from "@oh-my-pi/pi-utils";
+import { getProjectDir, removeWithRetries, setAgentDir, setProjectDir, TempDir } from "@oh-my-pi/pi-utils";
+import { beginSettingsTest, restoreSettingsTestState } from "./helpers/settings-test-state";
 import { initTheme } from "@oh-my-pi/pi-tui/theme";
 
 import { cfgBrowserEnabled, cfgBrowserHeadless } from "@oh-my-pi/pi-coding-agent/tools/browser/settings";
@@ -300,6 +301,33 @@ describe("ACP builtin slash commands", () => {
 		expect(await executeAcpBuiltinSlashCommand("/chain configure", runtime)).toEqual({ consumed: true });
 		expect(output[0]).toContain("interactive TUI");
 		expect(await executeAcpBuiltinSlashCommand("/chaining off", runtime)).toBe(false);
+	});
+
+	it("lists and selects a Session chain by its full name, and does not leak it to another owner", async () => {
+		await using temp = await TempDir.create("@chain-status-");
+		const before = beginSettingsTest();
+		try {
+			setAgentDir(temp.join("agent"));
+			const { runtime, output, fakeSessionManager } = createRuntime();
+			fakeSessionManager._cwd = temp.join("project");
+			await Bun.write(temp.join("project", ".git", "HEAD"), "ref: refs/heads/main\n");
+			await Settings.init({ inMemory: true, cwd: fakeSessionManager._cwd });
+			let owner = temp.join("one");
+			Object.assign(runtime.session, { getSessionDefinitionsDir: () => owner });
+			await Bun.write(`${owner}.jsonl`, '{"type":"session","id":"one"}\n');
+			await Bun.write(
+				temp.join("one", "CHAINS.toml"),
+				'[[chains]]\nname = "A (copy)"\nsteps = [{name = "only here", prompt = "test"}]\n',
+			);
+			await executeAcpBuiltinSlashCommand("/chain use A (copy)", runtime);
+			await executeAcpBuiltinSlashCommand("/chain status", runtime);
+			expect(output.at(-1)).toContain("* A (copy): only here");
+			owner = temp.join("two");
+			await executeAcpBuiltinSlashCommand("/chain status", runtime);
+			expect(output.at(-1)).not.toContain("only here");
+		} finally {
+			restoreSettingsTestState(before);
+		}
 	});
 
 	it("dispatches and completes /moa and no longer recognizes the old /mixture command", async () => {

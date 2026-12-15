@@ -39,6 +39,7 @@ import { getSelectListTheme, theme } from "@oh-my-pi/pi-tui/theme";
 import { uiProvenanceSuffix } from "@oh-my-pi/pi-tui/theme/provenance";
 import { formatModelStringWithRouting } from "../config/model-resolver";
 import { isSpawnName, parseSpawnContextCap, type AgentLauncher, type SpawnDraft } from "../neopi/agent-launcher";
+import { formatSpawnType } from "../neopi/spawn-spec";
 
 interface SpawnScreenDeps {
 	launcher: AgentLauncher;
@@ -197,7 +198,9 @@ export class SpawnScreen implements Component {
 				break;
 			case "model":
 				this.#pickModel("Model + effort", this.#draft.model, model => {
-					this.#draft.model = this.deps.launcher.resolveSpec(`${this.#draft.type}@${model}`).model;
+					this.#draft.model = this.deps.launcher.resolveSpec(
+						`${formatSpawnType(this.#draft.type)}@${model}`,
+					).model;
 				});
 				break;
 			case "context":
@@ -398,7 +401,9 @@ export class SpawnScreen implements Component {
 							}
 							if (value.includes(";")) throw new Error("Enter just one selector.");
 							const key = field === "prewalk" ? "pre" : "advisor";
-							apply(this.deps.launcher.resolveSpec(`${this.#draft.type};${key}=${value}`)[field]);
+							apply(
+								this.deps.launcher.resolveSpec(`${formatSpawnType(this.#draft.type)};${key}=${value}`)[field],
+							);
 						},
 						target,
 					);

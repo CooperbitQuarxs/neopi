@@ -82,7 +82,7 @@ test("startup imports each owner once, even when two launches race; current name
 		const notices = await Promise.all([migrateDefinitions(settings, cwd), migrateDefinitions(settings, cwd)]);
 		expect(notices.filter(Boolean)).toHaveLength(1);
 		expect(notices.find(Boolean)).toContain("Session personas");
-		expect(await definitionLayoutFloor(agentDir)).toBe(1);
+		expect(await definitionLayoutFloor(agentDir)).toBe(2);
 		expect(await feature.instructions("guide", { cwd, sessionDir })).toBe("session");
 		expect(await feature.instructions("guide", { cwd })).toBe("project");
 		expect(await feature.instructions("guide", { cwd: tmp.path })).toBe("current");

@@ -13,8 +13,11 @@ import { isQueuedMessageList, splitQueuedMessages } from "@oh-my-pi/pi-tui/promp
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import type { ChainLock } from "@oh-my-pi/pi-tui/prompt/custom-editor";
 import { getLocale, setLocale } from "@oh-my-pi/pi-utils/i18n";
+import { setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
+import { beginSettingsTest, restoreSettingsTestState } from "./helpers/settings-test-state";
+import * as chainRunner from "../src/chains/runner";
 import * as chainConfig from "../src/chains/config";
-import { cfgChainingActive } from "../src/chains/settings";
+import { cfgChainingActive, cfgChainingAuto } from "../src/chains/settings";
 import { ChainProgressHud } from "../src/modes/progress-hud";
 
 // Drives the real editor submit handler through the builtin slash dispatch
@@ -73,6 +76,7 @@ function makeCtx(isStreaming = false, messages: AgentMessage[] = []) {
 			Boolean(ctx.session.extensionRunner?.getCommand(command.slice(1).split(/\s+/, 1)[0]!)),
 		sessionManager,
 		session: {
+			getSessionDefinitionsDir: () => undefined,
 			messages,
 			isStreaming,
 			isCompacting: false,
@@ -400,6 +404,49 @@ describe("input controller — slash command history (#3148)", () => {
 });
 
 describe("input controller — post-processing chain controls (#629)", () => {
+	it("uses the current Session roster for one-shot and automatic sends without selecting a lone copy", async () => {
+		await using temp = await TempDir.create("@chain-send-");
+		const before = beginSettingsTest();
+		try {
+			setAgentDir(temp.join("agent"));
+			const cwd = temp.join("project");
+			await Bun.write(temp.join("project", ".git", "HEAD"), "ref: refs/heads/main\n");
+			await initTheme();
+			await Settings.init({ inMemory: true, cwd });
+			const { ctx, editor, onInputCallback } = makeCtx();
+			const submit = setupChainSubmit(ctx);
+			let owner = temp.join("one");
+			const picker = vi.fn(async () => undefined);
+			Object.assign(ctx, { settings: Settings.instance, showHookSelector: picker });
+			Object.assign(ctx.sessionManager, { getCwd: () => cwd });
+			Object.assign(ctx.session, {
+				getSessionDefinitionsDir: () => owner,
+				agent: { state: { messages: [], tools: [] } },
+				modelRegistry: { getAvailable: () => [] },
+			});
+			for (const name of ["one", "two"]) {
+				await Bun.write(temp.join(`${name}.jsonl`), `${JSON.stringify({ type: "session", id: name })}\n`);
+				await chainConfig.saveChainsConfigFile(temp.join(name, "CHAINS.toml"), {
+					chains: [{ name: "Rewrite (copy)", steps: [{ name, prompt: name }] }],
+				});
+			}
+			const run = vi.spyOn(chainRunner, "runChain").mockImplementation(async chain => chain.steps[0]!.prompt);
+			await submit.submit("choose");
+			expect(picker).toHaveBeenCalledTimes(1);
+			expect(run).not.toHaveBeenCalled();
+			expect(cfgChainingActive.get(Settings.instance)).toBe("");
+			cfgChainingActive.set(Settings.instance, "Rewrite (copy)");
+			await submit.submit("forced");
+			expect(onInputCallback).toHaveBeenCalledWith(expect.objectContaining({ text: "one" }));
+			cfgChainingAuto.set(Settings.instance, true);
+			owner = temp.join("two");
+			await editor.onSubmit?.("automatic");
+			expect(onInputCallback).toHaveBeenCalledWith(expect.objectContaining({ text: "two" }));
+		} finally {
+			restoreSettingsTestState(before);
+		}
+	});
+
 	it.each(["skip first", "skip both", "cancel second"] as const)("%s in a three-step chain", async action => {
 		const source = "input-controller-chain-controls";
 		const makeStage = (name: string) => {

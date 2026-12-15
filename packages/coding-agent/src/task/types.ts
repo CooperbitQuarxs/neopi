@@ -141,7 +141,7 @@ export type TaskSchema = typeof taskSchema;
 /** Active task tool parameter schema for the current isolation / batch flags */
 export type TaskToolSchemaInstance = DynamicTaskSchema | BaseType;
 
-const TASK_AGENT_NAME_PATTERN = /^[A-Za-z0-9_-]+$/;
+const TASK_AGENT_NAME_PATTERN = /^[A-Za-z0-9_.() -]+$/;
 const taskSchemaCache = new Map<string, BaseType>();
 
 function taskAgentSchemaRule(defaultAgent: string): string {
@@ -307,6 +307,8 @@ export interface ParentSessionMetadata {
 /** Agent definition (bundled or discovered) */
 export interface AgentDefinition {
 	name: string;
+	/** File-local activation for scoped definitions; task.disabledAgents still applies by name. */
+	scopeEnabled?: boolean;
 	description: string;
 	systemPrompt: string;
 	/** Runtime harness selected for this agent; omitted frontmatter normalizes to `omp`. */
