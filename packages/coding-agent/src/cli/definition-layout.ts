@@ -2,7 +2,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 
 // Nightlies can share a package version. Probe the candidate's reader, never its semver.
-export const DEFINITION_LAYOUT = 1;
+export const DEFINITION_LAYOUT = 2;
 export const DEFINITION_LAYOUT_FILE = "definition-layout-version";
 export const DEFINITION_JOURNAL = "definition-migration.json";
 export const LIVE_MIGRATION_OWNER = "User live personas";

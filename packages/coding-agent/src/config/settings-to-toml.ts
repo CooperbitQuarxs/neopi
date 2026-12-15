@@ -263,7 +263,6 @@ async function canonicalPath(filePath: string): Promise<string> {
 const FAMILY_STEMS: readonly { stem: string; extensions: readonly string[] }[] = [
 	{ stem: "models", extensions: YAML_EXTENSIONS },
 	{ stem: "WATCHDOG", extensions: YAML_EXTENSIONS },
-	{ stem: "CHAINS", extensions: [".yml"] },
 	{ stem: "keybindings", extensions: YAML_EXTENSIONS },
 	{ stem: "lsp", extensions: YAML_EXTENSIONS },
 	{ stem: ".lsp", extensions: YAML_EXTENSIONS },

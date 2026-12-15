@@ -76,7 +76,7 @@ Before first publication NeoPi checks for active updater locks and pending legac
 
 `/persona` opens a fullscreen editor with the roster on the left and the highlighted definition on the right. Ctrl+S advances through **User → Project → Session**, Ctrl+Shift+S goes back, and Tab moves between the roster and preview without changing scope. The strip isn't a focus stop, and an open or unsaved edit stays in its original scope.
 
-Only definitions owned by the selected scope are listed; use `y`, switch scope, then use `p` to copy a definition. A file-backed definition copied to another scope becomes inline text so the copy keeps its original instructions. Each layer has its own `neopi-persona.json`: the user agent directory, the project's `.omp` directory, or the session's own artifacts directory. Saving a Session persona before the first turn creates its transcript first. Relative file sources resolve in that layer's directory. A session configured not to save a transcript can keep inline Session definitions in memory but has no directory for file sources. A same-name definition resolves Session, then Project, then User.
+Only definitions owned by the selected scope are listed; press `c` to copy one to a different scope. Agents, personas, personalities, live personas, advisors and chains all open the same destination picker. The copy is saved inactive as `Name (copy)` (or `Name (copy) 2`, etc.) before its rename field opens. Esc keeps the independent copy without activating it. A file-backed definition copied to another scope becomes inline text so the copy keeps its original instructions. Each layer has its own `neopi-persona.json`: the user agent directory, the project's `.omp` directory, or the session's own artifacts directory. Saving a Session persona before the first turn creates its transcript first. Relative file sources resolve in that layer's directory. A session configured not to save a transcript can keep inline Session definitions in memory but has no directory for file sources. A same-name definition resolves Session, then Project, then User.
 
 User and Project personas may share a store, including through links to dotfiles. If a store link is repointed while an editor is open, reopen the editor before saving. Session Persona stores and backups must be regular files in that conversation's own artifacts directory. No scope can read or edit another conversation's private artifacts.
 
@@ -98,6 +98,8 @@ The active persona is selected by name per session. Deleting its definition reve
 ### Agent definitions
 
 `/agents` uses the same scope strip and shortcuts. Create and edit project agents in `.omp/agents`, user agents in the profile's `agents` directory, and Session agents in the top-level conversation's artifacts `agents` directory. Nested tasks discover that conversation's Session definitions, not definitions beside a borrowed artifact directory. Saving a Session agent before the first turn creates the transcript first. In sessions configured not to save a transcript, Session stays visible but can't store agent definitions. A same-name session definition wins over project, then user, then extension and marketplace plugin definitions, then bundled. Lower-priority definitions remain reachable from their own scope.
+
+Space toggles the selected writable file. If `task.disabledAgents` bans the name globally, press `b` on that row to clear the ban without enabling parked files. Bundled and plugin definitions can be copied to any writable scope. Quote names with spaces or spec punctuation in `/spawn`, for example `/spawn "scout (copy)"@slow Inspect the draft`.
 
 Explicitly saved Session agents and personas keep their transcript and definitions even if you clear a resumed draft and quit without sending a turn. A session with saved definitions but no messages appears in `/resume` and is eligible for `--continue`. Removing the last definition can make an otherwise empty session eligible for cleanup when you quit; user files such as notes or Markdown persona sources prevent that cleanup. Session definitions cannot be read or saved through links into another conversation's artifacts, including links to individual definition files. Links to unrelated dotfiles still work.
 
@@ -262,26 +264,27 @@ While a chain runs, the composer is locked: the draft stays visible with every l
 - **Ctrl+C** (`app.interrupt` by default) aborts the chain and puts the typed draft back, nothing sent.
 - A failing step stops the chain, names the failed step in the warning, and leaves the last completed output in the composer, editable and unsent. The progress row clears on send, cancel, or failure.
 
-Chains live in `CHAINS.yml` beside advisors' `WATCHDOG.yml`: `<agent dir>/CHAINS.yml` (global) and the project root's `CHAINS.yml`; a project chain shadows a global chain with the same name. `/chain configure` edits either scope. Each step has a name, a prompt (step instructions; the incoming text is the user message), an optional model (`provider/id`, `provider/id:level`, or `@role`), optional tools (none by default), and three optional keys:
+Chains live in `CHAINS.toml` in the User agent directory, the owning Project directory or the session’s own artifacts. Session shadows Project, which shadows User by exact name. `/chain configure` uses Ctrl+S to switch scopes and Tab to move between panes. Startup imports `CHAINS.yml` or `CHAINS.yaml` only if there is no pre-existing TOML roster and records completion in `CHAINS.toml.imported`, so deleting a chain does not bring it back. Each step has a name, a prompt (step instructions; the incoming text is the user message), an optional model (`provider/id`, `provider/id:level`, or `@role`), optional tools (none by default), and three optional keys:
 
-- **`enabled: false`** turns a step off without deleting it: the chain skips it and runs the remaining steps in their configured order, and the step keeps its prompt, model, and position for when it is turned back on. Steps without the key are on. In `/chain configure`, Space on a step row of the chain screen turns that step on or off; the row shows `[x]` or `[ ]`, and `/chain status` and the configure preview mark it `(off)`. A chain whose steps are all off sends the text unchanged, the same as a chain with no steps.
-- **`context: true`** gives the step the live session transcript (thinking elided, tool calls collapsed) wrapped in `<transcript>`, with the text to rewrite in `<draft>`, so references like "remove mine" resolve against the conversation. Both tags carry a per-run boundary so tag-like text inside them cannot close a block. The transcript keeps only the newest messages that fit after the step prompt, granted tool schemas, framing, and the provider's maximum output are reserved; the output reserve includes provider-added reasoning tokens when enabled. Off by default; the configure screen's "Transcript context" row toggles it.
+- **`enabled = false`** turns a step off without deleting it: the chain skips it and runs the remaining steps in their configured order, and the step keeps its prompt, model, and position for when it is turned back on. Steps without the key are on. In `/chain configure`, Space on a step row of the chain screen turns that step on or off; the row shows `[x]` or `[ ]`, and `/chain status` and the configure preview mark it `(off)`. A chain whose steps are all off sends the text unchanged, the same as a chain with no steps.
+- **`context = true`** gives the step the live session transcript (thinking elided, tool calls collapsed) wrapped in `<transcript>`, with the text to rewrite in `<draft>`, so references like "remove mine" resolve against the conversation. Both tags carry a per-run boundary so tag-like text inside them cannot close a block. The transcript keeps only the newest messages that fit after the step prompt, granted tool schemas, framing, and the provider's maximum output are reserved; the output reserve includes provider-added reasoning tokens when enabled. Off by default; the configure screen's "Transcript context" row toggles it.
 - **`systemPrompt`** replaces the bundled chain system prompt, which tells the model it is rewriting a draft and to output only the rewrite, with no notes about what changed. The step `prompt` is always appended after it. In `/chain configure` the "System prompt" row shows `(bundled default)`, Enter opens the current text, and Backspace on the row resets an override.
 
-```yaml
-chains:
-  - name: decompose
-    description: Vague request to concrete instructions
-    steps:
-      - name: names
-        model: xai-oauth/grok-4.7:low
-        tools: [bash]
-        context: true
-        prompt: |
-          Check the system username with bash and correct any misspelling of it in the text. Output only the text.
-      - name: instructions
-        prompt: |
-          Rewrite the text as clear, numbered instructions for a coding agent. Output only the rewrite.
+```toml
+[[chains]]
+name = "decompose"
+description = "Vague request to concrete instructions"
+
+[[chains.steps]]
+name = "names"
+model = "xai-oauth/grok-4.7:low"
+tools = ["bash"]
+context = true
+prompt = "Check the system username with bash and correct any misspelling of it in the text. Output only the text."
+
+[[chains.steps]]
+name = "instructions"
+prompt = "Rewrite the text as clear, numbered instructions for a coding agent. Output only the rewrite."
 ```
 
 Steps without a model use the **Prose** role (`@prose`), which falls back to the fast `smol` chain when unset; switching that one role in the model menu retargets every such step.

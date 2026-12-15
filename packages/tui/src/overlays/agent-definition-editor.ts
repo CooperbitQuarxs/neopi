@@ -24,6 +24,13 @@ import {
 	truncateToWidth,
 } from "../index";
 import { Checklist, type ChecklistOptions as ChecklistSelectionOptions } from "../components/checklist";
+import {
+	COPY_SCOPE_KEY,
+	CopyScopePicker,
+	copyScopeHint,
+	copyScopeLabel,
+	copyScopeTargets,
+} from "../components/copy-to-scope";
 import { MenuKeyReader } from "../components/menu-navigation";
 import type { SelectListNavigationState } from "../components/select-list";
 import { isLayoutMouseRoutable } from "../components/layout/geometry";
@@ -251,8 +258,6 @@ export interface AgentDefinitionNavigationState {
 	definition: AgentDefinitionDraft;
 	saved: string;
 	scope: AgentDefinitionScope;
-	/** Save a copy's destination, independent of `scope`. */
-	copyScope: AgentDefinitionScope;
 	detail?: SelectListNavigationState;
 	/** Set once a generated patch lands; pins the save scope until Save or discard. */
 	reviewing?: boolean;
@@ -264,8 +269,6 @@ export class AgentDefinitionEditor implements Component {
 	#tui: TUI;
 	#close: () => void;
 	#scope: AgentDefinitionScope;
-	/** Where Save a copy writes; independent of the in-place file's scope. */
-	#copyScope: AgentDefinitionScope;
 	#saved: string;
 	readonly #savedName: string;
 	#title: string;
@@ -329,7 +332,6 @@ export class AgentDefinitionEditor implements Component {
 		this.#draft = structuredClone(navigation?.definition ?? definition);
 		this.#close = close;
 		this.#scope = navigation?.scope ?? scope;
-		this.#copyScope = navigation?.copyScope ?? this.#scope;
 		this.#saved = navigation?.saved ?? deps.serialize(this.#draft);
 		this.#reviewing = navigation?.reviewing ?? false;
 		this.#savedName = savedName;
@@ -351,14 +353,13 @@ export class AgentDefinitionEditor implements Component {
 			definition: this.definition,
 			saved: this.#saved,
 			scope: this.#scope,
-			copyScope: this.#copyScope,
 			reviewing: this.#reviewing,
 			detail: this.rosterVisible && this.#active instanceof SelectList ? this.#active.navigationState() : undefined,
 		};
 	}
-	/** True while saving or while the author panel is mounted: scope, history and retargeting stay blocked. */
+	/** While saving or in a modal workflow, scope, history and retargeting stay blocked. */
 	get busy(): boolean {
-		return this.#busy || this.#active instanceof AuthorGeneration;
+		return this.#busy || this.#active instanceof AuthorGeneration || this.#active instanceof CopyScopePicker;
 	}
 	/** A generated patch is under review: its save destination stays pinned until Save or discard. */
 	get reviewing(): boolean {
@@ -392,7 +393,7 @@ export class AgentDefinitionEditor implements Component {
 	#unavailable(scope: AgentDefinitionScope): string | undefined {
 		return scope === "session" ? this.#deps.sessionUnavailableReason?.() : undefined;
 	}
-	/** The last notice, or else why Session is missing from the Save and copy destinations. */
+	/** The last notice, or why Session is unavailable. */
 	#displayNotice(): string {
 		return this.#notice || this.#unavailable("session") || "";
 	}
@@ -717,16 +718,21 @@ export class AgentDefinitionEditor implements Component {
 						: t("overlays.agent_definition_editor.no_changes")),
 				disabled: this.#unavailable(this.#scope) !== undefined,
 			},
+			...(this.#deps.copy
+				? [
+						{
+							value: "copy",
+							label: copyScopeLabel(),
+							description: dirty ? t("overlays.agent_definition_editor.save_or_discard") : COPY_SCOPE_KEY,
+							disabled: dirty,
+						},
+					]
+				: []),
 			{
-				value: "copy",
+				value: "clone",
 				label: t("overlays.agent_definition_editor.save_copy"),
-				description: this.#unavailable(this.#copyScope) ?? t("overlays.agent_definition_editor.save_copy_hint"),
-				disabled: this.#unavailable(this.#copyScope) !== undefined,
-			},
-			{
-				value: "copy-scope",
-				label: t("overlays.agent_definition_editor.copy_scope"),
-				description: this.#copyScope,
+				description: this.#unavailable(this.#scope) ?? t("overlays.agent_definition_editor.save_copy_hint"),
+				disabled: this.#unavailable(this.#scope) !== undefined,
 			},
 		);
 		if (this.#deps.remove) items.push({ value: "delete", label: t("overlays.agent_definition_editor.delete_file") });
@@ -777,7 +783,7 @@ export class AgentDefinitionEditor implements Component {
 				return;
 			case "scope":
 				// A generated patch or unsaved edit stays bound to the destination it started in until
-				// Save or discard; Save a copy keeps its own independent destination.
+				// Save or discard.
 				if (this.#deps.saveScopeEditable !== false && !this.#reviewing && !this.dirty)
 					this.#scope = this.#nextScope(this.#scope);
 				return;
@@ -787,8 +793,8 @@ export class AgentDefinitionEditor implements Component {
 			case "copy":
 				this.#showCopy();
 				return;
-			case "copy-scope":
-				this.#copyScope = this.#nextScope(this.#copyScope);
+			case "clone":
+				this.#showClone();
 				return;
 			case "delete":
 				this.#confirmDelete();
@@ -2361,7 +2367,7 @@ export class AgentDefinitionEditor implements Component {
 
 	async #save(options?: { asCopy?: boolean }, draft: AgentDefinitionDraft = this.#draft): Promise<void> {
 		if (this.#busy) return;
-		const scope = options?.asCopy ? this.#copyScope : this.#scope;
+		const scope = this.#scope;
 		// A stale row or native intent can still ask for an unavailable destination: refuse, never redirect.
 		const unavailable = this.#unavailable(scope);
 		if (unavailable) {
@@ -2384,14 +2390,48 @@ export class AgentDefinitionEditor implements Component {
 		}
 	}
 
+	rename(): void {
+		this.#editField(FIELD_BY_KEY.get("name")!);
+	}
+
 	#showCopy(): void {
-		const unavailable = this.#unavailable(this.#copyScope);
+		const copy = this.#deps.copy;
+		if (!copy || this.dirty || !this.atNavigationRoot) return;
+		this.#notice = "";
+		const targets = copyScopeTargets(copy.source === "user" ? "global" : copy.source);
+		const picker = new CopyScopePicker<() => void>({
+			targets: targets.map(item => {
+				const reason = item.value === "session" ? this.#unavailable("session") : undefined;
+				return reason ? { ...item, description: reason, disabled: true } : item;
+			}),
+			save: async target => {
+				if (!targets.some(item => item.value === target)) throw new Error("Invalid scope.");
+				const scope = target === "global" ? "user" : target;
+				if (scope !== "user" && scope !== "project" && scope !== "session") throw new Error("Invalid scope.");
+				const reason = this.#unavailable(scope);
+				if (reason) throw new Error(reason);
+				return copy.save(scope);
+			},
+			rename: open => {
+				if (!this.#closed && this.#active === picker) open();
+			},
+			cancel: () => this.#showDetail("copy"),
+			error: error => {
+				this.#notice = error instanceof Error ? error.message : String(error);
+			},
+			requestRender: () => this.#render(),
+		});
+		this.#setScreen("choice", picker, copyScopeHint(), { sheet: { title: copyScopeLabel(), noun: "scopes" } });
+	}
+
+	#showClone(): void {
+		const unavailable = this.#unavailable(this.#scope);
 		if (unavailable) {
 			this.#notice = unavailable;
 			this.#render();
 			return;
 		}
-		const taken = this.#takenNames(this.#copyScope);
+		const taken = this.#takenNames(this.#scope);
 		let suggestion = `${this.#draft.name || "agent"}-copy`;
 		for (let suffix = 2; taken.has(suggestion); suffix++)
 			suggestion = `${this.#draft.name || "agent"}-copy-${suffix}`;
@@ -2401,12 +2441,12 @@ export class AgentDefinitionEditor implements Component {
 			value => {
 				const name = value.trim();
 				if (!name) throw new Error("A name is required.");
-				if (this.#takenNames(this.#copyScope).has(name))
-					throw new Error(`An agent named "${name}" already exists in ${this.#copyScope}.`);
+				if (this.#takenNames(this.#scope).has(name))
+					throw new Error(`An agent named "${name}" already exists in ${this.#scope}.`);
 				void this.#save({ asCopy: true }, { ...this.#draft, name });
 			},
 			() => {
-				if (!this.#closed) this.#showDetail("copy");
+				if (!this.#closed) this.#showDetail("clone");
 			},
 			"name",
 		);
@@ -2667,6 +2707,7 @@ export class AgentDefinitionEditor implements Component {
 	}
 
 	#frameTitle(): string {
+		if (this.#active instanceof CopyScopePicker) return copyScopeLabel();
 		const state = this.#busy
 			? t("overlays.agent_definition_editor.working_state")
 			: this.dirty
@@ -2732,6 +2773,7 @@ export class AgentDefinitionEditor implements Component {
 	}
 
 	handleInput(data: string): void {
+		if (this.#active instanceof CopyScopePicker && this.#active.saving) return;
 		if (data.startsWith("\x1b[<")) {
 			this.#keys.reset();
 			routeSgrMouseInput(data, event => this.routeMouse(event));
@@ -2770,7 +2812,7 @@ export class AgentDefinitionEditor implements Component {
 				if (target) this.#openAuthor(target, { quick: data === "r" });
 				return;
 			}
-			if (data === "c") {
+			if (matchesKey(data, COPY_SCOPE_KEY)) {
 				this.#showCopy();
 				return;
 			}
@@ -2822,6 +2864,7 @@ export class AgentDefinitionEditor implements Component {
 	}
 
 	routeMouse(event: SgrMouseEvent): boolean {
+		if (this.#active instanceof CopyScopePicker && this.#active.saving) return true;
 		let pane;
 		if (this.#embeddedHeaderRows !== undefined) {
 			pane = this.#split.locate(event.row - this.#embeddedHeaderRows, event.col);
@@ -2910,6 +2953,9 @@ export class AgentDefinitionEditor implements Component {
 							pickerAction("confirm", t("overlays.agent_definition_editor.edit_action"), "enter", {
 								primary: true,
 							}),
+							...(this.#deps.copy && !this.dirty
+								? [pickerAction("copy", copyScopeLabel(), COPY_SCOPE_KEY)]
+								: []),
 							...(this.#deps.author
 								? [
 										{
@@ -2937,6 +2983,7 @@ export class AgentDefinitionEditor implements Component {
 
 	handleNativeEvent(event: NativeUiEvent): void {
 		const active = this.#active;
+		if (active instanceof CopyScopePicker && active.saving) return;
 		// The panel's own controls address it directly; stale root/docked events must not act behind it.
 		if (active instanceof AuthorGeneration) return;
 		if (!(active instanceof SelectList) && !(active instanceof ModelBrowser)) {
@@ -2955,6 +3002,10 @@ export class AgentDefinitionEditor implements Component {
 			)
 				routeSelectListPicker(active, event);
 			this.#render();
+			return;
+		}
+		if (picked.kind === "action" && picked.act === "copy") {
+			this.#showCopy();
 			return;
 		}
 		if (picked.kind === "action" && picked.act === "open-file") {

@@ -12,6 +12,8 @@ import { FileSessionStorage } from "../src/session/session-storage";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "./helpers/settings-test-state";
 import { personaFeature, sessionPersonaLocation } from "../src/neopi/persona";
+import { discoverAgents } from "../src/task/discovery";
+import { cfgTaskDisabledAgents } from "../src/task/settings";
 
 let state: SettingsTestState | undefined;
 const cleanup: string[] = [];
@@ -115,6 +117,7 @@ async function fixture(
 	);
 	return {
 		deps,
+		settings,
 		projectAgents: path.join(project, ".omp", "agents"),
 		sessionAgents: path.join(artifacts, "agents"),
 		artifacts,
@@ -126,6 +129,138 @@ async function fixture(
 }
 
 describe("agents hub scoped definitions", () => {
+	it("keeps a disabled User vault entry off when its Session namesake is enabled, without lifting global bans", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "agent-vault-"));
+		cleanup.push(root);
+		setAgentDir(path.join(root, "profile"));
+		const f = await fixture({ root });
+		const sourceFile = path.join(getAgentDir(), "agents", "review.md");
+		const vault = definition("review").replace("tools: read", "# Keep this note\ntools: read");
+		await Bun.write(sourceFile, vault);
+		const initial = (await f.deps.loadAgents()).find(agent => agent.filePath === sourceFile)!;
+		await f.deps.saveDefinition("user", initial, initial, undefined, "disable");
+		const parkedBody = await Bun.file(sourceFile).text();
+		expect(parkedBody).toBe(vault.replace("---\n", "---\nscopeEnabled: false\n"));
+		const parked = (await f.deps.loadAgents()).find(agent => agent.filePath === sourceFile)!;
+		expect(parked.disabled).toBe(true);
+		expect(cfgTaskDisabledAgents.get(f.settings)).toEqual([]);
+		const target = await f.deps.saveDefinition("session", parked, parked, undefined, "copy");
+		const copy = (await f.deps.loadAgents()).find(agent => agent.filePath === target)!;
+		await f.deps.saveDefinition("session", { ...copy, name: "review" }, copy);
+		const renamed = (await f.deps.loadAgents()).find(agent => agent.filePath === target)!;
+		expect(renamed.disabled).toBe(true);
+		cfgTaskDisabledAgents.set(f.settings, ["review"]);
+		await expect(f.deps.saveDefinition("session", renamed, renamed, undefined, "enable")).rejects.toThrow(
+			/globally disabled.*Press b/,
+		);
+		expect(cfgTaskDisabledAgents.get(f.settings)).toEqual(["review"]);
+		expect((await f.deps.loadAgents()).find(agent => agent.filePath === target)?.globallyDisabled).toBe(true);
+		f.deps.setAgentDisabled("review", { disabled: false });
+		await f.deps.saveDefinition("session", renamed, renamed, undefined, "enable");
+		const rows = (await f.deps.loadAgents()).filter(agent => agent.name === "review");
+		expect(rows.map(agent => [agent.scope, agent.disabled])).toEqual([
+			["session", false],
+			["user", true],
+		]);
+		expect(await Bun.file(sourceFile).text()).toBe(parkedBody);
+		const active = await discoverAgents(f.cwd, undefined, undefined, { sessionDir: f.artifacts });
+		expect(active.agents.find(agent => agent.name === "review")?.filePath).toBe(target);
+		f.deps.dispose?.();
+	});
+
+	it("toggles a flow mapping twice without rewriting the Markdown body", async () => {
+		const f = await fixture();
+		const file = path.join(f.projectAgents, "flow.md");
+		const body = "Review changes.\n---\nscopeEnabled: false\n";
+		await Bun.write(file, "---\n{name: flow, description: Review changes}\n---\n" + body);
+		for (const operation of ["disable", "enable"] as const) {
+			const agent = (await f.deps.loadAgents()).find(item => item.filePath === file)!;
+			await f.deps.saveDefinition("project", agent, agent, undefined, operation);
+			expect(await Bun.file(file).text()).toEndWith("---\n" + body);
+			expect((await f.deps.loadAgents()).find(item => item.filePath === file)?.disabled).toBe(
+				operation === "disable",
+			);
+		}
+		f.deps.dispose?.();
+	});
+
+	it("toggles a sidecar-backed definition without changing its Markdown or other metadata", async () => {
+		const f = await fixture();
+		const file = path.join(f.projectAgents, "vault.md");
+		const sidecar = frontmatterSidecarPath(file)!;
+		const markdown = "Use the local conventions.\n";
+		const metadata = '# Retain comments\nname = "vault"\ndescription = "Vault agent"\ntools = ["read"]\n';
+		await Bun.write(file, markdown);
+		await Bun.write(sidecar, metadata);
+		const agent = (await f.deps.loadAgents()).find(item => item.filePath === file)!;
+		await f.deps.saveDefinition("project", agent, agent, undefined, "disable");
+		expect(await Bun.file(file).text()).toBe(markdown);
+		expect(await Bun.file(sidecar).text()).toContain(metadata);
+		const parked = (await f.deps.loadAgents()).find(item => item.filePath === file)!;
+		expect(parked.disabled).toBe(true);
+		await f.deps.saveDefinition("project", parked, parked, undefined, "enable");
+		expect((await f.deps.loadAgents()).find(item => item.filePath === file)?.disabled).toBe(false);
+		expect(await Bun.file(file).text()).toBe(markdown);
+		f.deps.dispose?.();
+	});
+
+	it("parks copies independently, preserves activation through rename and only shadows on explicit enable", async () => {
+		const f = await fixture();
+		const file = path.join(f.projectAgents, "source.md");
+		const body = definition("review", "Original instructions.");
+		await Bun.write(file, body);
+		await f.owner!.ensureOnDisk();
+		await Bun.write(path.join(f.sessionAgents, "alias.md"), definition("review (copy)"));
+		await Bun.write(path.join(f.sessionAgents, "review (copy) 2.toml"), "name = 'orphan'\n");
+		const loaded = await f.deps.loadAgents();
+		const source = loaded.find(agent => agent.filePath === file)!;
+		const target = await f.deps.saveDefinition("session", source, source, undefined, "copy");
+		expect(target).toBe(path.join(f.sessionAgents, "review (copy) 3.md"));
+		const findCopy = async () => (await f.deps.loadAgents()).find(agent => agent.filePath === target)!;
+		const effective = async () =>
+			(await discoverAgents(f.cwd, undefined, undefined, { sessionDir: f.artifacts })).agents;
+		const copy = await findCopy();
+		expect(copy).toMatchObject({ name: "review (copy) 3", disabled: true, scopeEnabled: false, tools: ["read"] });
+		expect((await effective()).some(agent => agent.filePath === target)).toBe(false);
+		await expect(f.deps.saveDefinition("session", { ...copy, name: "review (copy)" }, copy)).rejects.toThrow(
+			/already exists/,
+		);
+		const renamed = { ...copy, name: "review", systemPrompt: "Independent instructions." };
+		expect(await f.deps.saveDefinition("session", renamed, copy)).toBe(target);
+		const parked = await findCopy();
+		expect(parked).toMatchObject({ name: "review", disabled: true });
+		expect((await effective()).find(agent => agent.name === "review")?.filePath).toBe(file);
+		await f.deps.saveDefinition("session", parked, parked, undefined, "enable");
+		expect((await effective()).find(agent => agent.name === "review")?.filePath).toBe(target);
+		const enabled = await findCopy();
+		await f.deps.saveDefinition("session", enabled, enabled, undefined, "disable");
+		expect((await effective()).find(agent => agent.name === "review")?.filePath).toBe(file);
+		expect(await Bun.file(file).text()).toBe(body);
+		expect(source.disabled).toBe(false);
+		f.deps.dispose?.();
+	});
+
+	it("refuses a changed source or stale copied file without replacing either", async () => {
+		const f = await fixture();
+		const file = path.join(f.projectAgents, "source.md");
+		await Bun.write(file, definition("review"));
+		const source = (await f.deps.loadAgents()).find(agent => agent.filePath === file)!;
+		const target = await f.deps.saveDefinition("session", source, source, undefined, "copy");
+		const copy = (await f.deps.loadAgents()).find(agent => agent.filePath === target)!;
+		const changed = definition("review", "Changed outside the editor.");
+		await Bun.write(file, changed);
+		await Bun.write(target, changed);
+		await expect(f.deps.saveDefinition("session", source, source, undefined, "copy")).rejects.toThrow(
+			/changed since/,
+		);
+		await expect(f.deps.saveDefinition("session", { ...copy, name: "renamed" }, copy)).rejects.toThrow(
+			/changed since/,
+		);
+		expect(await Bun.file(file).text()).toBe(changed);
+		expect(await Bun.file(target).text()).toBe(changed);
+		f.deps.dispose?.();
+	});
+
 	it("marks session definitions as winning over project ones and keeps the hidden one editable", async () => {
 		const f = await fixture();
 		await f.owner!.ensureOnDisk();

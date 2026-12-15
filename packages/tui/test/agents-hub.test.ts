@@ -241,7 +241,73 @@ describe("AgentsHub layout", () => {
 		hub.dispose();
 	});
 
-	test("a settings toggle reaches the same name in every scope", async () => {
+	test("Space on a writable definition changes only that file, never the global ban", async () => {
+		const settings = new TestSettings();
+		const user: HubAgent = {
+			name: "dev",
+			description: "Vault",
+			systemPrompt: "",
+			source: "user",
+			scope: "user",
+			filePath: "/user/dev.md",
+			disabled: false,
+		};
+		const session: HubAgent = {
+			...user,
+			source: "session",
+			scope: "session",
+			filePath: "/session/dev.md",
+			disabled: true,
+			scopeEnabled: false,
+		};
+		const { hub } = await createHub(settings, {
+			loadAgents: async () => [{ ...user }, { ...session }],
+			saveDefinition: async (scope, _draft, original, _pins, operation) => {
+				const target = scope === "user" ? user : session;
+				expect(original?.filePath).toBe(target.filePath);
+				target.scopeEnabled = operation === "enable";
+				target.disabled = !target.scopeEnabled;
+				return target.filePath!;
+			},
+		});
+		hub.requestScope("global");
+		hub.handleInput(" ");
+		await timers.setImmediate();
+		expect(user.disabled).toBe(true);
+		hub.requestScope("session");
+		hub.handleInput(" ");
+		await timers.setImmediate();
+		expect(session.disabled).toBe(false);
+		expect(user.disabled).toBe(true);
+		expect(settings.writes).toEqual([]);
+		hub.dispose();
+	});
+
+	test.each(["keyboard", "native"])("%s clears a global ban without enabling a parked file", async input => {
+		const settings = new TestSettings();
+		settings.lists.set("task.disabledAgents", ["dev", "other"]);
+		const agent: HubAgent = {
+			name: "dev",
+			description: "",
+			systemPrompt: "",
+			source: "project",
+			scope: "project",
+			filePath: "/project/dev.md",
+			disabled: true,
+			globallyDisabled: true,
+			scopeEnabled: false,
+		};
+		const { hub, strip } = await createHub(settings, { loadAgents: async () => [agent] });
+		expect(strip()).toContain("Clear global ban");
+		if (input === "keyboard") hub.handleInput("b");
+		else hub.handleNativeEvent({ type: "action", key: "", act: "clear-ban", mods: [] });
+		expect(settings.lists.get("task.disabledAgents")).toEqual(["other"]);
+		expect(agent.disabled).toBe(true);
+		expect(strip()).not.toContain("Clear global ban");
+		hub.dispose();
+	});
+
+	test("a settings toggle for a fileless definition reaches the same name in every scope", async () => {
 		const settings = new TestSettings();
 		const { hub } = await createHub(settings, {
 			loadAgents: async () => [
@@ -696,7 +762,7 @@ describe("AgentsHub peer panes", () => {
 		hub.dispose();
 	});
 
-	test("a dirty new definition keeps its Save scope while Copy destination stays independent", async () => {
+	test("a dirty new definition keeps its Save scope and has no persisted source to copy", async () => {
 		const { hub } = await createHub(new TestSettings());
 		hub.handleInput("n");
 		const field = (id: string) =>
@@ -711,8 +777,9 @@ describe("AgentsHub peer panes", () => {
 		expect(field("scope")?.disabled).toBeTruthy();
 		hub.handleNativeEvent(prefsAction("edit", "scope"));
 		expect(field("scope")?.control).toMatchObject({ label: "project" });
-		hub.handleNativeEvent(prefsAction("edit", "copy-scope"));
-		expect(field("copy-scope")?.control).toMatchObject({ label: "session" });
+		expect(field("copy")).toBeUndefined();
+		hub.handleInput("c");
+		expect(field("scope")?.control).toMatchObject({ label: "project" });
 		hub.dispose();
 	});
 
@@ -849,6 +916,113 @@ describe("AgentsHub peer panes", () => {
 		hub.dispose();
 	});
 
+	test.each(["bundled", "plugin"])("a %s source can copy into the currently displayed Project scope", async origin => {
+		const source: HubAgent = {
+			name: "base",
+			description: "",
+			systemPrompt: "original",
+			source: origin === "bundled" ? "bundled" : "project",
+			plugin: origin === "plugin",
+			disabled: false,
+		};
+		const agents = [source];
+		const { hub } = await createHub(new TestSettings(), {
+			loadAgents: async () => [...agents],
+			saveDefinition: async (scope, draft) => {
+				const filePath = "/project/base-copy.md";
+				agents.push({
+					...draft,
+					name: "base (copy)",
+					scope,
+					source: scope,
+					filePath,
+					disabled: true,
+					scopeEnabled: false,
+				});
+				return filePath;
+			},
+		});
+		hub.handleInput("c");
+		hub.handleNativeEvent({ type: "activate", key: "", item: "project" });
+		await timers.setImmediate();
+		expect(agents[1]?.scope).toBe("project");
+		expect(hub.navigationSnapshot().create?.definition.name).toBe("base (copy)");
+		hub.dispose();
+	});
+
+	test.each(["keyboard", "native"])("%s copy opens the persisted target's name, Esc keeps it off", async input => {
+		const source: HubAgent = {
+			name: "dev",
+			description: "Development",
+			systemPrompt: "Original",
+			tools: ["read"],
+			source: "project",
+			scope: "project",
+			disabled: false,
+		};
+		const agents = [source];
+		const settings = new TestSettings();
+		const { hub, strip } = await createHub(settings, {
+			loadAgents: async () => [...agents],
+			saveDefinition: async (scope, draft, original, _pins, operation) => {
+				expect(operation).toBe("copy");
+				expect(scope).toBe("session");
+				expect(original).toBe(source);
+				expect(draft.tools).not.toBe(source.tools);
+				const filePath = "/session/agents/dev (copy).md";
+				agents.push({
+					...draft,
+					name: "dev (copy)",
+					source: scope,
+					scope,
+					filePath,
+					disabled: true,
+					scopeEnabled: false,
+				});
+				return filePath;
+			},
+		});
+		expect(strip()).toContain("Copy to another scope");
+		if (input === "keyboard") {
+			hub.handleInput("c");
+			hub.handleInput("\x1b[B");
+			hub.handleInput("\r");
+		} else {
+			hub.handleNativeEvent(prefsAction("edit", "copy"));
+			hub.handleNativeEvent({ type: "activate", key: "", item: "session" });
+		}
+		await timers.setImmediate();
+		expect(hub.scope).toBe("session");
+		expect(strip()).toContain("dev (copy)");
+		expect(hub.blocksMenuHistory).toBe(true);
+		hub.handleInput("-changed");
+		hub.handleInput("\x1b");
+		expect(hub.navigationSnapshot().create?.definition.name).toBe("dev (copy)");
+		expect(agents[1].disabled).toBe(true);
+		expect(source.disabled).toBe(false);
+		expect(settings.writes).toEqual([]);
+		hub.dispose();
+	});
+
+	test("pending and rejected copies keep the same source and do not accept stale navigation", async () => {
+		const write = Promise.withResolvers<string>();
+		const { hub, strip } = await createHub(new TestSettings(), { saveDefinition: () => write.promise });
+		const before = hub.navigationSnapshot();
+		hub.handleInput("c");
+		hub.handleInput("\r");
+		hub.requestScope("session");
+		hub.restoreNavigation(before);
+		hub.handleInput("\x1b");
+		expect(hub.blocksMenuHistory).toBe(true);
+		write.reject(new Error("copy refused"));
+		await timers.setImmediate();
+		expect(strip()).toContain("copy refused");
+		expect(hub.scope).toBe("project");
+		hub.handleInput("\x1b");
+		expect(hub.navigationSnapshot().create?.definition.name).toBe("dev");
+		hub.dispose();
+	});
+
 	test("raw, copy, delete and model child actions are still reachable from the embedded definition", async () => {
 		const agent: HubAgent = {
 			name: "dev",
@@ -871,7 +1045,7 @@ describe("AgentsHub peer panes", () => {
 		expect(strip()).toContain("Definition file contents");
 		hub.handleInput("\x03"); // Cancel the raw editor even in Vim Insert mode.
 		hub.handleInput("c");
-		expect(strip()).toContain("dev-copy");
+		expect(pickerProps(hub).items?.map(item => item.id)).toEqual(["global", "session"]);
 		hub.handleInput("\x1b");
 		hub.handleInput("\x1b[3~");
 		expect(pickerProps(hub).items?.map(item => item.id)).toContain("confirm");
@@ -1137,17 +1311,17 @@ describe("AgentsHub definition editing", () => {
 				destinations = { ...pinned, project: "/project/nested/.omp/agents" };
 				edit(hub, "save");
 			} else {
-				edit(hub, "copy-scope"); // project → session
+				hub.handleInput("\t");
 				const snapshot = hub.navigationSnapshot();
 				destinations = { ...pinned, session: "/sessions/b/agents" };
 				target = (await createHub(new TestSettings(), deps)).hub;
 				target.restoreNavigation(snapshot);
 				edit(target, "copy");
-				target.handleInput("\r");
+				target.handleNativeEvent({ type: "activate", key: "", item: "session" });
 			}
 			expect(await saved.promise).toEqual({
 				scope: flow === "new draft" ? "project" : "session",
-				original: undefined,
+				original: flow === "new draft" ? undefined : expect.objectContaining({ name: "dev", scope: "project" }),
 				destinations: pinned,
 			});
 			await timers.setImmediate();
@@ -1209,8 +1383,7 @@ describe("AgentsHub definition editing", () => {
 		expect(prefsProps(hub).lead).toBe(t("overlays.agents_hub.no_session_dir"));
 		expect(strip()).toContain(t("overlays.agents_hub.no_session_dir").slice(0, 40));
 		const edit = (value: string) => hub.handleNativeEvent({ type: "action", key: "", act: "edit", value, mods: [] });
-		edit("copy-scope");
-		expect(field("copy-scope")?.control).toMatchObject({ label: "user" });
+		expect(field("copy")).toBeUndefined();
 		edit("scope");
 		expect(field("scope")?.control).toMatchObject({ label: "user" });
 		edit("scope");

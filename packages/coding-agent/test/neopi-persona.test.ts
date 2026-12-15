@@ -133,6 +133,211 @@ describe("NeoPi personas", () => {
 			return { ...host(sessionId), cwd, sessionDir };
 		};
 
+		it.each(["repo", "before-move"])(
+			"reserves another conversation’s selection from %s on load and under the lock",
+			async previous => {
+				const cwd = path.join(dir, "repo");
+				const a = scoped("a", { cwd });
+				const b = scoped("b", { cwd: path.join(dir, previous) });
+				const personas = personaFeature();
+				await personas.create("guide", inline("Source"), a);
+				await personas.create("guide (copy)", inline("Original"), b);
+				const load = () => loadPersonaConfigDoc("persona", a.sessionId, undefined, { ...a, scope: "project" });
+				const draft = await load();
+				const source = await loadPersonaConfigDoc("persona", a.sessionId, undefined, { ...a, scope: "global" });
+				const copy = {
+					...source.entries.find(entry => entry.name === "guide")!,
+					name: "guide (copy)",
+					scopedCopy: true as const,
+					originalName: undefined,
+				};
+				draft.entries.push(copy);
+				await personas.use("guide (copy)", b);
+				// A move changes the live cwd before the next turn refreshes the recorded source.
+				const moved = scoped("b", { cwd });
+				expect((await load()).reservedSelections).toContain("guide (copy)");
+				await expect(savePersonaConfigDoc("persona", draft, a, undefined, undefined, "project")).rejects.toThrow(
+					"already selected",
+				);
+				copy.name = "guide (copy) 2";
+				await savePersonaConfigDoc("persona", draft, a, undefined, undefined, "project");
+				const rename = await load();
+				rename.entries[0]!.name = "guide (copy)";
+				await expect(savePersonaConfigDoc("persona", rename, a, undefined, undefined, "project")).rejects.toThrow(
+					"already selected",
+				);
+				expect(await personas.apply(BASE, moved)).toEqual(["Original"]);
+			},
+		);
+
+		it("allows a deliberate Project definition to override an active User persona", async () => {
+			const h = scoped("override", { cwd: path.join(dir, "repo") });
+			const personas = personaFeature();
+			await personas.create("guide", inline("User"), h);
+			await personas.use("guide", h);
+			const doc = await loadPersonaConfigDoc("persona", h.sessionId, undefined, { ...h, scope: "project" });
+			doc.entries.push({
+				name: "guide",
+				content: "Project",
+				mode: "replace",
+				sourceKind: "inline",
+				path: "",
+				literal: "",
+				inheritToTasks: false,
+			});
+			await savePersonaConfigDoc("persona", doc, h, undefined, undefined, "project");
+			expect(await personas.apply(BASE, h)).toEqual(["Project"]);
+		});
+		it.each(["removed", "moved", "same-owner Project", "same-owner User"])(
+			"keeps an unresolved %s selection inactive after c → copy → Esc",
+			async reason => {
+				const previous = scoped("moving", { cwd: path.join(dir, "from") });
+				const userTarget = reason === "same-owner User";
+				const target = userTarget ? "global" : "project";
+				const h = reason.startsWith("same-owner")
+					? scoped("copying", { cwd: path.join(dir, userTarget ? "other" : "from") })
+					: reason === "removed"
+						? previous
+						: scoped("moving", { cwd: path.join(dir, "to") });
+				const personas = personaFeature();
+				await personas.create("guide (copy)", inline("Previous"), { ...previous, scope: target });
+				await personas.use("guide (copy)", previous);
+				if (reason !== "moved") {
+					const store = new PersonaStore(
+						userTarget
+							? path.join(dir, "neopi-persona.json")
+							: path.join(dir, "from", ".omp", "neopi-persona.json"),
+					);
+					await store.write({ ...(await store.read()), personas: {} });
+				}
+				await personas.create("guide", inline("Source"), {
+					...h,
+					sessionId: "author",
+					scope: userTarget ? "project" : "global",
+				});
+				if (reason.startsWith("same-owner")) expect(await personas.apply(BASE, previous)).toBeUndefined();
+				invalidations = 0;
+				entries.length = 0;
+				const theme = await getThemeByName("dark");
+				if (!theme) throw new Error("Missing dark theme");
+				setThemeInstance(theme);
+				let scope: "global" | "project" | "session" = userTarget ? "project" : "global";
+				const load = (at: typeof scope) =>
+					loadPersonaConfigDoc("persona", h.sessionId, undefined, { ...h, scope: at });
+				const source = await load(scope);
+				expect(source.active).toBeUndefined();
+				const renamed = Promise.withResolvers<void>();
+				const overlay = new PersonaConfigOverlayComponent({} as TUI, { variant: "persona" }, source, {
+					loadScope: load,
+					editingScope: () => scope,
+					save: doc => savePersonaConfigDoc("persona", doc, h, undefined, undefined, scope),
+					copyScope: {
+						load,
+						save: (doc, at) => savePersonaConfigDoc("persona", doc, h, undefined, undefined, at),
+						commit: at => {
+							scope = at;
+							renamed.resolve();
+						},
+					},
+					close: () => {},
+					requestRender: () => {},
+				});
+				overlay.handleInput("c");
+				overlay.handleInput("\r");
+				await renamed.promise;
+				overlay.handleInput("\x1b");
+				expect(overlay.navigationSnapshot().context.screen).toBe("detail");
+				expect((await load(target)).entries.map(e => e.name)).toEqual(["guide (copy) 2"]);
+				expect(invalidations).toBe(0);
+				expect(entries).toHaveLength(0);
+				expect(await personas.apply(BASE, h)).toBeUndefined();
+				if (reason.startsWith("same-owner")) expect(await personas.apply(BASE, previous)).toBeUndefined();
+			},
+		);
+
+		it.each([true, false])(
+			"leaves an abandoned selection in another project inactive without reserving its name (recorded: %s)",
+			async recorded => {
+				const h = scoped("new", { cwd: path.join(dir, "repo") });
+				await new PersonaStore(path.join(dir, "neopi-persona.json")).write({
+					schemaVersion: 1,
+					personas: {},
+					sessionPersonas: { old: "guide (copy)" },
+					sessionSources: recorded
+						? { old: { scope: "project", project: path.join(dir, "unrelated") } }
+						: undefined,
+				});
+				const doc = await loadPersonaConfigDoc("persona", h.sessionId, undefined, { ...h, scope: "project" });
+				expect(doc.reservedSelections).not.toContain("guide (copy)");
+				doc.entries.push({
+					name: "guide (copy)",
+					scopedCopy: true,
+					content: "Project",
+					mode: "replace",
+					sourceKind: "inline",
+					path: "",
+					literal: "",
+					inheritToTasks: false,
+				});
+				await savePersonaConfigDoc("persona", doc, h, undefined, undefined, "project");
+				expect(await personaFeature().instructions("guide (copy)", h)).toBe("Project");
+				expect(
+					await personaFeature().apply(BASE, scoped("old", { cwd: path.join(dir, "unrelated") })),
+				).toBeUndefined();
+			},
+		);
+
+		it.each(["copy", "rename"])(
+			"rejects a stale %s matching this session's unresolved raw selection under lock",
+			async action => {
+				const h = scoped("moving", { cwd: path.join(dir, "to") });
+				const personas = personaFeature();
+				await personas.create("source", inline("Source"), { ...h, scope: "project" });
+				const doc = await loadPersonaConfigDoc("persona", h.sessionId, undefined, { ...h, scope: "project" });
+				const previous = scoped("moving", { cwd: path.join(dir, "from") });
+				await personas.create("reserved", inline("Previous"), { ...previous, scope: "project" });
+				await personas.use("reserved", previous);
+				if (action === "copy")
+					doc.entries.push({ ...doc.entries[0]!, originalName: undefined, scopedCopy: true, name: "reserved" });
+				else doc.entries[0]!.name = "reserved";
+				await expect(savePersonaConfigDoc("persona", doc, h, undefined, undefined, "project")).rejects.toThrow(
+					"already selected",
+				);
+				expect(await personas.apply(BASE, h)).toBeUndefined();
+			},
+		);
+
+		it("rejects a stale copy when another editor claims its target name", async () => {
+			const h = scoped("copy", { cwd: path.join(dir, "repo") });
+			const personas = personaFeature();
+			await personas.create("work", inline("User"), h);
+			await personas.use("work", h);
+			const draft = await loadPersonaConfigDoc("persona", h.sessionId, undefined, { ...h, scope: "project" });
+			const source = await loadPersonaConfigDoc("persona", h.sessionId, undefined, { ...h, scope: "global" });
+			draft.entries.push({ ...source.entries[0]!, name: "work (copy)", originalName: undefined });
+			await personas.create("work (copy)", inline("Other editor"), { ...h, scope: "project" });
+			await expect(savePersonaConfigDoc("persona", draft, h, undefined, undefined, "project")).rejects.toThrow(
+				/definitions changed/,
+			);
+			expect(await personas.instructions("work (copy)", h)).toBe("Other editor");
+			expect(await personas.apply(BASE, h)).toEqual(["User"]);
+		});
+
+		it("does not shadow a newly active name while saving a copied persona's rename", async () => {
+			const h = scoped("rename", { cwd: path.join(dir, "repo") });
+			const personas = personaFeature();
+			await personas.create("work", inline("User"), h);
+			await personas.create("work (copy)", inline("Project"), { ...h, scope: "project" });
+			const draft = await loadPersonaConfigDoc("persona", h.sessionId, undefined, { ...h, scope: "project" });
+			draft.entries[0]!.name = "work";
+			await personas.use("work", h);
+			await expect(savePersonaConfigDoc("persona", draft, h, undefined, undefined, "project")).rejects.toThrow(
+				/already selected/,
+			);
+			expect(await personas.instructions("work (copy)", h)).toBe("Project");
+			expect(await personas.apply(BASE, h)).toEqual(["User"]);
+		});
+
 		it("stores each scope in its own file and resolves session > project > global", async () => {
 			const statePath = path.join(dir, "neopi-persona.json");
 			const cwd = path.join(dir, "repo");

@@ -1252,12 +1252,23 @@ export class SessionAdvisors {
 		};
 	}
 
+	/** A parked-only roster keeps the implicit default, but its IDs remain selectable by a role.
+	 * An empty array is the explicit all-files-disabled sentinel, unlike an absent roster. */
+	#usesImplicitDefault(): boolean {
+		return (
+			this.#advisorConfigs === undefined ||
+			(this.#advisorConfigs.length > 0 &&
+				this.#advisorConfigs.every(
+					config => config.parkedCopy && config.enabled === false && !config.suppressImplicitDefault,
+				))
+		);
+	}
+
 	#resolveAdvisorRuntimeDescriptors(emitWarnings: boolean): AdvisorRuntimeDescriptor[] {
-		const legacy = this.#advisorConfigs === undefined;
 		const activation = this.#effectiveActivation();
 		const selected = activation.ids === null ? undefined : new Set(activation.ids);
-		const roster: AdvisorConfig[] =
-			legacy && selected === undefined ? [{ name: "default" }] : (this.#advisorConfigs ?? []);
+		const legacy = selected === undefined && this.#usesImplicitDefault();
+		const roster: AdvisorConfig[] = legacy ? [{ name: "default" }] : (this.#advisorConfigs ?? []);
 		if (selected && emitWarnings) {
 			const visibleIds = new Set(
 				roster
@@ -1275,7 +1286,19 @@ export class SessionAdvisors {
 		const descriptors: AdvisorRuntimeDescriptor[] = [];
 		const usedSlugs = new Set<string>();
 		const sessionKind = this.#host.agentKind?.() ?? "main";
-		for (const config of roster) {
+		// Assign existing seats their stable slugs before any parked copies, regardless of file order.
+		const isActive = (config: AdvisorConfig) =>
+			this.#operatorAdvisors.has(config) ||
+			(selected
+				? config.id !== undefined &&
+					selected.has(config.id) &&
+					advisorVisibleToActivationSet(activation.scope, config.sourceScope)
+				: config.enabled !== false);
+		const inactiveCopy = (config: AdvisorConfig) => !!config.parkedCopy && !isActive(config);
+		const ordered = roster.some(inactiveCopy)
+			? roster.toSorted((a, b) => Number(inactiveCopy(a)) - Number(inactiveCopy(b)))
+			: roster;
+		for (const config of ordered) {
 			if (
 				(config.scope === "main" && sessionKind !== "main") ||
 				(config.scope === "subagent" && sessionKind !== "sub")
@@ -1292,14 +1315,7 @@ export class SessionAdvisors {
 				usedSlugs.add(slug);
 			}
 			const operatorLaunched = this.#operatorAdvisors.has(config);
-			const active =
-				operatorLaunched ||
-				(selected
-					? config.id !== undefined &&
-						selected.has(config.id) &&
-						advisorVisibleToActivationSet(activation.scope, config.sourceScope)
-					: config.enabled !== false);
-			if (!active) {
+			if (!isActive(config)) {
 				this.#advisorStatuses.set(slug, { name: config.name, status: "paused" });
 				continue;
 			}
@@ -3322,14 +3338,12 @@ export class SessionAdvisors {
 		) {
 			throw new Error(`Advisor name "${config.name}" is already in use.`);
 		}
-		if (!this.#advisorConfigs?.length && this.#advisors.length) this.#launcherLegacyConfig = { name: "default" };
-		const existing = this.#advisorConfigs?.length
-			? this.#advisorConfigs
-			: this.#launcherLegacyConfig
-				? [this.#launcherLegacyConfig]
-				: [];
+		const existing = this.#advisorConfigs ?? [];
+		if (this.#advisors.length && this.#usesImplicitDefault() && this.#effectiveActivation().ids === null) {
+			this.#launcherLegacyConfig = { name: "default" };
+			this.#advisorConfigs = [this.#launcherLegacyConfig, ...existing, config];
+		} else this.#advisorConfigs = [...existing, config];
 		this.#operatorAdvisors.set(config, contextCap);
-		this.#advisorConfigs = [...existing, config];
 		this.setAdvisorEnabled(true);
 	}
 

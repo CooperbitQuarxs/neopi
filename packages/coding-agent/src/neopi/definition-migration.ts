@@ -36,6 +36,7 @@ import {
 	sessionPersonaFiles,
 	writeSessionDefinition,
 } from "../session/definition-artifacts";
+import { migrateChains } from "../chains/config";
 import { recoverOrphanedBackups } from "../session/session-listing";
 import { FileSessionStorage } from "../session/session-storage";
 import { writeFileAtomically } from "../utils/atomic-file";
@@ -505,6 +506,13 @@ async function migrateOwners(
 		if (sessionDir) {
 			const root = await readSessionDefinitionDirectory(sessionDir);
 			if (root) await migratePersonas(root, "Session");
+		}
+		// A malformed optional roster must not keep the operator out of NeoPi.
+		try {
+			const chains = await migrateChains(cwd, agent);
+			if (chains) notices.push(chains);
+		} catch (error) {
+			notices.push(`Prompt chain import failed; repair the source and restart: ${String(error)}`);
 		}
 		return notices.length ? `Migrated definitions: ${notices.join("; ")}.` : undefined;
 	});

@@ -5,6 +5,7 @@ import * as path from "node:path";
 import { parseSettingsToml } from "@oh-my-pi/pi-utils/settings-toml";
 import {
 	advisorConfigFilePath,
+	advisorRosterForRuntime,
 	type DiscoveredAdvisors,
 	discoverAdvisorConfigs,
 	loadWatchdogConfigFile,
@@ -30,6 +31,36 @@ describe("WATCHDOG.toml sibling", () => {
 		vi.restoreAllMocks();
 		await fs.rm(root, { recursive: true, force: true });
 	});
+
+	it.each(["WATCHDOG.toml", "WATCHDOG.yml"])(
+		"keeps parked IDs available until explicit activation clears the marker in %s",
+		async filename => {
+			const file = path.join(project, filename);
+			await Bun.write(path.join(agentDir, "WATCHDOG.yml"), "enabled: false\n");
+			await Bun.write(file, "");
+			const doc = await loadWatchdogConfigFile(file);
+			doc.advisors.push({ name: "default (copy)", enabled: false, parkedCopy: true });
+			await saveWatchdogConfigFile(file, doc);
+			const runtime = async () => advisorRosterForRuntime(await discoverAdvisorConfigs(project, agentDir));
+			expect(await runtime()).toMatchObject([{ id: doc.advisors[0]!.id, enabled: false, parkedCopy: true }]);
+			expect((await runtime())?.[0]?.suppressImplicitDefault).not.toBe(true);
+			const renamed = await loadWatchdogConfigFile(file);
+			renamed.advisors[0]!.name = "Reviewer";
+			await saveWatchdogConfigFile(file, renamed);
+			expect(await runtime()).toMatchObject([
+				{ name: "Reviewer", id: doc.advisors[0]!.id, enabled: false, parkedCopy: true },
+			]);
+			const active = await loadWatchdogConfigFile(file);
+			delete active.advisors[0]!.enabled;
+			await saveWatchdogConfigFile(file, active, { advisorField: "enabled" });
+			expect(await runtime()).toMatchObject([{ name: "Reviewer" }]);
+			expect(await Bun.file(file).text()).not.toContain("parkedCopy");
+			const disabled = await loadWatchdogConfigFile(file);
+			disabled.advisors[0]!.enabled = false;
+			await saveWatchdogConfigFile(file, disabled);
+			expect(await runtime()).toMatchObject([{ name: "Reviewer", enabled: false }]);
+		},
+	);
 
 	it("replaces both YAML rosters in the same directory", async () => {
 		await Bun.write(path.join(project, "WATCHDOG.yml"), "advisors:\n  - name: FromYml\n");

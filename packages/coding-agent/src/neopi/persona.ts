@@ -136,6 +136,8 @@ export interface PersonaData {
 	active?: string;
 	/** Scope the selection resolves to; absent when it resolves nowhere. */
 	activeScope?: PersonaDefinitionScope;
+	/** Shared names a newly copied definition must not shadow. */
+	reservedSelections?: string[];
 	warning?: string;
 	/** Canonical store for a scoped draft; null means the store couldn't be authorized. */
 	storeDestination?: string | null;
@@ -148,6 +150,11 @@ export interface PersonaSaveOptions {
 	keepSelection?: boolean;
 	/** Refuse to write if this draft's canonical destination has changed. */
 	storeDestination?: string | null;
+	/** Compare the roster loaded by the editor inside the same lock as the replacement. */
+	expectedDefinitions?: unknown;
+	/** New copies must remain inactive, unlike a deliberate same-name override. */
+	copyNames?: ReadonlySet<string>;
+	beforeWrite?: () => void;
 }
 
 export interface PersonaFeature {
@@ -510,6 +517,7 @@ export function createPersonaFeature(
 			: [...effective.entries()]
 					.sort(([a], [b]) => a.localeCompare(b))
 					.map(([name, { scope, definition }]) => ({ name, definition, scope }));
+
 		return {
 			items: items.map(item => ({
 				...item,
@@ -519,6 +527,9 @@ export function createPersonaFeature(
 			})),
 			active,
 			activeScope,
+			reservedSelections: only
+				? reservedSelections(state, location, only === "project" && sharedProject ? "global" : only, all)
+				: undefined,
 			storeDestination,
 			warning: warnings.get(id),
 		};
@@ -608,6 +619,44 @@ export function createPersonaFeature(
 		if (!name) return undefined;
 		const personas = override?.scope === "global" ? override.personas : await readScope("global", location);
 		return Object.hasOwn(personas, name) ? { scope: "global", definition: personas[name] } : undefined;
+	}
+
+	/** A copy must not bind this conversation’s raw selection or pending redirects, even after a move. */
+	function reservedSelections(
+		state: PersonaState,
+		location: SessionPersonaLocation,
+		scope: PersonaDefinitionScope,
+		layers: readonly Override[],
+		includeCurrent = true,
+	): string[] {
+		const names = new Set<string>();
+		const project = projectRoot(location);
+		for (const [id, name] of Object.entries(state.sessionPersonas)) {
+			if (!includeCurrent && id === location.sessionId) continue;
+			if (scope === "session" && id !== location.sessionId) continue;
+			// sessionSources records the last resolution, not the current cwd after a move.
+			// An unresolved selection can bind again if the copy recreates its recorded owner.
+			const source = state.sessionSources?.[id];
+			const sameOwner =
+				source?.scope === scope && (scope === "global" || (scope === "project" && source.project === project));
+			const reserve = (candidate: string) => {
+				if (
+					id === location.sessionId ||
+					sameOwner ||
+					layers.some(layer => Object.hasOwn(layer.personas, candidate))
+				)
+					names.add(candidate);
+			};
+			reserve(name);
+			for (const redirect of state.redirects?.[id] ?? []) {
+				if (
+					redirect.to &&
+					(id === location.sessionId || redirect.scope === "global" || redirect.project === project)
+				)
+					reserve(redirect.to);
+			}
+		}
+		return [...names];
 	}
 
 	/** This session's redirects judged at `location`: User ones and its live project's. */
@@ -1102,6 +1151,18 @@ export function createPersonaFeature(
 						pinnedAt(state.sessionSources?.[id], host) || belowProjectRedirect(state, host) !== undefined;
 					const previous = await resolveSelection(previousName, host, wasPinned);
 					const before = scope === "global" ? state.personas : await readScope(scope, host);
+					if (options?.expectedDefinitions !== undefined) {
+						if (!Bun.deepEquals(before, options.expectedDefinitions))
+							throw new Error("Persona definitions changed; reopen /persona before saving.");
+						if (options.copyNames?.size || renames.size) {
+							const protectedNames = new Set([...(options.copyNames ?? []), ...renames.values()]);
+							const { order } = await layers(host, { scope, personas: before });
+							for (const name of reservedSelections(state, host, scope, order, keepSelection)) {
+								if (!Object.hasOwn(before, name) && protectedNames.has(name))
+									throw new Error(`Persona '${name}' is already selected; choose another name.`);
+							}
+						}
+					}
 					for (const [name, definition] of Object.entries(personas)) {
 						const stored = before[name];
 						// Keep an unchanged broken file editable, but never accept a new
@@ -1164,6 +1225,7 @@ export function createPersonaFeature(
 					const carryPin = keepSelection && (ownUserRename || (followedUserRename && selection === previousName));
 					if (pinnedDestination !== undefined && (await locate()) !== scope)
 						throw new Error("The Persona store changed; reopen /persona before saving.");
+					options?.beforeWrite?.();
 					if (scope === "global") {
 						redirectSelections(state, id, removed, { scope: "global" });
 						state.personas = personas;

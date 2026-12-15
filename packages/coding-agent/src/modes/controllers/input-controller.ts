@@ -2125,7 +2125,7 @@ export class InputController {
 		let progress: ChainProgress | undefined;
 		let skipped: string | undefined;
 		// Lock before resolving the chain: submit already emptied the buffer, and anything typed
-		// while CHAINS.yml loads or the picker is open would be overwritten. Text typed while
+		// while CHAINS.toml loads or the picker is open would be overwritten. Text typed while
 		// input hooks ran is kept in local history rather than lost. The draft goes back as
 		// displayed so the lock has something to shimmer.
 		if (this.ctx.editor.getText().trim()) {
@@ -2220,8 +2220,17 @@ export class InputController {
 	}
 
 	async #resolveActiveChain(): Promise<ChainConfig | typeof SEND_WITHOUT_CHAIN | undefined> {
-		const { chains, warnings } = await discoverChains(this.ctx.sessionManager.getCwd(), getAgentDir());
-		if (warnings.length > 0) this.ctx.showWarning(`CHAINS.yml: ${warnings.join("; ")}`);
+		const cwd = this.ctx.sessionManager.getCwd();
+		const sessionDir = this.ctx.session.getSessionDefinitionsDir();
+		const current = this.ctx.session.captureSubmissionGuard();
+		const { chains, warnings } = await discoverChains(cwd, getAgentDir(), sessionDir);
+		if (
+			!current() ||
+			cwd !== this.ctx.sessionManager.getCwd() ||
+			sessionDir !== this.ctx.session.getSessionDefinitionsDir()
+		)
+			return undefined;
+		if (warnings.length > 0) this.ctx.showWarning(`CHAINS.toml: ${warnings.join("; ")}`);
 		if (chains.length === 0) {
 			this.ctx.showWarning(translate("overlays.input_controller.no_chains"));
 			return undefined;
@@ -2233,7 +2242,13 @@ export class InputController {
 			...chains.map(chain => ({ value: `chain:${chain.name}`, label: chain.name })),
 			{ value: "without-chain", label: translate("overlays.input_controller.send_without_chain") },
 		]);
-		if (choice === undefined) return undefined;
+		if (
+			choice === undefined ||
+			!current() ||
+			cwd !== this.ctx.sessionManager.getCwd() ||
+			sessionDir !== this.ctx.session.getSessionDefinitionsDir()
+		)
+			return undefined;
 		if (choice === "without-chain") return SEND_WITHOUT_CHAIN;
 		const picked = chains.find(chain => `chain:${chain.name}` === choice);
 		if (picked) cfgChainingActive.set(settings, picked.name);

@@ -106,6 +106,26 @@ export function configCandidatePaths(
 	return { candidates: [...candidates], userPaths };
 }
 
+/** Ordered owner paths, including absent files. Editors and importers must not infer ownership from merged data. */
+export function orderedConfigCandidatePaths(cwd: string, agentDir: string | undefined, filenames: string[]) {
+	const { candidates, userPaths } = configCandidatePaths(cwd, agentDir, filenames);
+	const paths: Omit<ConfigCandidate, "content">[] = [];
+	for (const candidate of candidates) {
+		const parent = path.dirname(candidate);
+		const baseName = path.basename(parent);
+		const isUser = userPaths.has(candidate);
+		const ownerDir = baseName === ".omp" ? path.dirname(parent) : parent;
+		if (!isUser && path.basename(ownerDir).startsWith(".") && baseName !== ".omp") continue;
+		const relative = path.relative(cwd, ownerDir);
+		const depth = relative === "" ? 0 : relative.split(path.sep).filter(Boolean).length;
+		paths.push({ path: candidate, level: isUser ? "user" : "project", depth });
+	}
+	return paths.sort((a, b) => {
+		if (a.level !== b.level) return a.level === "user" ? -1 : 1;
+		return b.depth - a.depth;
+	});
+}
+
 /** Why a config candidate was skipped unread. */
 export type ConfigRejection = { kind: "too_large"; bytes: number } | { kind: "not_regular" };
 
@@ -171,15 +191,8 @@ export async function collectConfigCandidates(
 	filenames: string[],
 	options: CollectConfigOptions = {},
 ): Promise<ConfigCandidate[]> {
-	const { candidates, userPaths } = configCandidatePaths(cwd, agentDir, filenames);
 	const items: ConfigCandidate[] = [];
-	for (const candidate of candidates) {
-		const parent = path.dirname(candidate);
-		const baseName = parent.split(path.sep).pop() ?? "";
-		const isUser = userPaths.has(candidate);
-		const ownerDir = baseName === ".omp" ? path.dirname(parent) : parent;
-		const ownerBaseName = ownerDir.split(path.sep).pop() ?? "";
-		if (!isUser && ownerBaseName.startsWith(".") && baseName !== ".omp") continue;
+	for (const { path: candidate, level, depth } of orderedConfigCandidatePaths(cwd, agentDir, filenames)) {
 		if (options.skip?.(candidate)) continue;
 		try {
 			const read = await readBoundedText(candidate, options.maxBytes);
@@ -188,9 +201,7 @@ export async function collectConfigCandidates(
 				else logger.warn("Skipped config candidate", { path: candidate, ...read.rejected });
 				continue;
 			}
-			const relative = path.relative(cwd, ownerDir);
-			const depth = relative === "" ? 0 : relative.split(path.sep).filter(Boolean).length;
-			items.push({ path: candidate, content: read.content, level: isUser ? "user" : "project", depth });
+			items.push({ path: candidate, content: read.content, level, depth });
 		} catch (err) {
 			if (!isEnoent(err)) {
 				logger.warn("Failed to read config candidate", { path: candidate, error: String(err) });
@@ -198,13 +209,6 @@ export async function collectConfigCandidates(
 			}
 		}
 	}
-
-	// User level first, then project levels sorted by depth descending — ancestor
-	// directories first, the leaf (depth 0) last/most prominent.
-	items.sort((a, b) => {
-		if (a.level !== b.level) return a.level === "user" ? -1 : 1;
-		return b.depth - a.depth;
-	});
 
 	return items;
 }
