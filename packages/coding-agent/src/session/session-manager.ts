@@ -100,6 +100,7 @@ import {
 } from "./session-entries";
 import { writeSessionDefinition } from "./definition-artifacts";
 import { DRAFT_ONLY_SESSION_MARKER } from "./draft-artifacts";
+import { readSessionHeaderIdSync } from "./session-header-id";
 import { type SessionLease, SessionInUseError } from "./session-lease";
 import { currentRuntimeIdentity, type RuntimeIdentity } from "./runtime-identity";
 import {
@@ -1511,26 +1512,70 @@ export class SessionManager {
 	}
 
 	/** Repoint a live writer only after its parent has moved the exact transcript it owns. */
-	relocateTranscript(source: string, destination: string): boolean {
-		if (this.#released || !this.#persist || this.#sessionFile !== source) return false;
-		this.#closeWriterEventually();
-		this.#sessionFile = destination;
-		this.#sessionDir = path.dirname(destination);
-		this.#artifactManager = null;
-		this.#artifactManagerLocalRoot = null;
-		// On platforms with a file-backed gate, the move carried the old locked
-		// inode with it. Release it before opening the gate at the new path.
-		this.#adoptLease(undefined);
-		try {
-			this.#syncLease();
-		} catch (error) {
-			// A process may have opened the destination since the move. Never write through its lease.
-			this.seal();
-			this.#noteDiskFailure(error);
-		}
-		this.#journal.state();
-		this.#publishTranscriptRelocation?.();
-		return true;
+	relocateTranscript(source: string, destination: string): Promise<boolean> {
+		return this.#withAtomicPersistenceLock(async () => {
+			// A title rewrite can be staging a new source file without having
+			// published it yet. Let it (or an atomic batch's rollback) settle
+			// before checking for a split. A sync rewrite can replace the tail.
+			let tail: Promise<void>;
+			do {
+				tail = this.#diskTail;
+				await tail;
+			} while (tail !== this.#diskTail);
+			if (this.#released || !this.#persist || this.#sessionFile !== source) return false;
+
+			const storage = this.#storage;
+			const sourceStat =
+				storage instanceof FileSessionStorage
+					? fs.lstatSync(source, { bigint: true, throwIfNoEntry: false })
+					: undefined;
+			const split =
+				sourceStat?.isFile() && readSessionHeaderIdSync(source) === this.#sessionId ? sourceStat : undefined;
+			const destinationExists = split && storage.existsSync(destination);
+			if (destinationExists && readSessionHeaderIdSync(destination) !== this.#sessionId) return false;
+
+			this.#closeWriterEventually();
+			this.#sessionFile = destination;
+			this.#sessionDir = path.dirname(destination);
+			this.#artifactManager = null;
+			this.#artifactManagerLocalRoot = null;
+			// On platforms with a file-backed gate, the move carried the old locked
+			// inode with it. Release it before opening the gate at the new path.
+			this.#adoptLease(undefined);
+			try {
+				this.#syncLease();
+			} catch (error) {
+				// A process may have opened the destination since the move. Never write through its lease.
+				this.seal();
+				this.#noteDiskFailure(error);
+			}
+			try {
+				if (split && !this.#released && !this.#diskFailure) {
+					// The confirmed size describes the recreated source. Keep that
+					// expectation on an existing destination so normal conflict
+					// recovery can keep foreign entries there before republishing.
+					if (!destinationExists) this.#expectedDiskSize = null;
+					this.#rewriteSynchronously();
+					if (this.#diskFailure) throw this.#diskFailure;
+					if (this.#sessionFile === destination && this.#fileIsCurrent && storage instanceof FileSessionStorage) {
+						try {
+							// The old lease may have moved with the directory.
+							using sourceLease = this.#takeLease(source);
+							if (sourceLease) storage.removeSessionFileIfUnchangedSync(source, split);
+						} catch (error) {
+							logger.warn("Could not remove reconciled subagent transcript", {
+								sessionFile: source,
+								error: String(error),
+							});
+						}
+					}
+				}
+			} finally {
+				this.#journal.state();
+				this.#publishTranscriptRelocation?.();
+			}
+			return true;
+		});
 	}
 
 	async #rebaseMovedTranscripts(

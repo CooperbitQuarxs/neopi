@@ -278,7 +278,14 @@ import {
 import type { SecretObfuscator } from "../secrets/obfuscator";
 import { hasLiveOwnedService } from "../launch/services";
 import { USER_AWAIT_ID } from "../registry/agent-awaits";
-import { type AgentRef, AgentRegistry, type AgentRegistryApi } from "../registry/agent-registry";
+import {
+	type AgentRef,
+	AgentRegistry,
+	type AgentRegistryApi,
+	isInTranscriptTree,
+	type SubagentTranscriptReservation,
+	type SubagentTranscriptSelection,
+} from "../registry/agent-registry";
 import {
 	cycleSubagentThinkingLevel,
 	runSubagentFastCommand,
@@ -776,6 +783,7 @@ interface SessionTransitionTurn {
 	readonly parent: SessionTransitionTurn | undefined;
 	readonly nested: Set<Promise<unknown>>;
 	childTail: Promise<void>;
+	transcriptPlacement?: SubagentTranscriptReservation;
 	released: boolean;
 }
 /**
@@ -9749,7 +9757,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/** Rebind this live writer after its transcript has moved on disk. */
-	relocateTranscript(source: string, destination: string): boolean {
+	relocateTranscript(source: string, destination: string): Promise<boolean> {
 		return this.sessionManager.relocateTranscript(source, destination);
 	}
 
@@ -14918,6 +14926,23 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** Move the active session and artifacts after enforcing mode transition invariants. */
 	async moveSession(newCwd: string, targetSessionDir?: string): Promise<void> {
+		const source = this.sessionFile;
+		if (source) {
+			for (const current of sessionTransitionTurnScope.getStore()?.turns.values() ?? []) {
+				for (let turn: SessionTransitionTurn | undefined = current; turn; turn = turn.parent) {
+					const placement = turn.transcriptPlacement;
+					if (
+						placement &&
+						(isInTranscriptTree(source, placement.parentFile) ||
+							(placement.targetFile && isInTranscriptTree(source, placement.targetFile)))
+					) {
+						throw new Error(
+							"Cannot move this session from a callback that is still switching a transcript it contains.",
+						);
+					}
+				}
+			}
+		}
 		const queued = this.#enterSessionTransition(() => this.moveSession(newCwd, targetSessionDir));
 		if (queued) return queued;
 		using _transition = this.#beginSessionTransition();
@@ -16588,12 +16613,22 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * callers can detect this by comparing `getRecordedCwd()` with `getCwd()`.
 	 * @returns true if switch completed, false if cancelled by hook or cwd change
 	 */
-	switchSession(sessionPath: string, options?: SessionSwitchOptions): Promise<boolean> {
-		return this.#switchSession(sessionPath, options);
+	async switchSession(sessionPath: string, options?: SessionSwitchOptions): Promise<boolean> {
+		// Keep an explicit selection following moves while it waits for its transition turn.
+		const selection = this.sessionManager.watchTranscriptTarget(sessionPath);
+		try {
+			return await this.#switchSession(sessionPath, options, selection);
+		} finally {
+			selection?.release();
+		}
 	}
 
-	async #switchSession(sessionPath: string | undefined, options?: SessionSwitchOptions): Promise<boolean> {
-		const queued = this.#enterSessionTransition(() => this.#switchSession(sessionPath, options));
+	async #switchSession(
+		sessionPath: string | undefined,
+		options?: SessionSwitchOptions,
+		selection?: SubagentTranscriptSelection,
+	): Promise<boolean> {
+		const queued = this.#enterSessionTransition(() => this.#switchSession(sessionPath, options, selection));
 		if (queued) return queued;
 		// A reload targets the current transcript when its turn runs, not when it queued.
 		sessionPath ??= this.sessionFile;
@@ -16610,11 +16645,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// A file another process owns fails before anything is torn down, so the
 		// current session (and any running turn) stays exactly as it was.
 		if (switchingToDifferentSession) this.sessionManager.assertSessionNotInUse(sessionPath);
-		using selectedTranscript = new DisposableStack();
-		const selection = switchingToDifferentSession
-			? this.sessionManager.watchTranscriptTarget(sessionPath)
-			: undefined;
-		if (selection) selectedTranscript.defer(selection.release);
 		// Emit session_before_switch event (can be cancelled)
 		if (this.#extensionRunner?.hasHandlers("session_before_switch")) {
 			const result = (await this.#extensionRunner.emit({
@@ -16647,8 +16677,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						throw error;
 					})
 				: reservation;
+		const selectionMoved =
+			selection?.existed &&
+			placement?.targetFile !== undefined &&
+			placement.targetFile !== path.resolve(sessionPath);
 		if (placement) {
-			transcriptPlacement.defer(placement.release);
+			const turn = sessionTransitionTurnScope.getStore()?.turns.get(this);
+			if (turn) turn.transcriptPlacement = placement;
+			transcriptPlacement.defer(() => {
+				if (turn) turn.transcriptPlacement = undefined;
+				placement.release();
+			});
 			sessionPath = placement.targetFile ?? sessionPath;
 		}
 		const previousSessionState = this.sessionManager.captureState();
@@ -16736,7 +16775,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// switch rolled back via restoreState); re-read it on the next model call either way.
 			this.#sessionInit = undefined;
 			const movedWhileDraining = previousSessionState.sessionFile !== previousSessionFile;
-			await this.sessionManager.setSessionFile(sessionPath, placement, selection?.existed && movedWhileDraining);
+			await this.sessionManager.setSessionFile(
+				sessionPath,
+				placement,
+				selection?.existed && (selectionMoved || movedWhileDraining),
+			);
 			await this.settings.attachSessionFile(this.sessionManager.getSessionFile());
 			this.#bash.markSessionTransition(bashTransition);
 			const newCwd = this.sessionManager.getCwd();

@@ -648,6 +648,7 @@ describe("subagent runs routed into pooled workers", () => {
 		["local", false],
 		["worker", false],
 		["local", true],
+		["worker", true],
 	] as const) {
 		it(
 			`places a ${route} one-shot result beside its transcript after two parent moves${occupied ? " with an occupied destination" : ""}`,
@@ -690,24 +691,32 @@ describe("subagent runs routed into pooled workers", () => {
 					]);
 					const child = registry.get(id)?.session;
 					expect(child).toBeInstanceOf(route === "local" ? AgentSession : RemoteAgentSession);
-					await manager.moveTo(movedCwd, path.join(root, "during"));
-					const duringArtifacts = manager.getArtifactsDir()!;
-					expect(child?.sessionManager.getSessionFile()).toBe(path.join(duringArtifacts, filename));
+					expect(child?.sessionManager.getSessionFile()).toBe(path.join(sourceArtifacts, filename));
+					const duringDirectory = path.join(root, "during");
+					const duringArtifacts = path.join(duringDirectory, path.basename(sourceArtifacts));
 
 					const afterDirectory = path.join(root, "after");
 					const afterArtifacts = path.join(afterDirectory, path.basename(duringArtifacts));
 					const occupiedPath = path.join(afterArtifacts, filename);
 					const occupiedContents = "existing destination transcript";
-					if (occupied) await Bun.write(occupiedPath, occupiedContents);
-					// Start the second move only once teardown has removed the child's registry ref.
+					// Move twice after teardown has removed the child's registry ref, but before
+					// the artifact reservation. Only the exact child transcript stops at B.
 					const reserve = registry.reserveSubagentTranscript.bind(registry);
 					let lateMove: Promise<void> | undefined;
 					const reservation = vi
 						.spyOn(registry, "reserveSubagentTranscript")
-						.mockImplementation((parentId, file) => {
-							if (parentId !== MAIN_AGENT_ID || registry.get(id) || lateMove) return reserve(parentId, file);
-							lateMove = manager.moveTo(cwd, afterDirectory);
-							return lateMove.then(() => reserve(parentId, file));
+						.mockImplementation((parentId, file, targetFile, targetToken) => {
+							if ((parentId === id || parentId === MAIN_AGENT_ID) && !registry.get(id) && !lateMove) {
+								lateMove = (async () => {
+									await manager.moveTo(movedCwd, duringDirectory);
+									expect(manager.getArtifactsDir()).toBe(duringArtifacts);
+									expect(await Bun.file(path.join(duringArtifacts, filename)).text()).toContain(HANG_TASK);
+									if (occupied) await Bun.write(occupiedPath, occupiedContents);
+									await manager.moveTo(cwd, afterDirectory);
+								})();
+								return lateMove.then(() => reserve(parentId, file, targetFile, targetToken));
+							}
+							return reserve(parentId, file, targetFile, targetToken);
 						});
 					try {
 						server.releaseHangs();

@@ -1348,6 +1348,23 @@ export class FileSessionStorage implements SessionStorage {
 		return replaced;
 	}
 
+	/** Remove a redundant transcript only if it is still the copy the caller reconciled. */
+	removeSessionFileIfUnchangedSync(fpath: string, previous: fs.BigIntStats): void {
+		this.#withPublishLock(fpath, () => {
+			const current = fs.lstatSync(fpath, { bigint: true, throwIfNoEntry: false });
+			if (
+				current?.isFile() &&
+				current.dev === previous.dev &&
+				current.ino === previous.ino &&
+				current.size === previous.size &&
+				current.mtimeNs === previous.mtimeNs &&
+				current.ctimeNs === previous.ctimeNs
+			) {
+				fs.unlinkSync(fpath);
+			}
+		});
+	}
+
 	/**
 	 * The lease is an OS lock (abstract socket, named mutex, or `flock` sidecar
 	 * under ~/.omp/run/session-owners), so the kernel drops a dead owner's claim.

@@ -86,7 +86,13 @@ import subagentAsyncPendingTemplate from "../prompts/system/subagent-async-pendi
 import subagentSystemPromptTemplate from "../prompts/system/subagent-system-prompt.md" with { type: "text" };
 import submitReminderTemplate from "../prompts/system/subagent-yield-reminder.md" with { type: "text" };
 import { AgentLifecycleManager, type AgentReviver } from "../registry/agent-lifecycle";
-import { type AgentRef, AgentRegistry, type AgentRegistryApi, MAIN_AGENT_ID } from "../registry/agent-registry";
+import {
+	type AgentRef,
+	AgentRegistry,
+	type AgentRegistryApi,
+	MAIN_AGENT_ID,
+	type SubagentTranscriptSelection,
+} from "../registry/agent-registry";
 import {
 	ensurePersistedRoster,
 	isCurrentSessionRosterRef,
@@ -3251,11 +3257,6 @@ function startRunLifecycle(
 	};
 }
 
-interface TranscriptParent {
-	id: string;
-	file: string;
-}
-
 interface FinalizeRunArgs {
 	monitor: SubagentRunMonitor;
 	done: { exitCode: number; error?: string; aborted?: boolean; abortReason?: string; durationMs: number };
@@ -3289,8 +3290,8 @@ interface FinalizeRunArgs {
 	followUpTurn?: boolean;
 	publishMessageResult?: boolean;
 	sessionFile?: string;
-	/** A closed one-shot transcript travels with its parent after it leaves the registry. */
-	transcriptParent?: TranscriptParent;
+	/** Exact closed one-shot transcript, tracked across moves after unregistering. */
+	transcriptTargetToken?: number;
 	startTime: number;
 	rawOutputOverride?: string;
 }
@@ -3375,18 +3376,14 @@ async function finalizeRunResult(args: FinalizeRunArgs): Promise<SingleResult> {
 	if (artifactsDir && (!args.followUpTurn || hasYield || hasMessageResult)) {
 		using location = new DisposableStack();
 		if (args.sessionFile && artifactsDir === path.dirname(args.sessionFile)) {
-			const parent = args.transcriptParent;
 			const held = await AgentRegistry.global().reserveSubagentTranscript(
-				parent?.id ?? id,
-				parent?.file ?? args.sessionFile,
+				id,
+				args.sessionFile,
+				undefined,
+				args.transcriptTargetToken,
 			);
 			location.defer(held.release);
-			if (!parent) {
-				artifactsDir = path.dirname(held.parentFile);
-			} else if (held.parentFile !== parent.file && !(await Bun.file(args.sessionFile).exists())) {
-				// An artifact merge can preserve an occupied transcript slot at its source.
-				artifactsDir = artifactsDirectoryFor(held.parentFile)!;
-			}
+			artifactsDir = path.dirname(held.targetFile ?? held.parentFile);
 		}
 		const candidatePath = path.join(artifactsDir, `${id}.md`);
 		try {
@@ -5175,16 +5172,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 	}
 	const subtaskSessionFile = options.artifactsDir ? path.join(options.artifactsDir, `${id}.jsonl`) : undefined;
 	let resultFile = subtaskSessionFile;
-	let resultParent = options.keepAlive === false ? launchParent : undefined;
-	const captureResultFile = (file: string): void => {
-		resultFile = file;
-		if (options.keepAlive !== false || !launchParent) return;
-		const parentFile = registry.resolveSubagentParent(launchParent.id, launchParent.file);
-		resultParent =
-			artifactsDirectoryFor(parentFile) === path.dirname(file)
-				? { id: launchParent.id, file: parentFile }
-				: undefined;
-	};
+	let resultTranscript: SubagentTranscriptSelection | undefined;
 
 	const settings = options.settings ?? Settings.isolated();
 	// Prewalk selection is pure settings/agent data; resolve it before the child's
@@ -6317,7 +6305,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			if (session) {
 				monitor.captureSalvage(session);
 				const liveFile = subtaskSessionFile && session.sessionManager?.getSessionFile?.();
-				if (liveFile) captureResultFile(liveFile);
+				if (liveFile) resultFile = liveFile;
 				if (options.keepAlive !== false) {
 					attachIrcWakeTurnMonitor(session, wakeOptions);
 				}
@@ -6333,7 +6321,15 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					cleanupDeadlineAt,
 					onRelease: options.onRelease,
 					root: ownerRoot,
-					onDisposingTranscript: subtaskSessionFile ? captureResultFile : undefined,
+					onDisposingTranscript: subtaskSessionFile
+						? file => {
+								resultFile = file;
+								if (options.keepAlive === false) {
+									// Watch the held child itself before disposal removes its registry ref.
+									resultTranscript = registry.watchTranscriptTarget(file);
+								}
+							}
+						: undefined,
 					onCleanupDeferred: completion => {
 						deferredSessionShutdown = completion;
 						deferCleanup(completion);
@@ -6429,7 +6425,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			parentToolCallId: options.parentToolCallId,
 			detached: options.detached,
 			sessionFile: resultFile,
-			transcriptParent: resultParent,
+			transcriptTargetToken: resultTranscript?.token,
 			startTime,
 		});
 		if (effortPolicyError)
@@ -6445,6 +6441,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 		AgentRegistry.global().setHistory(id, { outputPath: result.outputPath });
 		return result;
 	} finally {
+		resultTranscript?.release();
 		if (releaseIrcWakes && options.deferIrcWakeRelease) options.deferIrcWakeRelease(releaseIrcWakes);
 		else releaseIrcWakes?.();
 		lifecycle?.fallback();

@@ -148,7 +148,7 @@ function movedTranscriptPath(source: string, destination: string, file: string):
 	const relative = from && relativePathWithinNormalizedRoot(from, file);
 	return relative && to ? path.join(to, relative) : undefined;
 }
-function isInTranscriptTree(root: string, file: string): boolean {
+export function isInTranscriptTree(root: string, file: string): boolean {
 	const artifacts = artifactsDirectoryFor(root);
 	return file === root || (artifacts !== null && !!relativePathWithinNormalizedRoot(artifacts, file));
 }
@@ -595,20 +595,26 @@ export class AgentRegistry implements AgentRegistryApi {
 			const overlapping = [...this.#transcriptMoves].find(
 				([root]) => isInTranscriptTree(root, source) || isInTranscriptTree(source, root),
 			);
-			if (!overlapping) break;
-			await overlapping[1].done;
-		}
-		const move = Promise.withResolvers<void>();
-		this.#transcriptMoves.set(source, { done: move.promise });
-		await Promise.all(
-			[...this.#transcriptReservations].flatMap(([done, [file, target]]) =>
+			if (overlapping) {
+				await overlapping[1].done;
+				continue;
+			}
+			const reservations = [...this.#transcriptReservations].flatMap(([done, [file, target]]) =>
 				isInTranscriptTree(source, file) || (target && isInTranscriptTree(source, target)) ? [done] : [],
-			),
-		);
-		return () => {
-			this.#transcriptMoves.delete(source);
-			move.resolve();
-		};
+			);
+			if (reservations.length) {
+				// An active transition may need another reservation in a nested callback.
+				await Promise.all(reservations);
+				continue;
+			}
+			// Publish without yielding after seeing no overlapping moves or reservations.
+			const move = Promise.withResolvers<void>();
+			this.#transcriptMoves.set(source, { done: move.promise });
+			return () => {
+				this.#transcriptMoves.delete(source);
+				move.resolve();
+			};
+		}
 	}
 
 	reserveSubagentTranscript(
