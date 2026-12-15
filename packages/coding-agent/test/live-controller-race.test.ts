@@ -192,6 +192,7 @@ function makeHarness(options?: {
 		settings: Settings.isolated(),
 		sessionId: "live-race-test",
 		sessionManager: {
+			getSessionId: () => "live-race-test",
 			getCwd: () => process.cwd(),
 			allocateArtifactPath: async () => (artifactPath ? { id: "t", path: artifactPath } : {}),
 		},

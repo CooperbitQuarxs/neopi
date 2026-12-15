@@ -42,7 +42,7 @@ import type { NativeToolView, ToolRenderResult } from "./renderer";
 export function isWaitingPollDetails(details: unknown): boolean {
 	const d = details as CoordinationDetails | undefined;
 	if (!d || !Array.isArray(d.jobs) || d.jobs.length === 0) return false;
-	if (d.cancelled?.length) return false;
+	if (d.cancelled?.length || d.status === "idle") return false;
 	return d.jobs.every(job => job?.status === "running");
 }
 /** Coordination details retained by wait and background job operations. */
@@ -158,6 +158,8 @@ export interface AgentActivitySnapshot {
 export interface CoordinationDetails {
 	meta?: OutputMeta;
 	op: CoordinationOp;
+	/** Final wait outcome, independent of the jobs' own running/settled states. */
+	status?: "idle" | "timeout";
 	from?: string;
 	to?: string;
 	receipts?: IrcDeliveryReceipt[];
@@ -270,6 +272,16 @@ function waitRenderCall(_args: object, _options: RenderResultOptions, uiTheme: T
 	return new Text(renderStatusLine({ icon: "pending", title: "Wait" }, uiTheme), 0, 0);
 }
 
+/** Keep the blocker visible even when the wait also carries a frozen job snapshot. */
+function waitOutcome(result: ToolRenderResult<CoordinationDetails>) {
+	switch (result.details?.status) {
+		case "idle":
+			return { title: "Wait · idle", reason: plainText(resultText(result)) };
+		case "timeout":
+			return { title: "Wait · timeout", reason: "" };
+	}
+}
+
 /** Result frame for wait snapshots and the agents roster. */
 function jobsRenderResult(
 	result: {
@@ -309,8 +321,13 @@ function jobsRenderResult(
 		);
 	}
 
+	const outcome = waitOutcome(result);
 	const headerIcon: ToolUIStatus =
-		counts.failed > 0 ? "warning" : counts.running > 0 || agents.length > 0 ? "info" : "success";
+		result.details?.status === "idle" || counts.failed > 0
+			? "warning"
+			: counts.running > 0 || agents.length > 0
+				? "info"
+				: "success";
 	const description =
 		jobs.length === 0
 			? t(agents.length === 1 ? "tools.wait.running_agents.one" : "tools.wait.running_agents.many", {
@@ -333,7 +350,7 @@ function jobsRenderResult(
 		{
 			icon: headerIcon,
 			spinnerFrame: counts.running > 0 || agents.length > 0 ? options.spinnerFrame : undefined,
-			title: description,
+			title: outcome?.title ?? description,
 			meta,
 		},
 		uiTheme,
@@ -476,7 +493,7 @@ function jobsRenderResult(
 		// Running jobs without a drawn tile (no widget, or past the cap) collapse
 		// into one count; the header already carries it while nothing settled.
 		const quietRunning = counts.running - shownWidgetJobs.length;
-		if (quietRunning > 0 && (settledJobs.length > 0 || shownWidgetJobs.length < widgetJobs.length)) {
+		if (quietRunning > 0 && (outcome || settledJobs.length > 0 || shownWidgetJobs.length < widgetJobs.length)) {
 			lines.push(`${indent}${uiTheme.fg("dim", `${quietRunning} still running`)}`);
 		}
 		return lines;
@@ -660,7 +677,12 @@ function jobsRenderResult(
 							uiTheme,
 						);
 
-			const all = compactView && settledJobs.length > 0 ? [] : [header];
+			const all = !outcome && compactView && settledJobs.length > 0 ? [] : [header];
+			if (outcome?.reason) {
+				for (const line of wrapTextWithAnsi(replaceTabs(outcome.reason), Math.max(1, width))) {
+					all.push(uiTheme.fg("warning", line));
+				}
+			}
 			if (aggregateArtifactError) {
 				all.push(uiTheme.fg("warning", formatArtifactErrorNotice(aggregateArtifactError, getLocale())));
 			}
@@ -849,7 +871,8 @@ function describeJobsResult(
 				: t(jobs.length === 1 ? "tools.wait.jobs_settled.one" : "tools.wait.jobs_settled.many", {
 						count: jobs.length,
 					});
-	const head: TspSpan[] = [span(title, "toolTitle strong")];
+	const outcome = waitOutcome(result);
+	const head: TspSpan[] = [span(outcome?.title ?? title, "toolTitle strong")];
 	if (counts.completed > 0) head.push(span(t("tools.wait.done_inline", { count: counts.completed }), "success"));
 	if (counts.failed > 0) head.push(span(t("tools.wait.failed_inline", { count: counts.failed }), "error"));
 	if (counts.cancelled > 0) head.push(span(t("tools.wait.cancelled_inline", { count: counts.cancelled }), "warning"));
@@ -863,6 +886,7 @@ function describeJobsResult(
 	// One frame of tiles: each job's status, title, figure and widget together. The job's output
 	// and errors fill the card of the call that started it (`parksAsBackground`), so no previews.
 	const body: NativeNode[] = [];
+	if (outcome?.reason) body.push(text([span(outcome.reason, "warning")]));
 	if (sorted.length > 0) {
 		body.push(keyed(describeJobTiles(sorted.slice(0, TILES_SHOWN).map(job => jobTile(job, isPartial))), "tiles"));
 	}
@@ -897,7 +921,12 @@ function describeJobsResult(
 	}
 	return {
 		head,
-		tone: counts.failed > 0 ? "warning" : counts.running > 0 || agents.length > 0 ? "info" : "success",
+		tone:
+			result.details?.status === "idle" || counts.failed > 0
+				? "warning"
+				: counts.running > 0 || agents.length > 0
+					? "info"
+					: "success",
 		// The tiles are what a wait shows: clamping the body by lines would cut them.
 		preview: "children",
 		// While it waits, a host's tray already shows these jobs live: the card starts folded.

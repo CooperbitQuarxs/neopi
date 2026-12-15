@@ -238,6 +238,11 @@ function prop(node: TspNode | TspPropNode | undefined, name: string): unknown {
 	return (node?.p as Record<string, unknown> | undefined)?.[name];
 }
 
+/** The first title span carries the heading; a separate span carries provenance. */
+function heading(node: TspNode | undefined): string | undefined {
+	return (prop(node, "head") as readonly TspSpan[] | undefined)?.[0]?.t;
+}
+
 /** The transcript's blocks, in order. */
 function blocks(h: TspHarness): readonly TspNode[] {
 	const transcript = h.find(node => node.p?.role === "omp.transcript");
@@ -351,7 +356,7 @@ describe("spotlight notice", () => {
 		expect(actions).toEqual([{ act: "spotlight", toolCallId: "c1", spotlight: GREP_SAVED, reduced: REDUCED }]);
 		const overlay = harness!.find(node => node.k === "overlay");
 		expect(overlay?.p).toMatchObject({ role: "omp.overlay.spotlight" });
-		expect(prop(overlay, "head")).toContain("⭐ Spotlight · grep ·");
+		expect(heading(overlay)).toContain("⭐ Spotlight · grep ·");
 		expect(harness!.errors).toEqual([]);
 	});
 
@@ -382,7 +387,7 @@ describe("spotlight notice", () => {
 
 		const overlay = h.find(node => node.k === "overlay");
 		expect(overlay?.p).toMatchObject({ role: "omp.overlay.spotlight", size: "lg", modal: true });
-		expect(prop(overlay, "head")).toBe("⭐ Spotlight · read · 1.2K → 600 chars · saved 150 toks");
+		expect(heading(overlay)).toBe("⭐ Spotlight · read · 1.2K → 600 chars · saved 150 toks");
 
 		// The request collapses to the intent on one line; the toggle names the other non-blank parameters.
 		let params = h.find(node => node.p?.role === "omp.spotlight.params");
@@ -616,7 +621,7 @@ describe("spotlight notice", () => {
 		const shown = h.find(node => node.p?.role === "omp.tool.spotlight");
 		expect(shown?.p).toMatchObject({ tone: "muted", actions: { click: "spotlight" } });
 		const overlay = h.find(node => node.k === "overlay");
-		expect(prop(overlay, "head")).toBe(
+		expect(heading(overlay)).toBe(
 			"⭐ Spotlight · held out (the model saw the original) · read · 1.2K → 600 chars · would save 150 toks",
 		);
 		const [code] = within(overlay, "code");

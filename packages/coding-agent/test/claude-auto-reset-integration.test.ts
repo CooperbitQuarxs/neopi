@@ -1,4 +1,5 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
+import * as fs from "node:fs/promises";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import type {
 	ResetCreditAccountStatus,
@@ -378,15 +379,13 @@ describe("Claude saved-reset trigger integration", () => {
 
 	/** Empties the session's pool while the first pending attempt marker is written; returns that lease. */
 	function emptyPoolOnPendingMarker(session: AgentSession): () => SessionRestrictionLease | undefined {
-		const write = Bun.write.bind(Bun);
+		const writeFile = fs.writeFile.bind(fs);
 		let replaced: SessionRestrictionLease | undefined;
-		vi.spyOn(Bun, "write").mockImplementation(async (destination, input) => {
-			// Only the reset lock files are written here, always as text.
-			const written = await write(destination as string, input as string);
+		vi.spyOn(fs, "writeFile").mockImplementation(async (destination, input, options) => {
+			await writeFile(destination, input, options);
 			if (!replaced && typeof input === "string" && input.startsWith("pending:")) {
 				replaced = authStorage.sessions.restrict("anthropic", session.sessionId, []);
 			}
-			return written;
 		});
 		return () => replaced;
 	}

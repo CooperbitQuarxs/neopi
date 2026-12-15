@@ -5,6 +5,7 @@
  * passes through unchanged.
  */
 import { beforeAll, describe, expect, it } from "bun:test";
+import { formatStatusIcon } from "@oh-my-pi/pi-tui/render";
 import { initTheme, theme } from "@oh-my-pi/pi-tui/theme";
 import { prompt } from "@oh-my-pi/pi-utils";
 import taskSummaryTemplate from "../../coding-agent/src/prompts/tools/task-summary.md" with { type: "text" };
@@ -138,6 +139,30 @@ describe("job renderer task-result preview", () => {
 				durationMs: 500,
 			},
 		];
+
+		it.each(["idle", "timeout"] as const)("shows %s instead of a pending wait alongside job tiles", status => {
+			const result = {
+				content: [
+					{ type: "text", text: status === "idle" ? "`Scout` is waiting on you. Answer it first." : "Timeout" },
+				],
+				details: { op: "wait" as const, status, jobs: [jobsData[0]!] },
+			};
+			for (const expanded of [false, true]) {
+				const options = { expanded, isPartial: false };
+				const ansi = Bun.stripANSI(waitToolRenderer.renderResult(result, options, theme).render(120).join("\n"));
+				const native = waitToolRenderer.describeResult(result, options);
+				const tone = status === "timeout" ? "info" : "warning";
+				expect(native?.tone).toBe(tone);
+				expect(ansi).toContain(Bun.stripANSI(formatStatusIcon(tone, theme)));
+				for (const output of [ansi, JSON.stringify(native)]) {
+					expect(output).toContain(`Wait · ${status}`);
+					expect(output).not.toContain("waiting on 1 job");
+					if (status === "idle") expect(output).toContain("`Scout` is waiting on you");
+				}
+				expect(JSON.stringify(native?.body)).toContain("Job1");
+				if (expanded) expect(ansi).toContain("Job1 running");
+			}
+		});
 
 		it("shows all jobs when isPartial is true", () => {
 			const result = {

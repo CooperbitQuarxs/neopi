@@ -342,9 +342,8 @@ export class LiveCommandController {
 
 		const settingsSource = new LiveIngestSettingsSource(
 			LIVE_INGEST_DEFAULTS,
-			undefined,
-			codex !== undefined,
 			this.#ctx.settings,
+			codex !== undefined,
 		);
 		const ingestRef: { current?: LiveIngest } = {};
 		const options: LiveSessionControllerOptions = {
@@ -553,7 +552,7 @@ export class LiveCommandController {
 
 	async #maybeNoticeProtocolLines(session: LiveSessionController): Promise<void> {
 		try {
-			const data = await createLivePersonaFeature(undefined, this.#ctx.settings).data();
+			const data = await createLivePersonaFeature(this.#ctx.settings).data();
 			const active = data.items.find(item => item.active);
 			if (
 				this.#session === session &&

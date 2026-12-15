@@ -55,20 +55,30 @@ Before extension discovery, startup runs a one-time migration in the active agen
 | Command | State file (agent dir) |
 | --- | --- |
 | `/persona` | `neopi-persona.json` in the chosen configuration scope |
-| `/live configure` | `neopi-live-personas.json` (selection: `live.persona` setting) |
+| `/live configure` | `live.personaDefinitions` and `live.persona` in the chosen settings layer |
 | `/loadout` | `neopi-loadout.json` |
 | `/repl`, `/kernel` | none (per TUI session) |
 | `/notice <text>` | current session transcript |
 
-Each store is schema-v1 JSON written atomically with a `.bak` of the previous file. A missing `neopi-*` file falls back to the pre-rename `omomp-*` file.
+Persona and loadout JSON writes are atomic and keep a `.bak` of the previous file. Loadouts still recognize the old file name.
+
+At startup NeoPi imports old Persona stores into the owning User, Project or Session directory and moves shared live personas into User settings. Session imports happen before resume discovery, including `--session-dir`. Project imports run when the project is first opened, including through ACP, `/move` or resume. Missing or unsafe Markdown prompts appear with `repair required:` in `/persona`; replace the marked path with a valid file in the owning scope or switch to inline instructions. Until then, previews, copies that read the file and prompt application cannot use it. Existing definitions win their names; imported collisions receive ` (migrated)` with a number if needed. Quote a numeric clone target to distinguish it from the suffix, e.g. `/persona clone iris (migrated) "2"`. The originals and older archives are not used as ongoing configuration. Back up your agent directory, project configuration and session artifacts before upgrading.
+
+The agent directory records the minimum definition layout in `definition-layout-version`. The release updater, source installer and installed nightly rollback helper require support for the highest layout used by the default profile, named profiles and the selected agent directory, even if the package version is identical. First publication and the final check and binary swap are mutually exclusive. Contenders wait briefly; retry if the other operation outlasts the wait.
+
+Recovery checks both the configuration root and agent directory recorded by the updater and those in use at recovery time. If an interrupted update cannot safely restore the original reader, recovery keeps a verified compatible replacement and moves the journal and original to a `.retained-update-…` directory beside the executable. Launches and forward updates can then continue. Without a verified compatible replacement, recovery stops and preserves the files. Do not bypass the check by manually restoring an older executable.
+
+Before first publication NeoPi checks for active updater locks and pending legacy swaps beside the running executable and `NPI_DEST`, and beside both `npi` and `npi.exe` in `~/.local/bin`, `~/.local/lib/npi-nightly`, `PI_INSTALL_DIR` and `LOCALAPPDATA/omp`. Wait for running updates to finish. Run `npi update` for each interrupted installation before migrating, including installations elsewhere that NeoPi cannot discover. If the Windows executable is missing, use that installation's recovery helper before migrating.
+
+**Do not update from old builds or run old recovery helpers after migration.** They do not honor the layout lock. The scan cannot prevent an old updater from starting afterward.
 
 ### Personas
 
 `/persona` opens a fullscreen editor with the roster on the left and the highlighted definition on the right. Ctrl+S advances through **User → Project → Session**, Ctrl+Shift+S goes back, and Tab moves between the roster and preview without changing scope. The strip isn't a focus stop, and an open or unsaved edit stays in its original scope.
 
-Only definitions owned by the selected scope are listed; use `y`, switch scope, then use `p` to copy a definition. A file-backed definition copied to another scope becomes inline text so the copy keeps its original instructions. Each layer has its own `neopi-persona.json`: the user agent directory, the project's `.omp` directory, or the session's own artifacts directory. Saving a Session persona before the first turn creates its transcript first. Relative file sources resolve in that layer's directory. A session configured not to save a transcript can keep inline Session definitions in memory but has no directory for file sources. A same-name definition resolves Session, then Project, then User.
+Only definitions owned by the selected scope are listed; press `c` to copy one to a different scope. Agents, personas, personalities, live personas, advisors and chains all open the same destination picker. The copy is saved inactive as `Name (copy)` (or `Name (copy) 2`, etc.) before its rename field opens. Esc keeps the independent copy without activating it. A file-backed definition copied to another scope becomes inline text so the copy keeps its original instructions. Each layer has its own `neopi-persona.json`: the user agent directory, the project's `.omp` directory, or the session's own artifacts directory. Saving a Session persona before the first turn creates its transcript first. Relative file sources resolve in that layer's directory. A session configured not to save a transcript can keep inline Session definitions in memory but has no directory for file sources. A same-name definition resolves Session, then Project, then User.
 
-User and Project personas may share a store, including through links to dotfiles. Browsing leaves legacy `omomp-persona.json` files in place. The first shared-store write archives the originals as `.migrated` files (with numeric suffixes when needed), keeps file definitions tied to their original directories, and reports any names where the User version won. A broken legacy file source stays editable and only affects turns that select that persona; NeoPi falls back to the normal prompt with a warning. If a store link is repointed while an editor is open, reopen the editor before saving. Session Persona stores and backups must be regular files in that conversation's own artifacts directory. No scope can read or edit another conversation's private artifacts.
+User and Project personas may share a store, including through links to dotfiles. If a store link is repointed while an editor is open, reopen the editor before saving. Session Persona stores and backups must be regular files in that conversation's own artifacts directory. No scope can read or edit another conversation's private artifacts.
 
 Enter edits, Space selects a persona for the current session (again to turn it off), Delete twice removes the highlighted definition, `s` saves, and Esc closes (confirming unsaved changes). A definition-only save leaves the selection alone; seeing the active name in the editor isn't a new selection. A persona has a mode (replace, prepend, append, or literal-substitute), inline text or a file source, and an inherit-to-tasks flag.
 
@@ -76,7 +86,7 @@ When a User or Project persona is renamed, other sessions resolve their selectio
 A pending Project rename remains pending when the session visits a different project. Deleting a Project persona lets affected selections fall back below Project, or turns them off if there is no fallback; a later Project replacement with the same name does not take over.
 A User fallback follows its definition's new name even if the session applies or makes the rename from a different project.
 
-`/live configure` opens the same editor for the live voice model. The bundled default is read-only; clone it to customize. A new live persona starts from the default instructions. **Codex** is an optional built-in persona with its own prompt, requested model, and voice. The scope strip selects the write target for `live.persona`; definitions remain shared. The same selection appears in `/settings` as **Live Persona**, and Session overrides Project, which overrides User. A selection naming a persona that no longer exists falls back to the default with a warning.
+`/live configure` opens the same editor for the live voice model. The bundled default is read-only; clone it to customize. A new live persona starts from the default instructions. **Codex** is an optional built-in persona with its own prompt, requested model, and voice. The scope strip selects where both the definitions and the selection are saved. Each roster shows its own custom entries alongside the built-ins. The same selection appears in `/settings` as **Live Persona**, and Session overrides Project, which overrides User. A selection naming a persona that no longer exists falls back to the default with a warning.
 
 Choose **Generate live persona** to select a generator model, then reference prompts with Space, then describe the persona and press Enter. The reference pool includes the default live template, all custom live and session personas, and discovered prompt templates. Nothing is selected automatically. Use the default template alone, existing prompts alone, or both. Generation opens the new entry in the existing editor with Name selected. Its instructions and context sources remain editable, and Save & apply persists it without changing any running voice session. Esc cancels generation or returns to the preceding step.
 
@@ -88,6 +98,8 @@ The active persona is selected by name per session. Deleting its definition reve
 ### Agent definitions
 
 `/agents` uses the same scope strip and shortcuts. Create and edit project agents in `.omp/agents`, user agents in the profile's `agents` directory, and Session agents in the top-level conversation's artifacts `agents` directory. Nested tasks discover that conversation's Session definitions, not definitions beside a borrowed artifact directory. Saving a Session agent before the first turn creates the transcript first. In sessions configured not to save a transcript, Session stays visible but can't store agent definitions. A same-name session definition wins over project, then user, then extension and marketplace plugin definitions, then bundled. Lower-priority definitions remain reachable from their own scope.
+
+Space toggles the selected writable file. If `task.disabledAgents` bans the name globally, press `b` on that row to clear the ban without enabling parked files. Bundled and plugin definitions can be copied to any writable scope. Quote names with spaces or spec punctuation in `/spawn`, for example `/spawn "scout (copy)"@slow Inspect the draft`.
 
 Explicitly saved Session agents and personas keep their transcript and definitions even if you clear a resumed draft and quit without sending a turn. A session with saved definitions but no messages appears in `/resume` and is eligible for `--continue`. Removing the last definition can make an otherwise empty session eligible for cleanup when you quit; user files such as notes or Markdown persona sources prevent that cleanup. Session definitions cannot be read or saved through links into another conversation's artifacts, including links to individual definition files. Links to unrelated dotfiles still work.
 
@@ -252,26 +264,27 @@ While a chain runs, the composer is locked: the draft stays visible with every l
 - **Ctrl+C** (`app.interrupt` by default) aborts the chain and puts the typed draft back, nothing sent.
 - A failing step stops the chain, names the failed step in the warning, and leaves the last completed output in the composer, editable and unsent. The progress row clears on send, cancel, or failure.
 
-Chains live in `CHAINS.yml` beside advisors' `WATCHDOG.yml`: `<agent dir>/CHAINS.yml` (global) and the project root's `CHAINS.yml`; a project chain shadows a global chain with the same name. `/chain configure` edits either scope. Each step has a name, a prompt (step instructions; the incoming text is the user message), an optional model (`provider/id`, `provider/id:level`, or `@role`), optional tools (none by default), and three optional keys:
+Chains live in `CHAINS.toml` in the User agent directory, the owning Project directory or the session’s own artifacts. Session shadows Project, which shadows User by exact name. `/chain configure` uses Ctrl+S to switch scopes and Tab to move between panes. Startup imports `CHAINS.yml` or `CHAINS.yaml` only if there is no pre-existing TOML roster and records completion in `CHAINS.toml.imported`, so deleting a chain does not bring it back. Each step has a name, a prompt (step instructions; the incoming text is the user message), an optional model (`provider/id`, `provider/id:level`, or `@role`), optional tools (none by default), and three optional keys:
 
-- **`enabled: false`** turns a step off without deleting it: the chain skips it and runs the remaining steps in their configured order, and the step keeps its prompt, model, and position for when it is turned back on. Steps without the key are on. In `/chain configure`, Space on a step row of the chain screen turns that step on or off; the row shows `[x]` or `[ ]`, and `/chain status` and the configure preview mark it `(off)`. A chain whose steps are all off sends the text unchanged, the same as a chain with no steps.
-- **`context: true`** gives the step the live session transcript (thinking elided, tool calls collapsed) wrapped in `<transcript>`, with the text to rewrite in `<draft>`, so references like "remove mine" resolve against the conversation. Both tags carry a per-run boundary so tag-like text inside them cannot close a block. The transcript keeps only the newest messages that fit after the step prompt, granted tool schemas, framing, and the provider's maximum output are reserved; the output reserve includes provider-added reasoning tokens when enabled. Off by default; the configure screen's "Transcript context" row toggles it.
+- **`enabled = false`** turns a step off without deleting it: the chain skips it and runs the remaining steps in their configured order, and the step keeps its prompt, model, and position for when it is turned back on. Steps without the key are on. In `/chain configure`, Space on a step row of the chain screen turns that step on or off; the row shows `[x]` or `[ ]`, and `/chain status` and the configure preview mark it `(off)`. A chain whose steps are all off sends the text unchanged, the same as a chain with no steps.
+- **`context = true`** gives the step the live session transcript (thinking elided, tool calls collapsed) wrapped in `<transcript>`, with the text to rewrite in `<draft>`, so references like "remove mine" resolve against the conversation. Both tags carry a per-run boundary so tag-like text inside them cannot close a block. The transcript keeps only the newest messages that fit after the step prompt, granted tool schemas, framing, and the provider's maximum output are reserved; the output reserve includes provider-added reasoning tokens when enabled. Off by default; the configure screen's "Transcript context" row toggles it.
 - **`systemPrompt`** replaces the bundled chain system prompt, which tells the model it is rewriting a draft and to output only the rewrite, with no notes about what changed. The step `prompt` is always appended after it. In `/chain configure` the "System prompt" row shows `(bundled default)`, Enter opens the current text, and Backspace on the row resets an override.
 
-```yaml
-chains:
-  - name: decompose
-    description: Vague request to concrete instructions
-    steps:
-      - name: names
-        model: xai-oauth/grok-4.7:low
-        tools: [bash]
-        context: true
-        prompt: |
-          Check the system username with bash and correct any misspelling of it in the text. Output only the text.
-      - name: instructions
-        prompt: |
-          Rewrite the text as clear, numbered instructions for a coding agent. Output only the rewrite.
+```toml
+[[chains]]
+name = "decompose"
+description = "Vague request to concrete instructions"
+
+[[chains.steps]]
+name = "names"
+model = "xai-oauth/grok-4.7:low"
+tools = ["bash"]
+context = true
+prompt = "Check the system username with bash and correct any misspelling of it in the text. Output only the text."
+
+[[chains.steps]]
+name = "instructions"
+prompt = "Rewrite the text as clear, numbered instructions for a coding agent. Output only the rewrite."
 ```
 
 Steps without a model use the **Prose** role (`@prose`), which falls back to the fast `smol` chain when unset; switching that one role in the model menu retargets every such step.

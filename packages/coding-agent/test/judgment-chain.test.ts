@@ -656,6 +656,7 @@ describe("ChainJudge", () => {
 		expect(nativeJudgeRejection(settings, registry)).toBe("typesafe/jev-preview rejected the account (402)");
 		const findSession = {
 			cwd: process.cwd(),
+			isToolActive: (name: string) => name === "grep",
 			hasUI: false,
 			getSessionFile: () => null,
 			getSessionSpawns: () => "*",
@@ -664,7 +665,7 @@ describe("ChainJudge", () => {
 		};
 		expect(isFindEnabled(findSession)).toBe(false);
 		await expect(new FindTool(findSession).execute("x", { query: "renames", grep_keywords: [] })).rejects.toThrow(
-			"find is disabled for this session: judge typesafe/jev-preview rejected the account (402). Use grep.",
+			"find judge unavailable: typesafe/jev-preview rejected the account (402). Use `grep` for lexical search",
 		);
 		expect(typesafeCalls).toHaveBeenCalledTimes(1);
 		expect(online).not.toHaveBeenCalled();

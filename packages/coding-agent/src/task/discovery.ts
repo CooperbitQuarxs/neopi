@@ -42,7 +42,7 @@ const TASK_AGENT_CONFIG_SOURCE = ".omp";
 
 /** Result of agent discovery */
 export interface DiscoveryResult {
-	/** Effective definitions: the first definition of each name in precedence order. */
+	/** Effective definitions: the first locally enabled definition of each name in precedence order. */
 	agents: AgentDefinition[];
 	/** Every loaded file definition in precedence order, including ones hidden by an earlier same-named definition. */
 	candidates?: AgentDefinition[];
@@ -215,6 +215,8 @@ export async function discoverAgents(
 	const candidates = (await Promise.all(orderedDirs.map(loadAgentsFromDir))).flat();
 	const seen = new Set<string>();
 	const loadedAgents = candidates.filter(agent => {
+		// A parked copy remains editable in /agents but must not mask a live namesake in another scope.
+		if (agent.scopeEnabled === false) return false;
 		if (seen.has(agent.name)) return false;
 		seen.add(agent.name);
 		return true;

@@ -131,6 +131,7 @@ for (const scope of ["global", "project"] as const) {
 			if (toml) await Bun.write(tomlPath, "colorBlindMode = false\n");
 			const settings = await Settings.loadIsolated({ cwd, agentDir });
 			const rendered = Promise.withResolvers<void>();
+			let reloaded = false;
 			let selectedPath: string | undefined;
 			const view = new SettingsSelectorComponent(
 				{
@@ -140,7 +141,10 @@ for (const scope of ["global", "project"] as const) {
 					thinkingLevel: undefined,
 					availableThemes: ["dark"],
 					providers: [],
-					requestRender: () => rendered.resolve(),
+					requestRender: () => {
+						// Opening the editor also renders, before the settings are reloaded.
+						if (reloaded) rendered.resolve();
+					},
 				},
 				{
 					onChange: () => {},
@@ -153,6 +157,7 @@ for (const scope of ["global", "project"] as const) {
 							selectedPath.endsWith(".toml") ? "colorBlindMode = true\n" : "colorBlindMode: true\n",
 						);
 						await settings.reloadFromDisk();
+						reloaded = true;
 					},
 				},
 			);

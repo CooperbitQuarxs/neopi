@@ -50,7 +50,7 @@ import {
 import { canSpawnAtDepth, type AgentDefinition } from "../task/types";
 import { resolveBuiltinToolPlan } from "../tools";
 import { normalizeToolNames } from "../tools/builtin-names";
-import { parseCappedSpawnSelector, parseSpawnSpec, type SpawnSpec } from "./spawn-spec";
+import { formatSpawnType, parseCappedSpawnSelector, parseSpawnSpec, type SpawnSpec } from "./spawn-spec";
 
 export { parseSpawnArguments, parseSpawnContextCap } from "./spawn-spec";
 
@@ -100,7 +100,7 @@ async function discoverSpawnTypes(session: AgentSession): Promise<Map<string, Ag
 }
 
 export async function completeSpawnTypes(session: AgentSession, prefix: string) {
-	const match = /^(@?)([\w.-]*)$/.exec(prefix);
+	const match = /^(@?)"?([^"\r\n]*)$/.exec(prefix);
 	if (!match) return null;
 	const agents = await discoverSpawnTypes(session);
 	const rows = [...agents.values()].map(agent => ({ name: agent.name, description: agent.description }));
@@ -108,7 +108,7 @@ export async function completeSpawnTypes(session: AgentSession, prefix: string) 
 	const matches = rows
 		.filter(agent => agent.name.toLowerCase().startsWith(match[2].toLowerCase()))
 		.map(agent => ({
-			value: match[1] + agent.name,
+			value: match[1] + formatSpawnType(agent.name),
 			label: agent.name,
 			description: sanitizeDisplayLine(agent.description),
 			// Enter after `/spawn ` must still open the bare launcher; Tab completes a type.

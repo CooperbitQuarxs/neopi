@@ -12,6 +12,7 @@ import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { buildSessionContextView } from "@oh-my-pi/pi-coding-agent/session/context-view";
 import * as taskDiscovery from "@oh-my-pi/pi-coding-agent/task";
+import { cfgTaskDisabledAgents, cfgTaskSteps } from "@oh-my-pi/pi-coding-agent/task/settings";
 import * as repoContext from "@oh-my-pi/pi-coding-agent/utils/active-repo-context";
 import type { WorkspaceTree } from "@oh-my-pi/pi-coding-agent/workspace-tree";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -216,6 +217,29 @@ describe("task agent roster across session transitions", () => {
 		});
 		try {
 			expect(session.systemPrompt.join("\n")).toContain("startup-private");
+		} finally {
+			await close();
+		}
+	});
+
+	it("rebuilds the inline task example when sequential steps are enabled", async () => {
+		using tempDir = TempDir.createSync("@pi-task-steps-");
+		const { session, close } = await openReloadSession(tempDir, tempDir.path(), {
+			settings: { inlineToolDescriptors: true, "task.steps": false },
+		});
+		try {
+			const single = "Locate the parser entry point and cite its callers.";
+			expect(session.systemPrompt.join("\n")).toContain(single);
+			cfgTaskSteps.override(session.settings, true);
+			await Promise.resolve();
+			await session.runToolRegistryMutation(async () => undefined);
+			const prompt = session.systemPrompt.join("\n");
+			expect(prompt).not.toContain(single);
+			expect(prompt).toContain("Cite its callers with file and line.");
+			cfgTaskDisabledAgents.override(session.settings, ["scout", "task"]);
+			await Promise.resolve();
+			await session.runToolRegistryMutation(async () => undefined);
+			expect(session.systemPrompt.join("\n")).toContain("default is unavailable");
 		} finally {
 			await close();
 		}

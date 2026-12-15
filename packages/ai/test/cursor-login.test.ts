@@ -201,7 +201,7 @@ describe("Cursor session refresh", () => {
 			expect(store.listAuthCredentials("cursor")).toEqual([]);
 			const causes = (await store.listDisabledCredentials("cursor")).map(row => row.cause);
 			expect(causes).toHaveLength(1);
-			expect(causes[0]).toContain("run /login cursor again");
+			expect(causes[0]).toBe("oauth refresh failed: invalid_grant");
 		} finally {
 			auth.close();
 			store.close();
