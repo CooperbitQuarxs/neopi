@@ -897,6 +897,45 @@ describe("single-instance menus", () => {
 		press(component, ESC, ESC);
 	});
 
+	it.each(["selection only", "after definitions"])(
+		"rebinds the open Live roster after a concurrent addition (%s)",
+		async when => {
+			await using tmp = await fs.mkdtempDisposable(path.join(os.tmpdir(), "live-rebind-"));
+			const options = { agentDir: path.join(tmp.path, "agent"), cwd: tmp.path };
+			const settings = await Settings.loadIsolated(options);
+			await createLivePersonaFeature(settings).saveAll("project", { personas: { iris: { instructions: "Iris" } } });
+			const { component, action, waitForFrame } = await openSettingsChildFixture(settings);
+			try {
+				action("page", "providers");
+				action("edit", "live.persona");
+				await waitForFrame("Save & apply");
+				press(component, DOWN, DOWN, " ");
+				if (when === "after definitions") press(component, "\r", "\r", "\x15", "iris2", "\r", ESC);
+				const persist = settings.persistWithReceipt.bind(settings);
+				let writes = 0;
+				settings.persistWithReceipt = async mutate => {
+					if (++writes === (when === "selection only" ? 1 : 2)) {
+						const concurrent = await Settings.loadIsolated(options);
+						await createLivePersonaFeature(concurrent).clone("default", "bob", "project");
+					}
+					return persist(mutate);
+				};
+				press(component, "s");
+				const saved = await waitForFrame("selected in project scope");
+				expect(saved).toContain("bob");
+				// Bob sorts before Iris; the highlight must still be on Iris.
+				press(component, "\r", "\r", "\x15", "fern", "\r", ESC, "s");
+				await waitForFrame("Saved 2 live personas.");
+				const durable = await Settings.loadReadOnly(options);
+				expect(durable.readScopeValue(cfgLivePersonaDefinitions, "project")).toMatchObject({
+					personas: { fern: { instructions: "Iris" }, bob: { instructions: expect.any(String) } },
+				});
+			} finally {
+				component.dispose();
+			}
+		},
+	);
+
 	it("keeps a renamed inherited Live Persona inactive until explicitly selected", async () => {
 		const settings = Settings.isolated();
 		settings.writeScopeValue(

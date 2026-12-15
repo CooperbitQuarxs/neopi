@@ -1819,8 +1819,24 @@ export class SelectorController {
 						selectionScope,
 					);
 					validateTarget();
+					if (scope === "live" && selectionScope !== "session") {
+						await this.ctx.settings.recheckSettingsFiles();
+						validateTarget();
+					}
 					const saved = await load(selectionScope);
 					validateTarget();
+					if (scope === "live") {
+						// A selection write can reconcile a concurrent definition edit.
+						// Bind entries and baseline together; redraw keeps the old row index.
+						const remaining = new Map(saved.entries.map(entry => [entry.name, entry]));
+						const entries = next.entries.map(({ name }) => {
+							const entry = remaining.get(name);
+							if (!entry) throw new Error("Live persona definitions changed; reopen the editor before saving");
+							remaining.delete(name);
+							return entry;
+						});
+						next.entries = entries.concat([...remaining.values()]);
+					}
 					next.active = saved.active;
 					next.inheritSelection = saved.inheritSelection;
 					next.liveDefinitionSnapshot = saved.liveDefinitionSnapshot;

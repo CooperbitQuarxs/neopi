@@ -24,6 +24,7 @@ import {
 	type LivePersonaDefinition,
 	type LivePersonaState,
 	validateCustomName,
+	validatedLivePersonaName,
 	validateLivePersonaState,
 } from "../live/personas";
 import { cfgLivePersona, cfgLivePersonaDefinitions } from "../live/settings";
@@ -87,6 +88,7 @@ interface LiveImport {
 	codex: boolean;
 	defaultIngest: boolean;
 	active?: string;
+	renamed?: Record<string, string>;
 }
 
 function liveDigest(state: LivePersonaState, plan: LiveImport): string {
@@ -170,6 +172,8 @@ function mergeLive(
 			const assigned = assign(name, def);
 			const original = renamed.get(name) ?? name;
 			if (original !== name) {
+				const aliases = (plan.renamed ??= Object.create(null));
+				if (!Object.hasOwn(aliases, original)) aliases[original] = assigned;
 				const file = path.join(agent, LIVE_MIGRATION_FILES[index]!);
 				logger.warn("Renamed invalid legacy live persona", { file, name: original, assigned });
 				notices.push(`${file}: renamed live persona ${JSON.stringify(original)} to ${assigned}`);
@@ -281,6 +285,7 @@ async function migrateOwners(
 								!raw.pending.live.names.every(name => typeof name === "string") ||
 								typeof raw.pending.live.codex !== "boolean" ||
 								typeof raw.pending.live.defaultIngest !== "boolean" ||
+								(raw.pending.live.renamed !== undefined && !isStringRecord(raw.pending.live.renamed)) ||
 								(raw.pending.live.active !== undefined && typeof raw.pending.live.active !== "string"))))))
 		)
 			throw new Error(`Invalid definition migration record: ${journal}`);
@@ -331,18 +336,22 @@ async function migrateOwners(
 				}))
 			)
 				return;
-			const migrate = async () => {
-				// Profiles can share a project, custom transcript directory or a linked
-				// store. Keep each source's assignments beside the actual destination;
-				// a relative key also survives moving an entire profile to RAM.
-				const file = `${destination}.migration.json`;
-				const key = path.relative(path.dirname(destination), source);
+			// A completed receipt is immutable. Avoid contending with an editor
+			// on every startup, but re-read under the owner lock before importing.
+			const file = `${destination}.migration.json`;
+			const key = path.relative(path.dirname(destination), source);
+			const readRecords = async () => {
 				const entry = await fs.lstat(file).catch(error => {
 					if (!isEnoent(error)) throw error;
 				});
 				if (entry && !entry.isFile()) throw new Error(`Unsafe Persona migration record: ${file}`);
 				const records = entry ? await readOptional(file) : {};
 				if (!isRecord(records)) throw new Error(`Invalid Persona migration record: ${file}`);
+				return records;
+			};
+			if ((await readRecords())[key] === true) return;
+			const migrate = async () => {
+				const records = await readRecords();
 				const pending = Object.hasOwn(records, key) ? records[key] : undefined;
 				if (pending === true) return;
 				if (pending !== undefined && !isStringRecord(pending))
@@ -434,8 +443,17 @@ async function migrateOwners(
 					}
 					// Selection is a separate setting. Never publish it before the definitions,
 					// and never replace a newer explicit selection with the legacy default.
-					const active = plan.active;
-					if (active !== undefined && settings.readScopeValue(cfgLivePersona, "global") === undefined) {
+					const selected = settings.readScopeValue(cfgLivePersona, "global");
+					const active =
+						selected === undefined
+							? plan.active
+							: typeof selected === "string" &&
+								  plan.renamed &&
+								  Object.hasOwn(plan.renamed, selected) &&
+								  validatedLivePersonaName(selected, state) !== selected
+								? plan.renamed[selected]
+								: undefined;
+					if (active !== undefined) {
 						const result = await settings.persistWithReceipt(() =>
 							settings.writeScopeValue(cfgLivePersona, active, "global"),
 						);
