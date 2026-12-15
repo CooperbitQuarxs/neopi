@@ -478,7 +478,10 @@ async fn header_only_reply_records_nothing_so_the_resend_meets_the_unread_guard(
 		.expect("observed example row");
 	workspace.write("demo.txt", "hello\n");
 	let demo_tag = workspace.snapshot("demo.txt", "hello\n", Some(&[1]));
-	assert!(patch.contains(&format!("[demo.txt#{demo_tag}]")));
+	assert_eq!(
+		patch,
+		format!("*** Begin Patch\n[demo.txt#{demo_tag}]\nPUT 1.=1:\n+Hello\n*** End Patch")
+	);
 	workspace
 		.apply_raw(patch, &common::DiskWriter::default())
 		.await

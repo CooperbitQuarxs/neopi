@@ -20,8 +20,7 @@ import {
 	resolveJudge,
 	sharedJudgmentCache,
 } from "../../judgment";
-import { render as renderPrompt } from "@oh-my-pi/pi-utils/prompt";
-import { resolvePromptAsset } from "@oh-my-pi/pi-utils/prompt-assets";
+import { renderPromptAsset } from "@oh-my-pi/pi-utils/prompt-assets";
 import findDescription from "../../prompts/tools/find.md" with { type: "text" };
 import { SPOTLIGHT_ENTRY } from "../../spotlight/types";
 import type { ToolSession } from "..";
@@ -92,8 +91,11 @@ export class FindTool implements AgentTool<typeof findSchema, FindToolDetails> {
 	readonly label = "Find";
 	readonly summary = "Semantic grep: find files and line ranges by describing what they do";
 	get description(): string {
-		const { text } = resolvePromptAsset("tools/find.md", findDescription, { cwd: this.session.cwd });
-		return text === findDescription ? text : renderPrompt(text);
+		return renderPromptAsset("tools/find.md", findDescription, { hasGrep: this.#hasGrep }, { cwd: this.session.cwd });
+	}
+
+	get #hasGrep(): boolean {
+		return this.session.isToolActive?.("grep") ?? this.session.getEnabledToolNames?.().includes("grep") ?? false;
 	}
 	readonly parameters = findSchema;
 	readonly strict = true;
@@ -122,10 +124,12 @@ export class FindTool implements AgentTool<typeof findSchema, FindToolDetails> {
 				? undefined
 				: formatPathRelativeToCwd(root.path, cwd, { trailingSlash: root.type === "directory" });
 		const registry = this.session.modelRegistry;
-		if (!registry) throw new ToolError(`find judge unavailable: no model registry. ${LEXICAL_GUIDANCE}`);
+		const hasGrep = this.#hasGrep;
+		const fallback = hasGrep ? ` ${LEXICAL_GUIDANCE}` : "";
+		if (!registry) throw new ToolError(`find judge unavailable: no model registry.${fallback}`);
 		const sessionModel = this.session.getActiveModel?.();
 		const rejected = nativeJudgeRejection(this.session.settings, registry, sessionModel);
-		if (rejected) throw new ToolError(`find judge unavailable: ${rejected}. ${LEXICAL_GUIDANCE}`);
+		if (rejected) throw new ToolError(`find judge unavailable: ${rejected}.${fallback}`);
 		const judgeDeps: JudgeDeps = {
 			settings: this.session.settings,
 			registry,
@@ -170,7 +174,7 @@ export class FindTool implements AgentTool<typeof findSchema, FindToolDetails> {
 		}
 		if (!result) {
 			throw new ToolError(
-				`find timed out after ${formatDuration(FIND_TIMEOUT_MS)} at "${phase}", before any file was judged. Narrow \`path\`. ${LEXICAL_GUIDANCE}`,
+				`find timed out after ${formatDuration(FIND_TIMEOUT_MS)} at "${phase}", before any file was judged. Narrow \`path\`.${fallback}`,
 			);
 		}
 		const elapsedMs = performance.now() - started;
@@ -228,7 +232,7 @@ export class FindTool implements AgentTool<typeof findSchema, FindToolDetails> {
 			out.push(`No verified hits yet for "${query}"${where}. This is not evidence of absence.`);
 		} else if (stats.listed === 0) {
 			out.push(
-				`no eligible files${where || " in the workspace"}: find skips gitignored, hidden, binary and credential files and build/vendor dirs (dist, build, out, target, node_modules, …). grep with \`gitignore: false\` searches them.`,
+				`no eligible files${where || " in the workspace"}: find skips gitignored, hidden, binary and credential files and build/vendor dirs (dist, build, out, target, node_modules, …).${hasGrep ? " grep with `gitignore: false` searches them." : ""}`,
 			);
 		} else if (hits.length === 0) {
 			out.push(`no hits for "${query}"${where} (τ ${threshold.toFixed(2)})`);
@@ -249,7 +253,7 @@ export class FindTool implements AgentTool<typeof findSchema, FindToolDetails> {
 				`partial: ${stats.failed} of ${stats.requests} judge requests failed; unjudged files may still match`,
 			);
 		}
-		if (timeout || coverage === "unavailable") out.push(LEXICAL_GUIDANCE);
+		if (hasGrep && (timeout || coverage === "unavailable")) out.push(LEXICAL_GUIDANCE);
 		if (hits.length > 0) out.push("");
 		for (const hit of hits) {
 			const seen = hit.truncated ? `${hit.linesSeen} lines judged, partial` : `${hit.linesSeen} lines judged`;

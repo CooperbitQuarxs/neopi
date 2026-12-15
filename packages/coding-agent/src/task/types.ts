@@ -85,7 +85,7 @@ const effortField = type('"minimal" | "low" | "medium" | "high" | "xhigh" | "max
 );
 
 /**
- * Validation re-attaches only root keys. Preserve undeclared item selectors
+ * Validation re-attaches only root keys. Preserve undeclared item controls
  * and conflicting work keys for preflight instead of silently dropping them.
  * Other stale item keys are still deleted.
  */
@@ -93,7 +93,7 @@ function keepPreflightKeys<T, I>(item: FluentType<T, I>): FluentType<unknown, I>
 	return item.onUndeclaredKey("ignore").pipe((input: unknown): unknown => {
 		const out: unknown = item(input);
 		if (out instanceof type.errors || !isRecord(out) || !isRecord(input)) return out;
-		for (const key of ["model", "task", "steps"]) {
+		for (const key of ["model", "isolated", "tools", "task", "steps"]) {
 			if (Object.hasOwn(input, key) && !Object.hasOwn(out, key)) out[key] = input[key];
 		}
 		return out;
@@ -144,7 +144,6 @@ export type TaskSchema = typeof taskSchema;
 /** Active task tool parameter schema for the current isolation / batch flags */
 export type TaskToolSchemaInstance = DynamicTaskSchema | BaseType;
 
-const TASK_AGENT_NAME_PATTERN = /^[A-Za-z0-9_-]+$/;
 const taskSchemaCache = new Map<string, BaseType>();
 
 function createTaskSchema(options: {
@@ -161,7 +160,7 @@ function createTaskSchema(options: {
 	const defaultAgent = options.defaultAgent.trim();
 	const item = type.raw({
 		...commonFields,
-		agent: TASK_AGENT_NAME_PATTERN.test(defaultAgent) ? agentField.default(defaultAgent) : agentField,
+		agent: agentField.default(defaultAgent),
 		...(options.steps ? { steps: stepsField } : { task: taskField }),
 		...(options.effortEnabled
 			? { "effort?": options.effortMode === "legacy" ? legacyEffortField : effortField }

@@ -32,6 +32,7 @@ const ctlSchema = type({
 interface CtlDetails {
 	status: "dispatched" | "completed" | "failed";
 	exitCode: number;
+	diagnosticsOnly?: true;
 }
 
 export class CtlTool implements AgentTool<typeof ctlSchema, CtlDetails> {
@@ -80,7 +81,11 @@ export class CtlTool implements AgentTool<typeof ctlSchema, CtlDetails> {
 		if (stdout.length) content.push({ type: "text", text: stdout.join("") });
 		if (stderr.length) content.push({ type: "text", text: stderr.join("") });
 		content.push({ type: "text", text: `ctl: ${status}` });
-		return { content, details: { status, exitCode }, ...(exitCode !== 0 ? { isError: true } : {}) };
+		return {
+			content,
+			details: { status, exitCode, ...(!stdout.length && { diagnosticsOnly: true as const }) },
+			...(exitCode !== 0 ? { isError: true } : {}),
+		};
 	}
 
 	#run(raw: typeof ctlSchema.infer, target: string, signal?: AbortSignal): Promise<number> {

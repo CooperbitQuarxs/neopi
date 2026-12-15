@@ -39,6 +39,28 @@ describe("generic fallback card", () => {
 		expect(output).toContain("ctl: completed");
 	});
 
+	it("keeps stderr-only ctl failures in diagnostics even when the message looks like JSON", async () => {
+		const theme = await getThemeByName("dark");
+		if (!theme) throw new Error("theme unavailable");
+		const renderer = toolRenderers.ctl!;
+		const options = { expanded: true, isPartial: false, json: true };
+		const message = '{"error":"no_caller"}';
+		const result = {
+			isError: true,
+			content: [message, "ctl: failed"].map(text => ({ type: "text", text })),
+			details: { status: "failed", exitCode: 1, diagnosticsOnly: true },
+		};
+		const body = renderer.describeResult?.(result, options, { op: "state" })?.body;
+		expect(body?.at(-1)).toMatchObject({ k: "ansi", p: { text: `${message}\nctl: failed` } });
+		const card = renderer.renderResult(result, options, theme, { op: "state" });
+		expect(
+			card
+				?.render(100)
+				.slice(-2)
+				.map(line => Bun.stripANSI(line).trimEnd()),
+		).toEqual([message, "ctl: failed"]);
+	});
+
 	it("expands past 12 lines — Ctrl+O reveals the whole output", async () => {
 		const theme = await getThemeByName("dark");
 		if (!theme) throw new Error("theme unavailable");

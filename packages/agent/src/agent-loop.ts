@@ -30,6 +30,7 @@ import {
 	type Dialect,
 	encodeInbandToolHistory,
 	mintToolCallId,
+	placeToolExamples,
 	renderInbandToolPrompt,
 	renderToolExamples,
 	wrapInbandToolStream,
@@ -1159,7 +1160,7 @@ export function normalizeTools(tools: AgentContext["tools"], options: NormalizeT
 		const description = t.description ?? "";
 		const normalized = { ...t, parameters, description, ...(examples && { examples }) };
 		const examplesBlock = renderToolExamples(normalized, examples ? undefined : intentField);
-		if (examplesBlock) normalized.description = `${description}\n\n${examplesBlock}`;
+		normalized.description = placeToolExamples(t.name, description, examplesBlock);
 		return normalized;
 	});
 }

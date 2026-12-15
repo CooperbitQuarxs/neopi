@@ -142,6 +142,29 @@ describe("wait", () => {
 		expect(jobs.find(job => job.id === running)).toMatchObject({ status: "running" });
 	});
 
+	test("a completion just before the deadline wins even when the deadline ends coalescing", async () => {
+		vi.useFakeTimers();
+		const manager = new AsyncJobManager({ onJobComplete: () => {} });
+		const first = Promise.withResolvers<string>();
+		const slow = Promise.withResolvers<string>();
+		const done = manager.register("bash", "first", async () => first.promise, { ownerId: "Main" });
+		manager.register("bash", "slow", async () => slow.promise, { ownerId: "Main" });
+		const tool = new WaitTool(session(manager));
+		const waiting = tool.execute("wait-1", {});
+		await flushMicrotasks();
+		vi.advanceTimersByTime(4_900);
+		first.resolve("first done");
+		await flushMicrotasks();
+		vi.advanceTimersByTime(100);
+		const result = await waiting;
+		expect(result.details?.jobs).toContainEqual(expect.objectContaining({ id: done, status: "completed" }));
+		expect(result.details?.status).not.toBe("timeout");
+		expect(report(result)).not.toContain("within 5.0s");
+		expect(result.useless).not.toBe(true);
+		expect(report(await elapse(tool, 5_000))).toContain("within 5.0s");
+		slow.resolve("slow done");
+	});
+
 	test("a single job adds no settle delay", async () => {
 		vi.useFakeTimers();
 		const manager = new AsyncJobManager({ onJobComplete: () => {} });

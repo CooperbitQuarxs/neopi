@@ -1177,8 +1177,10 @@ mod tests {
 		// Empty reveal
 		let msg_empty =
 			unseen_lines_message("src/foo.ts", &[5, 6, 7, 10], "AB12", &UnseenLinesReveal::default());
-		assert!(
-			msg_empty.starts_with("Read `src/foo.ts:5-7,10` in full. Retry with the returned header")
+		assert_eq!(
+			msg_empty,
+			"Read `src/foo.ts:5-7,10` in full. Retry with the returned header and line numbers. \
+			 [src/foo.ts#AB12] never displayed lines 5-7, 10 in full."
 		);
 
 		// Non-empty reveal, not truncated
@@ -1187,10 +1189,12 @@ mod tests {
 			truncated: false,
 		};
 		let msg_reveal = unseen_lines_message("src/foo.ts", &[5], "AB12", &reveal);
-		assert!(
-			msg_reveal.starts_with("Check the rows below. If correct, retry with [src/foo.ts#AB12]")
+		assert_eq!(
+			msg_reveal,
+			"Check the rows below. If correct, retry with [src/foo.ts#AB12] and the same line \
+			 numbers; otherwise re-read the intended range and use its anchors. The original read \
+			 never displayed lines 5.\n  5:let x = 1;"
 		);
-		assert!(msg_reveal.contains("\n  5:let x = 1;"));
 
 		// Truncated reveal
 		let reveal_trunc = UnseenLinesReveal {
@@ -1198,8 +1202,12 @@ mod tests {
 			truncated: true,
 		};
 		let msg_trunc = unseen_lines_message("src/foo.ts", &[5, 6], "AB12", &reveal_trunc);
-		assert!(msg_trunc.starts_with("Read `src/foo.ts:5-6` in full."));
-		assert!(msg_trunc.contains("Partial preview only:\n  5:let x = 1;"));
+		assert_eq!(
+			msg_trunc,
+			"Read `src/foo.ts:5-6` in full. Retry with the returned header and line numbers. \
+			 [src/foo.ts#AB12] never displayed lines 5-6 in full. Partial preview only:\n  5:let x = \
+			 1;"
+		);
 	}
 
 	#[test]

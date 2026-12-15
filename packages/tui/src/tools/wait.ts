@@ -323,7 +323,11 @@ function jobsRenderResult(
 
 	const outcome = waitOutcome(result);
 	const headerIcon: ToolUIStatus =
-		outcome || counts.failed > 0 ? "warning" : counts.running > 0 || agents.length > 0 ? "info" : "success";
+		result.details?.status === "idle" || counts.failed > 0
+			? "warning"
+			: counts.running > 0 || agents.length > 0
+				? "info"
+				: "success";
 	const description =
 		jobs.length === 0
 			? t(agents.length === 1 ? "tools.wait.running_agents.one" : "tools.wait.running_agents.many", {
@@ -917,7 +921,12 @@ function describeJobsResult(
 	}
 	return {
 		head,
-		tone: outcome || counts.failed > 0 ? "warning" : counts.running > 0 || agents.length > 0 ? "info" : "success",
+		tone:
+			result.details?.status === "idle" || counts.failed > 0
+				? "warning"
+				: counts.running > 0 || agents.length > 0
+					? "info"
+					: "success",
 		// The tiles are what a wait shows: clamping the body by lines would cut them.
 		preview: "children",
 		// While it waits, a host's tray already shows these jobs live: the card starts folded.

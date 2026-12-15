@@ -8,6 +8,7 @@ import type { RenderResultOptions, ToolRenderer, ToolRenderResult } from "./rend
 
 interface CtlDetails {
 	status: "dispatched" | "completed" | "failed";
+	diagnosticsOnly?: boolean;
 }
 
 /** stdout, diagnostics and the model-facing status are separate blocks. Only stdout belongs in the JSON viewer. */
@@ -15,7 +16,11 @@ function ctlResult(result: ToolRenderResult<CtlDetails>, options: RenderResultOp
 	const blocks = result.content
 		.filter(block => block.type === "text")
 		.map(block => replaceTabs(sanitizeText(block.text ?? "")));
-	const output = result.details?.status ? (blocks.shift() ?? "") : blocks.join("\n");
+	const output = result.details?.diagnosticsOnly
+		? ""
+		: result.details?.status
+			? (blocks.shift() ?? "")
+			: blocks.join("\n");
 	const extra = result.details?.status ? blocks.join("\n").trimEnd() : "";
 	return { input: { label: "Control", args, options, result: { output, isError: result.isError } }, extra };
 }

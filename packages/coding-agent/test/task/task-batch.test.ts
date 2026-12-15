@@ -15,6 +15,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import { Agent, type AgentTool, normalizeTools, validateAgentToolArguments } from "@oh-my-pi/pi-agent-core";
+import { renderToolInventory } from "@oh-my-pi/pi-ai/dialect";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
@@ -144,7 +145,8 @@ describe("task.batch schema gating", () => {
 					if (!wire) throw new Error("Missing normalized task tool");
 					const traced = injectIntent && Bun.env.PI_NO_INTENT !== "1";
 					expect(wire.description.includes("task(i=")).toBe(traced);
-					expect(wire.description).toContain("<example>");
+					const lead = tool.description.split("\n")[0];
+					expect(wire.description).toStartWith(`${lead}\n<examples>\n<example>\ntask(`);
 					const expected = traced ? { i: expect.any(String), ...example.call } : example.call;
 					expect(wire.examples).toEqual([{ call: expected }]);
 					const metadata = projectSystemPromptToolMetadata(tools, {
@@ -154,6 +156,18 @@ describe("task.batch schema gating", () => {
 					expect(metadata.get(tool.name)?.examples).toEqual(wire.examples);
 					expect(metadata.get(tool.name)?.parameters).toEqual(wire.parameters);
 					expect(metadata.get(tool.name)?.description).not.toContain("<example>");
+					const entry = metadata.get(tool.name);
+					if (!entry?.parameters) throw new Error("Missing inline declaration");
+					const inline = renderToolInventory([
+						{
+							name: tool.name,
+							description: entry.description,
+							parameters: entry.parameters,
+							examples: entry.examples,
+						},
+					]);
+					expect(inline).toContain(`// ${lead}\n// @example\n// task(`);
+					expect(inline.includes("task(i=")).toBe(traced);
 					const docs = toolCatalogDocs(session, tool.name);
 					expect(docs).toContain(JSON.stringify(wire.examples, null, 2));
 					expect(docs).toContain(JSON.stringify(toolWireSchema(wire), null, 2));
@@ -167,6 +181,20 @@ describe("task.batch schema gating", () => {
 		expect(mounted).toContain(JSON.stringify(toolWireSchema(tool), null, 2));
 		cfgTaskDisabledAgents.override(session.settings, ["scout"]);
 		expect(tool.examples[0]).not.toHaveProperty("call.agent");
+	});
+
+	it.each([true, false])("uses the advertised dotted default without an explicit selector (batch=%s)", async batch => {
+		const name = "review.v2";
+		mockDiscovery({ ...taskAgent, name });
+		const tool = await TaskTool.create(createSession({ spawns: name, settings: { "task.batch": batch } }));
+		const call = tool.examples[0]!.call;
+		expect(batch ? parsedBatchExample(call) : call).not.toHaveProperty("agent");
+		expect(tool.description).toContain("Omit `agent` for the default (`review.v2`)");
+		const tasks = getSchemaProperties(tool).tasks;
+		const item = batch && isRecord(tasks) ? tasks.items : toolWireSchema(tool);
+		if (!isRecord(item)) throw new Error("Missing worker schema");
+		expect(item.required).toEqual(["task"]);
+		expect(tool.parameters(call)).toMatchObject(batch ? { tasks: [{ agent: name }] } : { agent: name });
 	});
 
 	it("selects a permitted worker when both Scout and the implicit default are disabled", async () => {
@@ -238,6 +266,38 @@ describe("task.batch schema gating", () => {
 		expect(result.isError).toBe(true);
 		expect(getFirstText(result)).toContain("takes `task` or `steps`, not both");
 	});
+
+	it.each([
+		["isolated", { isolated: true }, "requires task.isolation.enabled"],
+		["tools", { tools: ["probe"] }, "Eval-defined tools are disabled"],
+	] as const)(
+		"refuses disabled %s without launching a worker when solutionSpace is absent",
+		async (key, control, message) => {
+			mockDiscovery();
+			const run = vi.spyOn(executorModule, "runSubprocess").mockResolvedValue(makeResult("Unexpected"));
+			const tool = await TaskTool.create(
+				createSession({
+					settings: {
+						"task.batch": true,
+						"async.enabled": false,
+						"task.isolation.enabled": false,
+						"eval.tools.enabled": false,
+					},
+				}),
+			);
+			expect(getBatchItemProperties(tool)).not.toHaveProperty(key);
+			const args = validateAgentToolArguments(tool as unknown as AgentTool, {
+				type: "toolCall",
+				id: "disabled-control",
+				name: tool.name,
+				arguments: { context: "Shared context", tasks: [{ task: "Edit parser.", ...control }] },
+			});
+			const result = await tool.execute("disabled-control", args as TaskParams);
+			expect(result.isError).toBe(true);
+			expect(getFirstText(result)).toContain(message);
+			expect(run).not.toHaveBeenCalled();
+		},
+	);
 
 	it("strips stale legacy batch effort before replacement-mode preflight when effort is disabled", async () => {
 		mockDiscovery();

@@ -1436,7 +1436,7 @@ describe("control host", () => {
 		const unpublished = new CtlTool(() => "unpublished-session");
 		const failure = await unpublished.execute("unpublished", { op: "state" });
 		expect(failure.isError).toBe(true);
-		expect(failure.details).toEqual({ status: "failed", exitCode: 1 });
+		expect(failure.details).toEqual({ status: "failed", exitCode: 1, diagnosticsOnly: true });
 		expect(failure.content[0]).toMatchObject({ text: expect.stringContaining("no_caller") });
 	});
 

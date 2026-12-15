@@ -5,6 +5,7 @@
  * passes through unchanged.
  */
 import { beforeAll, describe, expect, it } from "bun:test";
+import { formatStatusIcon } from "@oh-my-pi/pi-tui/render";
 import { initTheme, theme } from "@oh-my-pi/pi-tui/theme";
 import { prompt } from "@oh-my-pi/pi-utils";
 import taskSummaryTemplate from "../../coding-agent/src/prompts/tools/task-summary.md" with { type: "text" };
@@ -150,6 +151,9 @@ describe("job renderer task-result preview", () => {
 				const options = { expanded, isPartial: false };
 				const ansi = Bun.stripANSI(waitToolRenderer.renderResult(result, options, theme).render(120).join("\n"));
 				const native = waitToolRenderer.describeResult(result, options);
+				const tone = status === "timeout" ? "info" : "warning";
+				expect(native?.tone).toBe(tone);
+				expect(ansi).toContain(Bun.stripANSI(formatStatusIcon(tone, theme)));
 				for (const output of [ansi, JSON.stringify(native)]) {
 					expect(output).toContain(`Wait · ${status}`);
 					expect(output).not.toContain("waiting on 1 job");

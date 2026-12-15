@@ -617,7 +617,8 @@ export class WaitTool implements AgentTool<typeof waitSchema, WaitDetails> {
 					startedAtMs,
 					settledAtEntry,
 				});
-				if (wake === "timeout") {
+				// The deadline may end coalescing after a job already woke this wait.
+				if (wake === "timeout" && jobs.every(job => job.status === "running")) {
 					// The report is one text block (`buildJobResult`); the timeout line joins it.
 					const report = result.content.find(block => block.type === "text")?.text ?? "";
 					const blocking = this.#blockedOnIdleCaller(messaging, jobs, serviceRunning);

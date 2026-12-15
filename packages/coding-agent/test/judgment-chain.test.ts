@@ -656,6 +656,7 @@ describe("ChainJudge", () => {
 		expect(nativeJudgeRejection(settings, registry)).toBe("typesafe/jev-preview rejected the account (402)");
 		const findSession = {
 			cwd: process.cwd(),
+			isToolActive: (name: string) => name === "grep",
 			hasUI: false,
 			getSessionFile: () => null,
 			getSessionSpawns: () => "*",

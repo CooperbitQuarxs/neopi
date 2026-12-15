@@ -406,6 +406,7 @@ describe("jfind cascade", () => {
 			vi.spyOn(ChainJudge.prototype, "judge").mockRejectedValue(new Error("402 billing account rejected"));
 			const tool = new FindTool({
 				cwd: dir,
+				isToolActive: name => name === "grep",
 				hasUI: false,
 				getSessionFile: () => null,
 				getSessionSpawns: () => "*",
@@ -634,8 +635,10 @@ describe("jfind cascade", () => {
 		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "jfind-scope-"));
 		try {
 			await Bun.write(path.join(dir, "a.ts"), "export const a = 1;\n");
+			let hasGrep = true;
 			const tool = new FindTool({
 				cwd: dir,
+				isToolActive: name => name === "grep" && hasGrep,
 				hasUI: false,
 				getSessionFile: () => null,
 				getSessionSpawns: () => "*",
@@ -649,6 +652,12 @@ describe("jfind cascade", () => {
 			).rejects.toThrow("line-range selectors are not supported");
 			await expect(tool.execute("x", { query: "anything", grep_keywords: [] })).rejects.toThrow(
 				"find judge unavailable: no model registry. Use `grep` for lexical search",
+			);
+			expect(tool.description).toContain("Use `grep` for lexical search");
+			hasGrep = false;
+			expect(tool.description).not.toContain("`grep`");
+			await expect(tool.execute("x", { query: "anything", grep_keywords: [] })).rejects.toThrow(
+				/^find judge unavailable: no model registry\.$/,
 			);
 		} finally {
 			await removeWithRetries(dir);
@@ -690,9 +699,10 @@ describe("jfind cascade", () => {
 		return deadline;
 	}
 
-	function findTool(cwd: string): FindTool {
+	function findTool(cwd: string, hasGrep = true): FindTool {
 		return new FindTool({
 			cwd,
+			isToolActive: name => name === "grep" && hasGrep,
 			hasUI: false,
 			getSessionFile: () => null,
 			getSessionSpawns: () => "*",
@@ -757,14 +767,14 @@ describe("jfind cascade", () => {
 				deadline.abort();
 				throw new Error("request aborted");
 			});
-			const result = await findTool(dir).execute("x", { query: "token refresh", grep_keywords: [] });
+			const result = await findTool(dir, false).execute("x", { query: "token refresh", grep_keywords: [] });
 			expect(result.details?.timeout).toEqual({ verified: 0, passages: 0 });
 			expect(result.details?.lexicalFallback).toEqual([
 				{ rel: "a.ts", line: 1, snippet: "export function refreshToken() { return 1; }" },
 			]);
 			const text = result.content[0]?.type === "text" ? result.content[0].text : "";
 			expect(text).toContain('at "filename ranking 0/1", before any passage was verified');
-			expect(text).toContain("Use `grep` for lexical search");
+			expect(text).not.toContain("`grep`");
 			expect(text).not.toContain("no hits for");
 			expect(text).toContain("unranked literal keyword matches (not semantically judged):");
 		} finally {
