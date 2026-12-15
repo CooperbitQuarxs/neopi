@@ -1,7 +1,6 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { getProjectAgentDir, getSessionsDir, isEnoent, withFileLock } from "@oh-my-pi/pi-utils";
-import { migrateChains } from "../chains/config";
 import { DEFINITION_LAYOUT, DEFINITION_LAYOUT_FILE, definitionLayoutFloor } from "../cli/definition-layout";
 import type { Settings } from "../config/settings";
 import { type LivePersonaState, validateLivePersonaState } from "../live/personas";
@@ -14,6 +13,7 @@ import {
 	sessionPersonaFiles,
 	writeSessionDefinition,
 } from "../session/definition-artifacts";
+import { migrateChains } from "../chains/config";
 import { writeFileAtomically } from "../utils/atomic-file";
 import { isRecord } from "./json-state";
 import { emptyPersonaState, PERSONA_STATE_FILE, type PersonaState, validatePersonaState } from "./persona-state";
@@ -262,8 +262,13 @@ export async function migrateDefinitions(
 			const root = await readSessionDefinitionDirectory(sessionDir);
 			if (root) await migratePersonas(root, "Session");
 		}
-		const chains = await migrateChains(cwd, agent);
-		if (chains) notices.push(chains);
+		// A malformed optional roster must not keep the operator out of NeoPi.
+		try {
+			const chains = await migrateChains(cwd, agent);
+			if (chains) notices.push(chains);
+		} catch (error) {
+			notices.push(`Prompt chain import failed; repair the source and restart: ${String(error)}`);
+		}
 		return notices.length ? `Migrated definitions: ${notices.join("; ")}.` : undefined;
 	});
 }
