@@ -1609,6 +1609,8 @@
 "overlaysModel.personaConfig.noSources" = "none"
 "overlaysModel.personaConfig.none" = "(none)"
 "overlaysModel.personaConfig.notSaved" = "Not saved — {error}"
+"overlaysModel.personaConfig.copyReloaded" = "Copy saved. Reloaded the updated roster."
+"overlaysModel.personaConfig.copyRefreshFailed" = "Copy saved. Could not refresh; reopen the editor instead of copying again. {error}"
 "overlaysModel.personaConfig.noun.livePersona" = "live persona"
 "overlaysModel.personaConfig.noun.livePersonas" = "live personas"
 "overlaysModel.personaConfig.noun.persona" = "persona"

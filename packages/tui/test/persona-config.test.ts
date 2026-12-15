@@ -1320,6 +1320,41 @@ describe.each(["persona", "personality", "live"] as const)("%s copy to another s
 	});
 });
 
+it("does not submit a second Live copy when the saved destination cannot be reloaded", async () => {
+	const finished = Promise.withResolvers<void>();
+	let writes = 0;
+	const h = makeOverlay(
+		{ entries: [entry("work")] },
+		"live",
+		{},
+		{
+			editingScope: () => "global",
+			loadScope: async () => ({ entries: [] }),
+			requestRender: () => {
+				if (writes && !h.overlay.blocksMenuHistory) finished.resolve();
+			},
+			copyScope: {
+				load: async () => {
+					if (writes) throw new Error("unavailable");
+					return { entries: [] };
+				},
+				save: async (_doc, _scope, written) => {
+					writes++;
+					written();
+					throw new Error("refresh failed");
+				},
+				commit: () => {},
+			},
+		},
+	);
+	h.press("c", ENTER);
+	await finished.promise;
+	expect(h.frame()).toContain("Copy saved");
+	h.press("c");
+	expect(h.overlay.blocksMenuHistory).toBe(false);
+	expect(writes).toBe(1);
+});
+
 it.each(["success", "read", "write"] as const)("copies an origin file as inline content (%s)", async outcome => {
 	let scope: SettingsFileScope = "project";
 	const original = entry("work", { content: "", path: "prompt.md", sourceKind: "file" });

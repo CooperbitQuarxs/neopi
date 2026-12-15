@@ -156,7 +156,8 @@ export interface PersonaConfigCallbacks {
 	/** Unlike loadScope, staging a copy never changes the editor's write scope. */
 	copyScope?: {
 		load(scope: SettingsFileScope): Promise<PersonaConfigDoc>;
-		save(doc: PersonaConfigDoc, scope: SettingsFileScope): Promise<string>;
+		/** Signal durability before the host refreshes its definition baseline. */
+		save(doc: PersonaConfigDoc, scope: SettingsFileScope, written: () => void): Promise<string>;
 		commit(scope: SettingsFileScope): void;
 		reservedNames?(): readonly string[];
 	};
@@ -291,6 +292,7 @@ export class PersonaConfigOverlayComponent implements Component {
 	#navigationContext: PersonaNavigationContext = { screen: "list" };
 	#creation: PersonaNavigationContext["creation"];
 	#restoringNavigation = false;
+	#copyNeedsReopen = false;
 	#copyPicker?: CopyScopePicker<{ doc: PersonaConfigDoc; index: number; scope: SettingsFileScope }>;
 	/** Mounted over the current page; never a history page, so open and cancel record no visit. */
 	#author: AuthorGeneration<string> | undefined;
@@ -1167,6 +1169,7 @@ export class PersonaConfigOverlayComponent implements Component {
 
 	#copySource(): PersonaConfigEntry | undefined {
 		if (
+			this.#copyNeedsReopen ||
 			!this.#cb.copyScope ||
 			!this.#cb.loadScope ||
 			this.#cb.returnToSettings ||
@@ -1185,6 +1188,8 @@ export class PersonaConfigOverlayComponent implements Component {
 		if (!host || !from) return;
 		this.#footerNote = undefined;
 		this.#keys.reset();
+		let written = false;
+		let reloaded = false;
 		this.#copyPicker = new CopyScopePicker({
 			targets: copyScopeTargets(from),
 			save: async target => {
@@ -1220,7 +1225,20 @@ export class PersonaConfigOverlayComponent implements Component {
 				occupied.push(...(host.reservedNames?.() ?? []));
 				copy.name = scopeCopyName(source.name, occupied);
 				const index = doc.entries.push(copy) - 1;
-				await host.save(doc, scope);
+				try {
+					await host.save(doc, scope, () => {
+						written = true;
+					});
+				} catch (error) {
+					if (!written) throw error;
+					// The write landed. Rebind by name, not by the old index: reconciliation may have removed another row.
+					const fresh = await host.load(scope);
+					const savedIndex = fresh.entries.findIndex(entry => entry.name === copy.name);
+					if (savedIndex < 0) throw error;
+					reloaded = true;
+					return { doc: fresh, index: savedIndex, scope };
+				}
+				written = true;
 				copy.originalName = copy.name;
 				return { doc, index, scope };
 			},
@@ -1239,6 +1257,7 @@ export class PersonaConfigOverlayComponent implements Component {
 				}
 				this.#entryIndex = index;
 				this.#showNameEditor(index);
+				if (reloaded) this.#flash(t("overlaysModel.personaConfig.copyReloaded"), "success");
 			},
 			cancel: () => {
 				this.#copyPicker = undefined;
@@ -1246,7 +1265,13 @@ export class PersonaConfigOverlayComponent implements Component {
 			},
 			error: error => {
 				this.#copyPicker = undefined;
-				if (!this.#disposed) this.#flash(t("overlaysModel.personaConfig.notSaved", { error: String(error) }));
+				this.#copyNeedsReopen = written;
+				if (!this.#disposed)
+					this.#flash(
+						written
+							? t("overlaysModel.personaConfig.copyRefreshFailed", { error: String(error) })
+							: t("overlaysModel.personaConfig.notSaved", { error: String(error) }),
+					);
 			},
 			requestRender: () => {
 				if (!this.#disposed) this.#cb.requestRender();

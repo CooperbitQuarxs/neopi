@@ -635,8 +635,16 @@ export function createPersonaFeature(
 			if (!includeCurrent && id === location.sessionId) continue;
 			if (scope === "session" && id !== location.sessionId) continue;
 			// sessionSources records the last resolution, not the current cwd after a move.
+			// An unresolved selection can bind again if the copy recreates its recorded owner.
+			const source = state.sessionSources?.[id];
+			const sameOwner =
+				source?.scope === scope && (scope === "global" || (scope === "project" && source.project === project));
 			const reserve = (candidate: string) => {
-				if (id === location.sessionId || layers.some(layer => Object.hasOwn(layer.personas, candidate)))
+				if (
+					id === location.sessionId ||
+					sameOwner ||
+					layers.some(layer => Object.hasOwn(layer.personas, candidate))
+				)
 					names.add(candidate);
 			};
 			reserve(name);

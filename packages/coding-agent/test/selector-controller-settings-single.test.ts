@@ -609,6 +609,68 @@ describe("single-instance menus", () => {
 		},
 	);
 
+	it("reloads the saved Live copy when reconciliation removes an unrelated destination row", async () => {
+		await using tmp = await fs.mkdtempDisposable(path.join(os.tmpdir(), "live-copy-reconcile-"));
+		const options = { agentDir: path.join(tmp.path, "agent"), cwd: tmp.path };
+		const settings = await Settings.loadIsolated(options);
+		cfgSettingsDefaultScope.override(settings, "project");
+		await createLivePersonaFeature(settings).saveAll("global", { personas: { old: { instructions: "Removed" } } });
+		const { ui, mounted, shown } = overlayUi();
+		const done = Promise.withResolvers<void>();
+		const ctx = createInteractiveModeContext({
+			settings,
+			refreshSlashCommandState: async () => {},
+			ui: {
+				...ui,
+				requestRender: () => {
+					const active = shown.at(-1);
+					if (!(active instanceof PersonaConfigOverlayComponent)) return;
+					if (
+						active.navigationSnapshot().context.screen === "name" ||
+						Bun.stripANSI(active.render(130).join("\n")).includes("Not saved")
+					)
+						done.resolve();
+				},
+			},
+		});
+		const controller = new SelectorController(ctx);
+		controller.showPersonaConfigure("live");
+		const editor = await mounted;
+		if (!(editor instanceof PersonaConfigOverlayComponent)) throw new Error("Expected Live editor");
+		try {
+			const persist = settings.persistWithReceipt.bind(settings);
+			settings.persistWithReceipt = async mutate => {
+				const receipt = await persist(mutate);
+				const concurrent = await Settings.loadIsolated(options);
+				const live = createLivePersonaFeature(concurrent);
+				const copy = (await live.data("global")).items.find(item => item.name === "default (copy)");
+				if (!copy) throw new Error("Expected persisted copy before reconciliation");
+				await live.saveAll("global", { personas: { "default (copy)": { instructions: copy.instructions } } });
+				return receipt;
+			};
+			press(editor, "c", "\r");
+			await done.promise;
+			const frame = Bun.stripANSI(editor.render(130).join("\n"));
+			expect(frame).not.toContain("Not saved");
+			expect(frame).toContain("Copy saved");
+			expect(editor.navigationSnapshot()).toMatchObject({
+				scope: "global",
+				context: { screen: "name", entryIndex: 2 },
+				content: { value: "default (copy)" },
+			});
+			press(editor, ESC, ESC);
+			expect(Bun.stripANSI(editor.render(130).join("\n"))).not.toContain("○ old");
+			const durable = await Settings.loadReadOnly(options);
+			expect(
+				(await createLivePersonaFeature(durable).data("global")).items
+					.filter(item => !item.builtin)
+					.map(item => item.name),
+			).toEqual(["default (copy)"]);
+		} finally {
+			editor.dispose();
+		}
+	});
+
 	it("opens Personality from the Model tab as a link and applies only in the pinned scope", async () => {
 		const isolated = Settings.isolated();
 		isolated.writeScopeValue(cfgPersonality, "friendly", "project");

@@ -1609,6 +1609,8 @@
 "overlaysModel.personaConfig.noSources" = "ninguna"
 "overlaysModel.personaConfig.none" = "(ninguno)"
 "overlaysModel.personaConfig.notSaved" = "No se guardó — {error}"
+"overlaysModel.personaConfig.copyReloaded" = "Copia guardada. Se volvió a cargar la lista actualizada."
+"overlaysModel.personaConfig.copyRefreshFailed" = "Copia guardada. No se pudo actualizar; vuelve a abrir el editor en vez de copiar de nuevo. {error}"
 "overlaysModel.personaConfig.noun.livePersona" = "persona de voz en vivo"
 "overlaysModel.personaConfig.noun.livePersonas" = "personas de voz en vivo"
 "overlaysModel.personaConfig.noun.persona" = "persona"

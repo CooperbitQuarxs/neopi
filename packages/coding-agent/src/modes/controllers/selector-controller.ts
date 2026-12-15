@@ -1824,12 +1824,13 @@ export class SelectorController {
 			scope === "live"
 				? loadPersonaConfigDoc(scope, host.sessionId, selection(at))
 				: loadPersonaConfigDoc(scope, host.sessionId, undefined, { ...host, scope: at });
-		const save = async (next: PersonaConfigDoc, at = selectionScope): Promise<string> => {
+		const save = async (next: PersonaConfigDoc, at = selectionScope, written?: () => void): Promise<string> => {
 			validateTarget();
 			if (scope === "live" && at === "session" && this.ctx.settings.sessionSettingsFile)
 				await host.ensureSessionTranscript?.();
 			validateTarget();
 			const message = await savePersonaConfigDoc(scope, next, host, selection(at), validateTarget, at);
+			written?.();
 			validateTarget();
 			if (scope === "live" && at !== "session") {
 				await this.ctx.settings.recheckSettingsFiles();
