@@ -344,7 +344,7 @@ describe("session-addressed IRC", () => {
 		expect(deliver).toHaveBeenCalledTimes(1);
 	});
 
-	it.each(["vacant", "foreign", "rejected"] as const)(
+	it.each(["vacant", "foreign", "rejected", "dangling", "unbound"] as const)(
 		"protects a hot writer at a late rebind (%s)",
 		async scenario => {
 			using temp = TempDir.createSync("irc-late-collision-");
@@ -361,6 +361,10 @@ describe("session-addressed IRC", () => {
 			const backup = temp.join("carried.jsonl");
 			const before = await Bun.file(source).text();
 			const foreign = '{"type":"session","id":"foreign"}\n';
+			const fallback =
+				scenario === "unbound"
+					? vi.spyOn(child, "relocateTranscript").mockRejectedValue(new Error("local rebind failed"))
+					: undefined;
 			const ref = registry.register({
 				id: "Child",
 				kind: "sub",
@@ -370,9 +374,10 @@ describe("session-addressed IRC", () => {
 				session: {
 					sessionManager: child,
 					async relocateTranscript(from: string, to: string, oldRoot?: string) {
-						if (scenario === "rejected") throw new Error("worker handoff failed");
+						if (scenario === "rejected" || scenario === "unbound") throw new Error("worker handoff failed");
 						await fs.rename(to, backup);
-						await Bun.write(to, foreign);
+						if (scenario === "dangling") await fs.symlink(backup + ".missing", to);
+						else await Bun.write(to, foreign);
 						if (scenario === "foreign") await Bun.write(from, foreign);
 						return child.relocateTranscript(from, to, oldRoot);
 					},
@@ -382,6 +387,15 @@ describe("session-addressed IRC", () => {
 			try {
 				await manager.moveTo(temp.path(), temp.join("after"));
 				const target = path.join(manager.getArtifactsDir()!, path.basename(source));
+				if (scenario === "unbound") {
+					expect(fallback).toHaveBeenCalledTimes(1);
+					expect(await Bun.file(target).text()).toBe(before);
+					expect(child.getSessionFile()).toBe(source);
+					expect(ref.sessionFile).toBe(source);
+					expect(selection.getFile()).toBe(source);
+					expect(bus.canSendFromSession(root, ref.id)).toBe(false);
+					return;
+				}
 				child.appendMessage({ role: "user", content: "after refusal", timestamp: 2 });
 				if (scenario === "foreign") {
 					await expect(child.flush()).rejects.toThrow();
@@ -398,7 +412,8 @@ describe("session-addressed IRC", () => {
 				}
 				if (scenario !== "rejected") {
 					expect(await Bun.file(backup).text()).toBe(before);
-					expect(await Bun.file(target).text()).toBe(foreign);
+					if (scenario === "dangling") expect(await fs.readlink(target)).toBe(backup + ".missing");
+					else expect(await Bun.file(target).text()).toBe(foreign);
 				}
 			} finally {
 				selection.release();

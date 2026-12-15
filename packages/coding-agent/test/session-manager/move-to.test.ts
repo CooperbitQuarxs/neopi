@@ -720,6 +720,38 @@ describe("SessionManager.moveTo", () => {
 		}
 	});
 
+	it.each(["new", "resume"] as const)(
+		"persists fresh entries after a late append to a dropped session (%s)",
+		async transition => {
+			const manager = SessionManager.create(cwdA);
+			try {
+				await manager.ensureOnDisk();
+				const removed = manager.getSessionFile()!;
+				await manager.dropSession(removed);
+				manager.appendMessage({ role: "user", content: "late discarded row", timestamp: 1 });
+				if (transition === "new") await manager.newSession();
+				else {
+					const other = SessionManager.create(cwdA);
+					await other.ensureOnDisk();
+					await other.close();
+					await manager.setSessionFile(other.getSessionFile()!, undefined, true);
+				}
+				const fresh = manager.getSessionFile()!;
+				manager.appendMessage(makeAssistantMessage());
+				await manager.flush();
+				expect(fs.existsSync(removed)).toBe(false);
+				expect(fresh).not.toBe(removed);
+				expect(hasAssistantEntry(manager.getEntries())).toBe(true);
+				const entries = await loadEntriesFromFile(fresh);
+				expect(getHeader(entries)?.id).toBe(manager.getSessionId());
+				expect(hasAssistantEntry(entries)).toBe(true);
+				expect(await Bun.file(fresh).text()).not.toContain("late discarded row");
+			} finally {
+				await manager.close();
+			}
+		},
+	);
+
 	it.each(["hot", "cold"] as const)("#1052 never resurrects a deleted session tree (%s writer)", async state => {
 		const storage = new FileSessionStorage();
 		const parent = SessionManager.create(cwdA, undefined, storage);
@@ -736,6 +768,7 @@ describe("SessionManager.moveTo", () => {
 			expect(fs.existsSync(artifacts)).toBe(false);
 			manager.appendMessage({ role: "user", content: "second row", timestamp: 2 });
 			await expect(manager.flush()).rejects.toMatchObject({ code: "ENOENT" });
+			await expect(manager.setSessionFile(file)).rejects.toMatchObject({ code: "ENOENT" });
 			manager.appendMessage({ role: "user", content: "third row", timestamp: 3 });
 			await expect(manager.flush()).rejects.toMatchObject({ code: "ENOENT" });
 			expect(fs.existsSync(file)).toBe(false);

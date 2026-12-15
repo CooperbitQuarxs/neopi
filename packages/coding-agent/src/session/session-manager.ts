@@ -1102,6 +1102,8 @@ export class SessionManager {
 	#lease: SessionLease | undefined;
 	/** Sealed by {@link releaseRetainedEntries}: every later append/title/rewrite is a dropped no-op. */
 	#released = false;
+	/** Unlike terminal release, a deleted journal blocks repair only until the next session. */
+	#deletedJournal: Error | undefined;
 	/** Set by {@link releaseRetainedEntries}: `#entries` was cleared, so `#serializeBody()` is no longer authoritative. */
 	#entriesReleased = false;
 	/** Serializes async disk work (flush/close/atomic rewrite). Appends are synchronous and bypass it. */
@@ -1236,7 +1238,7 @@ export class SessionManager {
 	}
 
 	#clearDiskError(): void {
-		this.#diskFailure = undefined;
+		this.#diskFailure = this.#deletedJournal;
 		this.#diskFailureLogged = false;
 	}
 
@@ -1562,7 +1564,7 @@ export class SessionManager {
 				tail = this.#diskTail;
 				await tail;
 			} while (tail !== this.#diskTail);
-			if (this.#released || !this.#persist || this.#sessionFile !== source) return false;
+			if (this.#released || this.#deletedJournal || !this.#persist || this.#sessionFile !== source) return false;
 			// The carried inode can now be somebody's backup. Retire it even
 			// when a replacement prevents us from adopting the destination.
 			this.#closeWriterEventually();
@@ -1735,7 +1737,8 @@ export class SessionManager {
 							const sameWriter = current?.generation === ref.generation && current.session === session;
 							if (
 								current?.generation === ref.generation &&
-								((current.status === "parked" && !current.session) || (rejected && sameWriter)) &&
+								current.status === "parked" &&
+								!current.session &&
 								current.sessionFile === file &&
 								sessionId &&
 								!this.#storage.existsSync(file) &&
@@ -1747,7 +1750,7 @@ export class SessionManager {
 								sameWriter &&
 								sessionId &&
 								readSessionHeaderIdSync(file, "regular-no-follow") === sessionId &&
-								this.#storage.existsSync(next) &&
+								fs.lstatSync(next, { throwIfNoEntry: false }) &&
 								readSessionHeaderIdSync(next, "regular-no-follow") !== sessionId
 							)
 								placement.collisions.push(file);
@@ -1818,6 +1821,7 @@ export class SessionManager {
 	}
 
 	async #authoritativelyRewriteCurrentStateLocked(operationError: Error): Promise<void> {
+		if (this.#deletedJournal) throw this.#deletedJournal;
 		if (this.#released) {
 			// Terminal seal: repair would reset the disk tail (escaping the
 			// close() serialization) and atomically publish #serializeBody() — after
@@ -2085,7 +2089,7 @@ export class SessionManager {
 	 * concurrent completed entries are durable without recreating a vacated source.
 	 */
 	#rewriteSynchronously(): void {
-		if (this.#released) return;
+		if (this.#released || this.#deletedJournal) return;
 		if (!this.#persist || !this.#shouldHaveSessionFile()) return;
 		let targetPath = this.#liveRelocationWritePath() ?? this.#sessionFile;
 		if (!targetPath) return;
@@ -2277,7 +2281,7 @@ export class SessionManager {
 	}
 
 	#appendToSessionFile(entry: SessionEntry): void {
-		if (this.#released || !this.#persist || !this.#sessionFile) return;
+		if (this.#released || this.#deletedJournal || !this.#persist || !this.#sessionFile) return;
 		if (this.#atomicEntryBatch) {
 			this.#fileIsCurrent = false;
 			this.#rewriteRequired = true;
@@ -2388,8 +2392,8 @@ export class SessionManager {
 				// A deletion must survive subsequent appends and close-time recovery.
 				if (!(this.#agentRegistry ?? AgentRegistry.global()).isTranscriptMoveActive(this.#sessionFile, true)) {
 					this.#closeWriterEventually();
-					this.seal();
-					this.#noteDiskFailure(err);
+					this.#diskEpoch++;
+					this.#deletedJournal = this.#noteDiskFailure(err);
 					return;
 				}
 				this.#expectedDiskSize = null;
@@ -2473,7 +2477,6 @@ export class SessionManager {
 
 	#resetToNewSession(options?: NewSessionOptions, forcedSessionFile?: string): string | undefined {
 		this.#diskTail = Promise.resolve();
-		this.#clearDiskError();
 		this.#expectedDiskSize = null;
 		this.#reconcileSessionDirForFallback();
 		if (options?.sessionDir && this.#persist) {
@@ -2481,6 +2484,8 @@ export class SessionManager {
 			this.#storage.ensureDirSync(this.#sessionDir);
 		}
 		this.#sessionId = mintSessionId();
+		this.#deletedJournal = undefined;
+		this.#clearDiskError();
 		this.#taskSiblingCandidate = undefined;
 		this.#sessionName = undefined;
 		this.#titleSource = undefined;
@@ -2778,6 +2783,7 @@ export class SessionManager {
 	restoreState(snapshot: SessionManagerStateSnapshot): void {
 		this.#closeWriterEventually();
 		this.#diskTail = Promise.resolve();
+		if (snapshot.sessionFile !== this.#sessionFile) this.#deletedJournal = undefined;
 		this.#clearDiskError();
 
 		this.#cwd = snapshot.cwd;
@@ -2897,13 +2903,19 @@ export class SessionManager {
 		options?: { throwIfMissing?: boolean; expectedSessionId?: string; newSession?: NewSessionOptions },
 	): Promise<void> {
 		const resolvedSessionFile = path.resolve(sessionFile);
+		// Taking a lease would itself recreate the deleted directory.
+		if (
+			this.#deletedJournal &&
+			resolvedSessionFile === this.#sessionFile &&
+			!this.#storage.existsSync(resolvedSessionFile)
+		)
+			throw this.#deletedJournal;
 		// Fail closed before touching any state when another process owns the file.
 		const lease = this.#takeLease(resolvedSessionFile);
 		let loaded: SessionLoadResult;
 		let sourceSize: number | null;
 		try {
 			await this.#drainAndCloseWriter();
-			this.#clearDiskError();
 			this.#draftOnlySessionCleanupArmed = false;
 
 			loaded = loadedSession ?? (await loadSessionFile(resolvedSessionFile, this.#storage));
@@ -2940,6 +2952,8 @@ export class SessionManager {
 		this.#sessionClaim?.release?.();
 		this.#sessionClaim = undefined;
 
+		this.#deletedJournal = undefined;
+		this.#clearDiskError();
 		this.#sessionFile = resolvedSessionFile;
 		this.#adoptLease(lease);
 		this.#rememberBreadcrumb(this.#cwd, resolvedSessionFile);
@@ -3063,12 +3077,13 @@ export class SessionManager {
 		const oldSessionFile = this.#sessionFile;
 		const parentSessionId = this.#sessionId;
 		await this.#drainAndCloseWriter();
-		this.#clearDiskError();
 		this.#reconcileSessionDirForFallback();
 
 		const timestamp = nowIso();
 		this.#reservedEntryIds.clear();
 		this.#sessionId = mintSessionId();
+		this.#deletedJournal = undefined;
+		this.#clearDiskError();
 		this.#taskSiblingCandidate = undefined;
 		this.#sessionFile = path.join(this.#sessionDir, `${fileSafeTimestamp(timestamp)}_${this.#sessionId}.jsonl`);
 		this.#syncLease();
@@ -3116,6 +3131,7 @@ export class SessionManager {
 		// A fork may still be filling this session's artifact directory. Relocate
 		// only after that copy settles, or it will write into the abandoned path.
 		await this.#pendingArtifactCopy?.done;
+		if (this.#deletedJournal) throw this.#deletedJournal;
 		const resolvedCwd = path.resolve(newCwd);
 		const resolvedTargetDir = targetSessionDir ? path.resolve(targetSessionDir) : undefined;
 		const managedRoot = resolveManagedSessionRoot(this.#sessionDir, this.#cwd);
