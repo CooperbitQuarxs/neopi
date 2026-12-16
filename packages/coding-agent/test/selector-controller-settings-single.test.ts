@@ -87,11 +87,11 @@ async function openSettingsChildFixture(
 	const component = await overlays.mounted;
 	if (!(component instanceof settingsSelector.SettingsSelectorComponent)) throw new Error("Settings did not open");
 	const frame = () => Bun.stripANSI(component.render(110).join("\n"));
-	const waitForFrame = (text: string) => {
+	const waitForFrame = (text: string | RegExp) => {
 		const ready = Promise.withResolvers<string>();
 		onRender = () => {
 			const current = frame();
-			if (!current.includes(text)) return;
+			if (typeof text === "string" ? !current.includes(text) : !text.test(current)) return;
 			onRender = undefined;
 			ready.resolve(current);
 		};
@@ -117,18 +117,25 @@ function startupStatusLine(leftSegments: StatusLineSegmentId[], rightSegments: S
 	});
 }
 
-/** The draft file once autosave has written a state matching `ready`. */
-async function waitForDraft(
-	draftPath: string,
-	ready: (draft: StatusLineEditorDraft) => boolean,
-): Promise<StatusLineEditorDraft> {
-	const store = new StatusLineDraftStore(draftPath);
-	for (let attempt = 0; attempt < 200; attempt++) {
-		const draft = await store.read();
-		if (draft && ready(draft)) return draft;
-		await Bun.sleep(5);
+/** Arm before the input burst: the controller coalesces snapshots and writes the last one. */
+async function nextDraft(draftPath: string): Promise<StatusLineEditorDraft> {
+	const written = Promise.withResolvers<void>();
+	const write = StatusLineDraftStore.prototype.write;
+	const spy = spyOn(StatusLineDraftStore.prototype, "write").mockImplementation(
+		function (this: StatusLineDraftStore, draft) {
+			const writing = write.call(this, draft);
+			if (this.path === draftPath) written.resolve(writing);
+			return writing;
+		},
+	);
+	try {
+		await written.promise;
+	} finally {
+		spy.mockRestore();
 	}
-	throw new Error(`No matching status-line draft at ${draftPath}`);
+	const draft = await new StatusLineDraftStore(draftPath).read();
+	if (!draft) throw new Error(`Missing status-line draft after write at ${draftPath}`);
+	return draft;
 }
 
 /** The overlay members of `ui` the single-instance guard reads and drives. */
@@ -238,8 +245,10 @@ describe("single-instance menus", () => {
 			expect(shown[0]).toBeInstanceOf(StatusLineConfigOverlayComponent);
 			controller.showStatusLineConfigure();
 			expect(shown).toHaveLength(1);
+			const saved = nextDraft(statusLineDraftPath(getAgentDir()));
 			press(shown[0]!, "\r", DOWN);
-			const beforeMove = await waitForDraft(statusLineDraftPath(getAgentDir()), saved => saved.selected === "model");
+			const beforeMove = await saved;
+			expect(beforeMove.selected).toBe("model");
 			// Disabled catalog widgets retain positions too; cross the actual left-side boundary.
 			press(shown[0]!, ...Array.from({ length: beforeMove.left.length }, () => "\x1b[C"));
 			expect(syncComposerShape).toHaveBeenLastCalledWith("box");
@@ -297,8 +306,10 @@ describe("single-instance menus", () => {
 			const warning = spyOn(logger, "warn").mockImplementation(() => {});
 			try {
 				controller.showStatusLineConfigure();
+				const saved = nextDraft(statusLineDraftPath(dir));
 				press(shown[0]!, "\r", DOWN);
-				const beforeMove = await waitForDraft(statusLineDraftPath(dir), saved => saved.selected === "model");
+				const beforeMove = await saved;
+				expect(beforeMove.selected).toBe("model");
 				press(shown[0]!, ...Array.from({ length: beforeMove.left.length }, () => "\x1b[C"), "s");
 				await failed.promise;
 				expect(handles.map(handle => handle.get(isolated))).toEqual(before);
@@ -306,6 +317,7 @@ describe("single-instance menus", () => {
 				expect(ui.overlayStack).toHaveLength(1);
 				expect(flush).toHaveBeenCalledTimes(2);
 				expect(warning).toHaveBeenCalledTimes(configured ? 0 : 1);
+				const kept = nextDraft(statusLineDraftPath(dir));
 				press(shown[0]!, ESC, "n");
 				expect(ui.overlayStack).toHaveLength(0);
 				flush.mockRestore();
@@ -313,7 +325,7 @@ describe("single-instance menus", () => {
 				const reloaded = await Settings.loadReadOnly({ agentDir: dir, cwd: dir });
 				expect(handles.map(handle => handle.get(reloaded))).toEqual(before);
 				expect(handles.map(handle => reloaded.isConfigured(handle))).toEqual(handles.map(() => configured));
-				const draft = await waitForDraft(statusLineDraftPath(dir), saved => saved.right[0]?.id === "model");
+				const draft = await kept;
 				expect(draft.right.map(row => row.id).slice(0, 2)).toEqual(["model", "time"]);
 				expect(draft.composerShape).not.toBe(configured ? "rail" : "band");
 			} finally {
@@ -364,8 +376,9 @@ describe("single-instance menus", () => {
 			press(shown[0]!, DOWN, "\r", "s");
 			await failed.promise;
 			expect(flush).toHaveBeenCalledTimes(2);
+			const kept = nextDraft(statusLineDraftPath(getAgentDir()));
 			press(shown[0]!, ESC, "n");
-			await waitForDraft(statusLineDraftPath(getAgentDir()), draft => draft.left[0]?.enabled === false);
+			expect((await kept).left[0]?.enabled).toBe(false);
 			expect(Bun.stripANSI(statusLine.getTopBorder(120).content)).toContain("300");
 		} finally {
 			unsubscribe();
@@ -387,13 +400,15 @@ describe("single-instance menus", () => {
 			expect(statusLine.getEffectiveSettings().leftSegments).toEqual([]);
 			press(shown[0]!, ESC);
 			expect(ui.overlayStack).toHaveLength(1); // the apply prompt is open
+			const kept = nextDraft(statusLineDraftPath(getAgentDir()));
 			press(shown[0]!, "n");
 			expect(ui.overlayStack).toHaveLength(0);
 			expect(statusLine.getEffectiveSettings()).toEqual(original);
 			expect(syncComposerShape).toHaveBeenLastCalledWith("band");
 			expect(cfgComposerShape.get(isolated)).toBe("band");
 			expect(cfgStatusLinePreset.get(isolated)).toBe("default");
-			const draft = await waitForDraft(statusLineDraftPath(getAgentDir()), saved => saved.composerShape === "box");
+			const draft = await kept;
+			expect(draft.composerShape).toBe("box");
 			expect(draft.left).toContainEqual({ id: "model", enabled: false });
 		} finally {
 			statusLine.dispose();
@@ -431,12 +446,14 @@ describe("single-instance menus", () => {
 			expect(reopenedText).not.toContain("Time");
 			expect(statusLine.getEffectiveSettings().leftSegments).toEqual([]);
 			expect(syncComposerShape).toHaveBeenLastCalledWith("box");
+			const kept = nextDraft(statusLineDraftPath(dir));
 			expect(controller.navigateMenuHistory(-1)).toBe(true);
 			expect(ui.overlayStack).toHaveLength(0);
 			expect(setFocus).toHaveBeenLastCalledWith(ctx.editorContainer.children[0] ?? ctx.editor);
 			expect(statusLine.getEffectiveSettings()).toEqual(active);
 			expect(cfgComposerShape.get(isolated)).toBe("band");
-			const draft = await waitForDraft(statusLineDraftPath(dir), saved => saved.query === "model");
+			const draft = await kept;
+			expect(draft.query).toBe("model");
 			expect(draft.left).toContainEqual({ id: "model", enabled: false });
 			expect(draft.composerShape).toBe("box");
 		} finally {
@@ -465,11 +482,9 @@ describe("single-instance menus", () => {
 		try {
 			new SelectorController(firstCtx).showStatusLineConfigure();
 			const typed = "{percent} used".split("");
+			const kept = nextDraft(statusLineDraftPath(dir));
 			press(first.shown[0]!, DOWN, "\t", ...Array.from({ length: 30 }, () => "\x7f"), ...typed, "\r", ESC, "n");
-			await waitForDraft(
-				statusLineDraftPath(dir),
-				saved => saved.usageTemplates["usage:anthropic:5h"] !== undefined,
-			);
+			expect((await kept).usageTemplates["usage:anthropic:5h"]).toBeDefined();
 		} finally {
 			firstLine.dispose();
 		}
@@ -609,17 +624,12 @@ describe("single-instance menus", () => {
 		},
 	);
 
-	it("reloads the saved Live copy when reconciliation removes an unrelated destination row", async () => {
-		await using tmp = await fs.mkdtempDisposable(path.join(os.tmpdir(), "live-copy-reconcile-"));
-		const options = { agentDir: path.join(tmp.path, "agent"), cwd: tmp.path };
-		const settings = await Settings.loadIsolated(options);
-		cfgSettingsDefaultScope.override(settings, "project");
-		await createLivePersonaFeature(settings).saveAll("global", { personas: { old: { instructions: "Removed" } } });
+	function copyFixture(settings: Settings, refreshSlashCommandState = async () => {}) {
 		const { ui, mounted, shown } = overlayUi();
 		const done = Promise.withResolvers<void>();
 		const ctx = createInteractiveModeContext({
 			settings,
-			refreshSlashCommandState: async () => {},
+			refreshSlashCommandState,
 			ui: {
 				...ui,
 				requestRender: () => {
@@ -633,7 +643,16 @@ describe("single-instance menus", () => {
 				},
 			},
 		});
-		const controller = new SelectorController(ctx);
+		return { controller: new SelectorController(ctx), mounted, done: done.promise };
+	}
+
+	it("reloads the saved Live copy when reconciliation removes an unrelated destination row", async () => {
+		await using tmp = await fs.mkdtempDisposable(path.join(os.tmpdir(), "live-copy-reconcile-"));
+		const options = { agentDir: path.join(tmp.path, "agent"), cwd: tmp.path };
+		const settings = await Settings.loadIsolated(options);
+		cfgSettingsDefaultScope.override(settings, "project");
+		await createLivePersonaFeature(settings).saveAll("global", { personas: { old: { instructions: "Removed" } } });
+		const { controller, mounted, done } = copyFixture(settings);
 		controller.showPersonaConfigure("live");
 		const editor = await mounted;
 		if (!(editor instanceof PersonaConfigOverlayComponent)) throw new Error("Expected Live editor");
@@ -649,7 +668,7 @@ describe("single-instance menus", () => {
 				return receipt;
 			};
 			press(editor, "c", "\r");
-			await done.promise;
+			await done;
 			const frame = Bun.stripANSI(editor.render(130).join("\n"));
 			expect(frame).not.toContain("Not saved");
 			expect(frame).toContain("Copy saved");
@@ -666,6 +685,34 @@ describe("single-instance menus", () => {
 					.filter(item => !item.builtin)
 					.map(item => item.name),
 			).toEqual(["default (copy)"]);
+		} finally {
+			editor.dispose();
+		}
+	});
+
+	it("offers to rename the saved Personality copy even if slash-command refresh fails", async () => {
+		await using tmp = await fs.mkdtempDisposable(path.join(os.tmpdir(), "personality-copy-refresh-"));
+		const options = { agentDir: path.join(tmp.path, "agent"), cwd: tmp.path };
+		const settings = await Settings.loadIsolated(options);
+		const { controller, mounted, done } = copyFixture(settings, async () => {
+			throw new Error("refresh failed");
+		});
+		controller.showPersonalityManager("project");
+		const editor = await mounted;
+		if (!(editor instanceof PersonaConfigOverlayComponent)) throw new Error("Expected Personality editor");
+		try {
+			press(editor, "c", "\r");
+			await done;
+			const durable = await Settings.loadReadOnly(options);
+			expect(Object.keys(durable.readScopeValue(cfgCustomPersonalities, "global") ?? {})).toEqual([
+				"default (copy)",
+			]);
+			expect(Bun.stripANSI(editor.render(130).join("\n"))).toContain("Copy saved");
+			expect(editor.navigationSnapshot()).toMatchObject({
+				scope: "global",
+				context: { screen: "name" },
+				content: { value: "default (copy)" },
+			});
 		} finally {
 			editor.dispose();
 		}
@@ -1049,6 +1096,45 @@ describe("single-instance menus", () => {
 			}
 		},
 	);
+
+	it("reports a saved Live edit and keeps editing the same row after a concurrent deletion", async () => {
+		await using tmp = await fs.mkdtempDisposable(path.join(os.tmpdir(), "live-delete-rebind-"));
+		const options = { agentDir: path.join(tmp.path, "agent"), cwd: tmp.path };
+		const settings = await Settings.loadIsolated(options);
+		await createLivePersonaFeature(settings).saveAll("project", {
+			personas: { bob: { instructions: "Bob" }, iris: { instructions: "Iris" }, zoe: { instructions: "Zoe" } },
+		});
+		const { component, action, waitForFrame } = await openSettingsChildFixture(settings);
+		try {
+			action("page", "providers");
+			action("edit", "live.persona");
+			await waitForFrame("Save & apply");
+			press(component, DOWN, DOWN, DOWN, "\r", "\r", "\x15", "fern", "\r");
+			const persist = settings.persistWithReceipt.bind(settings);
+			settings.persistWithReceipt = async mutate => {
+				const receipt = await persist(mutate);
+				settings.persistWithReceipt = persist;
+				const concurrent = await Settings.loadIsolated(options);
+				await createLivePersonaFeature(concurrent).delete("bob", "project");
+				return receipt;
+			};
+			press(component, "s");
+			const saved = await waitForFrame(/Saved \d+ live personas|Not saved/);
+			expect(saved).toContain("Saved 3 live personas.");
+			expect(saved).not.toContain("reopen");
+			// The same detail page now refers to the preceding index, not Zoe.
+			press(component, "\r", "\x15", "fern2", "\r", ESC, "s");
+			await waitForFrame("Saved 2 live personas.");
+			const durable = await Settings.loadReadOnly(options);
+			const { items } = await createLivePersonaFeature(durable).data("project");
+			expect(items.filter(item => !item.builtin).map(item => [item.name, item.instructions])).toEqual([
+				["fern2", "Iris"],
+				["zoe", "Zoe"],
+			]);
+		} finally {
+			component.dispose();
+		}
+	});
 
 	it("keeps a renamed inherited Live Persona inactive until explicitly selected", async () => {
 		const settings = Settings.isolated();

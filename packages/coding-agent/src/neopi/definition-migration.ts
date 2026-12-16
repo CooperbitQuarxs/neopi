@@ -19,6 +19,7 @@ import {
 import { claimDefinitionPublication } from "../cli/update-install";
 import { Settings, settings as globalSettings } from "../config/settings";
 import {
+	DEFAULT_LIVE_PERSONA,
 	defaultLiveInstructions,
 	livePersonaLayer,
 	type LivePersonaDefinition,
@@ -179,7 +180,7 @@ function mergeLive(
 				logger.warn("Renamed invalid legacy live persona", { file, name: original, assigned });
 				notices.push(`${file}: renamed live persona ${JSON.stringify(original)} to ${assigned}`);
 			}
-			if (source.active === original) plan.active ??= assigned;
+			if (source.active === original && original !== DEFAULT_LIVE_PERSONA) plan.active ??= assigned;
 		}
 		plan.active ??= source.active;
 	}

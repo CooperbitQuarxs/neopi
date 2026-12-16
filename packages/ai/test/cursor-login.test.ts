@@ -201,7 +201,25 @@ describe("Cursor session refresh", () => {
 			expect(store.listAuthCredentials("cursor")).toEqual([]);
 			const causes = (await store.listDisabledCredentials("cursor")).map(row => row.cause);
 			expect(causes).toHaveLength(1);
-			expect(causes[0]).toBe("oauth refresh failed: invalid_grant");
+			expect(causes[0]).toContain("run /login cursor again");
+		} finally {
+			auth.close();
+			store.close();
+		}
+	});
+
+	test("a rejected Cursor grant never stores the upstream error text", async () => {
+		const store = await storeExpiredSession(cursorAccessToken("rejected"));
+		const auth = new AuthStorage(store);
+		try {
+			await auth.credentials.reload();
+			vi.spyOn(globalThis, "fetch").mockResolvedValue(
+				Response.json({ error: "invalid_grant", error_description: "private upstream detail" }, { status: 400 }),
+			);
+
+			expect(await auth.keys.get("cursor", "session")).toBeUndefined();
+			const disabled = await store.listDisabledCredentials("cursor");
+			expect(disabled.map(row => row.cause)).toEqual(["oauth refresh failed: invalid_grant"]);
 		} finally {
 			auth.close();
 			store.close();

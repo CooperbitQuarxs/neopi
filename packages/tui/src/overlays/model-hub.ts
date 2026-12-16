@@ -513,6 +513,7 @@ interface SidebarEntry extends HubSidebarEntry<
 > {
 	providerId?: string;
 	locked?: boolean;
+	primaryLogin?: boolean;
 	oauth?: boolean;
 	catalogCount?: number;
 	folder?: HubModelFolder;
@@ -906,7 +907,7 @@ export class ModelHubComponent implements Component {
 	// Sidebar sections from the last registry sync; #composeEntries assembles
 	// #entries from these (reordered while searching).
 	#fixedEntries: SidebarEntry[] = [];
-	#unlockedProviderEntries: SidebarEntry[] = [];
+	#primaryProviderEntries: SidebarEntry[] = [];
 	#lockedProviderEntries: SidebarEntry[] = [];
 	#folderEntries: SidebarEntry[] = [];
 	/** Fuzzy match totals while searching: recent-scope hits and overall hits. */
@@ -1546,8 +1547,11 @@ export class ModelHubComponent implements Component {
 			availableCounts.set(model.provider, (availableCounts.get(model.provider) ?? 0) + 1);
 		}
 		const catalogCounts = new Map<string, number>();
+		const nonSpeechProviders = new Set<string>();
 		for (const model of allModels) {
 			catalogCounts.set(model.provider, (catalogCounts.get(model.provider) ?? 0) + 1);
+			const kind = modelKind(model);
+			if (kind !== "stt" && kind !== "tts") nonSpeechProviders.add(model.provider);
 		}
 
 		const unlocked = new Set<string>(availableCounts.keys());
@@ -1603,6 +1607,7 @@ export class ModelHubComponent implements Component {
 				locked: isLocked,
 				annotation: isLocked ? undefined : String(availableCounts.get(providerId) ?? 0),
 				oauth: oauthIds.has(providerId),
+				primaryLogin: isLocked && oauthIds.has(providerId) && !nonSpeechProviders.has(providerId),
 				catalogCount: catalogCounts.get(providerId) ?? 0,
 			};
 		};
@@ -1655,12 +1660,16 @@ export class ModelHubComponent implements Component {
 				];
 
 		this.#fixedEntries = fixed;
-		this.#unlockedProviderEntries = [...unlocked]
-			.sort((a, b) => a.localeCompare(b))
-			.map(provider => providerEntry(provider, false));
-		this.#lockedProviderEntries = [...locked]
-			.sort((a, b) => a.localeCompare(b))
-			.map(provider => providerEntry(provider, true));
+		// Speech-only services have no chat rows to lead users to sign-in. Keep their
+		// locked entry in Providers without making any model available before login.
+		this.#primaryProviderEntries = [...unlocked].map(provider => providerEntry(provider, false));
+		this.#lockedProviderEntries = [];
+		for (const provider of locked) {
+			const entry = providerEntry(provider, true);
+			(entry.primaryLogin ? this.#primaryProviderEntries : this.#lockedProviderEntries).push(entry);
+		}
+		this.#primaryProviderEntries.sort((a, b) => a.id.localeCompare(b.id));
+		this.#lockedProviderEntries.sort((a, b) => a.id.localeCompare(b.id));
 		this.#folderEntries =
 			this.#settings.modelFolders?.entries.map(folder => ({
 				id: `folder:${folder.name}`,
@@ -1680,7 +1689,7 @@ export class ModelHubComponent implements Component {
 	 */
 	#composeEntries(): void {
 		const counts = this.#searchCounts;
-		let providers = this.#unlockedProviderEntries;
+		let providers = this.#primaryProviderEntries;
 		if (counts) {
 			providers = [...providers].sort((a, b) => {
 				const aMatched = (counts.get(a.providerId ?? "") ?? 0) > 0;
@@ -2375,7 +2384,7 @@ export class ModelHubComponent implements Component {
 		// Also reached from the browser's own native list events, which bypass handleInput.
 		this.#nativeVersion++;
 		if (item.discovery?.unavailable) {
-			const provider = this.#lockedProviderEntries.find(entry => entry.providerId === item.provider);
+			const provider = this.#entries.find(entry => entry.locked && entry.providerId === item.provider);
 			if (provider?.oauth && this.#callbacks.onLoginRequest) this.#requestLogin(provider);
 			else this.#configError = t("overlaysModel.hub.error.providerConfig", { provider: item.provider });
 			this.#requestRender();
@@ -6678,7 +6687,9 @@ export class ModelHubComponent implements Component {
 							id: entry.id,
 							label: entry.label,
 							mark,
-							group: t("overlaysModel.hub.sidebar.notSignedIn"),
+							group: entry.primaryLogin
+								? t("overlaysModel.hub.sidebar.providers")
+								: t("overlaysModel.hub.sidebar.notSignedIn"),
 							disabled: oauthIds.has(providerId)
 								? t("overlaysModel.hub.provider.loginCommand")
 								: envVars.length > 0

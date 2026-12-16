@@ -5,7 +5,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { setImmediate } from "node:timers/promises";
 import { artifactsDirectoryFor } from "@oh-my-pi/pi-coding-agent";
-import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { AgentRegistry, isStrandedWriter } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { AgentSessionHandle } from "@oh-my-pi/pi-coding-agent/session/agent-session-handle";
 import type { SessionHeader } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { loadEntriesFromFile } from "@oh-my-pi/pi-coding-agent/session/session-loader";
@@ -774,6 +774,30 @@ describe("SessionManager.moveTo", () => {
 		},
 	);
 
+	it("#1067 keeps a dropped session deleted when a failed switch away rolls back", async () => {
+		const manager = SessionManager.create(cwdA);
+		const other = SessionManager.create(cwdA);
+		try {
+			await other.ensureOnDisk();
+			await other.close();
+			await manager.ensureOnDisk();
+			const removed = manager.getSessionFile()!;
+			await manager.dropSession(removed);
+			const beforeSwitch = manager.captureState();
+			await manager.setSessionFile(other.getSessionFile()!, undefined, true);
+			manager.restoreState(beforeSwitch);
+			manager.appendMessage({ role: "user", content: "row after rollback", timestamp: 1 });
+			await expect(manager.flush()).rejects.toMatchObject({
+				code: "ENOENT",
+				message: `Session deleted: ${removed}`,
+			});
+			expect(fs.existsSync(path.dirname(removed))).toBe(true);
+			expect(fs.existsSync(removed)).toBe(false);
+		} finally {
+			await manager.close().catch(() => {});
+		}
+	});
+
 	it.each(["hot", "cold"] as const)("#1052 never resurrects a deleted session tree (%s writer)", async state => {
 		const storage = new FileSessionStorage();
 		const parent = SessionManager.create(cwdA, undefined, storage);
@@ -800,6 +824,42 @@ describe("SessionManager.moveTo", () => {
 			await parent.close();
 		}
 	});
+
+	it.each(["idle", "queued behind a move"] as const)(
+		"#1066 rejects a new session on a child sealed by an unrecoverable relocation refusal (%s)",
+		async timing => {
+			const registry = new AgentRegistry();
+			const child = SessionManager.create(cwdA);
+			child.setAgentRegistry(registry, "Child");
+			try {
+				await child.ensureOnDisk();
+				const source = child.getSessionFile()!;
+				const destination = path.join(cwdB, path.basename(source));
+				fs.mkdirSync(cwdB, { recursive: true });
+				await Bun.write(destination, '{"type":"session","id":"foreign"}\n');
+				fs.unlinkSync(source);
+				let pending: Promise<string | undefined> | undefined;
+				if (timing === "queued behind a move") {
+					const finish = await registry.beginTranscriptMove(source);
+					pending = child.newSession();
+					expect(await child.relocateTranscript(source, destination)).toBe(false);
+					finish();
+				} else {
+					expect(await child.relocateTranscript(source, destination)).toBe(false);
+					pending = child.newSession();
+				}
+
+				await expect(pending).rejects.toThrow("sealed session manager");
+				expect(child.getSessionFile()).toBe(source);
+				child.appendMessage(makeAssistantMessage());
+				await child.flush().catch(() => {});
+				expect(fs.existsSync(source)).toBe(false);
+				expect(getHeader(await loadEntriesFromFile(destination))?.id).toBe("foreign");
+			} finally {
+				await child.close().catch(() => {});
+			}
+		},
+	);
 
 	const persistentGates = process.platform !== "linux" && process.platform !== "win32";
 
@@ -848,6 +908,62 @@ describe("SessionManager.moveTo", () => {
 				expect(selection.getFile()).toBe(expected);
 			} finally {
 				selection.release();
+				await Promise.all([parent.close(), child.close()]);
+			}
+		},
+	);
+
+	it.each(["collision", "unprobeable"] as const)(
+		"#1065 grants a refused child stranded-writer proof only on a probed collision (%s)",
+		async scenario => {
+			const parent = SessionManager.create(cwdA);
+			const registry = new AgentRegistry();
+			parent.setAgentRegistry(registry);
+			await parent.ensureOnDisk();
+			const child = SessionManager.create(cwdA, parent.getArtifactsDir()!);
+			await child.ensureOnDisk();
+			const source = child.getSessionFile()!;
+			const target = path.join(cwdB, path.basename(parent.getArtifactsDir()!), path.basename(source));
+			const root = registry.register({
+				id: "Parent",
+				displayName: "Parent",
+				kind: "main",
+				session: { sessionManager: parent } as unknown as AgentSessionHandle,
+			});
+			const ref = registry.register({
+				id: "Child",
+				displayName: "Child",
+				kind: "sub",
+				parentId: "Parent",
+				sessionFile: source,
+				session: {
+					sessionManager: child,
+					async relocateTranscript() {
+						// The worker kept writing its source and refused the rebind.
+						fs.mkdirSync(path.dirname(source), { recursive: true });
+						fs.copyFileSync(target, source);
+						await Bun.write(target, '{"type":"session","id":"foreign"}\n');
+						armed = scenario === "unprobeable";
+						return false;
+					},
+				} as unknown as AgentSessionHandle,
+			});
+			let armed = false;
+			const lstat = fs.lstatSync;
+			// Fault only the rebase's collision probe, after the files are placed.
+			const probe = spyOn(fs, "lstatSync").mockImplementation(((file: fs.PathLike, options?: fs.StatSyncOptions) => {
+				if (armed && file === target) throw Object.assign(new Error("permission denied"), { code: "EACCES" });
+				return lstat(file, options);
+			}) as typeof fs.lstatSync);
+			try {
+				await parent.moveTo(cwdB, cwdB);
+				expect(child.getSessionFile()).toBe(source);
+				expect(ref.sessionFile).toBe(source);
+				// The registry rebase still ran: the owner link follows the parent.
+				expect(ref.ownerSessionFile).toBe(parent.getSessionFile());
+				expect(isStrandedWriter(ref, root)).toBe(scenario === "collision");
+			} finally {
+				probe.mockRestore();
 				await Promise.all([parent.close(), child.close()]);
 			}
 		},
