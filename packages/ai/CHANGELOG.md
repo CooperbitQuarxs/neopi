@@ -18,6 +18,8 @@
 
 ### Fixed
 
+- Restored the `/login cursor` recovery hint when Cursor ends a session ([#1058](https://github.com/PsychedelicShayna/neopi/issues/1058)).
+
 - Unlisted owner probes count toward the correct model-scoped quota window without exposing the probe selector in drain reports.
 
 - The auth gateway preserves provider refusal details and matched stop strings. Claude thinking on Messages and encrypted Responses reasoning can replay on the same verified upstream route and account; opaque history is dropped when the route cannot be verified. Known native Gemini routes retain thought signatures on same-model continuations without permitting opaque Claude replay through Antigravity. Responses clients get an explicit error when asking to store or resume gateway responses ([#735](https://github.com/PsychedelicShayna/neopi/issues/735)).
