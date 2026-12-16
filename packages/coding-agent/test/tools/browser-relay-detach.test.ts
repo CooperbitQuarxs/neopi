@@ -517,12 +517,10 @@ describe("relay tabs Chrome detaches omp from", () => {
 			await handled;
 			const tab = getTab(name);
 			if (tab?.backend !== "worker") throw new Error("expected a worker tab");
-			const now = spyOn(performance, "now").mockReturnValue(0);
-			const terminate = tab.worker.terminate.bind(tab.worker);
-			const held = spyOn(tab.worker, "terminate").mockImplementation(async () => {
-				await terminate();
-				now.mockReturnValue(30_000);
-			});
+			const detachedWorker = tab.worker;
+			// Spend the retry budget only after the replacement is ready. Jumping the
+			// clock during startup shrinks its own real timers to their phase floors.
+			const now = spyOn(performance, "now").mockImplementation(() => (tab.worker === detachedWorker ? 0 : 30_000));
 			try {
 				const result = await invoke({ action: "open", url: `${pageUrl}&never`, timeout: 20 }).catch(
 					(error: unknown) => error,
@@ -533,7 +531,6 @@ describe("relay tabs Chrome detaches omp from", () => {
 				expect(page?.url()).toBe(pageUrl);
 			} finally {
 				now.mockRestore();
-				held.mockRestore();
 			}
 		},
 		60_000,

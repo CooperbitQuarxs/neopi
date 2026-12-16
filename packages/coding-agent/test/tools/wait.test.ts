@@ -142,6 +142,29 @@ describe("wait", () => {
 		expect(jobs.find(job => job.id === running)).toMatchObject({ status: "running" });
 	});
 
+	test("a completion just before the deadline wins even when the deadline ends coalescing", async () => {
+		vi.useFakeTimers();
+		const manager = new AsyncJobManager({ onJobComplete: () => {} });
+		const first = Promise.withResolvers<string>();
+		const slow = Promise.withResolvers<string>();
+		const done = manager.register("bash", "first", async () => first.promise, { ownerId: "Main" });
+		manager.register("bash", "slow", async () => slow.promise, { ownerId: "Main" });
+		const tool = new WaitTool(session(manager));
+		const waiting = tool.execute("wait-1", {});
+		await flushMicrotasks();
+		vi.advanceTimersByTime(4_900);
+		first.resolve("first done");
+		await flushMicrotasks();
+		vi.advanceTimersByTime(100);
+		const result = await waiting;
+		expect(result.details?.jobs).toContainEqual(expect.objectContaining({ id: done, status: "completed" }));
+		expect(result.details?.status).not.toBe("timeout");
+		expect(report(result)).not.toContain("within 5.0s");
+		expect(result.useless).not.toBe(true);
+		expect(report(await elapse(tool, 5_000))).toContain("within 5.0s");
+		slow.resolve("slow done");
+	});
+
 	test("a single job adds no settle delay", async () => {
 		vi.useFakeTimers();
 		const manager = new AsyncJobManager({ onJobComplete: () => {} });
@@ -159,6 +182,8 @@ describe("wait", () => {
 		const first = await elapse(tool, 5_000);
 		expect(first.useless).toBe(true);
 		expect(first.details?.jobs?.[0]).toMatchObject({ id, status: "running" });
+		expect(first.details).toMatchObject({ status: "timeout", eligibleSources: [`job \`${id}\``] });
+		expect(first.details?.idleReason).toBeUndefined();
 		expect(notice(first)).toBeUndefined();
 		expect(report(first)).toContain("within 5.0s");
 		expect(report(first)).toContain("Call `wait` again right away: it then blocks up to 4m.");
@@ -318,6 +343,8 @@ describe("wait", () => {
 		});
 		const result = await new WaitTool(session(manager, "Child")).execute("child-wait", {});
 		expect(result.useless).toBe(true);
+		expect(result.details).toMatchObject({ status: "idle", idleReason: "no-work", eligibleSources: [] });
+		expect(report(result)).toContain("Eligible wait sources: none");
 		expect(result.content[0]).toMatchObject({ text: expect.stringContaining("Nothing to wait for") });
 		childRun.resolve("done");
 	});
@@ -704,9 +731,13 @@ describe("wait", () => {
 			const childRun = registerChildJob(manager);
 			await ask();
 			const waiting = childWait(manager);
-			expect(await idleText(new WaitTool(session(manager, "Main")).execute("parent-wait", {}))).toContain(
-				"`Child` is waiting on you",
-			);
+			const refused = await new WaitTool(session(manager, "Main")).execute("parent-wait", {});
+			expect(refused.details).toMatchObject({
+				status: "idle",
+				idleReason: "waiting-on-caller",
+				eligibleSources: [],
+			});
+			expect(report(refused)).toContain("`Child` is waiting on you");
 			// The subagent's question stays owed: answering it ends its wait.
 			expect(await stillPending(waiting)).toBe(true);
 			await IrcBus.global().send({ from: "Main", to: "Child", body: "heliotrope" });
@@ -737,6 +768,7 @@ describe("wait", () => {
 			main.endTurn();
 			const result = await waiting;
 			expect(result.isError).toBeUndefined();
+			expect(result.details).toMatchObject({ status: "idle", idleReason: "stopped", eligibleSources: [] });
 			expect(result.content[0]).toMatchObject({
 				text: expect.stringContaining("`Main` finished its turn without replying"),
 			});
@@ -789,7 +821,9 @@ describe("wait", () => {
 			await ask();
 			await IrcBus.global().send({ from: "Main", to: "Child", body: "on it", progress: true });
 			main.endTurn();
-			expect(await idleText(childWait())).toContain("`Main` is waiting on the user");
+			const result = await childWait();
+			expect(result.details).toMatchObject({ status: "idle", idleReason: "waiting-on-user", eligibleSources: [] });
+			expect(report(result)).toContain("`Main` is waiting on the user");
 		});
 
 		test("a reply wait on an idle subagent that promised a reply and has nothing to wake it returns at once", async () => {
@@ -800,6 +834,7 @@ describe("wait", () => {
 			const result = await new WaitTool(session(new AsyncJobManager({}), "Main")).execute("main-wait", {});
 			// The stalled agent is news to act on, not an idle poll.
 			expect(result.useless).toBeUndefined();
+			expect(result.details).toMatchObject({ status: "idle", idleReason: "stalled", eligibleSources: [] });
 			expect(result.content[0]).toMatchObject({
 				text: expect.stringContaining("`Child` is idle and nothing will wake it: message it"),
 			});
@@ -866,6 +901,7 @@ describe("wait", () => {
 			child.endTurn();
 			const result = await waiting;
 			expect(result.useless).toBeUndefined();
+			expect(result.details).toMatchObject({ status: "idle", idleReason: "stalled", eligibleSources: [] });
 			expect(result.content[0]).toMatchObject({
 				text: expect.stringContaining("`Child` is idle and nothing will wake it"),
 			});
@@ -1004,7 +1040,10 @@ describe("wait", () => {
 			await ask();
 			vi.useFakeTimers();
 			const tool = new WaitTool(session(new AsyncJobManager({}), "Child"));
-			expect(await idleText(elapse(tool, 5_000))).toContain("No reply within 5.0s");
+			const result = await elapse(tool, 5_000);
+			expect(result.details).toMatchObject({ status: "timeout", eligibleSources: ["reply from `Main`"] });
+			expect(report(result)).toContain("No reply within 5.0s");
+			expect(report(result)).toContain("Eligible wait sources: reply from `Main`");
 			expect(notice(await elapse(tool, 240_000))).toContain("4m5s");
 		});
 
@@ -1049,7 +1088,7 @@ describe("wait", () => {
 					getPromptCacheEntry: () => ({ touchedAt: Date.now(), tier: "long", ttlMs: 600_000 }),
 				}),
 			);
-			await elapse(tool, 5_000);
+			expect((await elapse(tool, 5_000)).details?.eligibleSources).toEqual(["parent `Main`"]);
 			expect(report(await elapse(tool, 540_000))).toContain("No message from `Main` within 9m");
 		});
 

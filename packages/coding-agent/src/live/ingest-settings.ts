@@ -1,13 +1,7 @@
 import { logger } from "@oh-my-pi/pi-utils";
 import type { PersonaSourceField } from "@oh-my-pi/pi-tui/overlays/persona-config";
-import { findScopedSettings, type Settings } from "../config/settings";
-import {
-	CODEX_LIVE_PERSONA,
-	LivePersonaStore,
-	onLivePersonaStateChanged,
-	resolveSelectedLivePersona,
-} from "./personas";
-import { cfgLivePersona } from "./settings";
+import type { Settings } from "../config/settings";
+import { CODEX_LIVE_PERSONA, resolveSelectedLivePersona } from "./personas";
 
 export interface LiveIngestPersonaSettings {
 	ircPrimary: boolean;
@@ -440,21 +434,14 @@ export function codexLiveIngest(overrides?: LiveIngestPersonaSettings): LiveInge
 	);
 }
 
-export async function resolveLiveIngestSettings(
-	statePath?: string,
-	codex = false,
-	settings?: Settings,
-): Promise<LiveIngestPersonaSettings> {
-	const store = new LivePersonaStore(statePath);
+export async function resolveLiveIngestSettings(settings: Settings, codex = false): Promise<LiveIngestPersonaSettings> {
 	try {
-		const { state, active } = await resolveSelectedLivePersona(store, settings);
-		if (codex || active === CODEX_LIVE_PERSONA)
-			return codexLiveIngest((state.codex ?? state.personas[CODEX_LIVE_PERSONA])?.ingest);
+		const { state, active } = resolveSelectedLivePersona(settings);
+		if (codex || active === CODEX_LIVE_PERSONA) return codexLiveIngest(state.codex?.ingest);
 		if (active === "default") return normalizeLiveIngestSettings(state.defaultIngest);
 		return normalizeLiveIngestSettings(state.personas[active]?.ingest);
 	} catch (error) {
 		logger.warn("Live persona state unreadable; using default live ingest settings", {
-			path: store.path,
 			error: error instanceof Error ? error.message : String(error),
 		});
 	}
@@ -463,17 +450,15 @@ export async function resolveLiveIngestSettings(
 
 export class LiveIngestSettingsSource {
 	#current: LiveIngestPersonaSettings;
-	#statePath: string | undefined;
 	readonly #codex: boolean;
-	readonly #settings: Settings | undefined;
+	readonly #settings: Settings;
 	#listeners = new Set<(next: LiveIngestPersonaSettings, previous: LiveIngestPersonaSettings) => void>();
 	#seq = 0;
 	#wave: PromiseWithResolvers<void> | undefined;
 	#unsubscribe: (() => void) | undefined;
-	constructor(initial: LiveIngestPersonaSettings, statePath?: string, codex = false, settings?: Settings) {
+	constructor(initial: LiveIngestPersonaSettings, settings: Settings, codex = false) {
 		this.#codex = codex;
 		this.#current = initial;
-		this.#statePath = statePath;
 		this.#settings = settings;
 	}
 	get(): LiveIngestPersonaSettings {
@@ -482,7 +467,7 @@ export class LiveIngestSettingsSource {
 	refresh(): Promise<void> {
 		const seq = ++this.#seq;
 		const wave = (this.#wave ??= Promise.withResolvers<void>());
-		void resolveLiveIngestSettings(this.#statePath, this.#codex, this.#settings).then(next => {
+		void resolveLiveIngestSettings(this.#settings, this.#codex).then(next => {
 			if (seq !== this.#seq) return;
 			const previous = this.#current;
 			this.#current = next;
@@ -510,20 +495,9 @@ export class LiveIngestSettingsSource {
 	}
 	attach(): () => void {
 		if (!this.#unsubscribe) {
-			const unsubscribeStore = onLivePersonaStateChanged(() => {
-				void this.refresh();
-			});
-			// The selection lives in `live.persona`; a /settings or cfg:// change must refresh too.
-			const scope = this.#settings ?? findScopedSettings();
-			const unsubscribeSelection = scope
-				? cfgLivePersona.listen(scope, () => {
-						void this.refresh();
-					})
-				: undefined;
-			this.#unsubscribe = () => {
-				unsubscribeStore();
-				unsubscribeSelection?.();
-			};
+			// A same-name definition replaces the whole record. A merged-field listener
+			// misses overrides that remove an inherited ingest field without changing its text.
+			this.#unsubscribe = this.#settings.onLayersChange(() => void this.refresh());
 			void this.refresh();
 		}
 		return () => {

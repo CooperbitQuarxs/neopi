@@ -5,7 +5,7 @@ import { getPromptAsset } from "../prompts/catalog";
 import { BUILTIN_TOOL_NAMES, HIDDEN_TOOL_NAMES } from "./builtin-names";
 import { editDistance } from "../utils/edit-distance";
 import type { Tool, ToolSession } from "./index";
-import { cfgToolsIntentTracing } from "./settings";
+import { intentTracingActive } from "./settings";
 import type { ToolUnavailableReason } from "./tool-availability";
 import { toolSummary } from "./xdev";
 
@@ -136,8 +136,9 @@ export function toolCatalogDocs(
 	// Only top-level tools get harness intent injection. Mounted/Code Mode tools
 	// retain their own schema, exactly as their existing dispatch paths expect.
 	const wireTool = session.isToolActive?.(name)
-		? (normalizeTools([tool], { injectIntent: cfgToolsIntentTracing.get(session.settings) })?.[0] ?? tool)
+		? (normalizeTools([tool], { injectIntent: intentTracingActive(session.settings) })?.[0] ?? tool)
 		: tool;
+	const examples = wireTool.examples ?? tool.examples;
 	const approval = tool.approval;
 	const approvalDescription =
 		typeof approval === "function"
@@ -167,9 +168,7 @@ export function toolCatalogDocs(
 			: []),
 		"",
 		"## Examples",
-		...(tool.examples?.length
-			? ["```json", JSON.stringify(tool.examples, null, 2), "```"]
-			: ["No examples declared."]),
+		...(examples?.length ? ["```json", JSON.stringify(examples, null, 2), "```"] : ["No examples declared."]),
 		"",
 		"## Restrictions",
 		`Load mode: ${tool.loadMode ?? "essential"}.`,

@@ -90,12 +90,12 @@ test("amethyst Nerd Settings and builtin completions retain upstream stars and d
 	}
 });
 
-test("Session Update Channel help distinguishes local overrides from rollback hold release", () => {
+test("Session Update Channel help names what releases a rollback hold", () => {
 	const host = createSettingsHost(Settings.isolated(), "session");
 	const updateChannel = host.entries.find(entry => entry.path === "update.channel")!;
-	expect(updateChannel.ui!.description).toContain("persisted Global change to a different channel");
-	expect(updateChannel.ui!.description).toContain("successful `npi update stable|nightly`");
-	expect(updateChannel.ui!.description).toContain("Project, Session and process overrides do not");
+	expect(updateChannel.ui!.description).toContain(
+		"A new saved Global channel or a successful npi update stable or npi update nightly releases a rollback hold.",
+	);
 });
 
 test("Composer Shape chooser renders bronze names without changing the submitted shape", () => {

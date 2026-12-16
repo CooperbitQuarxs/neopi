@@ -108,9 +108,12 @@ async function observe(invoke: (parameters: unknown) => Promise<{ details?: unkn
 }
 
 afterAll(async () => {
-	await releaseAllTabs({ kill: true });
-	await disposeAllVmContexts();
-	server.stop(true);
+	try {
+		await releaseAllTabs({ kill: true });
+	} finally {
+		server.stop(true);
+		await disposeAllVmContexts();
+	}
 });
 
 function fakePage(frame: { _lifecycleEvents: Set<string>; detached?: boolean }, closed = () => false): Page {

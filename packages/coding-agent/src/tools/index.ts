@@ -519,6 +519,8 @@ export interface ToolSession {
 	getActiveModelString?: () => string | undefined;
 	/** Get the current session model object (provider/api capabilities), regardless of how it was chosen. */
 	getActiveModel?: () => Model | undefined;
+	/** Live context token usage; undefined when the session cannot estimate it. */
+	getContextTokens?: () => number | undefined;
 	/** Live configured effort, not the last concrete Auto result; direct calls inherit its provenance. */
 	getActiveEffort?: () => {
 		level: ConfiguredThinkingLevel | undefined;

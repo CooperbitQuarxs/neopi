@@ -53,6 +53,7 @@ import type { Rule } from "../capability/rule";
 import type { OverlayLayers, Settings } from "../config/settings";
 import type { Skill } from "../extensibility/skills";
 import { captureRpcSessionControlState } from "../modes/rpc/rpc-session-state";
+import { withBorrowedTranscripts } from "../registry/agent-registry";
 import { deobfuscateAssistantContent } from "../secrets/message-transform";
 import type { SecretObfuscator } from "../secrets/obfuscator";
 import type { AgentSession } from "../session/agent-session";
@@ -270,6 +271,7 @@ export class SessionPublisher {
 		this.#unsubscribeSubmissionState = session.subscribeSubmissionState(() => {
 			if (this.#watched) this.schedule();
 		});
+		session.sessionManager.setTranscriptRelocationPublisher(() => this.flush());
 		session.addDisposer(() => this.close());
 	}
 
@@ -581,9 +583,12 @@ export const SESSION_HOST_SERVE: RpcServe<SessionPublisher, SessionHostProtocol>
 	prompt: async (publisher, text, options) => settle(publisher, publisher.session.prompt(text, options)),
 	steer: async (publisher, text, images, options) => settle(publisher, publisher.session.steer(text, images, options)),
 	abort: async (publisher, options) => settle(publisher, publisher.session.abort(options)),
-	dispose: async (publisher, options) => settle(publisher, publisher.session.dispose(options)),
+	dispose: (publisher, options, held) =>
+		withBorrowedTranscripts(held, () => settle(publisher, publisher.session.dispose(options))),
 	deliverIrcMessage: async (publisher, msg) => settle(publisher, publisher.session.deliverIrcMessage(msg)),
 	waitForIrcReplies: async publisher => settle(publisher, publisher.session.waitForIrcReplies()),
+	relocateTranscript: (publisher, source, destination, oldRoot) =>
+		publisher.session.relocateTranscript(source, destination, oldRoot),
 	setWorkPoolYieldItems: async (publisher, items) => settle(publisher, publisher.session.setWorkPoolYieldItems(items)),
 	emitIrcRelayObservation: (publisher, record) => publisher.session.emitIrcRelayObservation(record),
 	watch: (publisher, on) => publisher.watch(on),

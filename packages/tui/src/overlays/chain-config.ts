@@ -1,6 +1,6 @@
 /**
  * Fullscreen `/chain configure` overlay: a mouse- and keyboard-driven editor
- * for the `CHAINS.yml` post-processing chains at project or user level.
+ * for one unmerged User, Project or Session `CHAINS.toml`.
  *
  * It mirrors {@link ./advisor-config} one level deeper: the list screen is a
  * two-pane split (clickable chain sidebar on the left, a preview of the
@@ -36,7 +36,20 @@ import { getSelectListTheme, theme } from "../theme";
 import { sanitizeDisplayWarnings } from "../render/render-utils";
 import { HookEditorComponent } from "./hook-editor";
 import { buildBrowserItems, ModelBrowser, type ModelBrowserSource, sortModelItems } from "./model-browser";
-import { bottomBorder, divider, dividerSplit, PanelRows, row, topBorder, topBorderSplit } from "../chrome/overlay-box";
+import { bottomBorder, divider, dividerSplit, PanelRows, row, topBorder } from "../chrome/overlay-box";
+import { adjacentScope, ScopeSection, type ScopeView } from "../components/scope-section";
+import {
+	COPY_SCOPE_KEY,
+	copyScopeHint,
+	copyScopeLabel,
+	CopyScopePicker,
+	copyScopeTargets,
+	scopeCopyName,
+} from "../components/copy-to-scope";
+import type { SettingsFileScope } from "./settings-defs";
+import { col, node, text } from "../native/describe";
+import { picker, pickerAction, pickerEvent, routeSelectListPicker, selectListPicker } from "../native/picker";
+import type { DescribeContext, NativeNode, NativeUiEvent } from "../native/node";
 import { isLayoutMouseRoutable } from "../components/layout/geometry";
 import { SplitPane } from "../components/layout/split-pane";
 import { Stack } from "../components/layout/stack";
@@ -47,7 +60,10 @@ import type { SelectListNavigationState } from "../components/select-list";
 
 /** Host callbacks: all disk + live-runtime effects flow through these. */
 export interface ChainConfigCallbacks {
-	/** Load a scope's `CHAINS.yml` into an editable doc (empty when absent). */
+	/** A new definition must never become active just by taking a selected name. */
+	activeName?: () => string;
+	historyTarget?: string;
+	/** Load a scope's `CHAINS.toml` into an editable doc (empty when absent). */
 	loadDoc: (scope: ChainConfigScope) => Promise<ChainsConfigDoc>;
 	/** Persist the doc to the scope's file and refresh the live chains. */
 	save: (scope: ChainConfigScope, doc: ChainsConfigDoc) => Promise<void>;
@@ -76,10 +92,6 @@ export interface ChainConfigDeps {
 }
 
 const PREVIEW_WIDTH = 60;
-
-function scopeLabel(scope: ChainConfigScope): string {
-	return scope === "user" ? t("overlaysModel.chainConfig.scope.user") : t("overlaysModel.chainConfig.scope.project");
-}
 
 function previewLineOrNone(text: string | undefined): string {
 	if (!text?.trim()) return t("overlaysModel.chainConfig.none");
@@ -110,6 +122,7 @@ function wrap(text: string, width: number): string[] {
 
 type Screen =
 	| "list"
+	| "copy"
 	| "chain"
 	| "chainName"
 	| "description"
@@ -136,6 +149,7 @@ interface ChainListState {
 }
 
 interface ChainNavigationSnapshot {
+	target?: string;
 	context: ChainNavigationContext;
 	scope: ChainConfigScope;
 	doc: ChainsConfigDoc;
@@ -151,7 +165,15 @@ interface ChainNavigationSnapshot {
  * (rather than extending Container) so it owns the whole frame and the mouse
  * geometry needed to make every row clickable.
  */
-export class ChainConfigOverlayComponent implements Component {
+export class ChainConfigOverlayComponent implements Component, ScopeView {
+	static historyScope(snapshot: unknown, target: string | undefined): ChainConfigScope | undefined {
+		const state = snapshot as ChainNavigationSnapshot | undefined;
+		if (!state || state.dirty || state.target !== target) return;
+		if (state.scope === "user" || state.scope === "project" || state.scope === "session") return state.scope;
+	}
+	readonly #section = new ScopeSection(this);
+	#notice = "";
+	#disposed = false;
 	#tui: TUI;
 	#deps: ChainConfigDeps;
 	#scopedModels: ReadonlyArray<{ model: Model; thinkingLevel?: ThinkingLevel }>;
@@ -220,7 +242,7 @@ export class ChainConfigOverlayComponent implements Component {
 	readonly #frameBottom = new PanelRows();
 	readonly #frame = new Stack({
 		children: [
-			{ content: this.#frameTop, height: 1 },
+			{ content: this.#frameTop, height: 3 },
 			{ content: this.#split, grow: 1 },
 			{ content: this.#frameDivider, height: 1 },
 			{ content: this.#frameFooter },
@@ -246,40 +268,175 @@ export class ChainConfigOverlayComponent implements Component {
 		this.#showList();
 	}
 
+	get scope(): SettingsFileScope {
+		return this.#scope === "user" ? "global" : this.#scope;
+	}
+
+	get lockReason(): string | undefined {
+		if (this.#dirty) return t("overlaysModel.chainConfig.saveBeforeScope");
+		if (
+			this.#disposed ||
+			this.#pendingOperations ||
+			this.#help.open ||
+			this.#screen !== "list" ||
+			this.#pendingDeleteChain !== null ||
+			(this.#active instanceof SelectList && this.#active.filterFocused)
+		)
+			return t("overlaysModel.chainConfig.scopeLocked");
+		return undefined;
+	}
+
+	get isLocked(): boolean {
+		return this.lockReason !== undefined;
+	}
+
+	cycleScope(delta: -1 | 1): void {
+		this.requestScope(adjacentScope(this.scope, delta));
+	}
+
+	requestScope(scope: SettingsFileScope): void {
+		if (this.#disposed || scope === this.scope) return;
+		const reason = this.lockReason;
+		if (reason) return this.#flash(reason);
+		const next = scope === "global" ? "user" : scope;
+		this.#loadScope(next);
+	}
+
+	#loadScope(next: ChainConfigScope, restore?: ChainNavigationSnapshot): void {
+		this.#pendingOperations++;
+		void this.#cb
+			.loadDoc(next)
+			.then(doc => {
+				if (this.#disposed) return;
+				this.#scope = next;
+				this.#doc = doc;
+				this.#notice = "";
+				if (doc.warnings?.length)
+					(this.#cb.warn ?? this.#cb.notify)(`CHAINS.toml: ${sanitizeDisplayWarnings(doc.warnings).join("; ")}`);
+				this.#showList();
+			})
+			.catch(error => this.#report(error))
+			.finally(() => {
+				this.#pendingOperations--;
+				if (restore && !this.#disposed && this.#scope === next) this.restoreNavigation(restore);
+				if (!this.#disposed) this.#cb.requestRender();
+			});
+	}
+
+	#flash(message: string): void {
+		if (this.#disposed) return;
+		this.#notice = message;
+		this.#cb.notify(message);
+		this.#cb.requestRender();
+	}
+
+	#report(error: unknown): void {
+		const message = error instanceof Error ? error.message : String(error);
+		this.#flash(t("overlaysModel.chainConfig.error", { error: sanitizeDisplayWarnings([message]).join("; ") }));
+	}
+
+	nativeSheet(cx: DescribeContext): boolean {
+		return (this.#screen === "list" || this.#screen === "copy") && cx.supports("picker");
+	}
+
+	#title(): string {
+		if (this.#screen === "copy") return copyScopeLabel();
+		return t("overlaysModel.chainConfig.heading", {
+			unsaved: this.#dirty ? t("overlaysModel.chainConfig.unsavedSuffix") : "",
+			preview: this.#screen === "list" && this.#previewFocused ? t("overlaysModel.chainConfig.previewSuffix") : "",
+		});
+	}
+
+	describe(cx: DescribeContext): NativeNode {
+		if (this.#help.open) return this.#help.describe();
+		if (this.nativeSheet(cx) && this.#active instanceof SelectList) {
+			const list = this.#active;
+			const props = selectListPicker(list, { title: this.#title(), searchable: true });
+			if (this.#screen === "copy") return picker({ ...props, subtitle: this.#notice || copyScopeHint() });
+			const canCopy = !this.isLocked && list.getSelectedItem()?.value.startsWith("chain:");
+			return picker(
+				{
+					...props,
+					...this.#section.pickerTabs(),
+					subtitle: this.#notice || this.lockReason,
+					preview: "side",
+					actions: [
+						...(canCopy ? [pickerAction("copy", copyScopeLabel(), COPY_SCOPE_KEY)] : []),
+						...this.#section.pickerActions(),
+						...(props.actions ?? []),
+					],
+				},
+				this.#previewContent(Math.max(20, Math.floor(cx.cols / 2))).map(line => text(Bun.stripANSI(line))),
+			);
+		}
+		const frame = this.render(cx.cols);
+		return col([
+			node("rows", { cols: cx.cols, lines: frame.slice(0, 1) }),
+			this.#section.describe(),
+			node("rule"),
+			node("rows", { cols: cx.cols, lines: frame.slice(3) }),
+		]);
+	}
+
+	handleNativeEvent(event: NativeUiEvent): void {
+		if (this.#disposed || this.#pendingOperations || this.#help.open || this.blocksMenuHistory) return;
+		this.#notice = "";
+		if (this.#section.handleNativeEvent(event)) return;
+		if (!(this.#active instanceof SelectList) || (this.#screen !== "list" && this.#screen !== "copy")) return;
+		const intent = pickerEvent(event);
+		if (intent?.kind === "action" && intent.act === "copy") {
+			if (this.#screen === "list" && !this.isLocked) this.handleInput(COPY_SCOPE_KEY);
+			return;
+		}
+		if (routeSelectListPicker(this.#active, event)) this.#cb.requestRender();
+	}
+
 	// ───────────────────────────── render ─────────────────────────────
 
 	render(width: number): readonly string[] {
 		const height = Math.max(14, process.stdout.rows || 40);
 		const editing = this.#active instanceof Input || this.#active instanceof HookEditorComponent;
+		const list = this.#screen === "list" && this.#pendingDeleteChain === null;
+		const copy =
+			list && this.#active instanceof SelectList && this.#active.getSelectedItem()?.value.startsWith("chain:");
+		const actions = [
+			this.#footerHint,
+			...(copy ? [`${COPY_SCOPE_KEY} ${copyScopeLabel()}`] : []),
+			...(list ? [`Ctrl+S ${t("tui.scope.next")}`] : []),
+		].join(" · ");
 		const hints = menuHintLines(
-			`${this.#footerHint}${editing ? "" : t("overlaysModel.chainConfig.listHintSuffix")}`,
+			`${actions}${editing ? "" : t("overlaysModel.chainConfig.listHintSuffix")}`,
 			Math.max(1, width - 4),
 			editing ? "" : undefined,
 		);
-		const bodyRows = Math.max(3, height - 3 - hints.length);
+		if (this.#notice) hints.unshift(truncateToWidth(theme.fg("warning", this.#notice), Math.max(1, width - 4)));
+		const bodyRows = Math.max(3, height - 5 - hints.length);
 		this.#bodyRowsLast = bodyRows;
-		const title = t("overlaysModel.chainConfig.heading", {
-			scope: scopeLabel(this.#scope),
-			unsaved: this.#dirty ? t("overlaysModel.chainConfig.unsavedSuffix") : "",
-			preview: this.#screen === "list" && this.#previewFocused ? t("overlaysModel.chainConfig.previewSuffix") : "",
-		});
+		const title = this.#title();
 		this.#split.setNarrowPane(this.#screen === "list" ? undefined : "left");
 		this.#split.setSplitAt(this.#screen === "list" ? 0 : Number.MAX_SAFE_INTEGER);
 		this.#split.setHeight(bodyRows);
 		const geometry = this.#split.measure(width);
 		const isSplit = geometry.mode === "split";
 		const leftWidth = geometry.left?.width ?? 0;
-		this.#frameTop.setLines([isSplit ? topBorderSplit(width, title, leftWidth) : topBorder(width, title)]);
+		this.#frameTop.setLines([
+			topBorder(width, title),
+			row(this.#section.render(Math.max(1, width - 4), false), width),
+			divider(width),
+		]);
 		this.#frameDivider.setLines([isSplit ? dividerSplit(width, leftWidth) : divider(width)]);
 		this.#frameFooter.setLines(hints.map(line => row(theme.fg("dim", line), width)));
 		this.#frameBottom.setLines([bottomBorder(width)]);
-		this.#frame.setHeight(bodyRows + 3 + hints.length);
+		this.#frame.setHeight(bodyRows + 5 + hints.length);
 		return this.#help.render(this.#frame.render(width), width);
 	}
 
 	// ───────────────────────────── input ─────────────────────────────
 
 	handleInput(data: string): void {
+		if (this.#disposed || this.#pendingOperations || (this.#active instanceof CopyScopePicker && this.#active.saving))
+			return;
+		this.#notice = "";
 		if (data.startsWith("\x1b[<")) {
 			this.#keys.reset();
 			routeSgrMouseInput(data, event => this.#routeMouseEvent(event));
@@ -300,6 +457,19 @@ export class ChainConfigOverlayComponent implements Component {
 		if (this.#help.handleInput(data)) {
 			this.#keys.reset();
 			this.#cb.requestRender();
+			return;
+		}
+		if (this.#screen === "copy") {
+			active.handleInput?.(data);
+			return;
+		}
+		if (this.#section.handleInput(data)) {
+			this.#keys.reset();
+			return;
+		}
+		if (this.#screen === "list" && matchesKey(data, COPY_SCOPE_KEY) && active instanceof SelectList) {
+			const match = /^chain:(\d+)$/.exec(active.getSelectedItem()?.value ?? "");
+			if (match) this.#copyChain(Number(match[1]));
 			return;
 		}
 		let cancelledDelete = false;
@@ -414,6 +584,11 @@ export class ChainConfigOverlayComponent implements Component {
 	}
 
 	#routeMouseEvent(event: SgrMouseEvent): boolean {
+		if (this.#help.open) return true;
+		if (event.row === 1 && event.leftClick) {
+			this.#section.handleClick(event.col);
+			return true;
+		}
 		const hit = this.#frame.locate(event.row, event.col);
 		if (hit && hit.index === 1) {
 			const pane = this.#split.locate(hit.line, hit.col);
@@ -481,13 +656,11 @@ export class ChainConfigOverlayComponent implements Component {
 		const help =
 			value === "add"
 				? t("overlaysModel.chainConfig.createPreview")
-				: value === "scope"
-					? t("overlaysModel.chainConfig.scopePreview", { scope: scopeLabel(this.#scope) })
-					: value === "save"
-						? t("overlaysModel.chainConfig.savePreview")
-						: value === "close"
-							? t("overlaysModel.chainConfig.closePreview")
-							: "";
+				: value === "save"
+					? t("overlaysModel.chainConfig.savePreview")
+					: value === "close"
+						? t("overlaysModel.chainConfig.closePreview")
+						: "";
 		return [...warnings, ...wrap(help, bodyWidth).map(line => truncateToWidth(theme.fg("muted", line), bodyWidth))];
 	}
 
@@ -535,14 +708,14 @@ export class ChainConfigOverlayComponent implements Component {
 			screen !== this.#navigationContext.screen ||
 			context.chainIndex !== this.#navigationContext.chainIndex ||
 			context.stepIndex !== this.#navigationContext.stepIndex;
-		if (!this.#restoringNavigation && this.#active instanceof SelectList)
+		if (!this.#restoringNavigation && this.#screen !== "copy" && this.#active instanceof SelectList)
 			this.#listStates.set(this.#pageKey(this.#navigationContext, this.#navigationScope), {
 				navigation: this.#active.navigationSnapshot(),
 				previewScroll: this.#previewScroll,
 				previewFocused: this.#previewFocused,
 			});
 		const previous =
-			changed && !this.#restoringNavigation
+			changed && !this.#restoringNavigation && screen !== "copy" && this.#screen !== "copy"
 				? (this.#previousNavigationSnapshot ?? this.navigationSnapshot())
 				: undefined;
 		this.#previousNavigationSnapshot = undefined;
@@ -562,7 +735,7 @@ export class ChainConfigOverlayComponent implements Component {
 					? t("overlaysModel.chainConfig.paneNavigation")
 					: t("overlaysModel.chainConfig.parentNavigation");
 		this.#footerHint =
-			active instanceof SelectList
+			active instanceof SelectList && screen !== "copy"
 				? t("overlaysModel.chainConfig.listNavigation", { navigation: navigationHint, footer: footerHint })
 				: footerHint;
 		this.#previewScroll = savedList?.previewScroll ?? 0;
@@ -582,10 +755,6 @@ export class ChainConfigOverlayComponent implements Component {
 
 	#pageKey(context: ChainNavigationContext, scope: ChainConfigScope): string {
 		return `${scope}:${context.screen}:${context.chainIndex ?? "new"}:${context.stepIndex ?? "new"}`;
-	}
-
-	#otherScope(): ChainConfigScope {
-		return this.#scope === "project" ? "user" : "project";
 	}
 
 	/** Steps without a model run on the `@prose` role, so show that plus the role's model. */
@@ -644,11 +813,6 @@ export class ChainConfigOverlayComponent implements Component {
 			description: this.#pendingDeleteChain === index ? undefined : this.#chainSummary(chain),
 		}));
 		items.push({ value: "add", label: t("overlaysModel.chainConfig.newChain") });
-		items.push({
-			value: "scope",
-			label: t("overlaysModel.chainConfig.scopeLabel", { scope: scopeLabel(this.#scope) }),
-			description: `→ ${scopeLabel(this.#otherScope())}`,
-		});
 		items.push({ value: "save", label: t("overlaysModel.chainConfig.saveApply") });
 		items.push({ value: "close", label: t("overlaysModel.chainConfig.close") });
 
@@ -674,19 +838,19 @@ export class ChainConfigOverlayComponent implements Component {
 			this.#previewLayoutDirty = true;
 			this.#cb.requestRender();
 		};
-		list.onSelect = item =>
-			void this.#onListSelect(item.value).catch(err => {
-				this.#cb.notify(
-					t("overlaysModel.chainConfig.error", { error: err instanceof Error ? err.message : String(err) }),
-				);
-			});
-		list.onCancel = () => this.#cb.close();
+		list.onSelect = item => void this.#onListSelect(item.value).catch(error => this.#report(error));
+		list.onCancel = () => {
+			if (this.#dirty) this.#flash(t("overlaysModel.chainConfig.saveBeforeScope"));
+			else this.#cb.close();
+		};
 		this.#setScreen(
 			"list",
 			list,
 			this.#pendingDeleteChain !== null
 				? t("overlaysModel.chainConfig.confirmDeleteHint")
-				: t("overlaysModel.chainConfig.listFooter"),
+				: this.#dirty
+					? t("overlaysModel.chainConfig.dirtyListFooter")
+					: t("overlaysModel.chainConfig.listFooter"),
 			selectedValue,
 		);
 	}
@@ -708,42 +872,17 @@ export class ChainConfigOverlayComponent implements Component {
 			this.#showNewChainEditor();
 			return;
 		}
-		if (value === "scope") {
-			if (this.#dirty) {
-				this.#cb.notify(t("overlaysModel.chainConfig.saveBeforeScope"));
-				return;
-			}
-			const next = this.#otherScope();
-			this.#pendingOperations++;
-			const doc = await this.#cb.loadDoc(next).finally(() => {
-				this.#pendingOperations--;
-			});
-			this.#doc = doc;
-			this.#scope = next;
-			// Surface malformed entries in the file just made active. The host shows
-			// the initial scope's warnings when the overlay opens, so only switches
-			// report here — no double-showing the opening file.
-			if (doc.warnings?.length) {
-				const message = `CHAINS.yml: ${sanitizeDisplayWarnings(doc.warnings).join("; ")}`;
-				if (this.#cb.warn) this.#cb.warn(message);
-				else this.#cb.notify(message);
-			}
-			this.#showList();
-			return;
-		}
 		if (value === "save") {
 			const problem = this.#validationError();
 			if (problem) {
-				this.#cb.notify(t("overlaysModel.chainConfig.notSaved", { problem }));
+				this.#flash(t("overlaysModel.chainConfig.notSaved", { problem }));
 				return;
 			}
 			this.#pendingOperations++;
 			await this.#cb.save(this.#scope, this.#doc).finally(() => {
 				this.#pendingOperations--;
 			});
-			// The saved file contains only the normalized entries, so the load-time
-			// warnings no longer apply to it. (On failure the throw skips this.)
-			this.#doc.warnings = undefined;
+			if (this.#disposed) return;
 			this.#dirty = false;
 			this.#showList();
 			return;
@@ -767,6 +906,7 @@ export class ChainConfigOverlayComponent implements Component {
 				this.#showList();
 				return;
 			}
+			if (this.#nameTaken(name)) return;
 			this.#doc.chains.push({ name, steps: [] });
 			this.#dirty = true;
 			this.#showChain(this.#doc.chains.length - 1);
@@ -890,7 +1030,56 @@ export class ChainConfigOverlayComponent implements Component {
 		}
 	}
 
-	#showChainNameEditor(index: number): void {
+	#nameTaken(name: string): boolean {
+		if (name !== this.#cb.activeName?.() && !this.#doc.chains.some(chain => chain.name === name)) return false;
+		this.#flash(t("overlaysModel.chainConfig.nameTaken"));
+		return true;
+	}
+
+	#copyChain(index: number): void {
+		const reason = this.lockReason;
+		if (reason) return this.#flash(reason);
+		const source = this.#doc.chains[index];
+		if (!source) return;
+		const targets = copyScopeTargets(this.scope);
+		const picker = new CopyScopePicker<{ scope: ChainConfigScope; doc: ChainsConfigDoc }>({
+			targets,
+			save: async target => {
+				if (!targets.some(item => item.value === target) || this.#disposed)
+					throw new Error(t("overlaysModel.chainConfig.scopeLocked"));
+				const scope = target === "global" ? "user" : (target as ChainConfigScope);
+				const doc = structuredClone(await this.#cb.loadDoc(scope));
+				if (doc.warnings?.length) throw new Error(doc.warnings.join("; "));
+				if (this.#disposed || this.#active !== picker) throw new Error(t("overlaysModel.chainConfig.scopeLocked"));
+				const names = doc.chains.map(chain => chain.name);
+				const active = this.#cb.activeName?.();
+				if (active) names.push(active);
+				doc.chains.push({ ...structuredClone(source), name: scopeCopyName(source.name, names) });
+				await this.#cb.save(scope, doc);
+				return { scope, doc };
+			},
+			rename: ({ scope, doc }) => {
+				if (this.#disposed || this.#active !== picker) return;
+				this.#scope = scope;
+				this.#doc = doc;
+				this.#chainIndex = doc.chains.length - 1;
+				this.#listStates.delete(this.#pageKey({ screen: "list" }, scope));
+				this.#showChainNameEditor(this.#chainIndex, true);
+			},
+			cancel: () => this.#showList(`chain:${index}`),
+			error: error => {
+				if (this.#disposed) return;
+				this.#showList(`chain:${index}`);
+				this.#report(error);
+			},
+			requestRender: () => {
+				if (!this.#disposed) this.#cb.requestRender();
+			},
+		});
+		this.#setScreen("copy", picker, copyScopeHint());
+	}
+
+	#showChainNameEditor(index: number, copied = false): void {
 		const chain = this.#doc.chains[index];
 		if (!chain) {
 			this.#showList();
@@ -900,7 +1089,26 @@ export class ChainConfigOverlayComponent implements Component {
 		input.setValue(chain.name);
 		input.onSubmit = value => {
 			const name = value.trim();
-			if (name) {
+			if (name && name !== chain.name) {
+				if (this.#nameTaken(name)) return;
+				if (copied) {
+					const doc = structuredClone(this.#doc);
+					doc.chains[index]!.name = name;
+					this.#pendingOperations++;
+					void this.#cb
+						.save(this.#scope, doc)
+						.then(() => {
+							if (this.#disposed) return;
+							this.#doc = doc;
+							this.#showChain(index, "name");
+						})
+						.catch(error => this.#report(error))
+						.finally(() => {
+							this.#pendingOperations--;
+							if (!this.#disposed) this.#cb.requestRender();
+						});
+					return;
+				}
 				chain.name = name;
 				this.#dirty = true;
 			}
@@ -1225,12 +1433,42 @@ export class ChainConfigOverlayComponent implements Component {
 	get blocksMenuHistory(): boolean {
 		return (
 			this.#pendingOperations > 0 ||
+			(this.#active instanceof CopyScopePicker && this.#active.saving) ||
 			(isMenuHistoryParticipant(this.#active) && this.#active.blocksMenuHistory === true)
 		);
 	}
 
+	menuHistoryBlockedReason(snapshot: unknown): string | undefined {
+		const state = snapshot as ChainNavigationSnapshot | undefined;
+		if (
+			this.blocksMenuHistory ||
+			this.#screen === "copy" ||
+			this.#pendingDeleteChain !== null ||
+			this.#help.open ||
+			this.#active instanceof Input ||
+			this.#active instanceof HookEditorComponent ||
+			this.#screen === "tools" ||
+			("filterFocused" in this.#active && this.#active.filterFocused === true)
+		)
+			return t("overlaysModel.chainConfig.scopeLocked");
+		if (
+			this.#dirty &&
+			(!state ||
+				state.target !== this.#cb.historyTarget ||
+				state.scope !== this.#scope ||
+				!Bun.deepEquals(state.doc, this.#doc))
+		)
+			return t("overlaysModel.chainConfig.saveBeforeScope");
+		return undefined;
+	}
+
+	onMenuHistoryBlocked(reason: string): void {
+		this.#flash(reason);
+	}
+
 	navigationSnapshot(): ChainNavigationSnapshot {
 		return {
+			target: this.#cb.historyTarget,
 			context: structuredClone(this.#navigationContext),
 			scope: this.#scope,
 			doc: structuredClone(this.#doc),
@@ -1251,14 +1489,37 @@ export class ChainConfigOverlayComponent implements Component {
 		if (typeof snapshot !== "object" || snapshot === null) return;
 		const state = snapshot as ChainNavigationSnapshot;
 		if (!state.context || !state.doc || !Array.isArray(state.doc.chains)) return;
+		if (this.#disposed || this.menuHistoryBlockedReason(state)) return;
+		const scope = ChainConfigOverlayComponent.historyScope(state, this.#cb.historyTarget);
+		if (scope && scope !== this.#scope) {
+			this.#loadScope(scope, state);
+			return;
+		}
+		if (scope && !this.#dirty && !Bun.deepEquals(state.doc, this.#doc)) {
+			// A changed file invalidates positional navigation, not the identity of a surviving row.
+			const selected = (state.content as SelectListNavigationState | undefined)?.selectedValue;
+			const match = state.context.screen === "list" && selected ? /^chain:(\d+)$/.exec(selected) : undefined;
+			const index = match ? Number(match[1]) : state.context.chainIndex;
+			const name = index === undefined ? undefined : state.doc.chains[index]?.name;
+			const current = this.#doc.chains.findIndex(chain => chain.name === name);
+			this.#showList(current < 0 ? undefined : `chain:${current}`);
+			return;
+		}
+		if (
+			state.target !== this.#cb.historyTarget ||
+			state.scope !== this.#scope ||
+			state.context.screen === "copy" ||
+			state.dirty !== this.#dirty ||
+			!Bun.deepEquals(state.doc, this.#doc)
+		) {
+			this.#showList();
+			return;
+		}
 		this.#restoringNavigation = true;
 		this.#keys.reset();
 		try {
-			this.#doc = structuredClone(state.doc);
 			this.#listStates.clear();
 			for (const [key, value] of state.lists ?? []) this.#listStates.set(key, structuredClone(value));
-			this.#scope = state.scope;
-			this.#dirty = state.dirty;
 			this.#pendingDeleteChain = null;
 			this.#chainIndex = state.context.chainIndex;
 			this.#stepIndex = state.context.stepIndex;
@@ -1318,6 +1579,7 @@ export class ChainConfigOverlayComponent implements Component {
 	}
 
 	leaveMenu(): void {
+		this.#disposed = true;
 		this.#keys.reset();
 		this.#pendingDeleteChain = null;
 	}

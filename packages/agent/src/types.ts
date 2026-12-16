@@ -1253,6 +1253,8 @@ export interface AgentTool<
 	 * - function: `i` is NOT injected; intent is derived dynamically from (potentially partial / streaming) args.
 	 */
 	intent?: "omit" | "optional" | "require" | ((args: Partial<Static<TParameters>>) => string | undefined);
+	/** Supply concrete examples for the resolved wire shape, including intent only when injected. */
+	examplesForIntent?: (intentField?: string) => Tool["examples"];
 
 	/**
 	 * Normalize (potentially partial) streamed arguments into the plain text that

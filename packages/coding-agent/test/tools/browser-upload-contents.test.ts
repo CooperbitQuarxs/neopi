@@ -503,10 +503,15 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser uploadFile into a browser omp laun
 				: undefined;
 		const before = await stagingFolders();
 		await prelude.invoke({ action: "open", name, url }, context);
+		let created: string[];
 		try {
 			const file = path.join(tempDir, "recycled.txt");
 			await Bun.write(file, "outlives its worker");
 			expect(valueOf(await run(collectErrors(`() => tab.uploadFile("#direct", "recycled.txt"),`)))).toEqual([]);
+			created = [...(await stagingFolders())].filter(
+				folder => !before.has(folder) && folder.startsWith(`omp-uploads-${process.pid}-`),
+			);
+			expect(created).toHaveLength(1);
 			await fs.rm(file);
 			// Request interception that cannot be reset after the run moves the tab to a new worker.
 			const recycled = await run(`await page.setRequestInterception(true);
@@ -520,8 +525,9 @@ return "done";`);
 		} finally {
 			await prelude.invoke({ action: "close", name }, context);
 		}
-		// omp closed the page it launched, the last reader of the copies.
-		expect([...(await stagingFolders())].filter(folder => !before.has(folder))).toEqual([]);
+		// Other CI chunks share the temp directory; only this tab's copies must be gone.
+		const left = await stagingFolders();
+		expect(created.filter(folder => left.has(folder))).toEqual([]);
 	}, 60_000);
 });
 

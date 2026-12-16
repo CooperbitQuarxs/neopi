@@ -30,6 +30,7 @@ import {
 	type Dialect,
 	encodeInbandToolHistory,
 	mintToolCallId,
+	placeToolExamples,
 	renderInbandToolPrompt,
 	renderToolExamples,
 	wrapInbandToolStream,
@@ -1137,6 +1138,8 @@ export function normalizeTools(tools: AgentContext["tools"], options: NormalizeT
 		const intentMode = resolveIntentMode(t.intent);
 		const doInjectIntent =
 			injectIntent && intentMode !== "omit" && !schemaDefinesProperty(toolWireSchema(t), INTENT_FIELD);
+		const intentField = doInjectIntent ? INTENT_FIELD : undefined;
+		const examples = t.examplesForIntent?.(intentField);
 		// When the full catalog is rendered into the system prompt, ship the tool
 		// specs without their descriptions (top-level + nested schema annotations)
 		// so they are not duplicated on the wire. Strip the STABLE wire schema (the
@@ -1148,16 +1151,17 @@ export function normalizeTools(tools: AgentContext["tools"], options: NormalizeT
 			const parameters = (
 				doInjectIntent ? memoizedInjectIntentIntoSchema(stripped, intentMode, undefined) : stripped
 			) as TSchema;
-			return { ...t, parameters, description: "" };
+			return { ...t, parameters, description: "", ...(examples && { examples }) };
 		}
 		const wire = toolWireSchema(t);
 		const parameters = (
 			doInjectIntent ? memoizedInjectIntentIntoSchema(wire, intentMode, intentDescription) : wire
 		) as TSchema;
 		const description = t.description ?? "";
-		const examplesBlock = renderToolExamples({ ...t, parameters }, doInjectIntent ? INTENT_FIELD : undefined);
-		const finalDescription = examplesBlock ? `${description}\n\n${examplesBlock}` : description;
-		return { ...t, parameters, description: finalDescription };
+		const normalized = { ...t, parameters, description, ...(examples && { examples }) };
+		const examplesBlock = renderToolExamples(normalized, examples ? undefined : intentField);
+		normalized.description = placeToolExamples(t.name, description, examplesBlock);
+		return normalized;
 	});
 }
 

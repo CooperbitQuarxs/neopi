@@ -1,24 +1,15 @@
-import * as path from "node:path";
 import { isRecord, isStringRecord } from "./json-state";
 
 export const PERSONA_STATE_FILE = "neopi-persona.json";
-export const LEGACY_PERSONA_STATE_FILE = "omomp-persona.json";
+// The editor, preview and copy paths exchange a single string. Keep rejected
+// locations visibly marked all the way through that round trip, never as a
+// runnable path. Replacing the field explicitly subjects it to normal checks.
+export const PERSONA_REPAIR_PREFIX = "repair required: ";
 
 // The schema is shared by Persona reads/writes and Session cleanup.
 export type PersonaMode = "replace" | "prepend" | "append" | "literal-substitute";
 export const PERSONA_MODES: readonly PersonaMode[] = ["replace", "prepend", "append", "literal-substitute"];
-export type PersonaSource =
-	| { kind: "inline"; content: string }
-	| {
-			kind: "file";
-			path: string;
-			/** Original lookup root of a file imported from a shared legacy store. */
-			legacyRoot?: string;
-	  };
-
-export function personaFileDraftPath(source: Extract<PersonaSource, { kind: "file" }>): string {
-	return source.legacyRoot ? path.resolve(source.legacyRoot, source.path) : source.path;
-}
+export type PersonaSource = { kind: "inline"; content: string } | { kind: "file"; path: string };
 export interface PersonaDefinition {
 	mode: PersonaMode;
 	source: PersonaSource;
@@ -72,10 +63,7 @@ const isPersona = (v: unknown): v is PersonaDefinition =>
 	PERSONA_MODES.includes(v.mode as PersonaMode) &&
 	isRecord(v.source) &&
 	((v.source.kind === "inline" && typeof v.source.content === "string") ||
-		(v.source.kind === "file" &&
-			typeof v.source.path === "string" &&
-			(v.source.legacyRoot === undefined ||
-				(typeof v.source.legacyRoot === "string" && path.isAbsolute(v.source.legacyRoot))))) &&
+		(v.source.kind === "file" && typeof v.source.path === "string")) &&
 	(v.literal === undefined || typeof v.literal === "string") &&
 	(v.inheritToTasks === undefined || typeof v.inheritToTasks === "boolean");
 

@@ -1,4 +1,5 @@
 import { beforeAll, describe, expect, test } from "bun:test";
+import { setImmediate } from "node:timers/promises";
 import {
 	AgentDefinitionEditor,
 	type AgentDefinitionDraft,
@@ -255,7 +256,7 @@ describe("agent definition editor", () => {
 		ui.editor.handleInput("\x1b[B");
 		ui.editor.handleInput("\r");
 		expect(ui.editor.definition.inherit).toBe("context");
-		ui.editor.handleInput("c");
+		ui.select("save");
 		ui.editor.handleInput("\r");
 		expect((await saved.promise).inherit).toBe("context");
 	});
@@ -803,26 +804,20 @@ describe("agent definition editor", () => {
 
 	test("save as copy writes a new definition under a new name", async () => {
 		const ui = setup();
-		ui.editor.handleInput("c");
+		ui.activate("clone");
 		ui.editor.handleInput("\r");
 		await Bun.sleep(0);
 		expect(ui.saves[0]).toMatchObject({ draft: { name: "draft-copy" }, asCopy: true });
 		expect(ui.closed()).toBe(true);
 	});
 
-	test("Save a copy only avoids names the destination scope owns", async () => {
+	test("a same-scope clone only avoids names that scope owns", async () => {
 		const existing = [
 			{ name: "draft-copy", description: "", systemPrompt: "", scope: "project" as const },
 			{ name: "draft-copy-2", description: "", systemPrompt: "" },
 		];
-		const intoSession = setup(undefined, { existing });
-		intoSession.activate("copy-scope"); // project → session
-		intoSession.editor.handleInput("c");
-		intoSession.editor.handleInput("\r");
-		await Bun.sleep(0);
-		expect(intoSession.saves).toMatchObject([{ scope: "session", draft: { name: "draft-copy" }, asCopy: true }]);
 		const intoProject = setup(undefined, { existing });
-		intoProject.editor.handleInput("c");
+		intoProject.activate("clone");
 		intoProject.editor.handleInput("\r");
 		await Bun.sleep(0);
 		expect(intoProject.saves).toMatchObject([{ scope: "project", draft: { name: "draft-copy-2" }, asCopy: true }]);
@@ -833,20 +828,37 @@ describe("agent definition editor", () => {
 		const ui = setup(undefined, { sessionUnavailableReason: () => reason }, "session");
 		expect(ui.screen()).toContain(reason);
 		expect(ui.rows().find(row => row.id === "save")?.disabled).toBe(true);
-		expect(ui.rows().find(row => row.id === "copy")?.disabled).toBe(true);
+		expect(ui.rows().find(row => row.id === "clone")?.disabled).toBe(true);
 		ui.editor.handleInput("c");
 		ui.activate("save");
 		await Bun.sleep(0);
 		expect(ui.saves).toEqual([]);
 		expect(ui.closed()).toBe(false);
-		ui.activate("copy-scope"); // session → user, never back to session
-		ui.activate("copy-scope"); // user → project
-		ui.activate("copy-scope"); // project → user
-		expect(ui.editor.navigationSnapshot()).toMatchObject({ scope: "session", copyScope: "user" });
+	});
+
+	test("the picker leaves unavailable Session visible and rejects stale save intents", async () => {
+		const writes: string[] = [];
+		let unavailable = false;
+		const ui = setup(undefined, {
+			copy: {
+				source: "project",
+				save: async scope => {
+					writes.push(scope);
+					return () => {};
+				},
+			},
+			sessionUnavailableReason: () => (unavailable ? "No session directory" : undefined),
+		});
 		ui.editor.handleInput("c");
-		ui.editor.handleInput("\r");
-		await Bun.sleep(0);
-		expect(ui.saves).toMatchObject([{ scope: "user", asCopy: true }]);
+		expect(ui.rows().map(row => row.id)).toEqual(["global", "session"]);
+		unavailable = true;
+		ui.activate("session");
+		await setImmediate();
+		expect(ui.screen()).toContain("No session directory");
+		expect(writes).toEqual([]);
+		ui.editor.handleInput("\x1b");
+		ui.activate("copy");
+		expect(ui.rows().find(row => row.id === "session")?.disabled).toBeTruthy();
 	});
 
 	test("delete asks for confirmation before removing the file", async () => {

@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, spyOn } from "bun:test";
 import * as os from "node:os";
 import { RunOutput } from "@oh-my-pi/pi-coding-agent/tools/browser/run-output";
 import { type DomQuery, domQueryFor } from "@oh-my-pi/pi-coding-agent/tools/browser/tern/dom";
@@ -237,6 +237,28 @@ describe("TernTab on native DOM reads", () => {
 		);
 		actionBudget(tab, 150);
 		await expect(tab.click("#x")).rejects.toThrow(why);
+		expect(trace(fake)).not.toContain("input");
+	});
+
+	it("keeps an action's diagnosis when a retry wakes after its budget ran out", async () => {
+		const { fake, tab } = await nativeTab(request =>
+			request.read === "query" ? { nodes: [BUTTON], total: 1 } : { state: "hidden", node: BUTTON },
+		);
+		actionBudget(tab, 150);
+		// A loaded runner wakes the retry sleep long after it asked to.
+		const realNow = Date.now.bind(Date);
+		let lag = 0;
+		const now = spyOn(Date, "now").mockImplementation(() => realNow() + lag);
+		const sleep = spyOn(Bun, "sleep").mockImplementation(async () => {
+			lag += 10_000;
+		});
+		try {
+			await expect(tab.click("#x")).rejects.toThrow("the element is not visible (1 match(es))");
+		} finally {
+			now.mockRestore();
+			sleep.mockRestore();
+		}
+		expect(domRequests(fake, "resolve")).toHaveLength(1);
 		expect(trace(fake)).not.toContain("input");
 	});
 

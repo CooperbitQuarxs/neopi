@@ -9,8 +9,13 @@
  * revival) and are only removed on explicit release/teardown.
  */
 
-import { logger } from "@oh-my-pi/pi-utils";
+import { AsyncLocalStorage } from "node:async_hooks";
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { logger, relativePathWithinNormalizedRoot } from "@oh-my-pi/pi-utils";
 import type { AgentSessionHandle } from "../session/agent-session-handle";
+import { readSessionHeaderIdSync } from "../session/session-header-id";
+import { artifactsDirectoryFor } from "../session/session-paths";
 import type { SessionDefinitionsRoot } from "../task/session-definitions";
 import { AgentAwaits, type AgentAwaitsApi } from "./agent-awaits";
 import { oneLineLabel } from "@oh-my-pi/pi-tui/tools/task";
@@ -31,6 +36,34 @@ export type { AgentStatus, AgentMetricsSummary };
  * the root's `/new`. A ref restored from disk under no live root has none.
  */
 const registeredDefinitionsRoots = new WeakMap<AgentRef, () => SessionDefinitionsRoot>();
+
+// Authority belongs to a concrete registration, not an agent id or a path alias.
+const registeredOwners = new WeakMap<AgentRef, number>();
+const pendingStrandedParents = new WeakMap<AgentRef, WeakRef<AgentRef>>();
+const strandedWriters = new WeakMap<
+	AgentRef,
+	{
+		file: string;
+		sessionId: string;
+		writer: WeakRef<AgentSessionHandle>;
+		owner: WeakRef<AgentSessionHandle>;
+	}
+>();
+
+export function isStrandedWriter(ref: AgentRef, root: AgentRef): boolean {
+	const proof = strandedWriters.get(ref);
+	return (
+		!!proof &&
+		!!ref.session &&
+		!!root.session &&
+		registeredOwners.get(ref) === root.generation &&
+		proof.owner.deref() === root.session &&
+		proof.writer.deref() === ref.session &&
+		proof.file === ref.sessionFile &&
+		ref.session.sessionManager.getSessionFile() === proof.file &&
+		ref.session.sessionManager.getSessionId() === proof.sessionId
+	);
+}
 
 /** The originating root conversation retained for `ref` at registration, if any. */
 export function registeredSessionDefinitionsRoot(ref: AgentRef): (() => SessionDefinitionsRoot) | undefined {
@@ -105,8 +138,8 @@ export interface AgentRef {
 	parentId?: string;
 	/** Root conversation at registration, including children without a transcript path. */
 	readonly ownerSessionId?: string;
-	/** Exact root transcript path at registration, retained if that conversation moves. */
-	readonly ownerSessionFile?: string;
+	/** Current root transcript path of the conversation that spawned this agent. */
+	ownerSessionFile?: string;
 	status: AgentStatus;
 	/** Null exactly when parked/aborted. */
 	session: AgentSessionHandle | null;
@@ -119,6 +152,108 @@ export interface AgentRef {
 	history?: AgentHistorySummary;
 	/** Run lifecycle milestones (launch is {@link createdAt}). */
 	lifecycle?: AgentRunLifecycle;
+}
+
+export interface SubagentTranscriptReservation {
+	parentFile: string;
+	targetFile?: string;
+	release: () => void;
+	targetSessionId?: string;
+}
+
+/** The executor publishes under its lifecycle run token; rosters only consume. */
+export type TranscriptHandoff = { publish: string } | { follow: string };
+
+export interface SubagentTranscriptSelection {
+	token: number;
+	existed: boolean;
+	/** Current location of this exact selection after committed moves. */
+	getFile(): string;
+	release: () => void;
+}
+
+interface TranscriptScope {
+	outer?: TranscriptScope;
+	held: Set<SubagentTranscriptReservation>;
+	borrowed?: readonly string[];
+}
+
+const transcriptScope = new AsyncLocalStorage<TranscriptScope>();
+
+/** Give each independently entered operation its own set; nested operations also see their ancestors. */
+export function inTranscriptScope<T>(run: () => T): T {
+	return transcriptScope.run({ outer: transcriptScope.getStore(), held: new Set() }, run);
+}
+
+/** The scope follows callbacks, including deferred cleanup, only until the reservation actually releases. */
+export function holdTranscript(stack: DisposableStack, placement: SubagentTranscriptReservation): void {
+	const scope = transcriptScope.getStore();
+	scope?.held.add(placement);
+	stack.defer(() => {
+		scope?.held.delete(placement);
+		placement.release();
+	});
+}
+
+/** RPC cannot carry AsyncLocalStorage. Borrow only the waiting paths, never a release capability. */
+export function heldTranscriptPaths(): string[] {
+	const paths: string[] = [];
+	for (let scope = transcriptScope.getStore(); scope; scope = scope.outer) {
+		if (scope.borrowed) paths.push(...scope.borrowed);
+		for (const { parentFile, targetFile } of scope.held) {
+			paths.push(parentFile);
+			if (targetFile) paths.push(targetFile);
+		}
+	}
+	return paths;
+}
+
+export async function withBorrowedTranscripts<T>(paths: readonly string[], run: () => Promise<T>): Promise<T> {
+	const scope: TranscriptScope = { outer: transcriptScope.getStore(), held: new Set(), borrowed: paths };
+	try {
+		return await transcriptScope.run(scope, run);
+	} finally {
+		scope.borrowed = undefined;
+	}
+}
+
+export function assertNotHoldingTranscript(source: string): void {
+	if (heldTranscriptPaths().some(file => isInTranscriptTree(source, file))) {
+		throw new Error("Cannot move this session from a callback that is still switching a transcript it contains.");
+	}
+}
+
+/** Facts from the physical move, never inferred from a source path reappearing. */
+export interface TranscriptPlacement {
+	placed: string[];
+	collisions: string[];
+	failed: string[];
+	refused: string[];
+}
+
+export function wasPlaced(placed: ReadonlySet<string>, file: string, root: string): boolean {
+	for (let current = file; current !== root; current = path.dirname(current)) {
+		if (placed.has(current)) return true;
+		if (path.dirname(current) === current) break;
+	}
+	return false;
+}
+
+interface TranscriptMove {
+	done: Promise<void>;
+	committed?: { destination: string; moved: ReadonlyMap<string, string>; carried: (file: string) => boolean };
+}
+
+function movedTranscriptPath(source: string, destination: string, file: string): string | undefined {
+	if (file === source) return destination;
+	const from = artifactsDirectoryFor(source);
+	const to = artifactsDirectoryFor(destination);
+	const relative = from && relativePathWithinNormalizedRoot(from, file);
+	return relative && to ? path.join(to, relative) : undefined;
+}
+export function isInTranscriptTree(root: string, file: string): boolean {
+	const artifacts = artifactsDirectoryFor(root);
+	return file === root || (artifacts !== null && !!relativePathWithinNormalizedRoot(artifacts, file));
 }
 
 export type AgentRefExpectation = AgentRef | AgentSessionHandle;
@@ -225,6 +360,33 @@ export interface AgentRegistryApi {
 	): boolean;
 	/** Detach the live session of `id` when it still matches `expected`. */
 	detachSession(id: string, expected?: AgentRefExpectation): boolean;
+	/** Pause transcript placement within this tree until the physical move has settled. */
+	beginTranscriptMove(source: string): Promise<() => void>;
+	/** Keep a spawn or a session transition on one side of an in-flight move. */
+	reserveSubagentTranscript(
+		parentId: string,
+		parentFile: string,
+		targetFile?: string,
+		targetToken?: number,
+	): SubagentTranscriptReservation | Promise<SubagentTranscriptReservation>;
+	/** Track a selection without blocking a move. A lifecycle consumer can
+	 * capture the current placement of the executor's exact run by token. */
+	watchTranscriptTarget(
+		file: string,
+		verifyIdentity?: boolean,
+		handoff?: TranscriptHandoff,
+	): SubagentTranscriptSelection;
+	/** Follow only a recorded move of this exact path, unless the parent still writes it. */
+	resolveSubagentParent(parentId: string, parentFile: string): string;
+	/** Whether this root (or, optionally, a tree containing this transcript) is mid-move. */
+	isTranscriptMoveActive(source: string, includeAncestors?: boolean): boolean;
+	rebaseSessionFiles(
+		source: string,
+		destination: string,
+		transcripts: readonly (readonly [string, string])[],
+		artifactsRenamed?: boolean,
+		placement?: TranscriptPlacement,
+	): void;
 	/** Remove `id` when it still matches `expected`. */
 	unregister(id: string, expected?: AgentRefExpectation): boolean;
 	/** The current ref for `id`. */
@@ -274,6 +436,15 @@ export class AgentRegistry implements AgentRegistryApi {
 	/** Run epoch keyed by ref identity; incremented whenever an existing ref starts another turn. */
 	readonly #runGenerations = new WeakMap<AgentRef, number>();
 	readonly #listeners = new Set<RegistryListener>();
+	readonly #transcriptMoves = new Map<string, TranscriptMove>();
+	readonly #transcriptReservations = new Map<Promise<void>, readonly [file: string, target?: string]>();
+	readonly #transcriptSelections = new Map<
+		number,
+		{ original: string; file: string; verifyIdentity: boolean; sessionId?: string }
+	>();
+	/** Only running executors publish a placement. No completed-run history. */
+	readonly #runTranscripts = new Map<string, { file: string }>();
+	#transcriptSelectionToken = 0;
 	/** Last generation minted for a ref object of this registry. */
 	#generation = 0;
 	/** Which of these agents are blocked until others finish. */
@@ -298,7 +469,7 @@ export class AgentRegistry implements AgentRegistryApi {
 			displayName: input.displayName,
 			kind: input.kind,
 			parentId: input.parentId,
-			// Nested spawns allocate beneath their parent's transcript, even after the root moves.
+			// Nested spawns inherit the root conversation, not their parent's transcript identity.
 			ownerSessionId: parent?.kind === "sub" ? parent.ownerSessionId : manager?.getSessionId(),
 			ownerSessionFile: parent?.kind === "sub" ? parent.ownerSessionFile : manager?.getSessionFile?.(),
 			status: input.status ?? "running",
@@ -311,6 +482,12 @@ export class AgentRegistry implements AgentRegistryApi {
 			lifecycle: input.lifecycle,
 		};
 		Object.defineProperty(ref, kMintedRef, { value: true });
+		const owner = parent?.kind === "main" ? parent.generation : parent && registeredOwners.get(parent);
+		if (owner !== undefined) registeredOwners.set(ref, owner);
+		if (parent && strandedWriters.has(parent)) {
+			if (ref.session) this.#inheritStrandedWriter(ref, parent);
+			else pendingStrandedParents.set(ref, new WeakRef(parent));
+		}
 		const root =
 			input.sessionDefinitionsRoot ??
 			(parent?.kind === "sub"
@@ -502,6 +679,29 @@ export class AgentRegistry implements AgentRegistryApi {
 		ref.activity = gist;
 	}
 
+	#inheritStrandedWriter(ref: AgentRef, parent: AgentRef): void {
+		const root = this.rootOf(parent.id);
+		const file = ref.sessionFile;
+		if (
+			!root ||
+			this.#refs.get(parent.id) !== parent ||
+			!isStrandedWriter(parent, root) ||
+			!ref.session ||
+			!file ||
+			ref.session.sessionManager.getSessionFile() !== file ||
+			!parent.sessionFile ||
+			parent.sessionFile === file ||
+			!isInTranscriptTree(parent.sessionFile, file)
+		)
+			return;
+		strandedWriters.set(ref, {
+			owner: strandedWriters.get(parent)!.owner,
+			writer: new WeakRef(ref.session),
+			file,
+			sessionId: ref.session.sessionManager.getSessionId(),
+		});
+	}
+
 	attachSession(
 		id: string,
 		session: AgentSessionHandle,
@@ -521,6 +721,11 @@ export class AgentRegistry implements AgentRegistryApi {
 			}
 			ref.sessionFile = sessionFile;
 		}
+		// SDK creation registers a null session first. Only that registration's
+		// original parent may confer its proof, and only on the first attachment.
+		const parent = pendingStrandedParents.get(ref)?.deref();
+		pendingStrandedParents.delete(ref);
+		if (parent) this.#inheritStrandedWriter(ref, parent);
 		ref.lastActivity = Date.now();
 		return true;
 	}
@@ -530,6 +735,186 @@ export class AgentRegistry implements AgentRegistryApi {
 		if (!ref || !this.#matchesExpected(ref, expected)) return false;
 		ref.session = null;
 		return true;
+	}
+
+	async beginTranscriptMove(source: string): Promise<() => void> {
+		assertNotHoldingTranscript(source);
+		for (;;) {
+			const overlapping = [...this.#transcriptMoves].find(
+				([root]) => isInTranscriptTree(root, source) || isInTranscriptTree(source, root),
+			);
+			if (overlapping) {
+				await overlapping[1].done;
+				continue;
+			}
+			const reservations = [...this.#transcriptReservations].flatMap(([done, [file, target]]) =>
+				isInTranscriptTree(source, file) || (target && isInTranscriptTree(source, target)) ? [done] : [],
+			);
+			if (reservations.length) {
+				// An active transition may need another reservation in a nested callback.
+				// Keep admission open to avoid self-deadlock. A continuous stream can
+				// postpone a move indefinitely; this deliberately has no fairness guarantee.
+				await Promise.all(reservations);
+				continue;
+			}
+			// Publish without yielding after seeing no overlapping moves or reservations.
+			const move = Promise.withResolvers<void>();
+			this.#transcriptMoves.set(source, { done: move.promise });
+			return () => {
+				this.#transcriptMoves.delete(source);
+				move.resolve();
+			};
+		}
+	}
+
+	reserveSubagentTranscript(
+		parentId: string,
+		parentFile: string,
+		targetFile?: string,
+		targetToken?: number,
+	): SubagentTranscriptReservation | Promise<SubagentTranscriptReservation> {
+		const selection = targetToken === undefined ? undefined : this.#transcriptSelections.get(targetToken);
+		if (selection) targetFile = selection.file;
+		const file =
+			selection?.original === parentFile ? selection.file : this.resolveSubagentParent(parentId, parentFile);
+		for (const [root, move] of this.#transcriptMoves) {
+			const movingTarget = targetFile && isInTranscriptTree(root, targetFile) ? targetFile : undefined;
+			if (!movingTarget && !isInTranscriptTree(root, file) && !isInTranscriptTree(root, parentFile)) continue;
+			return move.done.then(() => {
+				let target = selection?.file ?? targetFile;
+				const committed = move.committed;
+				if (movingTarget && target === movingTarget && committed && !fs.existsSync(movingTarget)) {
+					const moved =
+						committed.carried(movingTarget) && movedTranscriptPath(root, committed.destination, movingTarget);
+					if (!moved || !fs.existsSync(moved)) {
+						throw new Error(`Could not locate the selected session after its move: ${movingTarget}`);
+					}
+					target = moved;
+					if (selection) selection.file = moved;
+				}
+				return this.reserveSubagentTranscript(parentId, committed?.moved.get(file) ?? file, target, targetToken);
+			});
+		}
+		const reservation = Promise.withResolvers<void>();
+		this.#transcriptReservations.set(reservation.promise, [file, targetFile]);
+		return {
+			parentFile: file,
+			targetFile,
+			targetSessionId: selection?.sessionId,
+			release: () => {
+				this.#transcriptReservations.delete(reservation.promise);
+				reservation.resolve();
+			},
+		};
+	}
+
+	watchTranscriptTarget(
+		file: string,
+		verifyIdentity = false,
+		handoff?: TranscriptHandoff,
+	): SubagentTranscriptSelection {
+		// Worker notifications may reach main after one or more moves. Fork
+		// an independent watch here, in the same turn that reads the live one.
+		if (handoff && "follow" in handoff) file = this.#runTranscripts.get(handoff.follow)?.file ?? file;
+		const runToken = handoff && "publish" in handoff ? handoff.publish : undefined;
+		const token = ++this.#transcriptSelectionToken;
+		const selected = {
+			original: file,
+			file,
+			verifyIdentity,
+			sessionId: verifyIdentity ? readSessionHeaderIdSync(file, "regular") : undefined,
+		};
+		this.#transcriptSelections.set(token, selected);
+		if (runToken) this.#runTranscripts.set(runToken, selected);
+		return {
+			token,
+			existed: selected.sessionId !== undefined || fs.existsSync(file),
+			getFile: () => selected.file,
+			release: () => {
+				this.#transcriptSelections.delete(token);
+				if (runToken && this.#runTranscripts.get(runToken) === selected) this.#runTranscripts.delete(runToken);
+			},
+		};
+	}
+
+	resolveSubagentParent(parentId: string, parentFile: string): string {
+		const parent = this.#refs.get(parentId);
+		const current = parent?.session ? parent.session.sessionManager?.getSessionFile?.() : parent?.sessionFile;
+		if (current === parentFile) return parentFile;
+		for (const selected of this.#transcriptSelections.values()) {
+			if (selected.original === parentFile && selected.file !== parentFile && !fs.existsSync(parentFile))
+				return selected.file;
+		}
+		return parentFile;
+	}
+
+	isTranscriptMoveActive(source: string, includeAncestors = false): boolean {
+		if (this.#transcriptMoves.has(source)) return true;
+		if (includeAncestors) {
+			for (const root of this.#transcriptMoves.keys()) if (isInTranscriptTree(root, source)) return true;
+		}
+		return false;
+	}
+
+	rebaseSessionFiles(
+		source: string,
+		destination: string,
+		transcripts: readonly (readonly [string, string])[],
+		artifactsRenamed = false,
+		placement?: TranscriptPlacement,
+	): void {
+		const moving = this.#transcriptMoves.get(source);
+		const moved = new Map<string, string>(transcripts);
+		moved.set(source, destination);
+		const placed = new Set(placement?.placed);
+		const refused = new Set(placement?.refused);
+		const collisions = new Set(placement?.collisions);
+		const artifacts = artifactsDirectoryFor(source);
+		const carried = (file: string) =>
+			!refused.has(file) &&
+			(moved.has(file) ||
+				(!!artifacts &&
+					!!relativePathWithinNormalizedRoot(artifacts, file) &&
+					(artifactsRenamed || wasPlaced(placed, file, artifacts))));
+		if (moving) moving.committed = { destination, moved, carried };
+		for (const selected of this.#transcriptSelections.values()) {
+			if (!carried(selected.file)) continue;
+			const next = moved.get(selected.file) ?? movedTranscriptPath(source, destination, selected.file);
+			if (!next) continue;
+			selected.file = next;
+			if (selected.verifyIdentity) selected.sessionId ??= readSessionHeaderIdSync(next, "regular");
+		}
+		const destinations = new Set(moved.values());
+
+		const changed: AgentRef[] = [];
+		for (const ref of this.#refs.values()) {
+			const { sessionFile, ownerSessionFile } = ref;
+			const live = ref.session?.sessionManager?.getSessionFile?.();
+			if (live && live === sessionFile && collisions.has(live) && ownerSessionFile === source && ref.session) {
+				const root = this.rootOf(ref.id);
+				const id = readSessionHeaderIdSync(live, "regular-no-follow");
+				if (
+					id &&
+					root?.session &&
+					registeredOwners.get(ref) === root.generation &&
+					root.session.sessionManager.getSessionFile() === destination &&
+					root.session.sessionManager.getSessionId() === ref.ownerSessionId &&
+					id === ref.session.sessionManager.getSessionId?.()
+				) {
+					strandedWriters.set(ref, {
+						file: live,
+						sessionId: id,
+						writer: new WeakRef(ref.session),
+						owner: new WeakRef(root.session),
+					});
+				}
+			}
+			if (live && (destinations.has(live) || refused.has(live))) ref.sessionFile = live;
+			else if (sessionFile) ref.sessionFile = moved.get(sessionFile) ?? sessionFile;
+			if (ownerSessionFile) ref.ownerSessionFile = moved.get(ownerSessionFile) ?? ownerSessionFile;
+			if (sessionFile !== ref.sessionFile || ownerSessionFile !== ref.ownerSessionFile) changed.push(ref);
+		}
+		for (const ref of changed) this.#emit({ type: "metadata_changed", ref });
 	}
 
 	unregister(id: string, expected?: AgentRefExpectation): boolean {

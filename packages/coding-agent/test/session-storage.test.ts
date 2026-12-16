@@ -262,6 +262,57 @@ describe("FileSessionStorage writer", () => {
 		void writer.close();
 	});
 
+	it("#1052 rejects an existing-only append when the replacement vanishes and the held file was unlinked", async () => {
+		const source = path.join(tempDir, "unlinked.jsonl");
+		await Bun.write(source, "before\n");
+		const writer = storage.openWriter(source, { existingOnly: true });
+		await writer.append("first\n");
+		fs.unlinkSync(source);
+		await Bun.write(source, "replacement\n");
+		const open = fs.openSync;
+		const spy = vi.spyOn(fs, "openSync").mockImplementation((file, flags, mode) => {
+			if (file === source && typeof flags === "number" && flags & fs.constants.O_APPEND) fs.unlinkSync(source);
+			return open(file, flags, mode);
+		});
+		try {
+			await expect(writer.append("lost\n")).rejects.toMatchObject({ code: "ENOENT" });
+			expect(fs.existsSync(source)).toBe(false);
+		} finally {
+			spy.mockRestore();
+			await writer.close().catch(() => undefined);
+		}
+	});
+
+	it("keeps the held descriptor when an existing-only append reopen loses the path", async () => {
+		const source = path.join(tempDir, "source.jsonl");
+		const moved = path.join(tempDir, "moved.jsonl");
+		const replacement = path.join(tempDir, "replacement.jsonl");
+		fs.writeFileSync(source, "header\n");
+		const writer = storage.openWriter(source, { existingOnly: true });
+		await writer.append("before move\n");
+		fs.renameSync(source, moved);
+		fs.writeFileSync(source, "replacement\n");
+
+		const open = fs.openSync;
+		const openSpy = vi.spyOn(fs, "openSync").mockImplementation((file, flags, mode) => {
+			// The name changed, so the writer attempts to reopen it. Vacate
+			// that name after the identity check, before the real open.
+			if (file === source && typeof flags === "number" && flags & fs.constants.O_APPEND) {
+				fs.renameSync(source, replacement);
+			}
+			return open(file, flags, mode);
+		});
+		try {
+			await writer.append("during move\n");
+			expect(fs.existsSync(source)).toBe(false);
+			expect(fs.readFileSync(moved, "utf8")).toBe("header\nbefore move\nduring move\n");
+			expect(fs.readFileSync(replacement, "utf8")).toBe("replacement\n");
+		} finally {
+			openSpy.mockRestore();
+			await writer.close();
+		}
+	});
+
 	it("preserves append order through flush and close", async () => {
 		const sessionPath = path.join(tempDir, "ordered.jsonl");
 		const writer = storage.openWriter(sessionPath, { flags: "w" });

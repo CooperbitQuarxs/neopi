@@ -178,7 +178,7 @@ async function subcommandThenNameCompletions(
 	}
 	const verb = prefix.slice(0, space).toLowerCase();
 	const typed = prefix.slice(space + 1);
-	if (!nameVerbs.has(verb) || typed.includes(" ")) return null;
+	if (!nameVerbs.has(verb)) return null;
 	const lower = typed.toLowerCase();
 	const more = needsMore.has(verb);
 	const matches = (await names())

@@ -34,24 +34,44 @@ export interface SpawnSpec {
 	advisor?: string;
 }
 
-/** After an optional `agent` prefix, only the first word is parsed as a spec. */
+// A quoted type can contain spaces and spec punctuation. Unquoted assignment text is literal.
+const quotedType = /^@?("(?:[^"\\]|\\.)*")/;
+
+export function formatSpawnType(name: string): string {
+	return /^[\w.-]+$/.test(name) ? name : JSON.stringify(name);
+}
+
+/** After an optional `agent` prefix, keep the type and its modifiers together, leaving assignment text literal. */
 export function parseSpawnArguments(input: string): { spec: string; assignment: string } | undefined {
 	const text = input.trimStart().replace(/^agent\s+(?=\S)/, "");
 	if (!text) return;
-	const space = text.search(/\s/);
+	const typeLength = quotedType.exec(text)?.[0].length ?? 0;
+	const tail = text.slice(typeLength).search(/\s/);
+	const space = tail < 0 ? -1 : typeLength + tail;
 	return space < 0
 		? { spec: text, assignment: "" }
 		: { spec: text.slice(0, space), assignment: text.slice(space).trimStart() };
 }
 
 export function parseSpawnSpec(spec: string): SpawnSpec {
-	if (/\s/.test(spec)) throw new Error("The /spawn agent spec must be a single word.");
+	const token = quotedType.exec(spec);
+	let displayName: string | undefined;
+	if (token) {
+		try {
+			displayName = JSON.parse(token[1]!);
+		} catch {
+			throw new Error("Invalid quoted agent type in /spawn. Use JSON string escapes inside double quotes.");
+		}
+	} else if (/^@?"/.test(spec)) throw new Error("Unclosed quoted agent type in /spawn.");
+	// Parse modifiers with the same grammar for every type; quoted punctuation belongs to the name.
+	if (token) spec = `agent${spec.slice(token[0].length)}`;
+	if (/\s/.test(spec)) throw new Error("Quote multi-word agent types in /spawn.");
 	const [head, ...options] = spec.split(";");
 	const { selector, context } = parseCappedSpawnSelector(head);
 	const match = /^@?([\w.-]+)(.*)$/.exec(selector);
 	if (!match) throw new Error("Expected an agent type in the /spawn spec.");
 	const [, type, rest] = match;
-	const result: SpawnSpec = { type, context };
+	const result: SpawnSpec = { type: displayName ?? type, context };
 	if (rest.startsWith("@") && rest.length > 1) {
 		const model = rest.slice(1);
 		result.model = model.includes("/") || model.startsWith("@") ? model : `@${model}`;

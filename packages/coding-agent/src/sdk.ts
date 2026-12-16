@@ -453,6 +453,7 @@ import {
 	cfgToolsXdevDocs,
 	cfgToolsXdevInlineDevices,
 	cfgSessionToolGates,
+	intentTracingActive,
 } from "./tools/settings";
 import { cfgToolsFormat } from "./session/context-settings";
 import { cfgAutolearnEnabled } from "./autolearn/settings";
@@ -543,16 +544,6 @@ const cfgToolCallSwitches = combine({
 	intentTracing: cfgToolsIntentTracing,
 	abortOnFabricatedResult: cfgToolsAbortOnFabricatedResult,
 });
-
-/**
- * Whether tool calls carry {@link INTENT_FIELD}: an explicit `tools.intentTracing` (any settings layer
- * or `PI_INTENT_TRACING`) wins; unset, it follows {@link isInteractiveHost} — on in the interactive TUI
- * and its subagents, whose transcript and task progress show intents, off in print, RPC, ACP, and SDK
- * processes, where the field only costs tokens.
- */
-function intentTracingActive(settings: Settings): boolean {
-	return cfgToolsIntentTracing.isConfigured(settings) ? cfgToolsIntentTracing.get(settings) : isInteractiveHost();
-}
 
 /** Settings skill and file slash-command discovery reads (foreign sources gated by the provider lists). */
 const cfgSkillsAndCommandsDiscovery = combine({
@@ -1941,6 +1932,7 @@ const CAPTURE_ADVERTISED_KEYS = [
 	"customWireName",
 	"native",
 	"examples",
+	"examplesForIntent",
 	"label",
 	"hidden",
 	"loadMode",
@@ -2717,6 +2709,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	// Agent identity must resolve before rule discovery: `agents` frontmatter decides
 	// which rules are bucketed into this session at all.
 	const isSubagentSession = (options.taskDepth ?? 0) > 0 || Boolean(options.parentTaskPrefix);
+	sessionManager.setAgentRegistry(agentRegistry, isSubagentSession ? resolvedAgentId : undefined);
 	const agentKind: AgentKind = isSubagentSession ? SUB_AGENT_RULE_NAME : MAIN_AGENT_RULE_NAME;
 	// Visuals (Mermaid, SVG figures, table charts) are drawn only in the top-level TUI transcript.
 	const tuiTranscript = options.tuiTranscript === true && !isSubagentSession;
@@ -3074,6 +3067,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			getModelString: () => (hasExplicitModel && model ? formatModelStringWithRouting(model) : undefined),
 			getActiveModelString,
 			getActiveModel: () => agent?.state.model ?? model,
+			getContextTokens: () => session?.getContextUsage()?.tokens,
 			getActiveEffort: () => ({
 				level: session ? session.configuredThinkingLevel() : thinkingLevel,
 				origin: session?.effortOrigin ?? thinkingOrigin,
@@ -5168,11 +5162,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			// capability still drives catalog/URI guidance: project them into the
 			// compact metadata map (inventory rendering stays driven by `toolNames`).
 			const mountedPromptToolNames = xdev ? xdevEntries(xdev).map(entry => entry.name) : [];
+			const intentField = intentTracingActive(settings) && $env.PI_NO_INTENT !== "1" ? INTENT_FIELD : undefined;
 			const promptTools = projectSystemPromptToolMetadata(
 				tools,
 				nativeTools && !inlineToolDescriptors
 					? { mode: "compact", toolNames: [...toolNames, ...mountedPromptToolNames] }
-					: { mode: "full" },
+					: { mode: "full", intentField },
 			);
 			const selectedPersonality = cfgPersonality.get(settings);
 			const defaultPrompt = await buildSystemPromptInternal({
@@ -5197,7 +5192,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				skillsSettings: cfgSkills.get(settings),
 				inlineToolDescriptors,
 				nativeTools,
-				intentField: intentTracingActive(settings) ? INTENT_FIELD : undefined,
+				intentField,
 				// Spotlight ranks output against the call's intent: experiment sessions ask what each call's output is for.
 				intentGuidance: spotlightExperiment ? SPOTLIGHT_INTENT_GUIDANCE : undefined,
 				// task.eager steers the top-level agent only; subagents keep the model's own delegation policy.

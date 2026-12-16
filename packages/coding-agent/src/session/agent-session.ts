@@ -278,7 +278,15 @@ import {
 import type { SecretObfuscator } from "../secrets/obfuscator";
 import { hasLiveOwnedService } from "../launch/services";
 import { USER_AWAIT_ID } from "../registry/agent-awaits";
-import { type AgentRef, AgentRegistry, type AgentRegistryApi } from "../registry/agent-registry";
+import {
+	type AgentRef,
+	AgentRegistry,
+	type AgentRegistryApi,
+	assertNotHoldingTranscript,
+	holdTranscript,
+	inTranscriptScope,
+	type SubagentTranscriptSelection,
+} from "../registry/agent-registry";
 import {
 	cycleSubagentThinkingLevel,
 	runSubagentFastCommand,
@@ -1109,6 +1117,24 @@ export function powerAssertionOptions(mode: "off" | "idle" | "display" | "system
 
 /** A session change either carries the live model or loads an existing session. */
 export type SessionChangeOrigin = "carried" | "loaded";
+
+interface SessionSwitchOptions {
+	onCwdChange?: (newCwd: string, previousCwd: string) => Promise<boolean>;
+	/** Collab snapshot adoption keeps the guest's process cwd and marks the replica runtime-only. */
+	preserveLocalCwd?: boolean;
+	/**
+	 * Use this model instead of the target's saved one (like `--model` at startup),
+	 * and record it in the session when it differs.
+	 */
+	model?: Model;
+	/** Keep the current model without restoring the target's (collab replicas mirror the host's model). */
+	keepModel?: boolean;
+	/**
+	 * Receives the model fallback warning after the switch commits, instead of a
+	 * `notice` event, for hosts that re-render the transcript after switching.
+	 */
+	onModelFallback?: (warning: string) => void;
+}
 
 /**
  * Snapshot a live subagent for `/dump all`: registry status/heartbeat, the
@@ -5040,6 +5066,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		) {
 			return;
 		}
+		// An exit marker only describes an existing transcript. Don't reclaim
+		// a deleted journal or latch a teardown error just to add metadata.
+		if (this.sessionManager.getSessionFile() && !this.sessionManager.isSessionOnDisk()) return;
 		// Another live process owns the session, so this process wrote nothing to
 		// it (its first write would have moved it to a sibling it owns). Writing
 		// the marker would fork the conversation into an "open-elsewhere" copy
@@ -7810,7 +7839,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				if (this.#isDisposed && !disposedWhenRequested) {
 					throw new Error("The session was disposed before this session transition could run.");
 				}
-				return await sessionTransitionTurnScope.run({ turns, body: { session: this, entered: false } }, rerun);
+				return await sessionTransitionTurnScope.run({ turns, body: { session: this, entered: false } }, () =>
+					inTranscriptScope(rerun),
+				);
 			} finally {
 				void this.#releaseSessionTransitionTurn(turn, done, fromOutside);
 			}
@@ -9728,6 +9759,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Current session file path, or undefined if sessions are disabled */
 	get sessionFile(): string | undefined {
 		return this.sessionManager.getSessionFile();
+	}
+
+	/** Rebind this live writer after its transcript has moved on disk. */
+	relocateTranscript(source: string, destination: string, oldRoot?: string): Promise<boolean> {
+		return this.sessionManager.relocateTranscript(source, destination, oldRoot);
 	}
 
 	/** Current Chronicler binding and actionable capture/recovery state. */
@@ -14587,7 +14623,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (queued) return queued;
 		using _transition = this.#beginSessionTransition();
 		this.#assertVibeSessionTransitionAllowed("start a new session");
-		const previousSessionFile = this.sessionFile;
 
 		// Emit session_before_switch event with reason "new" (can be cancelled)
 		if (this.#extensionRunner?.hasHandlers("session_before_switch")) {
@@ -14614,6 +14649,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			await this.#suspendChroniclerForTransition();
 			advisorRecordersDetached = true;
 			await this.#advisors.drainAndDetachRecorders();
+			using transcript = new DisposableStack();
+			const reservation = this.sessionManager.reserveTranscript();
+			const placement = reservation instanceof Promise ? await reservation : reservation;
+			if (placement) holdTranscript(transcript, placement);
+			const previousSessionFile = this.sessionFile;
 			try {
 				this.#releaseQueuedTtsrReservations();
 				this.agent.reset();
@@ -14629,10 +14669,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				} else {
 					await this.sessionManager.flush();
 				}
-				await this.sessionManager.newSession({
-					...options,
-					additionalDirectories: cfgWorkspaceAdditionalDirectories.get(this.settings),
-				});
+				await this.sessionManager.newSession(
+					{
+						...options,
+						additionalDirectories: cfgWorkspaceAdditionalDirectories.get(this.settings),
+					},
+					placement,
+				);
 				await this.settings.attachSessionFile(this.sessionManager.getSessionFile());
 				this.#activeTime = new ActiveTimeMeter(this.sessionFile);
 				this.#bash.markSessionTransition(bashTransition);
@@ -14644,6 +14687,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			} finally {
 				this.#bash.finishSessionTransition(bashTransition, sessionTransitioned);
 			}
+			transcript.dispose();
 
 			this.#clearSessionScopedToolState();
 			this.#clearCheckpointRuntimeState();
@@ -14773,8 +14817,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			});
 		}
 		if (requireIdleFor) this.#assertIdleForSnapshot(requireIdleFor);
-		const previousSessionFile = this.sessionFile;
-		const previousSessionId = this.sessionManager.getSessionId();
 
 		// Emit session_before_switch event with reason "fork" (can be cancelled)
 		if (this.#extensionRunner?.hasHandlers("session_before_switch")) {
@@ -14799,6 +14841,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// Fork keeps the conversation, but still needs a quiet artifact boundary:
 			// stop and settle in-flight advisors before muting their feeds.
 			await this.#advisors.drainAndDetachRecorders();
+			using transcript = new DisposableStack();
+			const reservation = this.sessionManager.reserveTranscript();
+			const placement = reservation instanceof Promise ? await reservation : reservation;
+			if (placement) holdTranscript(transcript, placement);
+			const previousSessionFile = this.sessionFile;
+			const previousSessionId = this.sessionManager.getSessionId();
 			const bashTransition = this.#bash.beginSessionTransition();
 
 			// Fork the session (creates new session file with same entries)
@@ -14807,7 +14855,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// No file means fork() is a no-op. Otherwise invalidate admitted
 				// prompt setup before the asynchronous identity rewrite begins.
 				if (previousSessionFile) this.#promptGeneration++;
-				forkResult = await this.sessionManager.fork({ copyArtifacts: true });
+				forkResult = await this.sessionManager.fork({ copyArtifacts: true }, placement);
 			} catch (error) {
 				this.#bash.finishSessionTransition(bashTransition, false);
 				throw error;
@@ -14819,6 +14867,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			await this.settings.attachSessionFile(this.sessionManager.getSessionFile());
 			this.#bash.markSessionTransition(bashTransition);
 			this.#bash.finishSessionTransition(bashTransition, true);
+			transcript.dispose();
 			// The fork clones the transcript and keeps this recovery state running
 			// under a fresh id, so the work already produced is still this session's.
 			this.#recovery.reanchorServedAttribution(previousSessionId);
@@ -14895,6 +14944,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** Move the active session and artifacts after enforcing mode transition invariants. */
 	async moveSession(newCwd: string, targetSessionDir?: string): Promise<void> {
+		const source = this.sessionFile;
+		if (source) assertNotHoldingTranscript(source);
 		const queued = this.#enterSessionTransition(() => this.moveSession(newCwd, targetSessionDir));
 		if (queued) return queued;
 		using _transition = this.#beginSessionTransition();
@@ -16539,10 +16590,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * file and re-emit session_switch hooks.
 	 */
 	async reload(): Promise<void> {
-		const sessionFile = this.sessionFile;
-		if (!sessionFile) return;
-		const switched = await this.switchSession(sessionFile);
-		if (!switched) throw new Error("Session reload cancelled");
+		if (!this.sessionFile) return;
+		if (!(await this.reloadCurrentSession()) && this.sessionFile) throw new Error("Session reload cancelled");
+	}
+
+	/** Reload through the transition queue; false if cancelled or there is no transcript. */
+	reloadCurrentSession(): Promise<boolean> {
+		return this.#switchSession(undefined);
 	}
 	/**
 	 * Switch to a different session file.
@@ -16562,28 +16616,26 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * callers can detect this by comparing `getRecordedCwd()` with `getCwd()`.
 	 * @returns true if switch completed, false if cancelled by hook or cwd change
 	 */
-	async switchSession(
-		sessionPath: string,
-		options?: {
-			onCwdChange?: (newCwd: string, previousCwd: string) => Promise<boolean>;
-			/** Collab snapshot adoption keeps the guest's process cwd and marks the replica runtime-only. */
-			preserveLocalCwd?: boolean;
-			/**
-			 * Use this model instead of the target's saved one, like an explicit
-			 * `--model` at startup, and record it in the session when it differs.
-			 */
-			model?: Model;
-			/** Keep the current model without restoring the target's (collab replicas mirror the host's model). */
-			keepModel?: boolean;
-			/**
-			 * Receives the model fallback warning after the switch commits, instead of a
-			 * `notice` event; for hosts that re-render the transcript after switching.
-			 */
-			onModelFallback?: (warning: string) => void;
-		},
+	async switchSession(sessionPath: string, options?: SessionSwitchOptions): Promise<boolean> {
+		// Keep an explicit selection following moves while it waits for its transition turn.
+		const selection = this.sessionManager.watchTranscriptTarget(sessionPath);
+		try {
+			return await this.#switchSession(sessionPath, options, selection);
+		} finally {
+			selection?.release();
+		}
+	}
+
+	async #switchSession(
+		requestedSessionPath: string | undefined,
+		options?: SessionSwitchOptions,
+		selection?: SubagentTranscriptSelection,
 	): Promise<boolean> {
-		const queued = this.#enterSessionTransition(() => this.switchSession(sessionPath, options));
+		const queued = this.#enterSessionTransition(() => this.#switchSession(requestedSessionPath, options, selection));
 		if (queued) return queued;
+		// Read explicit selections after any queued moves; reloads bind to the current transcript.
+		let sessionPath = selection?.getFile() ?? requestedSessionPath ?? this.sessionFile;
+		if (sessionPath === undefined) return false;
 		const explicitModel = options?.model;
 		if (explicitModel && !this.#modelRegistry.hasConfiguredAuth(explicitModel)) {
 			throw new Error(`No API key for ${explicitModel.provider}/${explicitModel.id}`);
@@ -16608,7 +16660,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				return false;
 			}
 		}
-
 		this.#disconnectFromAgent();
 		await this.abort({ goalReason: "internal" });
 		await this.#sessionBeforeSwitchReconciler?.();
@@ -16617,6 +16668,22 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#flushExcludedRows();
 		// Flush pending writes before switching so restore snapshots reflect committed state.
 		await this.sessionManager.flush();
+		// Do not hold placement while aborting: an inline task must be able to
+		// finish its own transcript/result work before the old turn stops.
+		if (!selection && !switchingToDifferentSession) sessionPath = this.sessionManager.getSessionFile() ?? sessionPath;
+		using transcriptPlacement = new DisposableStack();
+		const reservation = this.sessionManager.reserveTranscript(sessionPath, selection?.token);
+		const placement =
+			reservation instanceof Promise
+				? await reservation.catch(error => {
+						this.#reconnectToAgent();
+						throw error;
+					})
+				: reservation;
+		if (placement) {
+			holdTranscript(transcriptPlacement, placement);
+			sessionPath = placement.targetFile ?? sessionPath;
+		}
 		const previousSessionState = this.sessionManager.captureState();
 		// Keep owning the current file until this switch settles: a rollback
 		// restores it, and another process must not take it in the gap.
@@ -16701,7 +16768,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// The file may be reloaded at the same path with a different latest contract (or the
 			// switch rolled back via restoreState); re-read it on the next model call either way.
 			this.#sessionInit = undefined;
-			await this.sessionManager.setSessionFile(sessionPath);
+			// Compare with the original request, not the path already rebased at preflight.
+			const selectionMoved =
+				requestedSessionPath !== undefined && path.resolve(sessionPath) !== path.resolve(requestedSessionPath);
+			const movedWhileDraining = previousSessionState.sessionFile !== previousSessionFile;
+			await this.sessionManager.setSessionFile(
+				sessionPath,
+				placement,
+				selectionMoved || (selection?.existed && movedWhileDraining),
+			);
 			await this.settings.attachSessionFile(this.sessionManager.getSessionFile());
 			this.#bash.markSessionTransition(bashTransition);
 			const newCwd = this.sessionManager.getCwd();
@@ -17125,7 +17200,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		leafId: string | null,
 		options?: { copyArtifacts?: boolean; requireIdleFor?: string },
 	): Promise<boolean> {
-		const previousSessionFile = this.sessionFile;
 		const requireIdleFor = options?.requireIdleFor;
 		if (requireIdleFor) this.#assertIdleForSnapshot(requireIdleFor);
 		let skipConversationRestore = false;
@@ -17173,6 +17247,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			await this.#suspendChroniclerForTransition();
 			advisorRecordersDetached = true;
 			await this.#advisors.drainAndDetachRecorders();
+			using transcriptPlacement = new DisposableStack();
+			const reservation = this.sessionManager.reserveTranscript();
+			const placement = reservation instanceof Promise ? await reservation : reservation;
+			if (placement) holdTranscript(transcriptPlacement, placement);
 			const previousState = this.sessionManager.captureState();
 			using _previousLease = this.sessionManager.retainLease();
 			try {
@@ -17182,7 +17260,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				if (!leafId) {
 					const title = this.sessionManager.getSessionName();
 					const titleSource = this.sessionManager.titleSource;
-					await this.sessionManager.newSession({ parentSession: previousSessionFile });
+					await this.sessionManager.newSession({ parentSession: previousState.sessionFile }, placement);
 					if (title) await this.sessionManager.setSessionName(title, titleSource);
 				} else {
 					this.sessionManager.createBranchedSession(leafId, { copyArtifacts: options?.copyArtifacts });
@@ -17197,6 +17275,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			} finally {
 				this.#bash.finishSessionTransition(bashTransition, sessionTransitioned);
 			}
+			transcriptPlacement.dispose();
 			this.#prunedTerminalFailure = undefined;
 			this.#clearSessionScopedToolState();
 			this.#rehydrateCheckpointRewindState();
@@ -17217,7 +17296,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				await this.#extensionRunner.emit({
 					type: "session_branch",
 					reason,
-					previousSessionFile,
+					previousSessionFile: previousState.sessionFile,
 				});
 			}
 
@@ -17317,6 +17396,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			await this.#suspendChroniclerForTransition();
 			advisorRecordersDetached = true;
 			await this.#advisors.drainAndDetachRecorders();
+			using transcriptPlacement = new DisposableStack();
+			const reservation = this.sessionManager.reserveTranscript();
+			if (reservation)
+				holdTranscript(transcriptPlacement, reservation instanceof Promise ? await reservation : reservation);
 			const previousState = this.sessionManager.captureState();
 			using _previousLease = this.sessionManager.retainLease();
 			try {
@@ -17337,6 +17420,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			} finally {
 				this.#bash.finishSessionTransition(bashTransition, sessionTransitioned);
 			}
+			transcriptPlacement.dispose();
 
 			this.#prunedTerminalFailure = undefined;
 			this.#clearSessionScopedToolState();
@@ -17364,7 +17448,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				await this.#extensionRunner.emit({
 					type: "session_branch",
 					reason: "btw",
-					previousSessionFile,
+					previousSessionFile: previousState.sessionFile,
 				});
 			}
 
