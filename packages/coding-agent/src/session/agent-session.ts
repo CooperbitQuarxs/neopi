@@ -5066,6 +5066,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		) {
 			return;
 		}
+		// An exit marker only describes an existing transcript. Don't reclaim
+		// a deleted journal or latch a teardown error just to add metadata.
+		if (this.sessionManager.getSessionFile() && !this.sessionManager.isSessionOnDisk()) return;
 		// Another live process owns the session, so this process wrote nothing to
 		// it (its first write would have moved it to a sibling it owns). Writing
 		// the marker would fork the conversation into an "open-elsewhere" copy
