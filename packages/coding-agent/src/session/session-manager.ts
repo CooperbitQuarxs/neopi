@@ -2909,6 +2909,15 @@ export class SessionManager {
 		});
 	}
 
+	/** A sealed manager drops every write, so a new identity on it would silently lose its rows. */
+	#assertUnsealed(): void {
+		if (this.#released) {
+			throw new Error("Cannot start or switch sessions on a sealed session manager: its writes are disabled.", {
+				cause: this.#diskFailure,
+			});
+		}
+	}
+
 	/** Switch to a different session file (resume / branch). */
 	async setSessionFile(
 		sessionFile: string,
@@ -2966,6 +2975,8 @@ export class SessionManager {
 			if (options?.expectedSessionId && (header?.type !== "session" || header.id !== options.expectedSessionId)) {
 				throw new Error(`Cannot resume session "${resolvedSessionFile}": the selected transcript was replaced.`);
 			}
+			// A move this call queued behind may have sealed the manager meanwhile.
+			this.#assertUnsealed();
 		} catch (error) {
 			// The lease stays provisional until validation passes; a rejected open
 			// must leave the file acquirable by other processes.
@@ -3065,6 +3076,8 @@ export class SessionManager {
 	): Promise<string | undefined> {
 		return this.#withTranscriptPlacement(preReserved, undefined, async () => {
 			await this.#drainAndCloseWriter();
+			// A move this call queued behind may have sealed the manager meanwhile.
+			this.#assertUnsealed();
 			const sessionFile = this.#resetToNewSession(options);
 			if (options?.drop !== true) await this.ensureOnDisk();
 			return sessionFile;
@@ -3114,6 +3127,7 @@ export class SessionManager {
 		const oldSessionFile = this.#sessionFile;
 		const parentSessionId = this.#sessionId;
 		await this.#drainAndCloseWriter();
+		this.#assertUnsealed();
 		this.#reconcileSessionDirForFallback();
 
 		const timestamp = nowIso();
@@ -4852,6 +4866,7 @@ export class SessionManager {
 	 * Returns the new file path, or undefined when not persisting.
 	 */
 	createBranchedSession(leafId: string, options?: { copyArtifacts?: boolean }): string | undefined {
+		this.#assertUnsealed();
 		const sourceSessionFile = this.#sessionFile;
 		const branchPath = this.getBranch(leafId);
 		if (branchPath.length === 0) throw new Error(`Entry ${leafId} not found`);
