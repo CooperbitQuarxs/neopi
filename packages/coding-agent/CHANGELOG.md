@@ -242,6 +242,7 @@
 - Eval `completion()` accepts `provider/model[:effort]` and `@role[:effort]` selectors in addition to the `smol`, `default` and `slow` tiers; bad selectors fail before any request ([#230](https://github.com/PsychedelicShayna/neopi/issues/230)).
 ### Fixed
 
+- A deleted session stays deleted when a failed switch away from it rolls back, instead of being recreated by later writes ([#1067](https://github.com/PsychedelicShayna/neopi/issues/1067)).
 - `compaction://` reports the calling session's live context token usage as `currentTokens` instead of always `null` ([#1072](https://github.com/PsychedelicShayna/neopi/issues/1072)).
 - Browser open honors its requested timeout while checking the relay or releasing a failed acquisition, and closing all tabs still cleans up the remaining tabs if one close fails.
 - `/move` now keeps late writes with successfully rebound subagents, including when merging artifact directories. A child whose slot is occupied keeps its original transcript and IRC access. Queued switches refuse missing moved files, and `/delete` and `/fork` use the post-move path. A missing journal is rebuilt without overwriting a replacement or reviving an explicitly deleted session. Closing a session no longer tries to add an exit marker to a deleted transcript ([#1052](https://github.com/PsychedelicShayna/neopi/issues/1052)).

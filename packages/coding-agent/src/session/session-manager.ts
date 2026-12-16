@@ -855,6 +855,8 @@ interface SessionManagerStateSnapshot {
 	sessionName: string | undefined;
 	titleSource: SessionTitleSource | undefined;
 	sessionFile: string | undefined;
+	/** Deletion latch of `sessionFile`; a rollback onto a dropped session must keep it. */
+	deletedJournal: Error | undefined;
 	expectedDiskSize: number | null;
 	titleUpdatedAt: string;
 	hasTitleSlot: boolean;
@@ -2745,6 +2747,7 @@ export class SessionManager {
 			cwd: this.#cwd,
 			sessionDir: this.#sessionDir,
 			sessionId: this.#sessionId,
+			deletedJournal: this.#deletedJournal,
 			sessionName: this.#sessionName,
 			titleSource: this.#titleSource,
 			titleUpdatedAt: this.#titleUpdatedAt,
@@ -2779,6 +2782,8 @@ export class SessionManager {
 		clone.#suppressBreadcrumb = true;
 		clone.restoreState(this.captureState());
 		if (!persist) {
+			clone.#deletedJournal = undefined;
+			clone.#diskFailure = undefined;
 			clone.#sessionFile = undefined;
 			clone.#expectedDiskSize = null;
 			clone.#fileIsCurrent = false;
@@ -2791,7 +2796,11 @@ export class SessionManager {
 	restoreState(snapshot: SessionManagerStateSnapshot): void {
 		this.#closeWriterEventually();
 		this.#diskTail = Promise.resolve();
-		if (snapshot.sessionFile !== this.#sessionFile) this.#deletedJournal = undefined;
+		// Adopt the restored file's own latch; a same-file restore keeps a drop made after the capture.
+		this.#deletedJournal =
+			snapshot.sessionFile === this.#sessionFile
+				? (this.#deletedJournal ?? snapshot.deletedJournal)
+				: snapshot.deletedJournal;
 		this.#clearDiskError();
 
 		this.#cwd = snapshot.cwd;
