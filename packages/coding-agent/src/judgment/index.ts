@@ -946,7 +946,7 @@ export class ChainJudge implements Judge {
 			) {
 				throw new Error("@effort cannot use Auto for its own role or fallbacks; configure a fixed concrete effort");
 			}
-			return candidates;
+			return allowedJudgeCandidates(candidates, settings, sessionModel);
 		}
 		const resolved = this.#roleChains();
 		const restricted = cfgNoJudge.get(settings) || cfgOffline.get(settings);
@@ -977,8 +977,10 @@ export class ChainJudge implements Judge {
 		origin: EffortOrigin,
 	): Promise<Judge | undefined> {
 		const model = candidate.model;
-		if (this.#role === "effort" && (model.api === "local-inference" || isJudgmentApi(model.api))) {
-			throw new Error(`effort role needs a reasoning-capable chat model, not ${model.provider}/${model.id}`);
+		if (this.#role === "effort" && model.api === "local-inference") {
+			throw new Error(
+				`effort role needs a decision model or reasoning-capable chat model, not ${model.provider}/${model.id}`,
+			);
 		}
 		if (model.api === "local-inference") {
 			return new TextJudge(new LocalTextBackend(model.id, attempt => this.#report(attempt)));
