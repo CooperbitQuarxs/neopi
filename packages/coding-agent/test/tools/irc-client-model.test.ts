@@ -457,9 +457,9 @@ describe("IRC client", () => {
 			}
 		});
 
-		async function councilView() {
+		async function councilView(count = 30) {
 			const view = mount();
-			for (let index = 1; index <= 30; index++) {
+			for (let index = 1; index <= count; index++) {
 				await view.bus.send({
 					from: index % 2 ? "A" : "B",
 					to: "Shayna",
@@ -570,6 +570,24 @@ describe("IRC client", () => {
 				// The close button closes the client, as `q` does.
 				view.client.handleNativeEvent({ type: "action", key: "head/esc-close", act: "close", mods: [] });
 				expect(view.close).toHaveBeenCalled();
+			} finally {
+				view.dispose();
+			}
+		});
+
+		it("turns a long room's message list to the earlier page from its row, selecting where reading continues", async () => {
+			const view = await councilView(130);
+			try {
+				const entries = view.model.entries(ircRoomId("council"));
+				const [feed, feedPath] = feedOf(view.client);
+				const hasRow = (list: NativeNode, key: string) => list.c?.some(child => "k" in child && child.key === key);
+				expect(hasRow(feed, "earlier")).toBe(true);
+				view.client.handleNativeEvent({ type: "action", key: `${feedPath}/earlier`, act: "earlier", mods: [] });
+				const [paged] = feedOf(view.client);
+				expect(paged.p).toMatchObject({ selected: ircFeedNodeKey(entries[29]!) });
+				expect(hasRow(paged, "earlier")).toBe(false);
+				expect(hasRow(paged, "newer")).toBe(true);
+				expect(view.model.selected).toBe(ircRoomId("council"));
 			} finally {
 				view.dispose();
 			}
