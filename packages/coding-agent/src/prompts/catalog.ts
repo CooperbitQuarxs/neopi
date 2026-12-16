@@ -7822,8 +7822,8 @@ export const promptAssets: readonly PromptAsset[] = [
 		bundled: asset334,
 		scope: "tool:find",
 		group: "core",
-		keys: [],
-		fixture: {},
+		keys: [{ path: "hasGrep", type: "boolean", required: true, resolution: "session-dependent" }],
+		fixture: { hasGrep: true },
 		consumerHints: [
 			"packages/coding-agent/src/prompts/tools/find.md",
 			"packages/coding-agent/src/tools/jfind/index.ts",
