@@ -624,17 +624,12 @@ describe("single-instance menus", () => {
 		},
 	);
 
-	it("reloads the saved Live copy when reconciliation removes an unrelated destination row", async () => {
-		await using tmp = await fs.mkdtempDisposable(path.join(os.tmpdir(), "live-copy-reconcile-"));
-		const options = { agentDir: path.join(tmp.path, "agent"), cwd: tmp.path };
-		const settings = await Settings.loadIsolated(options);
-		cfgSettingsDefaultScope.override(settings, "project");
-		await createLivePersonaFeature(settings).saveAll("global", { personas: { old: { instructions: "Removed" } } });
+	function copyFixture(settings: Settings, refreshSlashCommandState = async () => {}) {
 		const { ui, mounted, shown } = overlayUi();
 		const done = Promise.withResolvers<void>();
 		const ctx = createInteractiveModeContext({
 			settings,
-			refreshSlashCommandState: async () => {},
+			refreshSlashCommandState,
 			ui: {
 				...ui,
 				requestRender: () => {
@@ -648,7 +643,16 @@ describe("single-instance menus", () => {
 				},
 			},
 		});
-		const controller = new SelectorController(ctx);
+		return { controller: new SelectorController(ctx), mounted, done: done.promise };
+	}
+
+	it("reloads the saved Live copy when reconciliation removes an unrelated destination row", async () => {
+		await using tmp = await fs.mkdtempDisposable(path.join(os.tmpdir(), "live-copy-reconcile-"));
+		const options = { agentDir: path.join(tmp.path, "agent"), cwd: tmp.path };
+		const settings = await Settings.loadIsolated(options);
+		cfgSettingsDefaultScope.override(settings, "project");
+		await createLivePersonaFeature(settings).saveAll("global", { personas: { old: { instructions: "Removed" } } });
+		const { controller, mounted, done } = copyFixture(settings);
 		controller.showPersonaConfigure("live");
 		const editor = await mounted;
 		if (!(editor instanceof PersonaConfigOverlayComponent)) throw new Error("Expected Live editor");
@@ -664,7 +668,7 @@ describe("single-instance menus", () => {
 				return receipt;
 			};
 			press(editor, "c", "\r");
-			await done.promise;
+			await done;
 			const frame = Bun.stripANSI(editor.render(130).join("\n"));
 			expect(frame).not.toContain("Not saved");
 			expect(frame).toContain("Copy saved");
@@ -681,6 +685,34 @@ describe("single-instance menus", () => {
 					.filter(item => !item.builtin)
 					.map(item => item.name),
 			).toEqual(["default (copy)"]);
+		} finally {
+			editor.dispose();
+		}
+	});
+
+	it("offers to rename the saved Personality copy even if slash-command refresh fails", async () => {
+		await using tmp = await fs.mkdtempDisposable(path.join(os.tmpdir(), "personality-copy-refresh-"));
+		const options = { agentDir: path.join(tmp.path, "agent"), cwd: tmp.path };
+		const settings = await Settings.loadIsolated(options);
+		const { controller, mounted, done } = copyFixture(settings, async () => {
+			throw new Error("refresh failed");
+		});
+		controller.showPersonalityManager("project");
+		const editor = await mounted;
+		if (!(editor instanceof PersonaConfigOverlayComponent)) throw new Error("Expected Personality editor");
+		try {
+			press(editor, "c", "\r");
+			await done;
+			const durable = await Settings.loadReadOnly(options);
+			expect(Object.keys(durable.readScopeValue(cfgCustomPersonalities, "global") ?? {})).toEqual([
+				"default (copy)",
+			]);
+			expect(Bun.stripANSI(editor.render(130).join("\n"))).toContain("Copy saved");
+			expect(editor.navigationSnapshot()).toMatchObject({
+				scope: "global",
+				context: { screen: "name" },
+				content: { value: "default (copy)" },
+			});
 		} finally {
 			editor.dispose();
 		}

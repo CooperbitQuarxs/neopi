@@ -1053,7 +1053,7 @@ export class SelectorController {
 				definitionSnapshot: own,
 			};
 		};
-		const save = async (doc: PersonaConfigDoc, at = scope): Promise<string> => {
+		const save = async (doc: PersonaConfigDoc, at = scope, written?: () => void): Promise<string> => {
 			validateTarget();
 			const active = currentPersonalityName(this.ctx.settings);
 			const next = doc.entries.find(entry => entry.name === active && !entry.builtin);
@@ -1102,6 +1102,7 @@ export class SelectorController {
 			for (const entry of doc.entries) if (!entry.builtin) entry.definitionScope = at;
 			if (at === "session") await this.ctx.settings.saveSessionSettings();
 			else await this.ctx.settings.flush();
+			written?.();
 			await this.ctx.refreshSlashCommandState();
 			validateTarget();
 			return t("overlaysModel.controller.personality.saved", { scope: selectorScopeLabel(at) });
