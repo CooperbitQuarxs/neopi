@@ -426,6 +426,15 @@ async function relocateArtifactsDirectory(
 	return "merged";
 }
 
+/** An unprobeable destination (EACCES, ENOTDIR) proves no collision, so the writer gets no stranded proof. */
+function destinationOccupied(file: string): boolean {
+	try {
+		return fs.lstatSync(file, { throwIfNoEntry: false }) !== undefined;
+	} catch {
+		return false;
+	}
+}
+
 /** A split can recreate the whole old directory chain. Never follow a symlink in it. */
 function splitDirectories(root: string, file: string, allowMissing = false): string[] | undefined {
 	const relative = relativePathWithinNormalizedRoot(root, file);
@@ -1752,7 +1761,7 @@ export class SessionManager {
 								sameWriter &&
 								sessionId &&
 								readSessionHeaderIdSync(file, "regular-no-follow") === sessionId &&
-								fs.lstatSync(next, { throwIfNoEntry: false }) &&
+								destinationOccupied(next) &&
 								readSessionHeaderIdSync(next, "regular-no-follow") !== sessionId
 							)
 								placement.collisions.push(file);
