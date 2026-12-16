@@ -583,9 +583,7 @@ export class PersonaConfigOverlayComponent implements Component {
 				return;
 			}
 			if (matchesKey(data, "s")) {
-				this.#save(() =>
-					this.#showList(active instanceof SelectList ? active.getSelectedItem()?.value : undefined),
-				);
+				this.#save();
 				return;
 			}
 			if (matchesKey(data, "a") && this.#cb.apply) {
@@ -1025,13 +1023,17 @@ export class PersonaConfigOverlayComponent implements Component {
 		return null;
 	}
 
-	/** Validate, persist, and apply; then redraw via `reshow` and report the result in the footer. */
-	#save(reshow: () => void): void {
+	/** Validate, persist, and rebind the current page by name if a concurrent edit moved its row. */
+	#save(): void {
 		const problem = this.#validationError();
 		if (problem) {
 			this.#flash(t("overlaysModel.personaConfig.notSaved", { error: problem }));
 			return;
 		}
+		const selected = this.#active instanceof SelectList ? this.#active.getSelectedItem()?.value : undefined;
+		const match = /^entry:(\d+)$/.exec(selected ?? "");
+		const index = match ? Number(match[1]) : this.#entryIndex;
+		const name = index === undefined ? undefined : this.#doc.entries[index]?.name;
 		this.#saving = true;
 		this.#flash(t("overlaysModel.personaConfig.saving"), "success");
 		void this.#cb.save(this.#doc).then(
@@ -1041,7 +1043,22 @@ export class PersonaConfigOverlayComponent implements Component {
 				delete this.#doc.selectionChanged;
 				this.#dirty = false;
 				this.#generatedDraft = undefined;
-				reshow();
+				let current = index;
+				if (index !== undefined && this.#doc.entries[index]?.name !== name) {
+					current = this.#doc.entries.findIndex(entry => entry.name === name);
+					// Rebinding is not a history visit to the old index in the new document.
+					this.#listStates.clear();
+					this.#restoringNavigation = true;
+				}
+				try {
+					if (current === undefined) this.#showList(selected);
+					else if (current < 0) this.#showList();
+					else if (this.#screen === "detail") this.#showDetail(current, selected);
+					else if (this.#screen === "sources") this.#showSources(current, selected);
+					else this.#showList(`entry:${current}`);
+				} finally {
+					this.#restoringNavigation = false;
+				}
 				this.#flash(message, "success");
 			},
 			err => {
@@ -1104,7 +1121,7 @@ export class PersonaConfigOverlayComponent implements Component {
 				return;
 			}
 			if (matchesKey(data, "s")) {
-				this.#save(() => this.#showList(selected));
+				this.#save();
 				return;
 			}
 			handleInput(data);
@@ -1213,7 +1230,7 @@ export class PersonaConfigOverlayComponent implements Component {
 				}
 				if (!copy.content.trim())
 					throw new Error(t("overlaysModel.personaConfig.emptyContent", { name: source.name }));
-				const doc = await host.load(scope);
+				let doc = await host.load(scope);
 				if (this.#doc.storeDestination && this.#doc.storeDestination === doc.storeDestination) {
 					throw new Error(t("overlaysModel.personaConfig.definitionsChanged"));
 				}
@@ -1225,22 +1242,26 @@ export class PersonaConfigOverlayComponent implements Component {
 				occupied.push(...(host.reservedNames?.() ?? []));
 				copy.name = scopeCopyName(source.name, occupied);
 				const index = doc.entries.push(copy) - 1;
+				let refreshError: unknown;
 				try {
 					await host.save(doc, scope, () => {
 						written = true;
 					});
 				} catch (error) {
 					if (!written) throw error;
-					// The write landed. Rebind by name, not by the old index: reconciliation may have removed another row.
-					const fresh = await host.load(scope);
-					const savedIndex = fresh.entries.findIndex(entry => entry.name === copy.name);
-					if (savedIndex < 0) throw error;
+					doc = await host.load(scope);
+					refreshError = error;
 					reloaded = true;
-					return { doc: fresh, index: savedIndex, scope };
 				}
 				written = true;
-				copy.originalName = copy.name;
-				return { doc, index, scope };
+				const savedIndex =
+					doc.entries[index]?.name === copy.name
+						? index
+						: doc.entries.findIndex(entry => entry.name === copy.name);
+				if (savedIndex < 0) throw refreshError ?? new Error(t("overlaysModel.personaConfig.definitionsChanged"));
+				if (savedIndex !== index) reloaded = true;
+				doc.entries[savedIndex]!.originalName = copy.name;
+				return { doc, index: savedIndex, scope };
 			},
 			rename: ({ doc, index, scope }) => {
 				if (this.#disposed) return;
@@ -1306,7 +1327,7 @@ export class PersonaConfigOverlayComponent implements Component {
 			return;
 		}
 		if (value === "save") {
-			this.#save(() => this.#showList(value));
+			this.#save();
 			return;
 		}
 		if (value === "inherit" && this.#cb.inherit) {
@@ -1656,7 +1677,7 @@ export class PersonaConfigOverlayComponent implements Component {
 				return;
 			}
 			if (matchesKey(data, "s")) {
-				this.#save(() => this.#showDetail(index, list.getSelectedItem()?.value));
+				this.#save();
 				return;
 			}
 			handleInput(data);
@@ -1816,7 +1837,7 @@ export class PersonaConfigOverlayComponent implements Component {
 				return;
 			}
 			if (matchesKey(data, "s")) {
-				this.#save(() => this.#showSources(index, list.getSelectedItem()?.value));
+				this.#save();
 				return;
 			}
 			handleInput(data);

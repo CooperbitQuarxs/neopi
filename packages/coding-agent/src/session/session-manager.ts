@@ -426,6 +426,15 @@ async function relocateArtifactsDirectory(
 	return "merged";
 }
 
+/** An unprobeable destination (EACCES, ENOTDIR) proves no collision, so the writer gets no stranded proof. */
+function destinationOccupied(file: string): boolean {
+	try {
+		return fs.lstatSync(file, { throwIfNoEntry: false }) !== undefined;
+	} catch {
+		return false;
+	}
+}
+
 /** A split can recreate the whole old directory chain. Never follow a symlink in it. */
 function splitDirectories(root: string, file: string, allowMissing = false): string[] | undefined {
 	const relative = relativePathWithinNormalizedRoot(root, file);
@@ -855,6 +864,8 @@ interface SessionManagerStateSnapshot {
 	sessionName: string | undefined;
 	titleSource: SessionTitleSource | undefined;
 	sessionFile: string | undefined;
+	/** Deletion latch of `sessionFile`; a rollback onto a dropped session must keep it. */
+	deletedJournal: Error | undefined;
 	expectedDiskSize: number | null;
 	titleUpdatedAt: string;
 	hasTitleSlot: boolean;
@@ -1750,7 +1761,7 @@ export class SessionManager {
 								sameWriter &&
 								sessionId &&
 								readSessionHeaderIdSync(file, "regular-no-follow") === sessionId &&
-								fs.lstatSync(next, { throwIfNoEntry: false }) &&
+								destinationOccupied(next) &&
 								readSessionHeaderIdSync(next, "regular-no-follow") !== sessionId
 							)
 								placement.collisions.push(file);
@@ -2745,6 +2756,7 @@ export class SessionManager {
 			cwd: this.#cwd,
 			sessionDir: this.#sessionDir,
 			sessionId: this.#sessionId,
+			deletedJournal: this.#deletedJournal,
 			sessionName: this.#sessionName,
 			titleSource: this.#titleSource,
 			titleUpdatedAt: this.#titleUpdatedAt,
@@ -2779,6 +2791,8 @@ export class SessionManager {
 		clone.#suppressBreadcrumb = true;
 		clone.restoreState(this.captureState());
 		if (!persist) {
+			clone.#deletedJournal = undefined;
+			clone.#diskFailure = undefined;
 			clone.#sessionFile = undefined;
 			clone.#expectedDiskSize = null;
 			clone.#fileIsCurrent = false;
@@ -2791,7 +2805,11 @@ export class SessionManager {
 	restoreState(snapshot: SessionManagerStateSnapshot): void {
 		this.#closeWriterEventually();
 		this.#diskTail = Promise.resolve();
-		if (snapshot.sessionFile !== this.#sessionFile) this.#deletedJournal = undefined;
+		// Adopt the restored file's own latch; a same-file restore keeps a drop made after the capture.
+		this.#deletedJournal =
+			snapshot.sessionFile === this.#sessionFile
+				? (this.#deletedJournal ?? snapshot.deletedJournal)
+				: snapshot.deletedJournal;
 		this.#clearDiskError();
 
 		this.#cwd = snapshot.cwd;
@@ -2891,6 +2909,15 @@ export class SessionManager {
 		});
 	}
 
+	/** A sealed manager drops every write, so a new identity on it would silently lose its rows. */
+	#assertUnsealed(): void {
+		if (this.#released) {
+			throw new Error("Cannot start or switch sessions on a sealed session manager: its writes are disabled.", {
+				cause: this.#diskFailure,
+			});
+		}
+	}
+
 	/** Switch to a different session file (resume / branch). */
 	async setSessionFile(
 		sessionFile: string,
@@ -2948,6 +2975,8 @@ export class SessionManager {
 			if (options?.expectedSessionId && (header?.type !== "session" || header.id !== options.expectedSessionId)) {
 				throw new Error(`Cannot resume session "${resolvedSessionFile}": the selected transcript was replaced.`);
 			}
+			// A move this call queued behind may have sealed the manager meanwhile.
+			this.#assertUnsealed();
 		} catch (error) {
 			// The lease stays provisional until validation passes; a rejected open
 			// must leave the file acquirable by other processes.
@@ -3047,6 +3076,8 @@ export class SessionManager {
 	): Promise<string | undefined> {
 		return this.#withTranscriptPlacement(preReserved, undefined, async () => {
 			await this.#drainAndCloseWriter();
+			// A move this call queued behind may have sealed the manager meanwhile.
+			this.#assertUnsealed();
 			const sessionFile = this.#resetToNewSession(options);
 			if (options?.drop !== true) await this.ensureOnDisk();
 			return sessionFile;
@@ -3096,6 +3127,7 @@ export class SessionManager {
 		const oldSessionFile = this.#sessionFile;
 		const parentSessionId = this.#sessionId;
 		await this.#drainAndCloseWriter();
+		this.#assertUnsealed();
 		this.#reconcileSessionDirForFallback();
 
 		const timestamp = nowIso();
@@ -4834,6 +4866,7 @@ export class SessionManager {
 	 * Returns the new file path, or undefined when not persisting.
 	 */
 	createBranchedSession(leafId: string, options?: { copyArtifacts?: boolean }): string | undefined {
+		this.#assertUnsealed();
 		const sourceSessionFile = this.#sessionFile;
 		const branchPath = this.getBranch(leafId);
 		if (branchPath.length === 0) throw new Error(`Entry ${leafId} not found`);

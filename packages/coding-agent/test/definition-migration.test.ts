@@ -239,6 +239,19 @@ test.each(["my friend", "Codex", "default", "unrelated"])(
 	},
 );
 
+test("a legacy Live default selection keeps the built-in active and the renamed custom available", async () => {
+	await using tmp = await fs.mkdtempDisposable(path.join(os.tmpdir(), "definition-live-default-"));
+	const { cwd, settings, agentDir } = await fixture(tmp.path);
+	await Bun.write(
+		path.join(agentDir, "omomp-live-personas.json"),
+		JSON.stringify({ schemaVersion: 1, active: "default", personas: { default: { instructions: "custom" } } }),
+	);
+	await migrateDefinitions(settings, cwd);
+	const { active, state } = resolveSelectedLivePersona(await Settings.loadReadOnly({ cwd, agentDir }));
+	expect(active).toBe("default");
+	expect(state.personas).toEqual({ "Legacy (migrated)": { instructions: "custom" } });
+});
+
 test("invalid hand-edited legacy Live names keep both definitions and follow the renamed selection", async () => {
 	await using tmp = await fs.mkdtempDisposable(path.join(os.tmpdir(), "definition-live-name-"));
 	const { cwd, settings, agentDir } = await fixture(tmp.path);
