@@ -273,6 +273,7 @@
 - Fixed terminal attachment routing for rich Ask and Form: dialogs from completed prompt preparation or consumed slash input stay in the pane; clients can detect the fix with `rich_dialog_provenance_v1` ([#878](https://github.com/PsychedelicShayna/neopi/issues/878)).
 - Answering an extension form from an attachment no longer sends the pane's unfinished draft to the extension ([#857](https://github.com/PsychedelicShayna/neopi/issues/857)).
 - In `/roles`, `m` edits the selected role's token budget without changing other roles on the same model. To edit the shared compaction limit, select the model in the catalog and press `m` there ([#841](https://github.com/PsychedelicShayna/neopi/issues/841)).
+- The Live Persona editor confirms completed saves when another editor removes a row and keeps the same persona open if it still exists ([#1064](https://github.com/PsychedelicShayna/neopi/issues/1064)).
 - Update Channel help now explains that only changing the persisted global channel or successfully running `npi update stable|nightly` releases a rollback hold; Project, Session and process overrides do not ([#712](https://github.com/PsychedelicShayna/neopi/issues/712)).
 - Chronicler attributes control-socket messages to their senders instead of the session owner ([#828](https://github.com/PsychedelicShayna/neopi/issues/828)).
 - Chronicler preserves named advisor warnings and distinguishes the agent acting on advice from correcting itself ([#829](https://github.com/PsychedelicShayna/neopi/issues/829)).
