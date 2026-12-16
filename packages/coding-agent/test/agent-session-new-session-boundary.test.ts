@@ -132,6 +132,26 @@ describe("AgentSession.newSession boundary", () => {
 		expect(fs.existsSync(successorSessionFile!)).toBe(false);
 	});
 
+	it("persists the first assistant row after a late append during /delete", async () => {
+		const { session, sessionManager } = await createHarness();
+		await sessionManager.ensureOnDisk();
+		const removed = sessionManager.getSessionFile()!;
+		const drop = sessionManager.dropSession.bind(sessionManager);
+		const deletion = spyOn(sessionManager, "dropSession").mockImplementationOnce(async file => {
+			await drop(file);
+			sessionManager.appendMessage({ role: "user", content: "late discarded row", timestamp: 1 });
+		});
+		expect(await session.newSession({ drop: true })).toBe(true);
+		expect(deletion).toHaveBeenCalledWith(removed);
+		sessionManager.appendMessage(assistantMsg("first successor answer"));
+		await sessionManager.flush();
+		expect(fs.existsSync(removed)).toBe(false);
+		const body = await Bun.file(sessionManager.getSessionFile()!).text();
+		expect(body).toContain(sessionManager.getSessionId());
+		expect(body).toContain("first successor answer");
+		expect(body).not.toContain("late discarded row");
+	});
+
 	it("keeps old-session messages out of the new session when notifications finish late", async () => {
 		const reached = Promise.withResolvers<void>();
 		const release = Promise.withResolvers<void>();

@@ -344,6 +344,176 @@ describe("session-addressed IRC", () => {
 		expect(deliver).toHaveBeenCalledTimes(1);
 	});
 
+	it.each(["vacant", "foreign", "rejected", "dangling", "unbound"] as const)(
+		"protects a hot writer at a late rebind (%s)",
+		async scenario => {
+			using temp = TempDir.createSync("irc-late-collision-");
+			const manager = SessionManager.create(temp.path(), temp.join("before"));
+			const { bus, registry, root } = fixture(undefined, manager);
+			manager.setAgentRegistry(registry);
+			await manager.ensureOnDisk();
+			const child = SessionManager.create(temp.path(), manager.getArtifactsDir()!);
+			child.setAgentRegistry(registry, "Child");
+			await child.ensureOnDisk();
+			child.appendMessage({ role: "user", content: "hot writer", timestamp: 1 });
+			await child.flush();
+			const source = child.getSessionFile()!;
+			const backup = temp.join("carried.jsonl");
+			const before = await Bun.file(source).text();
+			const foreign = '{"type":"session","id":"foreign"}\n';
+			const fallback =
+				scenario === "unbound"
+					? vi.spyOn(child, "relocateTranscript").mockRejectedValue(new Error("local rebind failed"))
+					: undefined;
+			const ref = registry.register({
+				id: "Child",
+				kind: "sub",
+				displayName: "Child",
+				parentId: root.id,
+				sessionFile: source,
+				session: {
+					sessionManager: child,
+					async relocateTranscript(from: string, to: string, oldRoot?: string) {
+						if (scenario === "rejected" || scenario === "unbound") throw new Error("worker handoff failed");
+						await fs.rename(to, backup);
+						if (scenario === "dangling") await fs.symlink(backup + ".missing", to);
+						else await Bun.write(to, foreign);
+						if (scenario === "foreign") await Bun.write(from, foreign);
+						return child.relocateTranscript(from, to, oldRoot);
+					},
+				} as unknown as AgentSessionHandle,
+			});
+			const selection = registry.watchTranscriptTarget(source);
+			try {
+				await manager.moveTo(temp.path(), temp.join("after"));
+				const target = path.join(manager.getArtifactsDir()!, path.basename(source));
+				if (scenario === "unbound") {
+					expect(fallback).toHaveBeenCalledTimes(1);
+					expect(await Bun.file(target).text()).toBe(before);
+					expect(child.getSessionFile()).toBe(source);
+					expect(ref.sessionFile).toBe(source);
+					expect(selection.getFile()).toBe(source);
+					expect(bus.canSendFromSession(root, ref.id)).toBe(false);
+					return;
+				}
+				child.appendMessage({ role: "user", content: "after refusal", timestamp: 2 });
+				if (scenario === "foreign") {
+					await expect(child.flush()).rejects.toThrow();
+					expect(await Bun.file(source).text()).toBe(foreign);
+					expect(bus.canSendFromSession(root, ref.id)).toBe(false);
+				} else {
+					await child.flush();
+					const expected = scenario === "rejected" ? target : source;
+					expect(ref.sessionFile).toBe(expected);
+					expect(child.getSessionFile()).toBe(expected);
+					expect(selection.getFile()).toBe(expected);
+					expect((await Bun.file(expected).text()).match(/after refusal/g)).toHaveLength(1);
+					expect(bus.canSendFromSession(root, ref.id)).toBe(true);
+				}
+				if (scenario !== "rejected") {
+					expect(await Bun.file(backup).text()).toBe(before);
+					if (scenario === "dangling") expect(await fs.readlink(target)).toBe(backup + ".missing");
+					else expect(await Bun.file(target).text()).toBe(foreign);
+				}
+			} finally {
+				selection.release();
+				await Promise.allSettled([child.close(), manager.close()]);
+			}
+		},
+	);
+
+	it("#1052 keeps a colliding live writer in its owning IRC conversation only", async () => {
+		using temp = TempDir.createSync("irc-session-collision-");
+		const manager = SessionManager.create(temp.path(), temp.join("before"));
+		const { bus, registry, root } = fixture(undefined, manager);
+		manager.setAgentRegistry(registry);
+		await manager.ensureOnDisk();
+		const child = SessionManager.create(temp.path(), manager.getArtifactsDir()!);
+		const deliverIrcMessage = vi.fn(async (_message: IrcMessage) => "injected" as const);
+		try {
+			await child.ensureOnDisk();
+			const source = child.getSessionFile()!;
+			const slot = temp.join("after", path.basename(manager.getArtifactsDir()!), path.basename(source));
+			await Bun.write(slot, "not our transcript");
+			const session = {
+				sessionManager: child,
+				deliverIrcMessage,
+				relocateTranscript: child.relocateTranscript.bind(child),
+			} as unknown as AgentSessionHandle;
+			const ref = registry.register({
+				id: "Child",
+				kind: "sub",
+				displayName: "Child",
+				parentId: root.id,
+				sessionFile: source,
+				session,
+			});
+			await manager.moveTo(temp.path(), temp.join("after"));
+			expect(await Bun.file(slot).text()).toBe("not our transcript");
+			expect(ref.sessionFile).toBe(source);
+			expect(bus.canSendFromSession(root, ref.id)).toBe(true);
+			expect((await bus.group(root.id, { op: "create", group: "crew", members: [ref.id] })).isError).toBeFalsy();
+			deliverIrcMessage.mockClear();
+			const origin: SessionIrcOrigin = { ...peer, actingId: peer.primaryId, role: "primary" };
+			for (const target of [{ peer: ref.id }, { group: "crew" }, { group: "everyone" }]) {
+				await bus.receiveSessionMessage(
+					root,
+					origin,
+					{ actingId: peer.primaryId, to: root.id, body: "hi", target },
+					() => true,
+				);
+			}
+			expect(deliverIrcMessage.mock.calls.map(([msg]) => msg.group)).toEqual([undefined, "crew", "everyone"]);
+			const stranger = registry.register({
+				id: "Stranger",
+				kind: "sub",
+				displayName: "Stranger",
+				parentId: root.id,
+				sessionFile: source,
+				session,
+			});
+			expect(bus.canSendFromSession(root, stranger.id)).toBe(false);
+			const grandchild = SessionManager.create(temp.path(), child.getArtifactsDir()!);
+			try {
+				await grandchild.ensureOnDisk();
+				const nested = registry.register({
+					id: "Nested",
+					kind: "sub",
+					displayName: "Nested",
+					parentId: ref.id,
+					sessionFile: grandchild.getSessionFile(),
+					session: null,
+				});
+				const handle = { sessionManager: grandchild } as unknown as AgentSessionHandle;
+				expect(registry.attachSession(nested.id, handle, grandchild.getSessionFile(), nested)).toBe(true);
+				expect(bus.canSendFromSession(root, nested.id)).toBe(true);
+			} finally {
+				await grandchild.close();
+			}
+			const original = await Bun.file(source).text();
+			const childId = child.getSessionId();
+			await Bun.write(source, original.replace(childId, "replacement"));
+			await child.setSessionFile(source);
+			expect(child.getSessionId()).toBe("replacement");
+			expect(bus.canSendFromSession(root, ref.id)).toBe(false);
+			await Bun.write(source, original);
+			await child.setSessionFile(source);
+			expect(bus.canSendFromSession(root, ref.id)).toBe(true);
+			const other = vi.spyOn(manager, "getSessionId").mockReturnValue("other-conversation");
+			expect(bus.canSendFromSession(root, ref.id)).toBe(false);
+			other.mockRestore();
+			const replacement = registry.register({
+				id: root.id,
+				kind: "main",
+				displayName: root.id,
+				session: root.session,
+			});
+			expect(bus.canSendFromSession(replacement, ref.id)).toBe(false);
+		} finally {
+			await Promise.all([child.close(), manager.close()]);
+		}
+	});
+
 	it("routes direct and everyone IRC to a file-backed child across /move and its later grandchild", async () => {
 		using temp = TempDir.createSync("irc-session-move-");
 		const rebindReached = Promise.withResolvers<void>();

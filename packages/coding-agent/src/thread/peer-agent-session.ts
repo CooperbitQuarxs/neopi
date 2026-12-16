@@ -15,6 +15,7 @@ import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
 import { logger } from "@oh-my-pi/pi-utils";
 import type { IrcMessage } from "@oh-my-pi/pi-tui/tools/irc";
 import type { EffectiveExtensionRoots } from "../capability/types";
+import { heldTranscriptPaths } from "../registry/agent-registry";
 import type { SubagentModelSelection, SubagentModelSelectionResult } from "../registry/subagent-controls";
 import type {
 	AgentSessionAdvisorOverview,
@@ -268,8 +269,8 @@ export class PeerAgentSession implements AgentSessionHandle {
 		return mainBridge().remote.call("waitForIrcReplies", this);
 	}
 
-	relocateTranscript(source: string, destination: string): Promise<boolean> {
-		return mainBridge().remote.call("relocateTranscript", this, source, destination);
+	relocateTranscript(source: string, destination: string, oldRoot?: string): Promise<boolean> {
+		return mainBridge().remote.call("relocateTranscript", this, source, destination, oldRoot);
 	}
 
 	prompt(text: string, options?: PromptOptions): Promise<boolean> {
@@ -289,7 +290,7 @@ export class PeerAgentSession implements AgentSessionHandle {
 	}
 
 	dispose(options?: AgentSessionDisposeOptions): Promise<void> {
-		return mainBridge().remote.call("dispose", this, options);
+		return mainBridge().remote.call("dispose", this, options, heldTranscriptPaths());
 	}
 
 	#field<K extends PeerStateField>(field: K): SessionMirrorState[K] {

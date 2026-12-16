@@ -37,7 +37,7 @@ import planModeSubagentPrompt from "../prompts/system/plan-mode-subagent.md" wit
 import subagentUserPromptTemplate from "../prompts/system/subagent-user-prompt.md" with { type: "text" };
 import isolationRecoveryHintTemplate from "../prompts/tools/isolation-recovery-hint.md" with { type: "text" };
 import salvagedChildHintTemplate from "../prompts/tools/salvaged-child-hint.md" with { type: "text" };
-import { AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
+import { AgentRegistry, MAIN_AGENT_ID, type SubagentTranscriptSelection } from "../registry/agent-registry";
 import { journalCompletion } from "../session/model-usage-journal";
 import {
 	AUTO_THINKING,
@@ -839,6 +839,7 @@ export async function reserveStructuredSubagentId(
 
 interface ArtifactLease {
 	sessionFile: string | null;
+	parent?: SubagentTranscriptSelection;
 	artifactsDir: string;
 	temporary: boolean;
 	unregister: (() => void) | undefined;
@@ -851,7 +852,9 @@ async function leaseArtifacts(
 	const sessionFile = session.getSessionFile();
 	if (sessionFile) {
 		const artifactsDir = sessionFile.slice(0, -6);
-		return { sessionFile, artifactsDir, temporary: false, unregister: undefined };
+		// Tokens belong to the executor's registry (also the authority behind worker proxies).
+		const parent = AgentRegistry.global().watchTranscriptTarget(sessionFile);
+		return { sessionFile, parent, artifactsDir, temporary: false, unregister: undefined };
 	}
 	const artifactsDir = path.join(
 		os.tmpdir(),
@@ -946,6 +949,7 @@ function buildExecutorOptions(
 					outputSchemaMode: policy.schema.mode,
 				}),
 		sessionFile: lease.sessionFile,
+		parentTranscriptToken: lease.parent?.token,
 		persistArtifacts: !lease.temporary,
 		artifactsDir: lease.artifactsDir,
 		enableLsp: policy.enableLsp,
@@ -1173,6 +1177,8 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 		);
 	}
 	const lease = await leaseArtifacts(request.session, request.invocationKind);
+	using capture = new DisposableStack();
+	if (lease.parent) capture.defer(lease.parent.release);
 	let changesApplied: boolean | null = null;
 	let mergeSummary = "";
 	let requiresRecoveryArtifacts = false;

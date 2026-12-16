@@ -370,10 +370,11 @@ describe("RPC subagent registry", () => {
 				status,
 				sessionFile,
 			} satisfies SubagentLifecyclePayload);
-		const progress = (sessionFile: string) =>
+		const progress = (sessionFile: string, parentToolCallId?: string) =>
 			eventBus.emit(TASK_SUBAGENT_PROGRESS_CHANNEL, {
 				index: 0,
 				runToken: "T1",
+				parentToolCallId,
 				owned: true,
 				agent: "task",
 				agentSource: "bundled",
@@ -403,12 +404,30 @@ describe("RPC subagent registry", () => {
 			// Frames carrying the moved path still belong to the run recorded at the original path.
 			progress(after);
 			expect(registry.getSubagents()[0]?.description).toBe(after);
+			// Later frames must not retire the dispatch-time selector until roster disposal.
+			expect(registry.resolveSessionFile({ sessionFile: before })).toBe(after);
+			progress(before);
+			expect(registry.getSubagents()[0]?.description).toBe(before);
+			progress(after);
 			// An unrelated transcript with the same id is not this run.
 			progress(unrelated);
 			expect(registry.getSubagents()[0]?.description).toBe(after);
+			const last = path.resolve("move-d/root/SubagentA.jsonl");
+			liveFile = last;
+			agents.rebaseSessionFiles(destination, path.resolve("move-d/root.jsonl"), [[after, last]]);
+			progress(last);
+			progress(after, "another-tool");
+			expect(registry.getSubagents()[0]?.description).toBe(last);
+			progress(after, "move-tool");
+			expect(registry.getSubagents()[0]?.description).toBe(after);
+			expect(registry.getSubagents()[0]?.sessionFile).toBe(last);
+			progress(last);
 			lifecycle("completed", after);
 			expect(registry.getSubagents()).toHaveLength(0);
-			expect(registry.resolveSessionFile({ subagentId: "SubagentA" })).toBe(after);
+			expect(registry.resolveSessionFile({ subagentId: "SubagentA" })).toBe(last);
+			expect(registry.resolveSessionFile({ sessionFile: before })).toBe(last);
+			registry.clear();
+			expect(agents.resolveSubagentParent("SubagentA", before)).toBe(before);
 		} finally {
 			registry.dispose();
 			AgentRegistry.resetGlobalForTests();

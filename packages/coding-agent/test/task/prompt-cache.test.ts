@@ -11,6 +11,8 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
+import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
+import { RpcSubagentRegistry, resolveOwnedLiveSubagent } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-subagents";
 import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
@@ -21,7 +23,7 @@ import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionInUseError } from "@oh-my-pi/pi-coding-agent/session/session-lease";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import * as settingsStream from "@oh-my-pi/pi-coding-agent/session/settings-stream-fn";
-import type { TaskTool } from "@oh-my-pi/pi-coding-agent/task";
+import { TASK_SUBAGENT_LIFECYCLE_CHANNEL, type TaskTool } from "@oh-my-pi/pi-coding-agent/task";
 import * as discovery from "@oh-my-pi/pi-coding-agent/task/discovery";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { readLines, TempDir, withTimeout } from "@oh-my-pi/pi-utils";
@@ -633,10 +635,11 @@ describe("task sibling prompt-cache routing", () => {
 				slowMode,
 			),
 		);
-		async function createParent(lineage: string, model: Model, explicitKey?: string) {
+		async function createParent(lineage: string, model: Model, explicitKey?: string, subagentEventBus?: EventBus) {
 			const { session } = await sdk.createAgentSession({
 				agentId: `CacheParent${Bun.randomUUIDv7()}`,
 				cwd: directory.path(),
+				subagentEventBus,
 				agentDir: directory.path(),
 				authStorage,
 				modelRegistry,
@@ -684,6 +687,46 @@ describe("task sibling prompt-cache routing", () => {
 			childFor,
 		};
 	}
+
+	it("#1052 binds RPC controls to the moved child when queued IRC delays started", async () => {
+		using directory = TempDir.createSync("@omp-task-move-rpc-");
+		const { authStorage, initialModel, createParent, runTask } = await createUnoptedTaskFixture(directory);
+		const events = new EventBus();
+		const roster = new RpcSubagentRegistry(events, () => {});
+		try {
+			const root = await createParent("before", initialModel, undefined, events);
+			await root.sessionManager.ensureOnDisk();
+			const registry = AgentRegistry.global();
+			const bus = IrcBus.global();
+			const sync = registry.syncSessionStatus.bind(registry);
+			let movedFile: string | undefined;
+			let startedFile: string | undefined;
+			let controlled = false;
+			vi.spyOn(registry, "syncSessionStatus").mockImplementationOnce((id, child) => {
+				bus.park({ from: root.getAgentId()!, to: id, body: "queued" });
+				vi.spyOn(child, "deliverIrcMessage").mockImplementationOnce(async () => {
+					await root.sessionManager.moveTo(directory.path(), directory.join("after"));
+					movedFile = child.sessionManager.getSessionFile();
+					return "injected";
+				});
+				return sync(id, child);
+			});
+			events.on(TASK_SUBAGENT_LIFECYCLE_CHANNEL, () => {
+				const snapshot = roster.getSubagents()[0];
+				if (!snapshot) return;
+				startedFile = snapshot.sessionFile;
+				controlled = !!resolveOwnedLiveSubagent(roster, snapshot.id);
+			});
+			await runTask(root.getToolByName("task") as TaskTool, "Child");
+			expect(movedFile).toBeDefined();
+			expect(startedFile).toBe(movedFile);
+			expect(controlled).toBe(true);
+		} finally {
+			roster.dispose();
+			await Promise.all(sessions.splice(0).map(session => session.dispose()));
+			authStorage.close();
+		}
+	});
 
 	it("keeps a live child and its next grandchild writing under the moved root", async () => {
 		using directory = TempDir.createSync("@omp-task-move-");
@@ -825,6 +868,45 @@ describe("task sibling prompt-cache routing", () => {
 		},
 	);
 
+	it.each(["new", "fork"] as const)("#1052 reports and drops the post-drain file for %s", async operation => {
+		using directory = TempDir.createSync("@omp-task-whole-session-");
+		const { authStorage, initialModel, requests, createParent, runTask, childFor } =
+			await createUnoptedTaskFixture(directory);
+		try {
+			const root = await createParent("before", initialModel);
+			await root.sessionManager.ensureOnDisk();
+			await runTask(root.getToolByName("task") as TaskTool, "Child");
+			const child = childFor(requests.at(-1)?.sessionId);
+			const source = child.sessionFile!;
+			const reported: Array<string | undefined> = [];
+			const extension = await loadExtensionFromFactory(
+				pi => {
+					pi.on("session_switch", event => {
+						reported.push(event.previousSessionFile);
+					});
+				},
+				directory.path(),
+				new EventBus(),
+				new ExtensionRuntime(),
+			);
+			await child.extensionRunner!.addExtensions([extension]);
+			const drain = operation === "new" ? "abort" : "flushToDisk";
+			const original = child[drain].bind(child);
+			vi.spyOn(child, drain).mockImplementationOnce(async () => {
+				await original();
+				await root.sessionManager.moveTo(directory.path(), directory.join("after"));
+			});
+			expect(await (operation === "new" ? child.newSession({ drop: true }) : child.fork())).toBe(true);
+			const moved = path.join(root.sessionManager.getArtifactsDir()!, path.basename(source));
+			expect(reported).toEqual([moved]);
+			expect(await Bun.file(moved).exists()).toBe(operation === "fork");
+			expect(await Bun.file(source).exists()).toBe(false);
+		} finally {
+			await Promise.all(sessions.splice(0).map(session => session.dispose()));
+			authStorage.close();
+		}
+	});
+
 	it("loads a saved sibling when the move finishes while the old turn is draining", async () => {
 		using directory = TempDir.createSync("@omp-task-move-drain-");
 		const { authStorage, initialModel, requests, createParent, runTask, childFor } =
@@ -871,6 +953,8 @@ describe("task sibling prompt-cache routing", () => {
 		["loads a saved sibling queued behind a reload after the root moves", "switch"],
 		["checks a moved saved sibling's lease before invoking the switch hook or aborting", "locked"],
 		["does not open a blank transcript when the rebased saved sibling disappears", "missing"],
+		["#1052 rejects a vanished selection requested after the rename", "late"],
+		["#1052 refuses a different transcript installed after the rename", "replaced"],
 		["keeps its own async jobs when an explicit reopen follows the moved current transcript", "current"],
 	] as const)("%s", async (_, entry) => {
 		using directory = TempDir.createSync("@omp-task-move-reload-");
@@ -912,14 +996,21 @@ describe("task sibling prompt-cache routing", () => {
 				expect(jobManager.getJob(jobId)?.status).toBe("running");
 			}
 			const hookTargets: Array<string | undefined> = [];
+			const foreign = entry === "replaced" ? await Bun.file(source).text() : undefined;
 			if (selected !== undefined && entry !== "current") {
 				const extension = await loadExtensionFromFactory(
 					pi =>
 						pi.on("session_before_switch", async event => {
 							hookTargets.push(event.targetSessionFile);
-							if (entry === "missing" && hookTargets.length === 2 && event.targetSessionFile) {
+							if (
+								(entry === "missing" || entry === "late") &&
+								hookTargets.length === 2 &&
+								event.targetSessionFile
+							) {
 								await fs.promises.unlink(event.targetSessionFile);
 							}
+							if (foreign && hookTargets.length === 2 && event.targetSessionFile)
+								await Bun.write(event.targetSessionFile, foreign);
 						}),
 					directory.path(),
 					new EventBus(),
@@ -938,7 +1029,15 @@ describe("task sibling prompt-cache routing", () => {
 			const reopen = vi.spyOn(child.sessionManager, "setSessionFile");
 			const first = reload();
 			await Promise.race([draining.promise, first]);
-			const second = selected === undefined ? reload() : child.switchSession(selected);
+			let second: Promise<boolean | void> | undefined;
+			if (entry === "late" || entry === "replaced") {
+				const artifacts = root.sessionManager.getArtifactsDir()!;
+				const rename = fs.promises.rename.bind(fs.promises);
+				vi.spyOn(fs.promises, "rename").mockImplementation(async (from, to) => {
+					await rename(from, to);
+					if (from === artifacts) second = child.switchSession(selected!);
+				});
+			} else second = selected === undefined ? reload() : child.switchSession(selected);
 			let destination: string;
 			let target: string;
 			try {
@@ -969,6 +1068,7 @@ describe("task sibling prompt-cache routing", () => {
 				await Promise.allSettled([first, second]);
 			}
 			await first;
+			if (!second) throw new Error("The rename did not enqueue a switch");
 			if (entry === "locked") {
 				await expect(second).rejects.toMatchObject({
 					name: SessionInUseError.name,
@@ -982,7 +1082,13 @@ describe("task sibling prompt-cache routing", () => {
 				return;
 			}
 			if (selected !== undefined && entry !== "current") expect(hookTargets).toEqual([source, target]);
-			if (entry === "missing") {
+			if (entry === "replaced") {
+				await expect(second).rejects.toThrow("the selected transcript was replaced");
+				expect(child.sessionFile).toBe(destination);
+				expect(await Bun.file(target).text()).toBe(foreign!);
+				return;
+			}
+			if (entry === "missing" || entry === "late") {
 				await expect(second).rejects.toThrow("the session file holds no entries");
 				expect(child.sessionFile).toBe(destination);
 				expect(child.sessionManager.getSessionId()).toBe(sessionId);
