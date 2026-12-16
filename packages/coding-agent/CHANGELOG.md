@@ -244,6 +244,7 @@
 - Eval `completion()` accepts `provider/model[:effort]` and `@role[:effort]` selectors in addition to the `smol`, `default` and `slow` tiers; bad selectors fail before any request ([#230](https://github.com/PsychedelicShayna/neopi/issues/230)).
 ### Fixed
 
+- Cancelling a root's work no longer reports it settled while a subagent it interrupted during startup is still listed as running, including subagents placed on worker threads ([#1076](https://github.com/PsychedelicShayna/neopi/issues/1076)).
 - A deleted session stays deleted when a failed switch away from it rolls back, instead of being recreated by later writes ([#1067](https://github.com/PsychedelicShayna/neopi/issues/1067)).
 - `compaction://` reports the calling session's live context token usage as `currentTokens` instead of always `null` ([#1072](https://github.com/PsychedelicShayna/neopi/issues/1072)).
 - Browser open honors its requested timeout while checking the relay or releasing a failed acquisition, and closing all tabs still cleans up the remaining tabs if one close fails.
