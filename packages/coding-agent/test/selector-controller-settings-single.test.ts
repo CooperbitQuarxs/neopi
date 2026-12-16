@@ -87,11 +87,11 @@ async function openSettingsChildFixture(
 	const component = await overlays.mounted;
 	if (!(component instanceof settingsSelector.SettingsSelectorComponent)) throw new Error("Settings did not open");
 	const frame = () => Bun.stripANSI(component.render(110).join("\n"));
-	const waitForFrame = (text: string) => {
+	const waitForFrame = (text: string | RegExp) => {
 		const ready = Promise.withResolvers<string>();
 		onRender = () => {
 			const current = frame();
-			if (!current.includes(text)) return;
+			if (typeof text === "string" ? !current.includes(text) : !text.test(current)) return;
 			onRender = undefined;
 			ready.resolve(current);
 		};
@@ -1049,6 +1049,45 @@ describe("single-instance menus", () => {
 			}
 		},
 	);
+
+	it("reports a saved Live edit and keeps editing the same row after a concurrent deletion", async () => {
+		await using tmp = await fs.mkdtempDisposable(path.join(os.tmpdir(), "live-delete-rebind-"));
+		const options = { agentDir: path.join(tmp.path, "agent"), cwd: tmp.path };
+		const settings = await Settings.loadIsolated(options);
+		await createLivePersonaFeature(settings).saveAll("project", {
+			personas: { bob: { instructions: "Bob" }, iris: { instructions: "Iris" }, zoe: { instructions: "Zoe" } },
+		});
+		const { component, action, waitForFrame } = await openSettingsChildFixture(settings);
+		try {
+			action("page", "providers");
+			action("edit", "live.persona");
+			await waitForFrame("Save & apply");
+			press(component, DOWN, DOWN, DOWN, "\r", "\r", "\x15", "fern", "\r");
+			const persist = settings.persistWithReceipt.bind(settings);
+			settings.persistWithReceipt = async mutate => {
+				const receipt = await persist(mutate);
+				settings.persistWithReceipt = persist;
+				const concurrent = await Settings.loadIsolated(options);
+				await createLivePersonaFeature(concurrent).delete("bob", "project");
+				return receipt;
+			};
+			press(component, "s");
+			const saved = await waitForFrame(/Saved \d+ live personas|Not saved/);
+			expect(saved).toContain("Saved 3 live personas.");
+			expect(saved).not.toContain("reopen");
+			// The same detail page now refers to the preceding index, not Zoe.
+			press(component, "\r", "\x15", "fern2", "\r", ESC, "s");
+			await waitForFrame("Saved 2 live personas.");
+			const durable = await Settings.loadReadOnly(options);
+			const { items } = await createLivePersonaFeature(durable).data("project");
+			expect(items.filter(item => !item.builtin).map(item => [item.name, item.instructions])).toEqual([
+				["fern2", "Iris"],
+				["zoe", "Zoe"],
+			]);
+		} finally {
+			component.dispose();
+		}
+	});
 
 	it("keeps a renamed inherited Live Persona inactive until explicitly selected", async () => {
 		const settings = Settings.isolated();

@@ -1839,15 +1839,16 @@ export class SelectorController {
 			const saved = await load(at);
 			validateTarget();
 			if (scope === "live") {
-				// A selection write can reconcile a concurrent definition edit.
-				// Bind entries and baseline together; redraw keeps the old row index.
+				// Reconcile concurrent edits without resurrecting deleted rows or
+				// changing the order of surviving entries in the open editor.
 				const remaining = new Map(saved.entries.map(entry => [entry.name, entry]));
-				const entries = next.entries.map(({ name }) => {
+				const entries: PersonaConfigDoc["entries"] = [];
+				for (const { name } of next.entries) {
 					const entry = remaining.get(name);
-					if (!entry) throw new Error("Live persona definitions changed; reopen the editor before saving");
+					if (!entry) continue;
 					remaining.delete(name);
-					return entry;
-				});
+					entries.push(entry);
+				}
 				next.entries = entries.concat([...remaining.values()]);
 			}
 			next.active = saved.active;
