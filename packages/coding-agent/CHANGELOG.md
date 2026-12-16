@@ -257,6 +257,7 @@
 - A failed `/statusline` save no longer clears the unread IRC count or its new-message highlight ([#932](https://github.com/PsychedelicShayna/neopi/issues/932)).
 - Model selection suggests the correct provider-qualified ID when a typo prevents an exact match.
 - RPC and control slash-command lists no longer expose internal Tab completion providers.
+- Copying a Personality now reports the saved copy even if slash-command refresh fails, so you can rename it without creating a duplicate ([#1068](https://github.com/PsychedelicShayna/neopi/issues/1068)).
 - `npi prompts check` accepts the bundled project context, IRC invitation and incoming DM, and telemetry templates.
 - The Agent Hub keeps observer lookups limited to visible rows when rendering large rosters, and status-line cost totals reuse the session observer index.
 - NeoProxy `claude/` models now use the Anthropic Messages API, so Claude refusals and replayed thinking behave as they do on Anthropic directly. Thinking that NeoPi can identify as signed under another Anthropic account is dropped instead of being sent as plain text, and unsigned thinking is never sent with an empty signature.
