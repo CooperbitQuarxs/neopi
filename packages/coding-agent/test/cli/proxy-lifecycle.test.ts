@@ -101,7 +101,7 @@ function profile(
 	const cmd = async (...args: string[]) => {
 		const proc = spawn(args, AbortSignal.timeout(70_000));
 		const [stdout, stderr, exit] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-		return { stdout, stderr, exit };
+		return { stdout, stderr, exit, signal: proc.signalCode };
 	};
 	return { root, cmd, spawn };
 }
@@ -125,10 +125,16 @@ interface Status {
 }
 
 async function status(client: {
-	cmd: (...args: string[]) => Promise<{ stdout: string; stderr: string; exit: number }>;
+	cmd: (...args: string[]) => Promise<{ stdout: string; stderr: string; exit: number; signal: string | null }>;
 }): Promise<Status> {
 	const reply = await client.cmd("proxy", "status", "--json");
-	if (!reply.stdout) throw new Error(reply.stderr);
+	if (!reply.stdout) {
+		throw new Error(
+			`proxy status --json returned no output (exit ${reply.exit}${reply.signal ? `, ${reply.signal}` : ""}): ${
+				reply.stderr.trim() || "(empty stderr)"
+			}`,
+		);
+	}
 	return JSON.parse(reply.stdout) as Status;
 }
 
@@ -574,7 +580,16 @@ test(
 			).toEqual([0, 1]);
 			expect(starts[2]?.stderr).toContain("must listen on a numeric loopback address");
 			expect(starts.slice(0, 2).find(result => result.exit === 1)?.stderr).toContain("already running");
-			const firstLive = await status(first);
+
+			// A stale record pointing at a real gateway (with even its private control
+			// metadata intact) cannot be used from another profile to report or stop it.
+			const firstRuntime = path.join(first.root, "auth-gateway.runtime.json");
+			const secondRuntime = path.join(second.root, "auth-gateway.runtime.json");
+			await fs.mkdir(second.root, { recursive: true });
+			await fs.copyFile(firstRuntime, secondRuntime);
+
+			// Overlap independent CLI launches without racing the lifecycle transitions.
+			const [firstLive, stale] = await Promise.all([status(first), status(second)]);
 			expect(firstLive).toMatchObject({
 				running: true,
 				ready: true,
@@ -588,13 +603,7 @@ test(
 			expect((await api(firstLive.listener.url, "/healthz")).ok).toBe(true);
 			expect((await api(firstLive.listener.url, "/v1/models")).status).toBe(401);
 
-			// A stale record pointing at a real gateway (with even its private control
-			// metadata intact) cannot be used from another profile to report or stop it.
-			const firstRuntime = path.join(first.root, "auth-gateway.runtime.json");
-			const secondRuntime = path.join(second.root, "auth-gateway.runtime.json");
-			await fs.mkdir(second.root, { recursive: true });
-			await fs.copyFile(firstRuntime, secondRuntime);
-			expect(await status(second)).toMatchObject({
+			expect(stale).toMatchObject({
 				running: false,
 				profilePath: second.root,
 				catalogSize: null,
@@ -603,11 +612,13 @@ test(
 			expect((await status(first)).running).toBe(true);
 			const started = await second.cmd("proxy", "start", "--bind=127.0.0.1:0");
 			expect(started.exit, started.stderr).toBe(0);
-			const secondLive = await status(second);
+			const [secondLive, created] = await Promise.all([
+				status(second),
+				first.cmd("proxy", "key", "create", "personal-ci", "--all-models"),
+			]);
 			expect(secondLive.broker.credentialCount).toBe(1);
 			expect(secondLive.listener.port).not.toBe(firstLive.listener.port);
 
-			const created = await first.cmd("proxy", "key", "create", "personal-ci", "--all-models");
 			expect(created.exit, created.stderr).toBe(0);
 			const key = created.stdout.trim();
 			const owner = (await Bun.file(path.join(first.root, "auth-gateway.token")).text()).trim();
@@ -616,7 +627,10 @@ test(
 				http_proxy: ambientProxy.url.origin,
 				NO_PROXY: "",
 			});
-			const admin = await proxiedEnv.cmd("proxy", "admin", "link");
+			const [admin, secondKeys] = await Promise.all([
+				proxiedEnv.cmd("proxy", "admin", "link"),
+				second.cmd("proxy", "key", "list", "--json"),
+			]);
 			expect(admin.stdout.trim()).toBe(`${firstLive.listener.url}/admin`);
 			expect(forwarded).toBe(false);
 			expect((await api(firstLive.listener.url, "/stop", owner, { method: "POST" })).status).toBe(404);
@@ -626,11 +640,12 @@ test(
 			expect((await api(firstLive.listener.url, "/v1/models", key)).status).toBe(200);
 			expect((await api(secondLive.listener.url, "/v1/models", key)).status).toBe(401);
 			expect((await api(secondLive.listener.url, "/admin/api/keys", owner)).status).toBe(401);
-			expect((await second.cmd("proxy", "key", "list", "--json")).stdout.trim()).toBe('{"keys":[]}');
+			expect(secondKeys.stdout.trim()).toBe('{"keys":[]}');
 
 			firstBroker.deny();
-			expect(await status(first)).toMatchObject({ running: true, ready: false, broker: { ready: false } });
-			expect((await status(second)).ready).toBe(true);
+			const [firstDenied, secondReady] = await Promise.all([status(first), status(second)]);
+			expect(firstDenied).toMatchObject({ running: true, ready: false, broker: { ready: false } });
+			expect(secondReady.ready).toBe(true);
 			const revoked = await first.cmd("proxy", "key", "revoke", "personal-ci");
 			expect(revoked.exit, revoked.stderr).toBe(0);
 			expect((await api(firstLive.listener.url, "/v1/models", key)).status).toBe(401);
