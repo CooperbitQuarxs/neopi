@@ -2,6 +2,7 @@ import { scheduler } from "node:timers/promises";
 import { isSqliteBusyError, logger, postmortem } from "@oh-my-pi/pi-utils";
 import * as AIError from "../error";
 import { getOAuthProvider, normalizeOAuthCredentialExpiry, refreshOAuthToken } from "../registry/oauth";
+import { cursorRefreshDisabledCause } from "../registry/oauth/cursor";
 import type { OAuthCredentials, OAuthProvider } from "../registry/oauth/types";
 import type { Provider } from "../types";
 import { raceSignal } from "./abort";
@@ -1156,6 +1157,7 @@ export class OAuthRefresher {
 				// A usage probe is advisory: leave a dead grant for an interactive request to disable.
 				isDefinitiveFailure:
 					reason === "usage-probe" ? undefined : error => AIError.isDefinitiveOAuthFailure(error),
+				disabledCause: provider === "cursor" ? cursorRefreshDisabledCause : undefined,
 			});
 			const { credential: replacement, refreshed, failure } = result;
 			if (replacement) {

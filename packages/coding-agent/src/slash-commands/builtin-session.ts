@@ -985,11 +985,16 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			const args = command.args.trim();
 			if (args.length > 0) {
 				const [requestedProvider = "", ...urlParts] = args.split(/\s+/);
-				const loginUrl = urlParts.join(" ");
-				const matchedProvider = getOAuthProviders().find(provider => provider.id === requestedProvider);
-				// Only NeoProxy takes an argument (its server URL); other providers
-				// followed by text keep the redirect-URL paste path below.
-				if (matchedProvider && (!loginUrl || matchedProvider.id === "neoproxy")) {
+				const providers = getOAuthProviders();
+				// Accept spoken brand names such as "Eleven Labs" without treating
+				// arbitrary trailing text or a redirect URL as a provider argument.
+				const compactName = args.replace(/\s+/g, "").toLowerCase();
+				// Only NeoProxy takes an argument (its server URL).
+				const loginUrl = requestedProvider === "neoproxy" ? urlParts.join(" ") : "";
+				const matchedProvider =
+					providers.find(provider => provider.id === (loginUrl ? requestedProvider : args)) ??
+					providers.find(provider => provider.loginKind === "api-key" && provider.id === compactName);
+				if (matchedProvider) {
 					if (manualInput.hasPending()) {
 						const pendingProvider = manualInput.pendingProviderId;
 						const message = pendingProvider

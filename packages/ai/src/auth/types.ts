@@ -726,7 +726,7 @@ export interface StoredOAuthRefreshOptions<T extends OAuthCredential = OAuthCred
 	refresh: (credential: T, signal?: AbortSignal) => Promise<OAuthCredentials>;
 	mergeRefreshedCredential?: (credential: T, refreshed: OAuthCredentials) => T;
 	isDefinitiveFailure?: (error: unknown) => boolean;
-	disabledCause?: (error: unknown) => string;
+	disabledCause?: (error: unknown) => string | undefined;
 }
 
 /** Result of a stored OAuth refresh attempt. */
