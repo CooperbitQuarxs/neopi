@@ -38,6 +38,7 @@ import { FindTool, isFindEnabled } from "@oh-my-pi/pi-coding-agent/tools/jfind";
 import * as imageResize from "@oh-my-pi/pi-coding-agent/utils/image-resize";
 import { encodeRawPng } from "@oh-my-pi/pi-coding-agent/utils/png-encode";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { classifyDifficulty } from "../src/auto-thinking/classifier";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 import { asGlobalFetch } from "./helpers/fetch-mock";
 
@@ -292,6 +293,64 @@ describe("pinned mixture judges", () => {
 });
 
 describe("ChainJudge", () => {
+	it("lets a native decision model select Auto effort independently of the Judge role", async () => {
+		const settings = Settings.isolated({
+			modelRoles: { effort: "typesafe/jev-preview", judge: "mock/unavailable" },
+		});
+		const registry = makeRegistry([JEV_PREVIEW], { typesafe: "test-key" });
+		const onUsage = vi.fn();
+		vi.spyOn(globalThis, "fetch").mockImplementation(
+			asGlobalFetch(async () =>
+				Response.json({
+					model: JEV_PREVIEW.id,
+					answers: { effort: { type: "choice", choice: "high" } },
+					usage: { input_tokens: 8, output_tokens: 2 },
+				}),
+			),
+		);
+		const result = await classifyDifficulty(
+			{ request: "trace a race across sessions" },
+			{ settings, registry, model: ONLINE, allowedEfforts: [ai.Effort.Low, ai.Effort.High], onUsage },
+		);
+		expect(result).toBe(ai.Effort.High);
+		expect(onUsage).toHaveBeenCalledWith(
+			expect.objectContaining({ purpose: "auto-thinking", model: JEV_PREVIEW.id, stopReason: "stop" }),
+		);
+	});
+
+	it.each([false, true])("falls through to a permitted native classifier (offline: %s)", async offline => {
+		const settings = Settings.isolated({
+			"models.offline": offline,
+			modelRoles: { effort: "typesafe/jev-preview" },
+			"retry.fallbackChains": { effort: ["openrouter/~typesafe/jev-latest"] },
+		});
+		const registry = makeRegistry([JEV_PREVIEW, OPENROUTER_JEV], { typesafe: "test-key", openrouter: "test-key" });
+		const urls: string[] = [];
+		vi.spyOn(globalThis, "fetch").mockImplementation(
+			asGlobalFetch(async url => {
+				urls.push(String(url));
+				const choice = String(url) === OPENROUTER_DECISIONS_URL ? "high" : "xhigh";
+				return Response.json({
+					model: "jev-preview",
+					answers: { effort: { type: "choice", choice } },
+					usage: { input_tokens: 8, output_tokens: 2 },
+				});
+			}),
+		);
+		const result = await classifyDifficulty(
+			{ request: "trace a race across sessions" },
+			{
+				settings,
+				registry,
+				model: { ...ONLINE, provider: "openrouter" },
+				allowedEfforts: [ai.Effort.Low, ai.Effort.High],
+			},
+		);
+		expect(result).toBe(ai.Effort.High);
+		expect(urls).toHaveLength(offline ? 1 : 2);
+		expect(urls.at(-1)).toBe(OPENROUTER_DECISIONS_URL);
+	});
+
 	it.each(["models.noJudge", "models.offline"])(
 		"%s prevents foreign judge requests and retains same-provider fallback",
 		async key => {
