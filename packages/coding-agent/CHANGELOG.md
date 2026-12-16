@@ -241,6 +241,7 @@
 - Eval `completion()` accepts `provider/model[:effort]` and `@role[:effort]` selectors in addition to the `smol`, `default` and `slow` tiers; bad selectors fail before any request ([#230](https://github.com/PsychedelicShayna/neopi/issues/230)).
 ### Fixed
 
+- Browser open honors its requested timeout while checking the relay or releasing a failed acquisition, and closing all tabs still cleans up the remaining tabs if one close fails.
 - `/move` now keeps late writes with successfully rebound subagents, including when merging artifact directories. A child whose slot is occupied keeps its original transcript and IRC access. Queued switches refuse missing moved files, and `/delete` and `/fork` use the post-move path. A missing journal is rebuilt without overwriting a replacement or reviving an explicitly deleted session. Closing a session no longer tries to add an exit marker to a deleted transcript ([#1052](https://github.com/PsychedelicShayna/neopi/issues/1052)).
 - `task` now shows the active call shape and optional reasoning hint. Stale edits and unavailable `find` judges explain the next step. `wait` shows blockers and timeouts beside running jobs; `ctl` distinguishes dispatch from completion while keeping JSON results browsable.
 - A browser action on a Tern tab that runs out of time while retrying now reports why the element was not actionable (hidden, disabled, covered…) instead of a bare "timed out after 1ms" ([#1059](https://github.com/PsychedelicShayna/neopi/pull/1059)).

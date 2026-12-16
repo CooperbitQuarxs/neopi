@@ -1963,11 +1963,23 @@ async function releaseTabInner(tab: TabSession, name: string, opts: ReleaseTabOp
 }
 
 export async function releaseAllTabs(opts: ReleaseTabOptions = {}): Promise<number> {
-	const names = [...tabs.keys()];
+	return releaseTabBatch([...tabs.keys()], () => opts);
+}
+
+async function releaseTabBatch(names: string[], optionsForTab: (name: string) => ReleaseTabOptions): Promise<number> {
 	let count = 0;
+	const errors: unknown[] = [];
 	for (const name of names) {
-		if (await releaseTab(name, opts)) count++;
+		try {
+			if (await releaseTab(name, optionsForTab(name))) count++;
+		} catch (error) {
+			// Failed confirmation still evicts that tab, but must not strand
+			// the remaining tabs (and their browser leases) in the registry.
+			errors.push(error);
+		}
 	}
+	if (errors.length === 1) throw errors[0];
+	if (errors.length > 1) throw new ToolError(`Could not release all browser tabs: ${errors.map(String).join("; ")}`);
 	return count;
 }
 
@@ -1996,14 +2008,11 @@ export async function dropHeadlessTabs(): Promise<void> {
 export async function releaseTabsForOwner(ownerId: string, opts: ReleaseTabOptions = {}): Promise<number> {
 	if (!ownerId) return 0;
 	const names = [...tabs.values()].filter(tab => tab.ownerSessionId === ownerId).map(tab => tab.name);
-	let count = 0;
-	for (const name of names) {
-		// Read right before `releaseTab` looks the name up, so the choice is made for the tab it releases.
+	return releaseTabBatch(names, name => {
+		// Read right before releaseTab looks the name up.
 		const tab = tabs.get(name);
-		const keepPage = tab?.persist === true && tab.kindTag === "relay";
-		if (await releaseTab(name, { ...opts, keepPage })) count++;
-	}
-	return count;
+		return { ...opts, keepPage: tab?.persist === true && tab.kindTag === "relay" };
+	});
 }
 
 /**

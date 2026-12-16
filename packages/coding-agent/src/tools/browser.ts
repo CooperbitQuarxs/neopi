@@ -543,6 +543,7 @@ async function openBrowser(
 		if (browserKey(existing.browser.kind) === browserKey(chromium)) kind = chromium;
 	}
 	const startedAt = performance.now();
+	let remainingMs = timeoutMs;
 	/** Why each browser tried before `kind` could not take the open. */
 	const failures: Array<{ backend: "tern" | "webkit" | "cmux"; reason: string }> =
 		webkitDownloadFailure === undefined ? [] : [{ backend: "webkit", reason: webkitDownloadFailure }];
@@ -568,7 +569,6 @@ async function openBrowser(
 					? `cmux could not open a browser surface here (${failure.reason}); opened ${opened} instead. Pass app: "own" to skip cmux.`
 					: `${PRODUCT_NAME}'s WebKit browser could not take this open (${failure.reason}); opened Chromium instead. Pass app: "chromium" to skip it, or app: "webkit" to require it.`,
 		);
-		const remainingMs = Math.max(1, timeoutMs - (performance.now() - startedAt));
 		try {
 			return await openOnKind(session, name, params, details, kind, remainingMs, notes, signal);
 		} catch (error) {
@@ -589,8 +589,28 @@ async function openBrowser(
 			// A Tern, WebKit or cmux tab under this name whose window or host went away still holds the
 			// name: release that one (and only that one) so the next browser's tab can take it.
 			if (getTab(name)?.kindTag === kind.kind) {
-				await releaseTab(name, { kill: false, timeoutMs }).catch(() => false);
+				const cleanupTimeout = AbortSignal.timeout(
+					Math.max(0, Math.ceil(timeoutMs - (performance.now() - startedAt))),
+				);
+				const cleanupSignal = signal ? AbortSignal.any([signal, cleanupTimeout]) : cleanupTimeout;
+				try {
+					await untilAborted(
+						cleanupSignal,
+						releaseTab(name, { kill: false, timeoutMs }).catch(() => false),
+					);
+				} catch (cleanupError) {
+					if (signal?.aborted) throw new ToolAbortError();
+					if (cleanupTimeout.aborted) {
+						throw new ToolError(
+							`Browser open timed out after ${timeoutMs}ms while closing tab ${JSON.stringify(name)} before falling back`,
+						);
+					}
+					throw cleanupError;
+				}
 			}
+			remainingMs = Math.ceil(timeoutMs - (performance.now() - startedAt));
+			if (remainingMs <= 0)
+				throw new ToolError(`Browser open timed out after ${timeoutMs}ms before switching backends`);
 			logger.debug("Browser backend unavailable; falling back", {
 				backend: kind.kind,
 				next: next.kind,
@@ -744,7 +764,9 @@ async function openOnKind(
 			// Read before the tab is acquired, so a cancel or the deadline landing during the read leaves no tab to close.
 			if (kind.kind === "relay") {
 				stage = "reading the relay extension version";
-				relayNotice = await relayExtensionNotice(normalizeConnectedCdpUrl(kind.cdpUrl), openSignal);
+				relayNotice = await untilAborted(openSignal, () =>
+					relayExtensionNotice(normalizeConnectedCdpUrl(kind.cdpUrl), openSignal),
+				);
 				throwIfAborted(openSignal);
 			}
 			stage = `opening tab ${JSON.stringify(name)}`;
@@ -788,12 +810,15 @@ async function openOnKind(
 				}),
 			);
 		} catch (error) {
-			await releaseBrowser(browser, {
-				kill: "subprocess" in browser && browser.subprocess !== undefined,
-			});
+			if (!openSignal.aborted) stage = "releasing the browser after a failed open";
+			// Start rollback even after abort, but don't delay the caller while it finishes.
+			await untilAborted(
+				openSignal,
+				releaseBrowser(browser, { kill: "subprocess" in browser && browser.subprocess !== undefined }),
+			);
 			throw error;
 		}
-		await releaseBrowser(browser, { kill: false });
+		await untilAborted(openSignal, releaseBrowser(browser, { kill: false }));
 		// Opportunistic idle-close sweep for long turns that rarely settle:
 		// close owned tabs idle past the timeout. Detached by design (same
 		// as the orphan-target sweep on attach) — failures only log. Freeze
