@@ -196,6 +196,34 @@ function getRuleIndex(): RuleIndex {
 	return ruleIndex;
 }
 
+/** Per catalog axis key: target providers its bundled rules name, or `null` when one names none. */
+const catalogAxisProviderScopes = new Map<string, ReadonlySet<string> | null>();
+
+/**
+ * Target providers (`providerType ?? provider`) under which some bundled rule
+ * assigns catalog axis `key`; `null` when a rule assigning it carries no
+ * provider selector and so can match any target. A target whose provider is
+ * absent from the set resolves the axis to undefined: rules are bucketed by
+ * provider, so no other rule can reach it. Static per process; one entry per
+ * axis key read.
+ */
+export function bundledCatalogAxisProviders(key: string): ReadonlySet<string> | null {
+	const cached = catalogAxisProviderScopes.get(key);
+	if (cached !== undefined) return cached;
+	const cascade: CompiledCascade = rules.cascade;
+	let scope: Set<string> | null = new Set();
+	for (const rule of cascade.rules) {
+		if (rule.catalog === undefined || !(key in rule.catalog)) continue;
+		if (rule.providers === undefined) {
+			scope = null;
+			break;
+		}
+		for (const provider of rule.providers) scope.add(provider);
+	}
+	catalogAxisProviderScopes.set(key, scope);
+	return scope;
+}
+
 /** Rules bucketed under the target's class and provider, merged back into rule order. */
 function relevantRules(index: RuleIndex, target: ResolveTarget): IndexedRule[] {
 	const buckets = [
