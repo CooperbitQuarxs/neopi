@@ -117,18 +117,25 @@ function startupStatusLine(leftSegments: StatusLineSegmentId[], rightSegments: S
 	});
 }
 
-/** The draft file once autosave has written a state matching `ready`. */
-async function waitForDraft(
-	draftPath: string,
-	ready: (draft: StatusLineEditorDraft) => boolean,
-): Promise<StatusLineEditorDraft> {
-	const store = new StatusLineDraftStore(draftPath);
-	for (let attempt = 0; attempt < 200; attempt++) {
-		const draft = await store.read();
-		if (draft && ready(draft)) return draft;
-		await Bun.sleep(5);
+/** Arm before the input burst: the controller coalesces snapshots and writes the last one. */
+async function nextDraft(draftPath: string): Promise<StatusLineEditorDraft> {
+	const written = Promise.withResolvers<void>();
+	const write = StatusLineDraftStore.prototype.write;
+	const spy = spyOn(StatusLineDraftStore.prototype, "write").mockImplementation(
+		function (this: StatusLineDraftStore, draft) {
+			const writing = write.call(this, draft);
+			if (this.path === draftPath) written.resolve(writing);
+			return writing;
+		},
+	);
+	try {
+		await written.promise;
+	} finally {
+		spy.mockRestore();
 	}
-	throw new Error(`No matching status-line draft at ${draftPath}`);
+	const draft = await new StatusLineDraftStore(draftPath).read();
+	if (!draft) throw new Error(`Missing status-line draft after write at ${draftPath}`);
+	return draft;
 }
 
 /** The overlay members of `ui` the single-instance guard reads and drives. */
@@ -238,8 +245,10 @@ describe("single-instance menus", () => {
 			expect(shown[0]).toBeInstanceOf(StatusLineConfigOverlayComponent);
 			controller.showStatusLineConfigure();
 			expect(shown).toHaveLength(1);
+			const saved = nextDraft(statusLineDraftPath(getAgentDir()));
 			press(shown[0]!, "\r", DOWN);
-			const beforeMove = await waitForDraft(statusLineDraftPath(getAgentDir()), saved => saved.selected === "model");
+			const beforeMove = await saved;
+			expect(beforeMove.selected).toBe("model");
 			// Disabled catalog widgets retain positions too; cross the actual left-side boundary.
 			press(shown[0]!, ...Array.from({ length: beforeMove.left.length }, () => "\x1b[C"));
 			expect(syncComposerShape).toHaveBeenLastCalledWith("box");
@@ -297,8 +306,10 @@ describe("single-instance menus", () => {
 			const warning = spyOn(logger, "warn").mockImplementation(() => {});
 			try {
 				controller.showStatusLineConfigure();
+				const saved = nextDraft(statusLineDraftPath(dir));
 				press(shown[0]!, "\r", DOWN);
-				const beforeMove = await waitForDraft(statusLineDraftPath(dir), saved => saved.selected === "model");
+				const beforeMove = await saved;
+				expect(beforeMove.selected).toBe("model");
 				press(shown[0]!, ...Array.from({ length: beforeMove.left.length }, () => "\x1b[C"), "s");
 				await failed.promise;
 				expect(handles.map(handle => handle.get(isolated))).toEqual(before);
@@ -306,6 +317,7 @@ describe("single-instance menus", () => {
 				expect(ui.overlayStack).toHaveLength(1);
 				expect(flush).toHaveBeenCalledTimes(2);
 				expect(warning).toHaveBeenCalledTimes(configured ? 0 : 1);
+				const kept = nextDraft(statusLineDraftPath(dir));
 				press(shown[0]!, ESC, "n");
 				expect(ui.overlayStack).toHaveLength(0);
 				flush.mockRestore();
@@ -313,7 +325,7 @@ describe("single-instance menus", () => {
 				const reloaded = await Settings.loadReadOnly({ agentDir: dir, cwd: dir });
 				expect(handles.map(handle => handle.get(reloaded))).toEqual(before);
 				expect(handles.map(handle => reloaded.isConfigured(handle))).toEqual(handles.map(() => configured));
-				const draft = await waitForDraft(statusLineDraftPath(dir), saved => saved.right[0]?.id === "model");
+				const draft = await kept;
 				expect(draft.right.map(row => row.id).slice(0, 2)).toEqual(["model", "time"]);
 				expect(draft.composerShape).not.toBe(configured ? "rail" : "band");
 			} finally {
@@ -364,8 +376,9 @@ describe("single-instance menus", () => {
 			press(shown[0]!, DOWN, "\r", "s");
 			await failed.promise;
 			expect(flush).toHaveBeenCalledTimes(2);
+			const kept = nextDraft(statusLineDraftPath(getAgentDir()));
 			press(shown[0]!, ESC, "n");
-			await waitForDraft(statusLineDraftPath(getAgentDir()), draft => draft.left[0]?.enabled === false);
+			expect((await kept).left[0]?.enabled).toBe(false);
 			expect(Bun.stripANSI(statusLine.getTopBorder(120).content)).toContain("300");
 		} finally {
 			unsubscribe();
@@ -387,13 +400,15 @@ describe("single-instance menus", () => {
 			expect(statusLine.getEffectiveSettings().leftSegments).toEqual([]);
 			press(shown[0]!, ESC);
 			expect(ui.overlayStack).toHaveLength(1); // the apply prompt is open
+			const kept = nextDraft(statusLineDraftPath(getAgentDir()));
 			press(shown[0]!, "n");
 			expect(ui.overlayStack).toHaveLength(0);
 			expect(statusLine.getEffectiveSettings()).toEqual(original);
 			expect(syncComposerShape).toHaveBeenLastCalledWith("band");
 			expect(cfgComposerShape.get(isolated)).toBe("band");
 			expect(cfgStatusLinePreset.get(isolated)).toBe("default");
-			const draft = await waitForDraft(statusLineDraftPath(getAgentDir()), saved => saved.composerShape === "box");
+			const draft = await kept;
+			expect(draft.composerShape).toBe("box");
 			expect(draft.left).toContainEqual({ id: "model", enabled: false });
 		} finally {
 			statusLine.dispose();
@@ -431,12 +446,14 @@ describe("single-instance menus", () => {
 			expect(reopenedText).not.toContain("Time");
 			expect(statusLine.getEffectiveSettings().leftSegments).toEqual([]);
 			expect(syncComposerShape).toHaveBeenLastCalledWith("box");
+			const kept = nextDraft(statusLineDraftPath(dir));
 			expect(controller.navigateMenuHistory(-1)).toBe(true);
 			expect(ui.overlayStack).toHaveLength(0);
 			expect(setFocus).toHaveBeenLastCalledWith(ctx.editorContainer.children[0] ?? ctx.editor);
 			expect(statusLine.getEffectiveSettings()).toEqual(active);
 			expect(cfgComposerShape.get(isolated)).toBe("band");
-			const draft = await waitForDraft(statusLineDraftPath(dir), saved => saved.query === "model");
+			const draft = await kept;
+			expect(draft.query).toBe("model");
 			expect(draft.left).toContainEqual({ id: "model", enabled: false });
 			expect(draft.composerShape).toBe("box");
 		} finally {
@@ -465,11 +482,9 @@ describe("single-instance menus", () => {
 		try {
 			new SelectorController(firstCtx).showStatusLineConfigure();
 			const typed = "{percent} used".split("");
+			const kept = nextDraft(statusLineDraftPath(dir));
 			press(first.shown[0]!, DOWN, "\t", ...Array.from({ length: 30 }, () => "\x7f"), ...typed, "\r", ESC, "n");
-			await waitForDraft(
-				statusLineDraftPath(dir),
-				saved => saved.usageTemplates["usage:anthropic:5h"] !== undefined,
-			);
+			expect((await kept).usageTemplates["usage:anthropic:5h"]).toBeDefined();
 		} finally {
 			firstLine.dispose();
 		}
