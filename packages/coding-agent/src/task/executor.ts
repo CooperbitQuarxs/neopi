@@ -156,6 +156,7 @@ import { type EventBus, emitSubagentFrame } from "../utils/event-bus";
 import { trackLateCleanup } from "../utils/late-cleanup";
 import { isMainThread } from "../thread/identity";
 import { runFollowUpTurnOnHome, runSubprocessPlaced } from "../thread/executor-routing";
+import { fromWireSignal, toWireSignal } from "../thread/services/async-jobs-protocol";
 import { existingSubagentWorkerPool, subagentWorkerPool } from "../thread/subagent-worker";
 import { buildNamedToolChoice } from "../utils/tool-choice";
 import type { WorkspaceTree } from "../workspace-tree";
@@ -4990,14 +4991,18 @@ export interface SubagentRunRequest {
 /** Package `options` for a worker, carrying what the settings' symbol tag holds explicitly. */
 export function subagentRunRequest(options: ExecutorOptions): SubagentRunRequest {
 	const settings: SubagentChainSettings | undefined = options.settings;
-	return { options, rootThresholds: settings?.[kRootCompactionThresholds] };
+	// The shutdown reason is a symbol RPC cannot carry; without it a worker-placed
+	// run treats root cancellation as a plain abort.
+	const wired = options.signal ? { ...options, signal: toWireSignal(options.signal) } : options;
+	return { options: wired, rootThresholds: settings?.[kRootCompactionThresholds] };
 }
 
 /** Worker entry of a routed run: re-tag the settings mirror, then run here. */
 export function runSubagentRunRequest(request: SubagentRunRequest): Promise<SingleResult> {
 	const settings: SubagentChainSettings | undefined = request.options.settings;
 	if (settings && request.rootThresholds) settings[kRootCompactionThresholds] = request.rootThresholds;
-	return runSubprocessOnThisThread(request.options);
+	const signal = request.options.signal;
+	return runSubprocessOnThisThread(signal ? { ...request.options, signal: fromWireSignal(signal) } : request.options);
 }
 
 /**
@@ -6046,6 +6051,10 @@ async function runWithTranscriptPlacement(options: ExecutorOptions): Promise<Sin
 					const held = startupTranscript.move();
 					void disposal.finally(() => held.dispose());
 				}
+				// Root cancellation reports settled only once this job settles, so its
+				// abandoned construction must be gone first: it holds a registered ref.
+				// Other aborts stay prompt; the reaper's deadline bounds this wait.
+				if (disposal && monitor.abortKind() === "shutdown") await disposal;
 				throw err;
 			}
 			mcpFollower?.bind(session);

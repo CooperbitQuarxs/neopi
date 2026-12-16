@@ -12,7 +12,7 @@ import { Agent } from "@oh-my-pi/pi-agent-core";
 import { closeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { __resetDirsFromEnvForTests, logger, removeWithRetries } from "@oh-my-pi/pi-utils";
 import type { AgentProgress } from "@oh-my-pi/pi-tui/tools/task";
-import { AsyncJobManager } from "../../src/async/job-manager";
+import { ASYNC_JOB_MANAGER_SHUTDOWN_REASON, AsyncJobManager } from "../../src/async/job-manager";
 import { ModelRegistry } from "../../src/config/model-registry";
 import { Settings } from "../../src/config/settings";
 import { IrcBus } from "../../src/irc/bus";
@@ -484,6 +484,20 @@ describe("subagent runs routed into pooled workers", () => {
 			expect(result.aborted).toBe(true);
 			expect(result.exitCode).not.toBe(0);
 			expect(lifecycleStatuses.filter(frame => frame.id === "Hang").at(-1)?.status).toBe("aborted");
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	it(
+		"keeps a root shutdown a shutdown in the worker, releasing the child instead of tombstoning it",
+		async () => {
+			const controller = new AbortController();
+			const running = runSubprocess(runOptions("HangDown", HANG_TASK, { signal: controller.signal }));
+			await server.hung();
+			controller.abort(ASYNC_JOB_MANAGER_SHUTDOWN_REASON);
+			const result = await running;
+			expect(result.aborted).toBe(true);
+			expect(AgentRegistry.global().get("HangDown")).toBeUndefined();
 		},
 		TEST_TIMEOUT_MS,
 	);
