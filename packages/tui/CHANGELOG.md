@@ -4,6 +4,8 @@
 
 ### Added
 
+- `/model` lists AssemblyAI, ElevenLabs and Soniox alongside configured providers before sign-in. Activate one to enter its API key.
+
 - Composer `@` completion lists agents from a host-provided source ahead of file rows, frozen at the keypress, and draws a completed `@Name` as an atomic chip in that agent's colour ([#933](https://github.com/PsychedelicShayna/neopi/issues/933)).
 - Usage details show the reported quota counts and ceilings alongside percentages, including NanoGPT image quotas ([#968](https://github.com/PsychedelicShayna/neopi/issues/968)).
 

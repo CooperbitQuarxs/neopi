@@ -19,6 +19,8 @@
 
 ### Added
 
+- `/login` accepts API-key provider IDs regardless of case or spaces, including `/login Eleven Labs`.
+
 - Auto effort can use native decision models such as JEV and Luna Decisions in the `effort` role and its fallback chain, independently of `judge` ([#1074](https://github.com/PsychedelicShayna/neopi/issues/1074)).
 - Dictation, the `tts` tool, `say` and voice-mode replies can use AssemblyAI, ElevenLabs and Soniox models (`ASSEMBLYAI_API_KEY`, `ELEVENLABS_API_KEY`, `SONIOX_API_KEY`, or `/login`); the `tts` tool reports the cost of cloud synthesis.
 - Settings → Tools now lists this session's tools and how the agent can call them, with links to their settings. Tasks → Messaging explains how to opt in to messages from other NeoPi sessions.
@@ -242,12 +244,16 @@
 - Eval `completion()` accepts `provider/model[:effort]` and `@role[:effort]` selectors in addition to the `smol`, `default` and `slow` tiers; bad selectors fail before any request ([#230](https://github.com/PsychedelicShayna/neopi/issues/230)).
 ### Fixed
 
+- A deleted session stays deleted when a failed switch away from it rolls back, instead of being recreated by later writes ([#1067](https://github.com/PsychedelicShayna/neopi/issues/1067)).
 - `compaction://` reports the calling session's live context token usage as `currentTokens` instead of always `null` ([#1072](https://github.com/PsychedelicShayna/neopi/issues/1072)).
 - Browser open honors its requested timeout while checking the relay or releasing a failed acquisition, and closing all tabs still cleans up the remaining tabs if one close fails.
 - `/move` now keeps late writes with successfully rebound subagents, including when merging artifact directories. A child whose slot is occupied keeps its original transcript and IRC access. Queued switches refuse missing moved files, and `/delete` and `/fork` use the post-move path. A missing journal is rebuilt without overwriting a replacement or reviving an explicitly deleted session. Closing a session no longer tries to add an exit marker to a deleted transcript ([#1052](https://github.com/PsychedelicShayna/neopi/issues/1052)).
+- `/move` finishes when a subagent's destination cannot be inspected (for example, permission denied), instead of failing after the files were moved; that subagent keeps its original transcript ([#1065](https://github.com/PsychedelicShayna/neopi/issues/1065)).
 - `task` now shows the active call shape and optional reasoning hint. Stale edits and unavailable `find` judges explain the next step. `wait` shows blockers and timeouts beside running jobs; `ctl` distinguishes dispatch from completion while keeping JSON results browsable.
 - A browser action on a Tern tab that runs out of time while retrying now reports why the element was not actionable (hidden, disabled, covered…) instead of a bare "timed out after 1ms" ([#1059](https://github.com/PsychedelicShayna/neopi/pull/1059)).
+- A subagent whose moved transcript could not be recovered now refuses to start, fork, branch or resume a session with an error, instead of silently dropping everything written afterwards ([#1066](https://github.com/PsychedelicShayna/neopi/issues/1066)).
 - Live calls made with a Codex sign-in notice when the call's control connection silently stops responding or drops, and reconnect it; if it cannot come back, the call carries on over its media connection. A warning shows when some speech around a given time may be missing from the transcript, and the voice model asks you to check whether anything it handed off in that moment reached the agent.
+- Migrating a Live Persona file keeps the built-in `default` selected even if a custom entry shares its name. The custom remains available under a new name ([#1063](https://github.com/PsychedelicShayna/neopi/issues/1063)).
 - Settings opens the full Personality and Live Persona editors at the selected scope. Use **Inherit** to clear only that layer's selection, and Esc to return to the same Settings tab, search and scroll position. The rows stay up to date with the effective selection, and renaming an inherited Live Persona does not mark the renamed persona active.
 - Pressing `/` in Model Facts no longer activates the highlighted row or saves settings.
 - The language command appears as `/language` in English and `/idioma` in Spanish. Alternate spellings find the current name in autocomplete, or suggest it with the original arguments if submitted as an unknown command.
@@ -257,6 +263,7 @@
 - A failed `/statusline` save no longer clears the unread IRC count or its new-message highlight ([#932](https://github.com/PsychedelicShayna/neopi/issues/932)).
 - Model selection suggests the correct provider-qualified ID when a typo prevents an exact match.
 - RPC and control slash-command lists no longer expose internal Tab completion providers.
+- Copying a Personality now reports the saved copy even if slash-command refresh fails, so you can rename it without creating a duplicate ([#1068](https://github.com/PsychedelicShayna/neopi/issues/1068)).
 - `npi prompts check` accepts the bundled project context, IRC invitation and incoming DM, and telemetry templates.
 - The Agent Hub keeps observer lookups limited to visible rows when rendering large rosters, and status-line cost totals reuse the session observer index.
 - NeoProxy `claude/` models now use the Anthropic Messages API, so Claude refusals and replayed thinking behave as they do on Anthropic directly. Thinking that NeoPi can identify as signed under another Anthropic account is dropped instead of being sent as plain text, and unsigned thinking is never sent with an empty signature.
@@ -272,6 +279,7 @@
 - Fixed terminal attachment routing for rich Ask and Form: dialogs from completed prompt preparation or consumed slash input stay in the pane; clients can detect the fix with `rich_dialog_provenance_v1` ([#878](https://github.com/PsychedelicShayna/neopi/issues/878)).
 - Answering an extension form from an attachment no longer sends the pane's unfinished draft to the extension ([#857](https://github.com/PsychedelicShayna/neopi/issues/857)).
 - In `/roles`, `m` edits the selected role's token budget without changing other roles on the same model. To edit the shared compaction limit, select the model in the catalog and press `m` there ([#841](https://github.com/PsychedelicShayna/neopi/issues/841)).
+- The Live Persona editor confirms completed saves when another editor removes a row and keeps the same persona open if it still exists ([#1064](https://github.com/PsychedelicShayna/neopi/issues/1064)).
 - Update Channel help now explains that only changing the persisted global channel or successfully running `npi update stable|nightly` releases a rollback hold; Project, Session and process overrides do not ([#712](https://github.com/PsychedelicShayna/neopi/issues/712)).
 - Chronicler attributes control-socket messages to their senders instead of the session owner ([#828](https://github.com/PsychedelicShayna/neopi/issues/828)).
 - Chronicler preserves named advisor warnings and distinguishes the agent acting on advice from correcting itself ([#829](https://github.com/PsychedelicShayna/neopi/issues/829)).
