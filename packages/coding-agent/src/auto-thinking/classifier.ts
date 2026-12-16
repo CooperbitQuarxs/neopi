@@ -193,6 +193,7 @@ export async function classifyDifficulty(
 		const judge = resolveEffortJudge({
 			settings: deps.settings,
 			registry: deps.registry,
+			sessionModel: deps.model,
 			sessionId: deps.sessionId,
 			purpose: "auto-thinking",
 			metadataResolver: deps.metadataResolver,
@@ -200,10 +201,13 @@ export async function classifyDifficulty(
 			onEffortDisclosure: deps.onEffortDisclosure,
 			allowedProvider: deps.allowedProvider,
 		});
-		const { answers } = await judge.judge({ state, questions: { effort: question } }, { signal: deps.signal });
-		const chosen = answers.effort.choice as ThinkingEffort;
-		if (!candidates.includes(chosen)) throw new Error(`@effort returned an unpermitted level: ${chosen}`);
-		return chosen;
+		const options = { signal: deps.signal };
+		return judge.withCandidate(async candidate => {
+			const { answers } = await candidate.judge({ state, questions: { effort: question } }, options);
+			const chosen = answers.effort.choice as ThinkingEffort;
+			if (!candidates.includes(chosen)) throw new Error(`@effort returned an unpermitted level: ${chosen}`);
+			return chosen;
+		}, options);
 	}
 	const judge = resolveJudge({
 		settings: deps.settings,

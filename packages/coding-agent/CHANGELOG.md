@@ -19,6 +19,7 @@
 
 ### Added
 
+- Auto effort can use native decision models such as JEV and Luna Decisions in the `effort` role and its fallback chain, independently of `judge` ([#1074](https://github.com/PsychedelicShayna/neopi/issues/1074)).
 - Dictation, the `tts` tool, `say` and voice-mode replies can use AssemblyAI, ElevenLabs and Soniox models (`ASSEMBLYAI_API_KEY`, `ELEVENLABS_API_KEY`, `SONIOX_API_KEY`, or `/login`); the `tts` tool reports the cost of cloud synthesis.
 - Settings → Tools now lists this session's tools and how the agent can call them, with links to their settings. Tasks → Messaging explains how to opt in to messages from other NeoPi sessions.
 - Press `c` in Agents, Persona, Personality, Live Persona, Advisor or Prompt Chains to save an inactive copy in another scope and rename it there without replacing the running advisor or another conversation’s selected persona. Copies skip missing names still selected by this conversation, another conversation using the same definition owner, Live Persona or Personality. A saved Live copy reloads if another editor removes a row. Chains now support Session scope, use Ctrl+S to switch layers and migrate once to `CHAINS.toml` without importing retired YAML over existing TOML. Press `b` on a globally banned `/agents` row to clear its ban.

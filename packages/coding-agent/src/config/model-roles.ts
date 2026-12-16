@@ -54,6 +54,11 @@ function acceptsWeb(model: Model): boolean {
 	return kind === "search" || (kind === "chat" && model.webSearch !== undefined);
 }
 
+function acceptsEffort(model: Model): boolean {
+	const kind = modelKind(model);
+	return kind === "judge" || kind === "chat";
+}
+
 function acceptsJudge(model: Model): boolean {
 	const kind = modelKind(model);
 	return kind === "judge" || kind === "tiny" || kind === "chat";
@@ -88,7 +93,7 @@ export const MODEL_ROLES: Record<ModelRole, ModelRoleInfo> = {
 		section: "chat",
 		accepts: acceptsChat,
 	},
-	effort: { tag: "EFFORT", name: "Effort classifier", color: "accent", section: "chat", accepts: acceptsChat },
+	effort: { tag: "EFFORT", name: "Effort classifier", color: "accent", section: "chat", accepts: acceptsEffort },
 	prose: { tag: "PROSE", name: "Prose", color: "warning", section: "chat", accepts: acceptsChat },
 	issues: { tag: "ISSUES", name: "Issue filing", color: "muted", section: "chat", accepts: acceptsChat },
 	// NeoDeck classifies inbox items and chooses where they go.

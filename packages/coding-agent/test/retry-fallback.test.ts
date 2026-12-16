@@ -471,6 +471,7 @@ describe("retry fallback selector resolution", () => {
 		const models = [model, webModel];
 		const roleModels: Record<string, string> = {
 			web: "google-antigravity/gemini-3.8-flash:minimal",
+			effort: live,
 			task: live,
 		};
 		const withWebChain = (chains: RetryFallbackResolutionContext["chains"]): RetryFallbackResolutionContext => ({
@@ -486,6 +487,10 @@ describe("retry fallback selector resolution", () => {
 		// `web` owns the live model at a different effort; its chain is search providers.
 		const webOnly = withWebChain({ web: ["web/parallel"] });
 		expect(resolveRetryFallbackChainKey(webOnly, live, model)).toBeUndefined();
+		const classifierOnly = withWebChain({ effort: ["typesafe/jev-preview"] });
+		expect(resolveRetryFallbackChainKey(classifierOnly, live, model)).toBeUndefined();
+		expect(resolveRetryFallbackChainKey(classifierOnly, live, model, "effort")).toBeUndefined();
+		expect(resolveRetryFallbackChainKey(classifierOnly, "unavailable", undefined, "effort")).toBeUndefined();
 
 		// A matching chat role or `default` is still found past the kind role.
 		const withTask = withWebChain({ web: ["web/parallel"], task: ["google/gemini-3.5-flash"] });
