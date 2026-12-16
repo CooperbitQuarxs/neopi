@@ -774,6 +774,30 @@ describe("SessionManager.moveTo", () => {
 		},
 	);
 
+	it("#1067 keeps a dropped session deleted when a failed switch away rolls back", async () => {
+		const manager = SessionManager.create(cwdA);
+		const other = SessionManager.create(cwdA);
+		try {
+			await other.ensureOnDisk();
+			await other.close();
+			await manager.ensureOnDisk();
+			const removed = manager.getSessionFile()!;
+			await manager.dropSession(removed);
+			const beforeSwitch = manager.captureState();
+			await manager.setSessionFile(other.getSessionFile()!, undefined, true);
+			manager.restoreState(beforeSwitch);
+			manager.appendMessage({ role: "user", content: "row after rollback", timestamp: 1 });
+			await expect(manager.flush()).rejects.toMatchObject({
+				code: "ENOENT",
+				message: `Session deleted: ${removed}`,
+			});
+			expect(fs.existsSync(path.dirname(removed))).toBe(true);
+			expect(fs.existsSync(removed)).toBe(false);
+		} finally {
+			await manager.close().catch(() => {});
+		}
+	});
+
 	it.each(["hot", "cold"] as const)("#1052 never resurrects a deleted session tree (%s writer)", async state => {
 		const storage = new FileSessionStorage();
 		const parent = SessionManager.create(cwdA, undefined, storage);
