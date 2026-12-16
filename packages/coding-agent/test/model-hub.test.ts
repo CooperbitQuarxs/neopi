@@ -3489,6 +3489,48 @@ describe("ModelHub", () => {
 	});
 
 	describe("locked providers", () => {
+		test("speech-only providers offer sign-in alongside configured providers without unlocking models", () => {
+			const local = makeModel("local", "parakeet", undefined, undefined, "stt");
+			const speech = ["assemblyai", "elevenlabs", "soniox"];
+			const { hub, onLoginRequest, onAssign } = createHub({
+				models: [
+					local,
+					...speech.map(id => makeModel(id, "transcribe", undefined, undefined, "stt")),
+					makeModel("openai", "whisper", undefined, undefined, "stt"),
+					makeModel("openai", "chat"),
+				],
+				registry: { getAvailable: () => [local] },
+				hub: { sessionOnly: true },
+			});
+			const native = hub.describe({
+				cols: 220,
+				reduceMotion: false,
+				dark: true,
+				supports: () => true,
+				feature: () => true,
+			});
+			if (native.k !== "picker" || !native.p) throw new Error("Expected session model picker");
+			const providers = native.p.scopes?.filter(scope => scope.id.startsWith("provider:")) ?? [];
+			const group = providers.find(scope => scope.id === "provider:local")?.group;
+			expect(providers.filter(scope => scope.group === group).map(scope => scope.id)).toEqual([
+				"provider:assemblyai",
+				"provider:elevenlabs",
+				"provider:local",
+				"provider:soniox",
+			]);
+			for (const id of speech) {
+				const value = `provider:${id}`;
+				expect(providers.find(scope => scope.id === value)?.disabled).toBeTruthy();
+				const click = { type: "action" as const, key: "", act: "scope", value, mods: [] };
+				hub.handleNativeEvent(click);
+				expect(onLoginRequest).not.toHaveBeenCalled();
+				hub.handleNativeEvent(click);
+				expect(onLoginRequest).toHaveBeenCalledWith(id);
+				onLoginRequest.mockClear();
+			}
+			expect(onAssign).not.toHaveBeenCalled();
+		});
+
 		test("catalog providers without credentials appear locked and forward to login", () => {
 			const anthropicModel = makeModel("anthropic", "claude-locked-test");
 			const { hub, onLoginRequest } = createHub({

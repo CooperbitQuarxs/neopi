@@ -19,6 +19,8 @@
 
 ### Added
 
+- `/login` accepts API-key provider IDs regardless of case or spaces, including `/login Eleven Labs`.
+
 - Auto effort can use native decision models such as JEV and Luna Decisions in the `effort` role and its fallback chain, independently of `judge` ([#1074](https://github.com/PsychedelicShayna/neopi/issues/1074)).
 - Dictation, the `tts` tool, `say` and voice-mode replies can use AssemblyAI, ElevenLabs and Soniox models (`ASSEMBLYAI_API_KEY`, `ELEVENLABS_API_KEY`, `SONIOX_API_KEY`, or `/login`); the `tts` tool reports the cost of cloud synthesis.
 - Settings → Tools now lists this session's tools and how the agent can call them, with links to their settings. Tasks → Messaging explains how to opt in to messages from other NeoPi sessions.
