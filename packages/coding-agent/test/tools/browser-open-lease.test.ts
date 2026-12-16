@@ -19,13 +19,20 @@ import { CmuxSocketClient } from "@oh-my-pi/pi-coding-agent/tools/browser/cmux/s
 import * as launch from "@oh-my-pi/pi-coding-agent/tools/browser/launch";
 import * as registry from "@oh-my-pi/pi-coding-agent/tools/browser/registry";
 import * as probe from "@oh-my-pi/pi-coding-agent/tools/browser/relay/probe";
-import { getTabsMapForTest, releaseTab } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
+import {
+	getTabsMapForTest,
+	releaseAllTabs,
+	releaseTabsForOwner,
+} from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools/index";
 import { ToolAbortError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
 import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
+import { untilAborted } from "@oh-my-pi/pi-utils";
 import type { Browser } from "puppeteer-core";
 import { TimeoutError } from "puppeteer-core";
 import { rejectionOf } from "../helpers/rejection";
+
+const OWNER = "browser-open-lease-test";
 
 function makeSession(): ToolSession {
 	return {
@@ -38,9 +45,11 @@ function makeSession(): ToolSession {
 			"browser.cmux": true,
 			// Tern resolves before cmux; keep an ambient Tern pane from capturing the open.
 			"browser.tern": false,
+			"browser.webkit": false,
 			"tools.maxTimeout": 0,
 		}),
 		getSessionId: () => "session-open-lease",
+		getEvalKernelOwnerId: () => OWNER,
 	};
 }
 
@@ -55,11 +64,22 @@ function createBrowserHost() {
 		});
 }
 
-async function drainAllTabs(): Promise<void> {
-	// oxlint-disable-next-line unicorn/no-useless-spread -- releasing tabs mutates the map
-	for (const name of [...getTabsMapForTest().keys()]) {
-		await releaseTab(name, { kill: false }).catch(() => undefined);
-	}
+function fixtureBrowserKey(): string {
+	const kind = resolveCmuxKind();
+	if (!kind) throw new Error("Expected test cmux socket");
+	return registry.browserKey(kind);
+}
+
+function waitForStage(entered: Promise<void>, open: Promise<unknown>, guard: AbortSignal): Promise<void> {
+	return untilAborted(
+		guard,
+		Promise.race([
+			entered,
+			open.then(error => {
+				throw error;
+			}),
+		]),
+	);
 }
 
 let prevSocketPath: string | undefined;
@@ -76,61 +96,76 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
-	vi.useRealTimers();
-	await drainAllTabs().catch(() => undefined);
-	vi.restoreAllMocks();
-	if (prevSocketPath === undefined) delete process.env.CMUX_SOCKET_PATH;
-	else process.env.CMUX_SOCKET_PATH = prevSocketPath;
-	if (prevTerminalOwner !== undefined) process.env.PI_TERMINAL_OWNER_PID = prevTerminalOwner;
+	try {
+		await releaseTabsForOwner(OWNER, { kill: false });
+	} finally {
+		vi.restoreAllMocks();
+		if (prevSocketPath === undefined) delete process.env.CMUX_SOCKET_PATH;
+		else process.env.CMUX_SOCKET_PATH = prevSocketPath;
+		if (prevTerminalOwner !== undefined) process.env.PI_TERMINAL_OWNER_PID = prevTerminalOwner;
+	}
 });
 
 describe("browser open — requested timeout bounds the whole acquisition (#6365)", () => {
+	it("closes the remaining tabs after a close fails, without hiding the error", async () => {
+		const key = fixtureBrowserKey();
+		const failure = new ToolError("Test surface close failed");
+		spyOn(CmuxSocketClient.prototype, "connect").mockResolvedValue(undefined);
+		spyOn(CmuxSocketClient.prototype, "close").mockImplementation(() => undefined);
+		const surfaceIds = ["first-surface", "second-surface"];
+		const closes: unknown[] = [];
+		spyOn(CmuxSocketClient.prototype, "request").mockImplementation(async (method, params) => {
+			if (method === "browser.open_split") return { surface_id: surfaceIds.shift(), url: "about:blank" };
+			if (method === "surface.close") {
+				closes.push(params?.surface_id);
+				if (params?.surface_id === "first-surface") throw failure;
+			}
+			return {};
+		});
+		const invoke = createBrowserHost();
+		await invoke({ action: "open", name: "first-close" });
+		await invoke({ action: "open", name: "second-close" });
+		expect(await rejectionOf(releaseAllTabs())).toBe(failure);
+		expect(closes).toEqual(["first-surface", "second-surface"]);
+		expect(getTabsMapForTest().has("second-close")).toBe(false);
+		expect(registry.getBrowsersMapForTest().has(key)).toBe(false);
+	});
+
 	it("rejects with a timeout ToolError when browser acquisition stays pending past the deadline", async () => {
-		vi.useFakeTimers();
+		const key = fixtureBrowserKey();
 		const connectGate = Promise.withResolvers<void>();
 		const connectEntered = Promise.withResolvers<void>();
 		spyOn(CmuxSocketClient.prototype, "connect").mockImplementation(async () => {
 			connectEntered.resolve();
 			await connectGate.promise;
 		});
-		const closeSpy = spyOn(CmuxSocketClient.prototype, "close").mockImplementation(() => undefined);
+		const closed = Promise.withResolvers<void>();
+		const closeSpy = spyOn(CmuxSocketClient.prototype, "close").mockImplementation(() => closed.resolve());
 
-		const invokeBrowser = createBrowserHost();
-		const open = invokeBrowser({ action: "open", name: "late", timeout: 1 });
-		const settled = open.then(
-			() => ({ ok: true as const }),
-			(err: unknown) => ({ ok: false as const, err }),
-		);
-
-		// The requested 1s deadline elapses while `acquireBrowser` is still
-		// blocked on the (never-resolving) socket connect. Bun's fake timers fire
-		// `AbortSignal.timeout` synchronously on advance; awaiting `settled` below
-		// flushes the rejection. The deadline starts only once pre-open setup
-		// (engine/Chromium installs) settles, so advance after the connect began.
-		await connectEntered.promise;
-		vi.advanceTimersByTime(1000);
-
-		const outcome = await settled;
-		expect(outcome.ok).toBe(false);
-		if (outcome.ok) throw new Error("unreachable");
-		// The requested action timeout surfaces as a timeout ToolError — never a
-		// ToolAbortError (that is reserved for caller cancellation).
-		expect(outcome.err).toBeInstanceOf(ToolError);
-		expect(outcome.err).not.toBeInstanceOf(ToolAbortError);
-		if (!(outcome.err instanceof Error)) throw new Error("Expected an error");
-		expect(outcome.err.message).toMatch(/timed out/i);
-
-		// Let the orphan launch resolve; the aborted deadline must dispose it so
-		// no refCount:0 browser survives in the registry.
-		connectGate.resolve();
-		for (let i = 0; i < 20; i++) await Promise.resolve();
+		const controller = new AbortController();
+		const open = rejectionOf(createBrowserHost()({ action: "open", name: "late", timeout: 1 }, controller.signal));
+		const guard = AbortSignal.timeout(2500);
+		try {
+			await waitForStage(connectEntered.promise, open, guard);
+			const error = await untilAborted(guard, open);
+			// A requested timeout is not a caller cancellation.
+			expect(error).toBeInstanceOf(ToolError);
+			expect(error).not.toBeInstanceOf(ToolAbortError);
+			expect((error as Error).message).toContain(
+				"timed out after 1000ms while launching or connecting to the browser (cmux:split)",
+			);
+		} finally {
+			controller.abort();
+			connectGate.resolve();
+			await open;
+		}
+		// The late connect is disposed, not published into the registry.
+		await untilAborted(guard, closed.promise);
 		expect(closeSpy).toHaveBeenCalledTimes(1);
-		expect(registry.getBrowsersMapForTest().size).toBe(0);
-		expect(outcome.err.message).toContain("while launching or connecting to the browser (cmux:split)");
+		expect(registry.getBrowsersMapForTest().has(key)).toBe(false);
 	});
 
 	it("names the tab step when tab acquisition stays pending past the deadline", async () => {
-		vi.useFakeTimers();
 		spyOn(CmuxSocketClient.prototype, "connect").mockResolvedValue(undefined);
 		spyOn(CmuxSocketClient.prototype, "close").mockImplementation(() => undefined);
 		const openSplitGate = Promise.withResolvers<void>();
@@ -145,16 +180,21 @@ describe("browser open — requested timeout bounds the whole acquisition (#6365
 			},
 		);
 
-		const invokeBrowser = createBrowserHost();
-		const open = rejectionOf(invokeBrowser({ action: "open", name: "slow-tab", timeout: 1 }));
-		await openSplitEntered.promise;
-		vi.advanceTimersByTime(1000);
-
-		const error = await open;
-		openSplitGate.resolve();
-		expect(error).toBeInstanceOf(ToolError);
-		if (!(error instanceof Error)) throw new Error("Expected an error");
-		expect(error.message).toContain('timed out after 1000ms while opening tab "slow-tab"');
+		const controller = new AbortController();
+		const open = rejectionOf(
+			createBrowserHost()({ action: "open", name: "slow-tab", timeout: 1 }, controller.signal),
+		);
+		const guard = AbortSignal.timeout(2500);
+		try {
+			await waitForStage(openSplitEntered.promise, open, guard);
+			const error = await untilAborted(guard, open);
+			expect(error).toBeInstanceOf(ToolError);
+			expect((error as Error).message).toContain('timed out after 1000ms while opening tab "slow-tab"');
+		} finally {
+			controller.abort();
+			openSplitGate.resolve();
+			await open;
+		}
 	});
 });
 
@@ -208,7 +248,7 @@ describe("browser open — caller cancellation rolls back the fresh browser (#63
 		await browserClosed.promise;
 		expect(surfaceClosed).toEqual(["surface-abort"]);
 		expect(getTabsMapForTest().has("fresh")).toBe(false);
-		expect(registry.getBrowsersMapForTest().size).toBe(0);
+		expect(registry.getBrowsersMapForTest().has(fixtureBrowserKey())).toBe(false);
 		expect(closeSpy).toHaveBeenCalledTimes(1);
 	});
 });
@@ -223,19 +263,18 @@ describe("browser open — an abandoned browser acquisition does not hold up the
 			stalledEntered.resolve();
 			await stalledConnect.promise;
 		});
-		const closeSpy = spyOn(CmuxSocketClient.prototype, "close").mockImplementation(() => undefined);
+		const closed = Promise.withResolvers<void>();
+		const closeSpy = spyOn(CmuxSocketClient.prototype, "close").mockImplementation(() => closed.resolve());
 		spyOn(CmuxSocketClient.prototype, "request").mockImplementation(
 			async (method: string): Promise<Record<string, unknown>> =>
 				method === "browser.open_split" ? { surface_id: "surface-retry", url: "about:blank" } : {},
 		);
 		const invokeBrowser = createBrowserHost();
 
-		vi.useFakeTimers();
 		const first = rejectionOf(invokeBrowser({ action: "open", name: "retry", timeout: 1 }));
-		await stalledEntered.promise;
-		vi.advanceTimersByTime(1000);
-		expect(await first).toBeInstanceOf(ToolError);
-		vi.useRealTimers();
+		const guard = AbortSignal.timeout(2500);
+		await waitForStage(stalledEntered.promise, first, guard);
+		expect(await untilAborted(guard, first)).toBeInstanceOf(ToolError);
 
 		// The connect the timed-out open started never returns; the retry must
 		// not queue behind it.
@@ -248,9 +287,9 @@ describe("browser open — an abandoned browser acquisition does not hold up the
 		// When the abandoned connect finally returns, it disposes only its own
 		// client and leaves the retry's browser and tab in place.
 		stalledConnect.resolve();
-		for (let i = 0; i < 20; i++) await Promise.resolve();
+		await untilAborted(guard, closed.promise);
 		expect(closeSpy).toHaveBeenCalledTimes(1);
-		expect(registry.getBrowsersMapForTest().size).toBe(1);
+		expect(registry.getBrowsersMapForTest().has(fixtureBrowserKey())).toBe(true);
 		expect(getTabsMapForTest().has("retry")).toBe(true);
 	});
 
@@ -373,7 +412,7 @@ describe("browser open — failed spawned-app acquisition reaps its owned proces
 		expect(disconnectSpy).toHaveBeenCalledTimes(1);
 		expect(killSpy).toHaveBeenCalledTimes(1);
 		expect(killSpy.mock.calls[0]?.[0]).toBe(4242);
-		expect(registry.getBrowsersMapForTest().size).toBe(0);
+		expect(registry.getBrowsersMapForTest().has(browser.key)).toBe(false);
 		expect(getTabsMapForTest().has("failed-open")).toBe(false);
 	});
 });
@@ -414,7 +453,7 @@ describe("browser open — concurrent different-name acquisitions each own a lea
 			(err: unknown) => ({ ok: false as const, err }),
 		);
 		await aEntered.promise;
-		expect(registry.getBrowsersMapForTest().size).toBe(1);
+		expect(registry.getBrowsersMapForTest().has(fixtureBrowserKey())).toBe(true);
 
 		// Open B against the SAME browser (different tab name). It reuses the
 		// registry handle and takes its own lease; both are now parked.
@@ -438,11 +477,11 @@ describe("browser open — concurrent different-name acquisitions each own a lea
 
 		// B's browser survived A's rollback: still present, never closed, exactly
 		// one published tab. A's rollback closed only its own orphan surface.
-		expect(registry.getBrowsersMapForTest().size).toBe(1);
+		expect(registry.getBrowsersMapForTest().has(fixtureBrowserKey())).toBe(true);
 		expect(closeSpy).not.toHaveBeenCalled();
 		expect(getTabsMapForTest().has("tab-b")).toBe(true);
 		expect(getTabsMapForTest().has("tab-a")).toBe(false);
-		expect(getTabsMapForTest().size).toBe(1);
+		expect([...getTabsMapForTest().values()].filter(tab => tab.ownerSessionId === OWNER)).toHaveLength(1);
 		expect(surfaceClosed).toEqual(["surface-1"]);
 	});
 });
@@ -475,6 +514,60 @@ describe("browser open — a cancel during the relay extension read", () => {
 	}
 
 	const relayOpen = { action: "open", name: "relay-read", app: "relay", timeout: 30 };
+
+	it("honors open's deadline even if the extension read does not settle", async () => {
+		const surfaces = relayOpensOnCmux();
+		const key = fixtureBrowserKey();
+		const entered = Promise.withResolvers<void>();
+		const read = Promise.withResolvers<null>();
+		spyOn(probe, "relayExtensionNotice").mockImplementation(() => {
+			entered.resolve();
+			return read.promise;
+		});
+		const controller = new AbortController();
+		const guard = AbortSignal.timeout(2500);
+		const open = rejectionOf(createBrowserHost()({ ...relayOpen, timeout: 1 }, controller.signal));
+		try {
+			await waitForStage(entered.promise, open, guard);
+			const error = await untilAborted(guard, open);
+			expect(error).toBeInstanceOf(ToolError);
+			expect(error).not.toBeInstanceOf(ToolAbortError);
+			expect((error as Error).message).toMatch(/timed out .* while reading the relay extension version/);
+			expect(surfaces.opened).toEqual([]);
+			expect(registry.getBrowsersMapForTest().has(key)).toBe(false);
+		} finally {
+			controller.abort();
+			read.resolve(null);
+			await open;
+		}
+	});
+
+	it("honors open's deadline while rolling back a failed acquisition", async () => {
+		relayOpensOnCmux();
+		const entered = Promise.withResolvers<void>();
+		const finish = Promise.withResolvers<void>();
+		spyOn(probe, "relayExtensionNotice").mockRejectedValue(new ToolError("Failed to read extension version"));
+		const release = registry.releaseBrowser;
+		spyOn(registry, "releaseBrowser").mockImplementation(async (browser, opts) => {
+			await release(browser, opts);
+			entered.resolve();
+			await finish.promise;
+		});
+		const controller = new AbortController();
+		const guard = AbortSignal.timeout(2500);
+		const open = rejectionOf(createBrowserHost()({ ...relayOpen, timeout: 1 }, controller.signal));
+		try {
+			await waitForStage(entered.promise, open, guard);
+			const error = await untilAborted(guard, open);
+			expect(error).toBeInstanceOf(ToolError);
+			expect(error).not.toBeInstanceOf(ToolAbortError);
+			expect((error as Error).message).toMatch(/timed out .* while releasing the browser after a failed open/);
+		} finally {
+			controller.abort();
+			finish.resolve();
+			await open;
+		}
+	});
 
 	it("opens no tab", async () => {
 		const surfaces = relayOpensOnCmux();

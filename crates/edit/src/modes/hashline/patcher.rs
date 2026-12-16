@@ -14,9 +14,9 @@ use super::{
 	clipboard::validate_clipboard_sequence,
 	input::{Parsed, Patch, PatchSection},
 	messages::{
-		HEADTAIL_DRIFT_WARNING, RevealedLine, UnseenLinesReveal, path_recovered_from_tag_message,
-		stale_unseen_lines_message, unseen_lines_message, unverified_wide_lines_message,
-		wide_unseen_lines_message,
+		ANCHOR_EXAMPLE, HEADTAIL_DRIFT_WARNING, RevealedLine, UnseenLinesReveal,
+		path_recovered_from_tag_message, stale_unseen_lines_message, unseen_lines_message,
+		unverified_wide_lines_message, wide_unseen_lines_message,
 	},
 	mismatch::{
 		MismatchDetails, format_header_only_message, mismatch_error, tag_from_other_file_error,
@@ -868,7 +868,9 @@ pub fn stage_patch(
 		}
 	}
 	if !replies.is_empty() {
-		return Err(EditError::rejected(Rejection::UnseenLines, replies.join("\n\n")));
+		let mut message = replies.join("\n\n");
+		message.push_str(ANCHOR_EXAMPLE);
+		return Err(EditError::rejected(Rejection::UnseenLines, message));
 	}
 	if let Some(item) = staged.iter_mut().find(|item| item.op == EngineFileOp::Noop) {
 		let canonical = crate::path_policy::canonical_key(&item.absolute);
@@ -1565,6 +1567,7 @@ mod lifecycle {
 		let err = ctx.edit(&patch).await.unwrap_err();
 		assert!(err.contains("  20:let v0020 = 20;"), "one.ts not revealed: {err}");
 		assert!(err.contains("  25:var v0025 = 25;"), "two.ts not revealed: {err}");
+		assert_eq!(err.matches("*** Begin Patch").count(), 1);
 		assert_eq!((ctx.text("one.ts"), ctx.text("two.ts")), before);
 
 		let err = ctx
@@ -1661,7 +1664,7 @@ mod lifecycle {
 			.edit(&format!("[cut.txt#{tag0}]\nPUT 1.=1:\n+NOTE: {}\n", &wide[6..768]))
 			.await
 			.unwrap_err();
-		assert!(err.contains("cut.txt:3:raw"), "unexpected error: {err}");
+		assert!(err.starts_with("Read `cut.txt:3:raw`"), "unexpected error: {err}");
 		assert!(!err.contains("cut.txt:1:raw"), "unexpected error: {err}");
 		assert!(err.contains(&format!("#{live_tag}]")), "unexpected error: {err}");
 		assert_eq!(ctx.text("cut.txt"), before);
@@ -1690,7 +1693,7 @@ mod lifecycle {
 			.edit(&format!("[long.ts#{tag0}]\nCUT 10.=55\n"))
 			.await
 			.unwrap_err();
-		assert!(err.contains("`long.ts:12-57`"), "unexpected error: {err}");
+		assert!(err.starts_with("Read `long.ts:12-57`"), "unexpected error: {err}");
 		assert!(!err.contains("long.ts:10-55"), "unexpected error: {err}");
 		assert!(err.contains(&format!("#{live_tag}]")), "unexpected error: {err}");
 		assert_eq!(ctx.text("long.ts"), before);

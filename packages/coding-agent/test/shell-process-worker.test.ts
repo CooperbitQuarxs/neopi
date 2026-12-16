@@ -46,7 +46,8 @@ function onTerminal(
 			{ ...shellProcessCommand({ command }), cwd, timeoutMs: 60_000, env: { TERM: "xterm-256color" } },
 			(_error, chunk) => {
 				if (!chunk) return;
-				output += chunk.replaceAll("\r\n", "\n");
+				// Normalize the whole output: the terminal can split a CRLF across two reads.
+				output = (output + chunk).replaceAll("\r\n", "\n");
 				for (let at = waiting.length - 1; at >= 0; at--) {
 					if (!output.includes(waiting[at].marker)) continue;
 					waiting[at].resolve();

@@ -39,6 +39,14 @@ import { uiProvenanceSuffix } from "../theme/provenance";
 import { getSelectListTheme, theme } from "../theme";
 import { HookEditorComponent } from "./hook-editor";
 import { bottomBorder, divider, dividerSplit, PanelRows, row, topBorder, topBorderSplit } from "../chrome/overlay-box";
+import {
+	COPY_SCOPE_KEY,
+	CopyScopePicker,
+	copyScopeHint,
+	copyScopeLabel,
+	copyScopeTargets,
+	scopeCopyName,
+} from "../components/copy-to-scope";
 import { isLayoutMouseRoutable } from "../components/layout/geometry";
 import { SplitPane } from "../components/layout/split-pane";
 import { Stack } from "../components/layout/stack";
@@ -46,9 +54,9 @@ import { MenuKeyReader, isMenuHistoryParticipant, type MenuNavAction } from "../
 import { MenuHelp, menuHintLines } from "../components/menu-hints";
 import { adjacentScope, ScopeSection, scopeLabel, type ScopeView } from "../components/scope-section";
 import { formatKeyHint } from "../app-keybindings";
-import type { SettingsFileScope } from "./settings-defs";
+import { SETTINGS_FILE_SCOPES, type SettingsFileScope } from "./settings-defs";
 import type { SelectListNavigationState } from "../components/select-list";
-import { col, node } from "../native/describe";
+import { col, node, text } from "../native/describe";
 import type { DescribeContext, NativeNode, NativeUiEvent } from "../native/node";
 
 export type PersonaConfigVariant = "persona" | "live" | "personality";
@@ -93,6 +101,8 @@ export interface PersonaConfigEntry {
 	name: string;
 	/** Name the entry has on disk; undefined for entries created in this overlay. */
 	originalName?: string;
+	/** Copy transactions reserve selected names; explicit new definitions may shadow wider layers. */
+	scopedCopy?: true;
 	definitionScope?: string;
 	/** Immutable bundled entry (the live `default`); may be cloned, never edited. */
 	builtin?: boolean;
@@ -124,8 +134,13 @@ export interface PersonaConfigDoc {
 	active?: string;
 	/** The active value previews inheritance; do not write it back when saving definitions. */
 	inheritSelection?: true;
-	/** Only an explicit ordinary Persona selection (including Off) is persisted as a new selection. */
+	/** Only an explicit selection is persisted when saving definitions. */
 	selectionChanged?: true;
+	/** Loaded definitions, checked by the host before replacing a scoped roster. */
+	definitionSnapshot?: unknown;
+	reservedSelections?: readonly string[];
+	/** Opaque snapshot of live definitions for stale-draft detection. */
+	liveDefinitionSnapshot?: unknown;
 	/** Canonical destination loaded by the ordinary Persona editor; kept with draft history. */
 	storeDestination?: string | null;
 }
@@ -138,6 +153,14 @@ export interface PersonaConfigCallbacks {
 	name?: (initial: string) => Promise<string | undefined>;
 	editingScope?: () => SettingsFileScope;
 	loadScope?: (scope: SettingsFileScope) => Promise<PersonaConfigDoc>;
+	/** Unlike loadScope, staging a copy never changes the editor's write scope. */
+	copyScope?: {
+		load(scope: SettingsFileScope): Promise<PersonaConfigDoc>;
+		/** Signal durability before the host refreshes its definition baseline. */
+		save(doc: PersonaConfigDoc, scope: SettingsFileScope, written: () => void): Promise<string>;
+		commit(scope: SettingsFileScope): void;
+		reservedNames?(): readonly string[];
+	};
 	readFileSource?: (path: string, scope: SettingsFileScope) => Promise<string>;
 	/** Identity of the project and session whose data was loaded. */
 	historyTarget?: string;
@@ -180,7 +203,7 @@ export interface PersonaConfigDeps {
 	generation?: PersonaGenerationDeps;
 }
 
-const NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+const NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*(?: \((?:migrated|copy)\)(?: [0-9]+)?)*$/;
 const PREVIEW_WIDTH = 60;
 
 function previewLineOrNone(text: string | undefined): string {
@@ -209,7 +232,7 @@ type Screen =
 interface PersonaNavigationContext {
 	screen: Screen;
 	entryIndex?: number;
-	creation?: { content: string; from?: string; sourceIndex?: number; copy?: PersonaConfigEntry };
+	creation?: { content: string; from?: string; sourceIndex?: number };
 }
 
 interface PersonaListState {
@@ -269,7 +292,8 @@ export class PersonaConfigOverlayComponent implements Component {
 	#navigationContext: PersonaNavigationContext = { screen: "list" };
 	#creation: PersonaNavigationContext["creation"];
 	#restoringNavigation = false;
-	#yankedEntry?: { entry: PersonaConfigEntry; scope?: SettingsFileScope };
+	#copyNeedsReopen = false;
+	#copyPicker?: CopyScopePicker<{ doc: PersonaConfigDoc; index: number; scope: SettingsFileScope }>;
 	/** Mounted over the current page; never a history page, so open and cancel record no visit. */
 	#author: AuthorGeneration<string> | undefined;
 	/** Unsaved generated draft: history cannot leave or rewind it, and Save keeps the scope it was generated for. */
@@ -280,8 +304,9 @@ export class PersonaConfigOverlayComponent implements Component {
 	#renderActivePane = (width: number, height: number | undefined): readonly string[] => {
 		const rows = Math.max(0, Math.floor(height ?? this.#bodyRowsLast));
 		if (this.#author) this.#author.setHeight(rows);
+		else if (this.#copyPicker) this.#copyPicker.setMaxVisible(Math.max(1, rows - 1));
 		else if (this.#active instanceof SelectList) this.#active.setMaxVisible(Math.max(1, rows - 1));
-		const lines = [...(this.#author ?? this.#active).render(width)];
+		const lines = [...(this.#author ?? this.#copyPicker ?? this.#active).render(width)];
 		while (lines.length < rows) lines.push("");
 		return lines.slice(0, rows);
 	};
@@ -368,6 +393,7 @@ export class PersonaConfigOverlayComponent implements Component {
 			active instanceof Input ||
 			active instanceof HookEditorComponent ||
 			("filterFocused" in active && active.filterFocused === true);
+		const copyHint = this.#copySource() && !this.#scopeLocked() ? ` · ${COPY_SCOPE_KEY} ${copyScopeLabel()}` : "";
 		const scopeHint =
 			this.#scopeSection && !this.#scopeSection.view.isLocked
 				? ` · ${formatKeyHint("ctrl+s")}/${formatKeyHint("ctrl+shift+s")} ${t("tui.scope.label")}`
@@ -375,11 +401,13 @@ export class PersonaConfigOverlayComponent implements Component {
 		// The mounted author panel carries its own key hints; the list's hints would advertise blocked keys.
 		const footerLines = menuHintLines(
 			this.#footerNote?.text ??
-				(this.#author
-					? ""
-					: `${this.#footerHint}${scopeHint}${textFocused ? "" : t("overlaysModel.personaConfig.helpSuffix")}`),
+				(this.#copyPicker
+					? `${copyScopeLabel()} · ${copyScopeHint()}`
+					: this.#author
+						? ""
+						: `${this.#footerHint}${copyHint}${scopeHint}${textFocused ? "" : t("overlaysModel.personaConfig.helpSuffix")}`),
 			Math.max(1, width - 4),
-			textFocused || this.#author ? "" : undefined,
+			textFocused || this.#author || this.#copyPicker ? "" : undefined,
 		);
 		if (this.#temporaryPersonaScope() && !this.#author) footerLines.unshift(this.#destination());
 		const scopeRows = this.#scopeSection ? 2 : 0;
@@ -399,7 +427,7 @@ export class PersonaConfigOverlayComponent implements Component {
 				preview:
 					this.#screen === "list" && this.#previewFocused ? t("overlaysModel.personaConfig.previewSuffix") : "",
 			}) + (this.#deps.variant === "personality" ? uiProvenanceSuffix("features", "personality-editor", true) : "");
-		const split = this.#screen === "list" && !this.#author;
+		const split = this.#screen === "list" && !this.#author && !this.#copyPicker;
 		this.#split.setNarrowPane(split ? undefined : "left");
 		this.#split.setSplitAt(split ? 0 : Number.MAX_SAFE_INTEGER);
 		this.#split.setHeight(bodyRows);
@@ -440,6 +468,7 @@ export class PersonaConfigOverlayComponent implements Component {
 			this.#screen !== "list" ||
 			this.#saving ||
 			this.#dirty ||
+			this.#copyPicker !== undefined ||
 			this.#author !== undefined ||
 			this.#help.open ||
 			this.#pendingDelete !== null ||
@@ -481,7 +510,11 @@ export class PersonaConfigOverlayComponent implements Component {
 			else this.#author.handleInput(data);
 			return;
 		}
-		if (this.#saving) return;
+		if (this.#disposed || this.#saving || this.#copyPicker?.saving) return;
+		if (this.#copyPicker && !data.startsWith("\x1b[<")) {
+			this.#copyPicker.handleInput(data);
+			return;
+		}
 		if (data.startsWith("\x1b[<")) {
 			this.#keys.reset();
 			routeSgrMouseInput(data, event => this.#routeMouseEvent(event));
@@ -517,16 +550,11 @@ export class PersonaConfigOverlayComponent implements Component {
 			active = this.#active;
 			cancelledDelete = true;
 		}
-		if (this.#screen === "list" && this.#deps.variant !== "live" && active instanceof SelectList) {
-			const match = /^entry:(\d+)$/.exec(active.getSelectedItem()?.value ?? "");
-			const entry = match ? this.#doc.entries[Number(match[1])] : undefined;
-			if (entry && matchesKey(data, "y")) {
-				this.#yankedEntry = { entry: structuredClone(entry), scope: this.#cb.editingScope?.() };
-				this.#flash(t("overlaysModel.personaConfig.yanked", { name: entry.name }), "success");
-				return;
-			}
-			if (matchesKey(data, "p") && this.#yankedEntry) {
-				this.#pasteEntry(this.#yankedEntry.entry, this.#yankedEntry.scope);
+		if (matchesKey(data, COPY_SCOPE_KEY) && !cancelledDelete) {
+			const source = this.#copySource();
+			if (source) {
+				if (this.#scopeLocked()) this.#flash(t("overlaysModel.personaConfig.saveBeforeScope"));
+				else this.#showCopyPicker(source);
 				return;
 			}
 		}
@@ -579,10 +607,6 @@ export class PersonaConfigOverlayComponent implements Component {
 						this.#flash(String(error));
 					},
 				);
-				return;
-			}
-			if (entry && matchesKey(data, "c")) {
-				this.#showNewEntryEditor(entry.content, entry.name, index);
 				return;
 			}
 			if (entry && matchesKey(data, "e")) {
@@ -720,6 +744,10 @@ export class PersonaConfigOverlayComponent implements Component {
 			const pane = this.#split.locate(hit.line, hit.col);
 			if (this.#author) {
 				if (pane?.pane === "left") this.#author.routeMouse(event, pane.line, pane.col);
+				return true;
+			}
+			if (this.#copyPicker) {
+				if (pane?.pane === "left") this.#copyPicker.routeMouse(event, pane.line, pane.col);
 				return true;
 			}
 			if (pane?.pane === "right") {
@@ -942,7 +970,7 @@ export class PersonaConfigOverlayComponent implements Component {
 				: wasActive || (entry.builtin && !entry.editableBuiltin)
 					? undefined
 					: entry.name;
-		if (this.#deps.variant === "persona") this.#doc.selectionChanged = true;
+		if (this.#deps.variant !== "personality") this.#doc.selectionChanged = true;
 		this.#dirty = true;
 	}
 
@@ -1100,12 +1128,7 @@ export class PersonaConfigOverlayComponent implements Component {
 				? t("overlaysModel.personaConfig.confirmDeleteHint")
 				: this.#deps.variant === "personality"
 					? t("overlaysModel.personaConfig.personalityListHint", { cancel })
-					: t(
-							this.#deps.variant === "persona" && this.#scopeSection
-								? "overlaysModel.personaConfig.scopedPersonaListHint"
-								: "overlaysModel.personaConfig.listHint",
-							{ cancel },
-						),
+					: t("overlaysModel.personaConfig.listHint", { cancel }),
 		);
 	}
 
@@ -1144,27 +1167,117 @@ export class PersonaConfigOverlayComponent implements Component {
 		this.#showList(`entry:${index}`);
 	}
 
-	#pasteEntry(copy: PersonaConfigEntry, from: SettingsFileScope | undefined): void {
-		if (copy.sourceKind !== "file" || !from || from === this.#cb.editingScope?.() || !this.#cb.readFileSource) {
-			this.#showNewEntryEditor(copy.content, copy.name, undefined, copy);
-			return;
-		}
-		// File paths are scoped to their origin. Copy the instructions, not a path
-		// that could point to a different file or escape the destination's root.
-		this.#saving = true;
-		void this.#cb
-			.readFileSource(copy.path, from)
-			.then(content => {
+	#copySource(): PersonaConfigEntry | undefined {
+		if (
+			this.#copyNeedsReopen ||
+			!this.#cb.copyScope ||
+			!this.#cb.loadScope ||
+			this.#cb.returnToSettings ||
+			!this.#scopeSection ||
+			this.#screen !== "list" ||
+			!(this.#active instanceof SelectList)
+		)
+			return undefined;
+		const match = /^entry:(\d+)$/.exec(this.#active.getSelectedItem()?.value ?? "");
+		return match ? this.#doc.entries[Number(match[1])] : undefined;
+	}
+
+	#showCopyPicker(source: PersonaConfigEntry): void {
+		const host = this.#cb.copyScope;
+		const from = this.#cb.editingScope?.();
+		if (!host || !from) return;
+		this.#footerNote = undefined;
+		this.#keys.reset();
+		let written = false;
+		let reloaded = false;
+		this.#copyPicker = new CopyScopePicker({
+			targets: copyScopeTargets(from),
+			save: async target => {
+				const scope = SETTINGS_FILE_SCOPES.find(id => id === target && id !== from);
+				if (!scope) throw new Error(t("overlaysModel.personaConfig.saveBeforeScope"));
+				if (scope === "session" && this.#cb.temporarySession) {
+					throw new Error(t("overlaysModel.personaConfig.copyUnavailable"));
+				}
+				const copy = structuredClone(source);
+				delete copy.originalName;
+				copy.scopedCopy = true;
+				delete copy.definitionScope;
+				delete copy.builtin;
+				delete copy.builtinContent;
+				delete copy.editableBuiltin;
+				if (copy.sourceKind === "file") {
+					// A relative file belongs to its origin; never reinterpret it at the destination.
+					copy.content = (await this.#cb.readFileSource?.(copy.path, from)) ?? "";
+					copy.sourceKind = "inline";
+					copy.path = "";
+				}
+				if (!copy.content.trim())
+					throw new Error(t("overlaysModel.personaConfig.emptyContent", { name: source.name }));
+				const doc = await host.load(scope);
+				if (this.#doc.storeDestination && this.#doc.storeDestination === doc.storeDestination) {
+					throw new Error(t("overlaysModel.personaConfig.definitionsChanged"));
+				}
+				if (this.#disposed || this.#cb.editingScope?.() !== from)
+					throw new Error(t("overlaysModel.personaConfig.definitionsChanged"));
+				const occupied = doc.entries.map(entry => entry.name);
+				if (doc.active) occupied.push(doc.active);
+				occupied.push(...(doc.reservedSelections ?? []));
+				occupied.push(...(host.reservedNames?.() ?? []));
+				copy.name = scopeCopyName(source.name, occupied);
+				const index = doc.entries.push(copy) - 1;
+				try {
+					await host.save(doc, scope, () => {
+						written = true;
+					});
+				} catch (error) {
+					if (!written) throw error;
+					// The write landed. Rebind by name, not by the old index: reconciliation may have removed another row.
+					const fresh = await host.load(scope);
+					const savedIndex = fresh.entries.findIndex(entry => entry.name === copy.name);
+					if (savedIndex < 0) throw error;
+					reloaded = true;
+					return { doc: fresh, index: savedIndex, scope };
+				}
+				written = true;
+				copy.originalName = copy.name;
+				return { doc, index, scope };
+			},
+			rename: ({ doc, index, scope }) => {
+				if (this.#disposed) return;
+				host.commit(scope);
+				this.#copyPicker = undefined;
+				this.#doc = doc;
+				this.#listStates.clear();
+				// Retire the source filter and history before recording the target name field.
+				this.#restoringNavigation = true;
+				try {
+					this.#showList(`entry:${index}`);
+				} finally {
+					this.#restoringNavigation = false;
+				}
+				this.#entryIndex = index;
+				this.#showNameEditor(index);
+				if (reloaded) this.#flash(t("overlaysModel.personaConfig.copyReloaded"), "success");
+			},
+			cancel: () => {
+				this.#copyPicker = undefined;
+				this.#cb.requestRender();
+			},
+			error: error => {
+				this.#copyPicker = undefined;
+				this.#copyNeedsReopen = written;
 				if (!this.#disposed)
-					this.#showNewEntryEditor(content, copy.name, undefined, { ...copy, sourceKind: "inline", path: "" });
-			})
-			.catch(error => {
-				if (!this.#disposed) this.#flash(String(error));
-			})
-			.finally(() => {
-				this.#saving = false;
+					this.#flash(
+						written
+							? t("overlaysModel.personaConfig.copyRefreshFailed", { error: String(error) })
+							: t("overlaysModel.personaConfig.notSaved", { error: String(error) }),
+					);
+			},
+			requestRender: () => {
 				if (!this.#disposed) this.#cb.requestRender();
-			});
+			},
+		});
+		this.#cb.requestRender();
 	}
 
 	#removeEntry(index: number, entry: PersonaConfigEntry): void {
@@ -1201,7 +1314,11 @@ export class PersonaConfigOverlayComponent implements Component {
 			void this.#cb.inherit().then(
 				({ active, message }) => {
 					this.#saving = false;
-					this.#doc.active = this.#doc.entries.some(entry => entry.name === active) ? active : undefined;
+					this.#doc.active =
+						this.#deps.variant === "live" || this.#doc.entries.some(entry => entry.name === active)
+							? active
+							: undefined;
+					delete this.#doc.selectionChanged;
 					this.#doc.inheritSelection = true;
 					this.#showList(value);
 					this.#flash(message, "success");
@@ -1227,18 +1344,11 @@ export class PersonaConfigOverlayComponent implements Component {
 		for (let n = 2; ; n++) if (!taken.has(`${base}-${n}`)) return `${base}-${n}`;
 	}
 
-	#showNewEntryEditor(
-		content = this.#deps.newEntryContent ?? "",
-		from?: string,
-		sourceIndex?: number,
-		copy?: PersonaConfigEntry,
-	): void {
+	#showNewEntryEditor(content = this.#deps.newEntryContent ?? "", from?: string, sourceIndex?: number): void {
 		const baseName =
 			from === undefined
 				? `${this.#deps.variant === "personality" ? "personality" : "persona"}-${this.#doc.entries.length + 1}`
-				: copy && !this.#doc.entries.some(entry => entry.name === from)
-					? from
-					: `${from}-copy`;
+				: `${from}-copy`;
 		if (this.#cb.name) {
 			this.#saving = true;
 			void this.#cb
@@ -1269,8 +1379,8 @@ export class PersonaConfigOverlayComponent implements Component {
 			return;
 		}
 		this.#entryIndex = undefined;
-		this.#creation = { content, from, sourceIndex, copy };
-		const sourceEntry = copy ?? (sourceIndex === undefined ? undefined : this.#doc.entries[sourceIndex]);
+		this.#creation = { content, from, sourceIndex };
+		const sourceEntry = sourceIndex === undefined ? undefined : this.#doc.entries[sourceIndex];
 		const fresh = sourceEntry ? undefined : this.#deps.newEntrySources?.();
 		const input = new Input();
 		input.setValue(this.#uniqueName(baseName));
@@ -1292,6 +1402,8 @@ export class PersonaConfigOverlayComponent implements Component {
 				path: sourceEntry?.path ?? "",
 				literal: sourceEntry?.literal ?? "",
 				inheritToTasks: sourceEntry?.inheritToTasks ?? false,
+				liveModel: sourceEntry?.liveModel,
+				liveVoice: sourceEntry?.liveVoice,
 				sources: sourceEntry ? structuredClone(sourceEntry.sources) : fresh?.fields,
 				sourcesRaw: structuredClone(sourceEntry ? sourceEntry.sourcesRaw : fresh?.raw),
 			});
@@ -1304,7 +1416,7 @@ export class PersonaConfigOverlayComponent implements Component {
 
 	#temporaryPersonaScope(): boolean {
 		return (
-			this.#deps.variant === "persona" &&
+			this.#deps.variant !== "personality" &&
 			this.#cb.temporarySession === true &&
 			this.#cb.editingScope?.() === "session"
 		);
@@ -1312,13 +1424,16 @@ export class PersonaConfigOverlayComponent implements Component {
 
 	/** Where Save will write the generated draft; the destination is fixed while the panel is mounted. */
 	#destination(): string {
+		if (this.#temporaryPersonaScope()) return t("overlaysModel.advisorScopes.volatileSessionSettings");
 		if (this.#deps.variant === "persona") {
-			if (this.#temporaryPersonaScope()) return t("overlaysModel.advisorScopes.volatileSessionSettings");
 			return t("overlaysModel.personaConfig.destinationPersona", {
 				scope: scopeLabel(this.#cb.editingScope?.() ?? "global"),
 			});
 		}
-		if (this.#deps.variant === "live") return t("overlaysModel.personaConfig.destinationLive");
+		if (this.#deps.variant === "live")
+			return t("overlaysModel.personaConfig.destinationLive", {
+				scope: scopeLabel(this.#cb.editingScope?.() ?? "global"),
+			});
 		return t("overlaysModel.personaConfig.destinationPersonality", {
 			scope: scopeLabel(this.#cb.editingScope?.() ?? "project"),
 		});
@@ -1720,11 +1835,26 @@ export class PersonaConfigOverlayComponent implements Component {
 		input.onSubmit = value => {
 			const name = value.trim();
 			if (name && name !== entry.name) {
-				if (!NAME_PATTERN.test(name) || this.#doc.entries.some(other => other.name === name)) {
+				if (
+					(entry.originalName || entry.scopedCopy) &&
+					(this.#doc.active === name ||
+						this.#doc.reservedSelections?.includes(name) ||
+						this.#cb.copyScope?.reservedNames?.().includes(name))
+				) {
+					this.#flash(t("overlaysModel.personaConfig.selectionConflict"));
+					return;
+				}
+				if (
+					(this.#deps.variant === "personality" ? /[\x00-\x1f\x7f]/.test(name) : !NAME_PATTERN.test(name)) ||
+					this.#doc.entries.some(other => other.name === name)
+				) {
 					this.#flash(t("overlaysModel.personaConfig.invalidNamedEntry", { name }));
 					return;
 				}
-				if (this.#isActive(entry)) this.#doc.active = this.#doc.inheritSelection ? undefined : name;
+				if (this.#isActive(entry) && !this.#doc.inheritSelection) {
+					this.#doc.active = name;
+					if (this.#deps.variant === "live") this.#doc.selectionChanged = true;
+				}
 				entry.name = name;
 				this.#dirty = true;
 			}
@@ -1809,6 +1939,7 @@ export class PersonaConfigOverlayComponent implements Component {
 	get blocksMenuHistory(): boolean {
 		return (
 			this.#saving ||
+			this.#copyPicker !== undefined ||
 			this.#author !== undefined ||
 			(isMenuHistoryParticipant(this.#active) && this.#active.blocksMenuHistory === true)
 		);
@@ -1819,6 +1950,7 @@ export class PersonaConfigOverlayComponent implements Component {
 	 * History can cross saved or discarded drafts without restoring their data.
 	 */
 	menuHistoryBlockedReason(snapshot: unknown): string | undefined {
+		if (this.#copyPicker) return t("overlaysModel.personaConfig.saveBeforeScope");
 		const state =
 			typeof snapshot === "object" && snapshot !== null ? (snapshot as PersonaNavigationSnapshot) : undefined;
 		if (this.#dirty && this.#generatedDraft === undefined && (!state || state.target !== this.#cb.historyTarget))
@@ -1922,7 +2054,6 @@ export class PersonaConfigOverlayComponent implements Component {
 							state.context.creation?.content,
 							state.context.creation?.from,
 							state.context.creation?.sourceIndex,
-							state.context.creation?.copy,
 						);
 					break;
 				case "mode":
@@ -1971,6 +2102,7 @@ export class PersonaConfigOverlayComponent implements Component {
 	}
 
 	describe(cx: DescribeContext): NativeNode | null {
+		if (this.#copyPicker) return col([text(copyScopeLabel()), this.#copyPicker.describe(cx)]);
 		if (this.#author) return this.#author.describe();
 		if (this.#help.open) return this.#help.describe();
 		if (!this.#scopeSection) return null;
@@ -1984,6 +2116,11 @@ export class PersonaConfigOverlayComponent implements Component {
 	}
 
 	handleNativeEvent(event: NativeUiEvent): void {
+		if (this.#disposed || this.#saving || this.#copyPicker?.saving) return;
+		if (this.#copyPicker) {
+			if (event.key === "list") this.#copyPicker.handleNativeEvent(event);
+			return;
+		}
 		if (!this.#author && this.#scopeSection?.handleNativeEvent(event)) return;
 		this.#author?.handleNativeEvent(event);
 	}

@@ -7,9 +7,9 @@ import { Settings } from "../../src/config/settings";
 import { LiveSessionController } from "../../src/live/controller";
 import { buildLiveHistorySeed } from "../../src/live/history-seed";
 import { normalizeLiveIngestSettings } from "../../src/live/ingest-settings";
-import { LivePersonaStore, type LivePersonaState } from "../../src/live/personas";
+import type { LivePersonaState } from "../../src/live/personas";
 import { CONTEXT_CHUNK_BYTES, type LiveClientMessage } from "../../src/live/protocol";
-import { cfgLivePersona } from "../../src/live/settings";
+import { cfgLivePersona, cfgLivePersonaDefinitions } from "../../src/live/settings";
 import type { AgentSession } from "../../src/session/agent-session";
 import { LIVE_DELEGATION_MESSAGE_TYPE } from "../../src/session/messages";
 import { beginSettingsTest, restoreSettingsTestState } from "../helpers/settings-test-state";
@@ -120,8 +120,8 @@ function harness(
 	send?: (message: LiveClientMessage) => Promise<void>,
 	persona?: string,
 ) {
-	vi.spyOn(LivePersonaStore.prototype, "read").mockResolvedValue(state);
 	const settings = Settings.isolated();
+	settings.writeScopeValue(cfgLivePersonaDefinitions, state, "session");
 	if (persona) settings.writeScopeValue(cfgLivePersona, persona, "session");
 	const sent: LiveClientMessage[] = [];
 	const delegate = vi.fn();
@@ -164,7 +164,7 @@ describe("live startup history delivery", () => {
 		try {
 			const settings = await Settings.init({ cwd: dir, agentDir: dir });
 			expect(settings).toBeDefined();
-			const h = harness({ schemaVersion: 1, personas: {} });
+			const h = harness({ personas: {} });
 			try {
 				await h.controller.start();
 				expect(h.sent).toEqual([]);
@@ -181,7 +181,6 @@ describe("live startup history delivery", () => {
 	it("keeps an empty primary session empty even when the built-in persona enables seeding", async () => {
 		const h = harness(
 			{
-				schemaVersion: 1,
 				personas: {},
 				defaultIngest: normalizeLiveIngestSettings({ seedHistory: true }),
 			},
@@ -201,7 +200,6 @@ describe("live startup history delivery", () => {
 		const release = Promise.withResolvers<void>();
 		const h = harness(
 			{
-				schemaVersion: 1,
 				personas: {},
 				defaultIngest: normalizeLiveIngestSettings({ seedHistory: true }),
 			},
@@ -237,7 +235,6 @@ describe("live startup history delivery", () => {
 		let held = false;
 		const h = harness(
 			{
-				schemaVersion: 1,
 				defaultIngest: normalizeLiveIngestSettings({ seedHistory: false }),
 				personas: {
 					iris: {

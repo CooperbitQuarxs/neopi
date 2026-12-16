@@ -360,11 +360,15 @@ describe("advisor file scopes", () => {
 			}
 			await settle();
 			expect(f.writes).toEqual([f.files[operation === "save" ? 0 : 1]!.path]);
-			if (operation === "copy") overlay.handleInput("\x1b");
+			if (operation === "copy") {
+				expect(f.overlay.scope).toBe("project");
+				overlay.handleInput("\x1b");
+				overlay.handleInput("\x1b");
+			}
 			overlay.handleInput("\x1b");
-			expect(pickerProps(overlay.describe(cx)).tab).toBe("global");
+			expect(pickerProps(overlay.describe(cx)).tab).toBe(operation === "copy" ? "project" : "global");
 			overlay.handleInput(NEXT_SCOPE);
-			expect(pickerProps(overlay.describe(cx)).tab).toBe("project");
+			expect(pickerProps(overlay.describe(cx)).tab).toBe(operation === "copy" ? "session" : "project");
 		},
 	);
 
@@ -451,7 +455,7 @@ describe("advisor file scopes", () => {
 		await settle();
 		expect(strip(f.overlay)).toContain("/project/nested/WATCHDOG.yml");
 		expect(strip(f.overlay)).not.toContain("Scope: project");
-		f.overlay.handleInput("c");
+		f.overlay.handleNativeEvent({ type: "action", key: "", act: "edit", value: "duplicate", mods: [] });
 		f.overlay.handleInput("\x1b");
 		f.overlay.handleInput("s");
 		await settle();
@@ -557,15 +561,62 @@ describe("advisor file scopes", () => {
 		expect(strip(overlay)).toContain("○ disabled Root");
 	});
 
+	it("parks a synthetic default in an empty target even when rename is cancelled", async () => {
+		const f = fixture({ advisors: [] });
+		for (const file of f.files) f.disk.set(file.path, { advisors: [] });
+		f.action("confirm");
+		await settle();
+		f.press("c");
+		await settle();
+		f.press("\r");
+		await settle();
+		f.press("\x1b");
+		expect(f.disk.get(f.files[1].path)?.advisors).toMatchObject([
+			{ name: "default (copy)", enabled: false, parkedCopy: true },
+		]);
+		expect(f.disk.get(f.files[0].path)?.advisors).toEqual([]);
+	});
+
+	it("keeps the saved target preview after discarding a copy rename", async () => {
+		const f = fixture();
+		f.action("confirm");
+		await settle();
+		f.press("c");
+		await settle();
+		f.press("\r");
+		await settle();
+		f.press("\x15", "Unsaved", "\r", "\x1b", "\x1b");
+		await settle();
+		expect(f.files[1].doc).toEqual(f.disk.get(f.files[1].path)!);
+		expect(strip(f.overlay)).toContain("User (copy)");
+		expect(strip(f.overlay)).not.toContain("Unsaved");
+	});
+
+	it("excludes all Project files when copying from a nested Project roster", async () => {
+		const f = fixture();
+		f.overlay.handleInput(NEXT_SCOPE);
+		f.select(f.files[2].path);
+		f.action("confirm");
+		await settle();
+		f.overlay.handleInput("c");
+		await settle();
+		f.overlay.handleInput(DOWN);
+		f.overlay.handleInput("\r");
+		await settle();
+		expect(f.writes).toEqual([f.files[4].path]);
+		expect(f.overlay.scope).toBe("session");
+	});
+
 	it("copies an advisor into another scope with a new identity and copies its prompt", async () => {
 		const original = { advisors: [{ id: "original", name: "User", instructions: "Review changes" }] };
 		const f = fixture(original);
 		f.action("confirm");
 		await settle();
+		expect(undecorated(f.overlay.render(80).at(-2)!)).toContain("c Copy to another scope");
 		f.overlay.handleNativeEvent({ type: "action", key: "", act: "edit", value: "copyPrompt", mods: [] });
 		await settle();
 		expect(f.prompts).toEqual(["Baseline\n\nReview changes"]);
-		f.overlay.handleNativeEvent({ type: "action", key: "", act: "edit", value: "copy", mods: [] });
+		f.overlay.handleInput("c");
 		await settle();
 		f.overlay.handleInput(NEXT_SCOPE);
 		f.overlay.handleInput(PREVIOUS_SCOPE);
@@ -576,6 +627,10 @@ describe("advisor file scopes", () => {
 		await settle();
 		const copied = f.disk.get(f.files[3].path)?.advisors.find(advisor => advisor.name === "User (copy)");
 		expect(copied?.instructions).toBe("Review changes");
+		expect(copied?.enabled).toBe(false);
+		expect(copied?.parkedCopy).toBe(true);
+		expect(f.overlay.scope).toBe("project");
+		expect(strip(f.overlay)).toContain("User (copy)");
 		expect(copied?.id).toBeDefined();
 		expect(copied?.id).not.toBe("original");
 		expect(f.disk.get(f.files[0].path)).toEqual(original);
@@ -583,7 +638,8 @@ describe("advisor file scopes", () => {
 		expect(f.applies()).toBe(0);
 		f.overlay.handleInput("\x1b");
 		f.overlay.handleInput("\x1b");
-		expect(pickerProps(f.overlay.describe(cx)).tab).toBe("global");
+		f.overlay.handleInput("\x1b");
+		expect(pickerProps(f.overlay.describe(cx)).tab).toBe("project");
 		f.overlay.handleInput("\x1b");
 		expect(f.closes()).toBe(1);
 	});

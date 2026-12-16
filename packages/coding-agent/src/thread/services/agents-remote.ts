@@ -30,6 +30,7 @@ import type {
 	AgentReleaseOptions,
 	PersistedSubagentReviverFactory,
 } from "../../registry/agent-lifecycle";
+import { assertNotHoldingTranscript } from "../../registry/agent-registry";
 import type {
 	AgentHistorySummary,
 	AgentRef,
@@ -39,6 +40,10 @@ import type {
 	RegisterInput,
 	RegistryEvent,
 	RegistryListener,
+	SubagentTranscriptReservation,
+	SubagentTranscriptSelection,
+	TranscriptHandoff,
+	TranscriptPlacement,
 } from "../../registry/agent-registry";
 import type { AgentSessionHandle } from "../../session/agent-session-handle";
 import type { AgentSessionDisposeOptions } from "../../session/agent-session-types";
@@ -170,6 +175,46 @@ export class RemoteAgentRegistry implements AgentRegistryApi {
 
 	unregister(id: string, expected?: AgentRefExpectation): boolean {
 		return this.#remote.callSync("unregister", id, expected);
+	}
+
+	async beginTranscriptMove(source: string): Promise<() => void> {
+		assertNotHoldingTranscript(source);
+		return this.#remote.call("beginTranscriptMove", source);
+	}
+
+	reserveSubagentTranscript(
+		parentId: string,
+		parentFile: string,
+		targetFile?: string,
+		targetToken?: number,
+	): Promise<SubagentTranscriptReservation> {
+		return this.#remote.call("reserveSubagentTranscript", parentId, parentFile, targetFile, targetToken);
+	}
+
+	watchTranscriptTarget(
+		file: string,
+		verifyIdentity?: boolean,
+		handoff?: TranscriptHandoff,
+	): SubagentTranscriptSelection {
+		return this.#remote.callSync("watchTranscriptTarget", file, verifyIdentity, handoff);
+	}
+
+	resolveSubagentParent(parentId: string, parentFile: string): string {
+		return this.#remote.callSync("resolveSubagentParent", parentId, parentFile);
+	}
+
+	isTranscriptMoveActive(source: string, includeAncestors?: boolean): boolean {
+		return this.#remote.callSync("isTranscriptMoveActive", source, includeAncestors);
+	}
+
+	rebaseSessionFiles(
+		source: string,
+		destination: string,
+		transcripts: readonly (readonly [string, string])[],
+		artifactsRenamed?: boolean,
+		placement?: TranscriptPlacement,
+	): void {
+		this.#remote.callSync("rebaseSessionFiles", source, destination, transcripts, artifactsRenamed, placement);
 	}
 
 	get(id: string): AgentRef | undefined {

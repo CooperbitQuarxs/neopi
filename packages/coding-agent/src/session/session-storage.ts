@@ -23,8 +23,6 @@ import { readSessionHeaderIdSync } from "./session-header-id";
 import { overlayTitleSlotContent, type SessionTitleUpdate, serializeTitleSlot } from "./session-title-slot";
 import { purgeDeletedSessionRows } from "./session-db-purge";
 
-/** Shared base flags for the held transcript descriptor; callers add `O_APPEND` or `O_TRUNC`. */
-const SESSION_WRITE_FLAGS = fs.constants.O_WRONLY | fs.constants.O_CREAT;
 const utf8Decoder = new TextDecoder("utf-8");
 
 /**
@@ -316,6 +314,7 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 	 */
 	#pathIdentity: { ino: bigint; dev: bigint } | undefined;
 	#fpath: string;
+	#appendFlags: number;
 	#publishLock: ((append: () => void, landed: () => boolean) => void) | undefined;
 	#closed = false;
 	#error: Error | undefined;
@@ -324,6 +323,7 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 	constructor(
 		fpath: string,
 		options?: {
+			existingOnly?: boolean;
 			flags?: "a" | "w";
 			onError?: (err: Error) => void;
 			publishLock?: (append: () => void, landed: () => boolean) => void;
@@ -333,16 +333,16 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 		this.#publishLock = options?.publishLock;
 		this.#onError = options?.onError;
 		const flags = options?.flags ?? "a";
-		// Ensure parent directory exists
-		const dir = path.dirname(fpath);
-		if (!fs.existsSync(dir)) {
-			fs.mkdirSync(dir, { recursive: true });
+		const writeFlags = fs.constants.O_WRONLY | (options?.existingOnly ? 0 : fs.constants.O_CREAT);
+		this.#appendFlags = writeFlags | fs.constants.O_APPEND;
+		if (!options?.existingOnly) {
+			const dir = path.dirname(fpath);
+			if (!fs.existsSync(dir)) {
+				fs.mkdirSync(dir, { recursive: true });
+			}
 		}
 		// Open file once, keep fd for lifetime
-		this.#fd = fs.openSync(
-			fpath,
-			SESSION_WRITE_FLAGS | (flags === "w" ? fs.constants.O_TRUNC : fs.constants.O_APPEND),
-		);
+		this.#fd = fs.openSync(fpath, flags === "w" ? writeFlags | fs.constants.O_TRUNC : this.#appendFlags);
 		// Register for cleanup if abandoned without close()
 		writerRegistry.register(this, this.#fd, this);
 	}
@@ -392,8 +392,23 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 	 * rollback point).
 	 */
 	#reopenIfReplaced(): number {
-		if (this.#pathNamesHeld() !== false) return fs.fstatSync(this.#fd).size;
-		const nextFd = fs.openSync(this.#fpath, SESSION_WRITE_FLAGS | fs.constants.O_APPEND);
+		const named = this.#pathNamesHeld();
+		if (named !== false) {
+			const held = fs.fstatSync(this.#fd);
+			if (held.nlink > 0) return held.size;
+			// A rename preserves a link. An unlink does not: reopen by name or
+			// let the manager distinguish a move from deletion on ENOENT.
+		}
+		let nextFd: number;
+		try {
+			nextFd = fs.openSync(this.#fpath, this.#appendFlags);
+		} catch (err) {
+			if (!(this.#appendFlags & fs.constants.O_CREAT) && isEnoent(err)) {
+				const held = fs.fstatSync(this.#fd);
+				if (held.nlink > 0) return held.size;
+			}
+			throw err;
+		}
 		writerRegistry.unregister(this);
 		try {
 			fs.closeSync(this.#fd);
@@ -411,11 +426,12 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 
 	/**
 	 * Whether the descriptor the last append wrote through is still the file the
-	 * session path names. A vanished path counts as landed: nothing replaced it,
-	 * and `#reopenIfReplaced` would append to the same descriptor again.
+	 * session path names. A directory rename can carry the descriptor away;
+	 * an unlinked descriptor, in contrast, cannot make the write durable.
 	 */
 	#holdsLivePath(): boolean {
-		return this.#pathNamesHeld() !== false;
+		const named = this.#pathNamesHeld();
+		return named ?? fs.fstatSync(this.#fd).nlink > 0;
 	}
 
 	#recordError(err: unknown): Error {
@@ -814,6 +830,11 @@ export class FileSessionStorage implements SessionStorage {
 			osGate = this.#acquireOsPublishLock(fpath, gatePath);
 		} catch (err) {
 			if (err instanceof SessionLockError) throw err;
+			// A deleted tree cannot host a flock gate. Do not recreate it for
+			// an unlinked writer; a linked descriptor may still be following a move.
+			if (!landed() && !fs.existsSync(path.dirname(lockPath))) {
+				throw Object.assign(new Error(`Session directory disappeared: ${fpath}`), { code: "ENOENT" });
+			}
 			this.ensureDirSync(path.dirname(lockPath));
 			osGate = this.#acquireOsPublishLock(fpath, gatePath);
 		}
@@ -1310,7 +1331,11 @@ export class FileSessionStorage implements SessionStorage {
 		return Promise.resolve();
 	}
 
-	openWriter(fpath: string, options?: { flags?: "a" | "w"; onError?: (err: Error) => void }): SessionStorageWriter {
+	/** `existingOnly` opens (and reopens) without creating a journal or its parent directory. */
+	openWriter(
+		fpath: string,
+		options?: { flags?: "a" | "w"; onError?: (err: Error) => void; existingOnly?: boolean },
+	): SessionStorageWriter {
 		const lockPath = this.#publishLockPath(fpath);
 		const gatePath = this.#osGatePath(lockPath);
 		return new FileSessionStorageWriter(fpath, {
@@ -1346,6 +1371,26 @@ export class FileSessionStorage implements SessionStorage {
 			replaced = true;
 		});
 		return replaced;
+	}
+
+	/** Remove a redundant transcript only if it is still the copy the caller reconciled. */
+	removeSessionFileIfUnchangedSync(fpath: string, previous: fs.BigIntStats): boolean {
+		let removed = false;
+		this.#withPublishLock(fpath, () => {
+			const current = fs.lstatSync(fpath, { bigint: true, throwIfNoEntry: false });
+			if (
+				current?.isFile() &&
+				current.dev === previous.dev &&
+				current.ino === previous.ino &&
+				current.size === previous.size &&
+				current.mtimeNs === previous.mtimeNs &&
+				current.ctimeNs === previous.ctimeNs
+			) {
+				fs.unlinkSync(fpath);
+				removed = true;
+			}
+		});
+		return removed;
 	}
 
 	/**

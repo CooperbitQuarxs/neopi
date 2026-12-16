@@ -47,14 +47,17 @@ staged=$(mktemp "$dest.new.XXXXXX")
 previous=""
 moved=0
 installed=0
+replace_checked() {
+	bun -e 'import { replaceLocalBinary } from "./packages/coding-agent/src/cli/neopi-updater"; await replaceLocalBinary(process.argv[1], process.argv[2])' "$1" "$dest"
+}
 cleanup() {
 	rm -f -- "$staged"
 	[[ -z $smoke_home ]] || rm -rf -- "$smoke_home"
 	if [[ -n $previous ]]; then
-		if ((installed)); then
+		if ((installed || !moved)); then
 			rm -f -- "$previous"
 		else
-			mv -f -- "$previous" "$dest" && say "restored the previous $dest"
+			replace_checked "$previous" && say "restored the previous $dest"
 		fi
 	elif ((moved && !installed)); then
 		# A first install that failed after the rename: no unverified npi.
@@ -86,11 +89,15 @@ if [[ -e $dest ]]; then
 	previous=$(mktemp -u "$dest.old.XXXXXX")
 	ln -- "$dest" "$previous"
 fi
-mv -f -- "$staged" "$dest"
+# Check the invoking profiles and rename in the same definition-layout guard.
+replace_checked "$staged" || die "definition layout check or replacement failed"
 moved=1
 say "installed $dest"
 
 smoke "$dest"
+if ((!staging)) && [[ $dest == "$HOME/.local/lib/npi-nightly/npi" ]]; then
+ install -Dm755 -- scripts/npi-nightly-rollback "$HOME/.local/bin/npi-nightly-rollback"
+fi
 installed=1
 say "smoke test passed: $("$dest" --version)"
 

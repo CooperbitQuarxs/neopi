@@ -119,6 +119,7 @@ export function parseAgent(
 	}
 	return {
 		...fields,
+		...(typeof frontmatter.scopeEnabled === "boolean" ? { scopeEnabled: frontmatter.scopeEnabled } : {}),
 		systemPrompt: body,
 		source,
 		filePath,

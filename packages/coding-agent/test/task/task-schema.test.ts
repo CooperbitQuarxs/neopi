@@ -43,9 +43,7 @@ describe("task schema (single-spawn)", () => {
 		// Enabled first: the disabled schema must not reuse the enabled one from the cache.
 		for (const steps of [true, false]) {
 			const schema = getTaskSchema({ batchEnabled, isolationEnabled: false, structured: false, steps });
-			const item = steps
-				? { steps: ["Add the parser.", "Wire it in."], solutionSpace: "one defined change" }
-				: { task: "Add the parser.", solutionSpace: "one defined change" };
+			const item = steps ? { steps: ["Add the parser.", "Wire it in."] } : { task: "Add the parser." };
 			const parsed = schema(batchEnabled ? { context: "shared context", tasks: [item] } : item);
 			if (parsed instanceof type.errors) throw new Error(parsed.summary);
 			expect(parsed).toMatchObject(batchEnabled ? { tasks: [item] } : item);
@@ -53,7 +51,9 @@ describe("task schema (single-spawn)", () => {
 			const tasks = isRecord(wire.properties) ? wire.properties.tasks : undefined;
 			const itemWire = batchEnabled && isRecord(tasks) ? tasks.items : wire;
 			if (!isRecord(itemWire)) throw new Error("Expected an object schema for task input");
-			expect(itemWire.required).toContain(steps ? "steps" : "task");
+			expect(itemWire.required).toEqual([steps ? "steps" : "task"]);
+			const blank = { ...item, solutionSpace: "  " };
+			expect(schema(batchEnabled ? { context: "ctx", tasks: [blank] } : blank) instanceof type.errors).toBe(false);
 			expect(itemWire.properties).not.toHaveProperty(steps ? "task" : "steps");
 		}
 	});
@@ -108,10 +108,11 @@ describe("task schema per-call model field", () => {
 				const schema = getTaskSchema({ batchEnabled, isolationEnabled });
 				const wireSchema = JSON.stringify(schema.toJsonSchema());
 				expect(wireSchema).not.toContain('"model"');
-				const perCall = JSON.stringify(
-					getTaskSchema({ batchEnabled, isolationEnabled, perCallModel: true }).toJsonSchema(),
-				);
-				expect(perCall).toContain('"model":{"type":"string"}');
+				const perCall = getTaskSchema({ batchEnabled, isolationEnabled, perCallModel: true }).toJsonSchema();
+				const tasks = isRecord(perCall.properties) ? perCall.properties.tasks : undefined;
+				const item = batchEnabled && isRecord(tasks) ? tasks.items : perCall;
+				if (!isRecord(item) || !isRecord(item.properties)) throw new Error("Expected item properties");
+				expect(item.properties.model).toMatchObject({ type: "string", description: expect.any(String) });
 			}
 		}
 	});

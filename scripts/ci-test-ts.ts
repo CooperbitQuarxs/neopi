@@ -1072,15 +1072,24 @@ interface FailingTest {
 const ANSI_RE = /\x1b\[[0-9;]*m/g;
 const FILE_HEADER_RE = /^(\S.*\.test\.[cm]?[jt]sx?):$/;
 const FAIL_MARKER_RE = /^\(fail\)\s+(.*?)(?:\s+\[[\d.]+\s*m?s\])?$/;
+const NON_FAILURE_MARKER_RE = /^\((?:pass|skip|todo)\)\s/;
+const FAILURE_FOOTER_RE = /^\d+ tests? failed:$/;
 function extractFailingTests(output: string): FailingTest[] {
 	const failing: FailingTest[] = [];
 	let currentFile = "";
 	let buffer: string[] = [];
 	for (const raw of output.split("\n")) {
 		const line = raw.replace(ANSI_RE, "").trim();
+		// Bun repeats failures here without file headers. Do not attribute the
+		// repeated names to the last file that happened to run.
+		if (FAILURE_FOOTER_RE.test(line)) break;
 		const header = FILE_HEADER_RE.exec(line);
 		if (header) {
 			currentFile = header[1];
+			buffer = [];
+			continue;
+		}
+		if (NON_FAILURE_MARKER_RE.test(line)) {
 			buffer = [];
 			continue;
 		}

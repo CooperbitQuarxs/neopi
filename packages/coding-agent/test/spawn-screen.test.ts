@@ -47,6 +47,7 @@ function createScreen() {
 	const launcher: AgentLauncher = {
 		presets: [
 			{ type: "scout", description: "Explore", tools: [read] },
+			{ type: "scout@slow", description: "Literal", tools: [read] },
 			{ type: "task", description: "Work", tools: [read, { value: "task", label: "task" }] },
 			{
 				type: "advisor",
@@ -56,6 +57,7 @@ function createScreen() {
 			},
 		],
 		resolveSpec: spec => {
+			if (spec.startsWith('"')) return { type: JSON.parse(spec), name: "Amber", assignment: "", tools: ["read"] };
 			const separator = spec.indexOf("@");
 			const type = separator < 0 ? spec : spec.slice(0, separator);
 			return {
@@ -101,6 +103,16 @@ function selectType(screen: SpawnScreen, type: string): void {
 	activate(screen, "type");
 	activate(screen, type);
 }
+
+test("picker selection and restoration treat punctuation in preset names literally", () => {
+	const { screen } = createScreen();
+	selectType(screen, "scout@slow");
+	const saved = screen.navigationSnapshot();
+	expect(saved).toMatchObject({ draft: { type: "scout@slow" } });
+	selectType(screen, "task");
+	screen.restoreNavigation(saved);
+	expect(screen.navigationSnapshot()).toMatchObject({ draft: { type: "scout@slow" } });
+});
 
 test("type switching refreshes defaults; task checkbox gates delegation; fixed tools stay checked", () => {
 	const { screen } = createScreen();

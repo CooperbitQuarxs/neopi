@@ -56,7 +56,7 @@ import type { ExtensionRunner } from "../extensibility/extensions";
 import type { ContextUsage } from "../extensibility/extensions/types";
 import type { Skill } from "../extensibility/skills";
 import type { GoalModeState } from "../goals/state";
-import { AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
+import { AgentRegistry, heldTranscriptPaths, MAIN_AGENT_ID } from "../registry/agent-registry";
 import type { SubagentModelSelection, SubagentModelSelectionResult } from "../registry/subagent-controls";
 import type { AgentSession } from "../session/agent-session";
 import type { AgentSessionEvent, AgentSessionEventListener } from "../session/agent-session-events";
@@ -923,6 +923,10 @@ export class RemoteAgentSession implements AgentViewSession {
 		return this.#command("waitForIrcReplies");
 	}
 
+	relocateTranscript(source: string, destination: string, oldRoot?: string): Promise<boolean> {
+		return this.#command("relocateTranscript", source, destination, oldRoot);
+	}
+
 	prompt(text: string, options?: PromptOptions): Promise<boolean> {
 		return this.#command("prompt", text, options);
 	}
@@ -944,7 +948,7 @@ export class RemoteAgentSession implements AgentViewSession {
 	async dispose(options?: AgentSessionDisposeOptions): Promise<void> {
 		if (this.#closed !== undefined) return;
 		try {
-			await this.#command("dispose", options);
+			await this.#command("dispose", options, heldTranscriptPaths());
 		} catch (error) {
 			if (!(error instanceof RpcClosedError)) throw error;
 		}

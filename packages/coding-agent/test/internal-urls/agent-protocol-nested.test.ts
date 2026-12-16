@@ -18,6 +18,18 @@ afterAll(() => {
 	tempDir.removeSync();
 });
 
+function liveSession(sessionFile: string, artifactManager: ArtifactManager, isStreaming = false): AgentSession {
+	return {
+		sessionManager: {
+			getArtifactsDir: () => artifactManager.sessionDir,
+			getSessionId: () => path.basename(sessionFile, ".jsonl"),
+			getSessionFile: () => sessionFile,
+		},
+		isStreaming,
+		runStartedAt: isStreaming ? Date.now() : undefined,
+	} as unknown as AgentSession;
+}
+
 it("agent:// resolves a depth-2 subagent's .md output while its session is live and artifact-manager-adopted", async () => {
 	const root = tempDir.path();
 	const rootSessionFile = path.join(root, "session.jsonl");
@@ -36,15 +48,12 @@ it("agent:// resolves a depth-2 subagent's .md output while its session is live 
 	const grandchildSessionFile = path.join(midOwnArtifactsDir, `${grandchildId}.jsonl`);
 	await fs.writeFile(path.join(midOwnArtifactsDir, `${grandchildId}.md`), "full report content");
 
-	const fakeSession = {
-		sessionManager: { getArtifactsDir: () => sharedArtifactManager.sessionDir },
-	} as unknown as AgentSession;
 	const registry = AgentRegistry.global();
 	registry.register({
 		id: "Main",
 		displayName: "main",
 		kind: "main",
-		session: fakeSession,
+		session: liveSession(rootSessionFile, sharedArtifactManager),
 		sessionFile: rootSessionFile,
 	});
 	registry.register({
@@ -52,7 +61,7 @@ it("agent:// resolves a depth-2 subagent's .md output while its session is live 
 		displayName: "sub",
 		kind: "sub",
 		parentId: "Main",
-		session: fakeSession,
+		session: liveSession(midSessionFile, sharedArtifactManager),
 		sessionFile: midSessionFile,
 	});
 	registry.register({
@@ -60,7 +69,7 @@ it("agent:// resolves a depth-2 subagent's .md output while its session is live 
 		displayName: "sub",
 		kind: "sub",
 		parentId: "CodexDeepDive",
-		session: fakeSession,
+		session: liveSession(grandchildSessionFile, sharedArtifactManager),
 		sessionFile: grandchildSessionFile,
 	});
 
@@ -84,15 +93,12 @@ it("agent:// nested child is the dotted host; a slash on the parent is a JSON pa
 	// Parent output may be in the root dir; the nested child must still win.
 	await fs.writeFile(path.join(rootArtifactsDir, "Parent.md"), JSON.stringify({ Child: "parent json field" }));
 
-	const fakeSession = {
-		sessionManager: { getArtifactsDir: () => sharedArtifactManager.sessionDir },
-	} as unknown as AgentSession;
 	const registry = AgentRegistry.global();
 	registry.register({
 		id: "Main",
 		displayName: "main",
 		kind: "main",
-		session: fakeSession,
+		session: liveSession(rootSessionFile, sharedArtifactManager),
 		sessionFile: rootSessionFile,
 	});
 	registry.register({
@@ -100,7 +106,7 @@ it("agent:// nested child is the dotted host; a slash on the parent is a JSON pa
 		displayName: "sub",
 		kind: "sub",
 		parentId: "Main",
-		session: fakeSession,
+		session: liveSession(parentSessionFile, sharedArtifactManager),
 		sessionFile: parentSessionFile,
 	});
 
@@ -124,15 +130,12 @@ it("agent:// path form extracts JSON by key and array index", async () => {
 		JSON.stringify({ result: { ok: true }, reports: [{ data: "first report" }] }),
 	);
 
-	const fakeSession = {
-		sessionManager: { getArtifactsDir: () => sharedArtifactManager.sessionDir },
-	} as unknown as AgentSession;
 	const registry = AgentRegistry.global();
 	registry.register({
 		id: "Main",
 		displayName: "main",
 		kind: "main",
-		session: fakeSession,
+		session: liveSession(rootSessionFile, sharedArtifactManager),
 		sessionFile: rootSessionFile,
 	});
 
@@ -159,15 +162,12 @@ it("agent:// path extraction prefers the <id>.json sidecar over the markdown bod
 	await fs.writeFile(path.join(rootArtifactsDir, "Worker.md"), "schema_violation summary text");
 	await fs.writeFile(path.join(rootArtifactsDir, "Worker.json"), JSON.stringify({ summary: "ok", count: 7 }));
 
-	const fakeSession = {
-		sessionManager: { getArtifactsDir: () => sharedArtifactManager.sessionDir },
-	} as unknown as AgentSession;
 	const registry = AgentRegistry.global();
 	registry.register({
 		id: "Main",
 		displayName: "main",
 		kind: "main",
-		session: fakeSession,
+		session: liveSession(rootSessionFile, sharedArtifactManager),
 		sessionFile: rootSessionFile,
 	});
 
@@ -196,20 +196,13 @@ it("agent:// marks a published output as the previous run while the agent stream
 	const published = JSON.stringify({ status: "partial", summary: "run budget ran out" });
 	await fs.writeFile(path.join(rootArtifactsDir, "Visuals.md"), published);
 
-	const mainSession = {
-		sessionManager: { getArtifactsDir: () => sharedArtifactManager.sessionDir },
-	} as unknown as AgentSession;
-	const wokenSession = {
-		sessionManager: { getArtifactsDir: () => sharedArtifactManager.sessionDir },
-		isStreaming: true,
-		runStartedAt: Date.now(),
-	} as unknown as AgentSession;
+	const wokenSession = liveSession(path.join(rootArtifactsDir, "Visuals.jsonl"), sharedArtifactManager, true);
 	const registry = AgentRegistry.global();
 	registry.register({
 		id: "Main",
 		displayName: "main",
 		kind: "main",
-		session: mainSession,
+		session: liveSession(rootSessionFile, sharedArtifactManager),
 		sessionFile: rootSessionFile,
 	});
 	registry.register({ id: "Visuals", displayName: "sub", kind: "sub", parentId: "Main", session: wokenSession });

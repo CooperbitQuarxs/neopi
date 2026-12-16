@@ -7,11 +7,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { readLines } from "@oh-my-pi/pi-utils";
 import { daemonClient } from "../../src/daemon/client";
 import type { ModuleClient, ModuleContext, ModuleTunnel, ModuleUnit } from "../../src/daemon/module";
 import { DaemonMutex, MUTEX_KIND, MUTEX_VERSION, type MutexDaemon, mutexModule } from "../../src/daemon/modules/mutex";
 import type { DaemonTunnel, OpenRequest, OpenResult, UnitSnapshot } from "../../src/daemon/protocol";
-import { IsolatedDaemon, waitFor } from "../fixtures/daemon-harness";
+import { SkillDescriptionStore } from "../../src/extensibility/skill-descriptions";
+import { IsolatedDaemon } from "../fixtures/daemon-harness";
 
 // The mutex module uses no core services.
 const CONTEXT = {} as ModuleContext;
@@ -236,35 +238,50 @@ describe("hint single-flight through the daemon", () => {
 		const storePath = path.join(harness.dir, "hints.db");
 		const callsPath = path.join(harness.dir, "calls.txt");
 		const fixture = path.join(import.meta.dir, "..", "fixtures", "hint-single-flight.ts");
-		const readyPaths = [0, 1].map(index => path.join(harness.dir, `ready-${index}`));
-		const children = readyPaths.map(readyPath =>
-			Bun.spawn([process.execPath, fixture, storePath, callsPath, readyPath], {
-				stdin: "pipe",
-				stdout: "ignore",
-				stderr: "pipe",
-				env: { ...process.env },
-			}),
-		);
+		// Installing WAL on a new database takes an exclusive lock. Finish that setup
+		// before either child opens it: the race under test is compression, not cache creation.
+		const store = SkillDescriptionStore.open(storePath);
+		const children: Bun.Subprocess<"pipe", "pipe", "pipe">[] = [];
+		const exits: Promise<[number, string]>[] = [];
 		try {
-			// Both are loaded and waiting before either starts: they really ask at once.
-			for (const readyPath of readyPaths) await waitFor(() => Bun.file(readyPath).exists(), "child ready");
-			for (const child of children) {
-				child.stdin.write("go\n");
-				await child.stdin.flush();
+			for (let index = 0; index < 2; index++) {
+				const child = Bun.spawn([process.execPath, fixture, storePath, callsPath], {
+					stdin: "pipe",
+					stdout: "pipe",
+					stderr: "pipe",
+					env: { ...process.env },
+				});
+				children.push(child);
+				exits.push(Promise.all([child.exited, new Response(child.stderr).text()]));
 			}
-			const exits = await Promise.all(
-				children.map(async child => ({
-					code: await child.exited,
-					stderr: await new Response(child.stderr).text(),
-				})),
+			// Both are loaded and waiting before either starts: they really ask at once.
+			const readyTimeoutMs = 20_000;
+			const readyTimeout = AbortSignal.timeout(readyTimeoutMs);
+			await Promise.all(
+				children.map(async (child, index) => {
+					for await (const line of readLines(child.stdout, readyTimeout)) {
+						expect(new TextDecoder().decode(line)).toBe("ready");
+						return;
+					}
+					if (readyTimeout.aborted) {
+						throw new Error(`Timed out after ${readyTimeoutMs}ms waiting for child ${index + 1} ready`);
+					}
+					const [code, stderr] = await exits[index];
+					throw new Error(`Child ${index + 1} exited ${code} before signaling ready: ${stderr}`);
+				}),
 			);
-			for (const exit of exits) if (exit.code !== 0) throw new Error(`child exited ${exit.code}: ${exit.stderr}`);
+			for (const child of children) child.stdin.write("go\n");
+			await Promise.all(children.map(child => child.stdin.flush()));
+			for (const [index, [code, stderr]] of (await Promise.all(exits)).entries()) {
+				if (code !== 0) throw new Error(`Child ${index + 1} exited ${code}: ${stderr}`);
+			}
 
 			const calls = (await fs.readFile(callsPath, "utf8")).trim().split("\n").sort();
 			expect(calls).toEqual(["hint-0", "hint-1", "hint-2", "hint-3", "hint-4", "hint-5"]);
 		} finally {
 			for (const child of children) child.kill("SIGKILL");
-			await Promise.all(children.map(child => child.exited));
+			await Promise.allSettled(exits);
+			await store.close();
 		}
 	}, 60_000);
 });

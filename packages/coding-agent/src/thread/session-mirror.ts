@@ -250,9 +250,10 @@ export type SessionHostProtocol = {
 	prompt: RpcMethod<[text: string, options?: PromptOptions], boolean>;
 	steer: RpcMethod<[text: string, images?: ImageContent[], options?: SteerOptions], void>;
 	abort: RpcMethod<[options?: SessionAbortOptions], void>;
-	dispose: RpcMethod<[options?: AgentSessionDisposeOptions], void>;
+	dispose: RpcMethod<[options: AgentSessionDisposeOptions | undefined, held: string[]], void>;
 	deliverIrcMessage: RpcMethod<[msg: IrcMessage], "injected" | "woken">;
 	waitForIrcReplies: RpcMethod<[], void>;
+	relocateTranscript: RpcMethod<[source: string, destination: string, oldRoot?: string], boolean>;
 	setWorkPoolYieldItems: RpcMethod<[items: readonly WorkPoolYieldItem[]], void>;
 	emitIrcRelayObservation: RpcMethod<[record: CustomMessage], void>;
 	/** Start (true) or stop (false) forwarding the full event stream and the view state. */
@@ -342,9 +343,16 @@ export type SessionBridgeProtocol = {
 	prompt: RpcMethod<[session: AgentSessionHandle, text: string, options?: PromptOptions], boolean>;
 	steer: RpcMethod<[session: AgentSessionHandle, text: string, images?: ImageContent[], options?: SteerOptions], void>;
 	abort: RpcMethod<[session: AgentSessionHandle, options?: SessionAbortOptions], void>;
-	dispose: RpcMethod<[session: AgentSessionHandle, options?: AgentSessionDisposeOptions], void>;
+	dispose: RpcMethod<
+		[session: AgentSessionHandle, options: AgentSessionDisposeOptions | undefined, held: string[]],
+		void
+	>;
 	deliverIrcMessage: RpcMethod<[session: AgentSessionHandle, msg: IrcMessage], "injected" | "woken">;
 	waitForIrcReplies: RpcMethod<[session: AgentSessionHandle], void>;
+	relocateTranscript: RpcMethod<
+		[session: AgentSessionHandle, source: string, destination: string, oldRoot?: string],
+		boolean
+	>;
 	setSubagentThinkingLevel: RpcMethod<[session: AgentSessionHandle, level: ThinkingLevel], string | undefined>;
 	cycleSubagentThinkingLevel: RpcMethod<[session: AgentSessionHandle], ConfiguredThinkingLevel | undefined>;
 	setSubagentModel: RpcMethod<

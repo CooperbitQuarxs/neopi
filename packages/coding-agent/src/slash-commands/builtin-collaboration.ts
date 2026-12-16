@@ -131,8 +131,8 @@ function collabLinkHint(host: CollabHost, heading: string, view = false): string
 }
 
 /** One-block summary of chaining mode, the active chain, and every discovered chain. */
-async function formatChainingStatus(cwd: string): Promise<string> {
-	const { chains, warnings } = await discoverChains(cwd, getAgentDir());
+async function formatChainingStatus(cwd: string, sessionDir?: string): Promise<string> {
+	const { chains, warnings } = await discoverChains(cwd, getAgentDir(), sessionDir);
 	const active = cfgChainingActive.get(settings);
 	const lines = [
 		t("commands.collaboration.chainingState", {
@@ -159,9 +159,14 @@ async function formatChainingStatus(cwd: string): Promise<string> {
 }
 
 /** Apply a /chain verb that does not need the TUI; returns the message, or undefined for an unknown verb. */
-async function applyChainingVerb(verb: string, rest: string, cwd: string): Promise<string | undefined> {
+async function applyChainingVerb(
+	verb: string,
+	rest: string,
+	cwd: string,
+	sessionDir?: string,
+): Promise<string | undefined> {
 	if (verb === "on") {
-		const { chains } = await discoverChains(cwd, getAgentDir());
+		const { chains } = await discoverChains(cwd, getAgentDir(), sessionDir);
 		if (chains.length === 0) return t("commands.collaboration.noChainsSetup");
 		cfgChainingAuto.set(settings, true);
 		const active = cfgChainingActive.get(settings);
@@ -179,7 +184,7 @@ async function applyChainingVerb(verb: string, rest: string, cwd: string): Promi
 			cfgChainingActive.set(settings, "");
 			return t("commands.collaboration.chainCleared");
 		}
-		const { chains } = await discoverChains(cwd, getAgentDir());
+		const { chains } = await discoverChains(cwd, getAgentDir(), sessionDir);
 		if (!chains.some(chain => chain.name === name)) {
 			return t("commands.collaboration.chainUnknown", {
 				name,
@@ -189,7 +194,7 @@ async function applyChainingVerb(verb: string, rest: string, cwd: string): Promi
 		cfgChainingActive.set(settings, name);
 		return t("commands.collaboration.activeChain", { name });
 	}
-	if (verb === "status") return formatChainingStatus(cwd);
+	if (verb === "status") return formatChainingStatus(cwd, sessionDir);
 	return undefined;
 }
 
@@ -203,7 +208,11 @@ function mixtureUsage() {
 
 async function chainArgumentValues(tail: string, runtime?: TuiSlashCommandRuntime) {
 	if (!runtime) return null;
-	const { chains } = await discoverChains(runtime.ctx.sessionManager.getCwd(), getAgentDir());
+	const { chains } = await discoverChains(
+		runtime.ctx.sessionManager.getCwd(),
+		getAgentDir(),
+		runtime.ctx.session.getSessionDefinitionsDir(),
+	);
 	return (
 		argumentValues(...chains.map(chain => chain.name))(tail)?.map(item => ({
 			...item,
@@ -538,7 +547,12 @@ export const BUILTIN_COLLABORATION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpe
 				await runtime.output(t("commands.collaboration.chainConfigureTui"));
 				return commandConsumed();
 			}
-			const message = await applyChainingVerb(verb || "status", rest, runtime.session.sessionManager.getCwd());
+			const message = await applyChainingVerb(
+				verb || "status",
+				rest,
+				runtime.sessionManager.getCwd(),
+				runtime.session.getSessionDefinitionsDir(),
+			);
 			return message === undefined
 				? usage(chainUsage(), runtime)
 				: (await runtime.output(message), commandConsumed());
@@ -550,7 +564,12 @@ export const BUILTIN_COLLABORATION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpe
 				runtime.ctx.showChainConfigure();
 				return;
 			}
-			const message = await applyChainingVerb(verb || "status", rest, runtime.ctx.sessionManager.getCwd());
+			const message = await applyChainingVerb(
+				verb || "status",
+				rest,
+				runtime.ctx.sessionManager.getCwd(),
+				runtime.ctx.session.getSessionDefinitionsDir(),
+			);
 			runtime.ctx.showStatus(message ?? chainUsage());
 			refreshStatusLine(runtime.ctx);
 		},

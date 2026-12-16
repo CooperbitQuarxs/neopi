@@ -1,7 +1,4 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
-import * as fs from "node:fs/promises";
-import * as os from "node:os";
-import * as path from "node:path";
 import type { ExtensionLiveStartOptions } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import {
@@ -9,7 +6,6 @@ import {
 	LiveSessionController,
 	type LiveSessionControllerOptions,
 } from "@oh-my-pi/pi-coding-agent/live/controller";
-import { emptyLivePersonaState, LivePersonaStore } from "@oh-my-pi/pi-coding-agent/live/personas";
 import type { LiveTransportOptions } from "@oh-my-pi/pi-coding-agent/live/transport";
 import { LiveCommandController } from "@oh-my-pi/pi-coding-agent/modes/controllers/live-command-controller";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
@@ -27,10 +23,10 @@ import {
 	cfgLiveSubmitKeyword,
 	cfgLiveSubmitSilenceMs,
 	cfgLivePersona,
+	cfgLivePersonaDefinitions,
 } from "@oh-my-pi/pi-coding-agent/live/settings";
 import { Container, type Component } from "@oh-my-pi/pi-tui/tui";
 import { TranscriptContainer } from "@oh-my-pi/pi-tui/chrome/transcript-container";
-import { __resetDirsFromEnvForTests } from "@oh-my-pi/pi-utils";
 import type { LiveClientMessage, LiveServerEvent } from "@oh-my-pi/pi-coding-agent/live/protocol";
 import { operatorInput } from "../../helpers/live-handoff";
 
@@ -231,8 +227,6 @@ describe("LiveCommandController", () => {
 	});
 
 	it("starts /live with the selected persona and uses the editable Codex profile only when selected", async () => {
-		const state = emptyLivePersonaState();
-		vi.spyOn(LivePersonaStore.prototype, "read").mockResolvedValue(state);
 		const h = createHandoffHarness();
 		h.ctx.handleLiveCommand = () => h.controller.handleCommand();
 		cfgLiveModel.set(h.ctx.settings, "regular-live-model");
@@ -245,8 +239,15 @@ describe("LiveCommandController", () => {
 			});
 			await h.controller.stop();
 
-			state.active = "Codex";
-			state.codex = { instructions: "Edited Codex system prompt.", model: "edited-live-model", voice: "breeze" };
+			h.ctx.settings.writeScopeValue(cfgLivePersona, "Codex", "project");
+			h.ctx.settings.writeScopeValue(
+				cfgLivePersonaDefinitions,
+				{
+					personas: {},
+					codex: { instructions: "Edited Codex system prompt.", model: "edited-live-model", voice: "breeze" },
+				},
+				"session",
+			);
 			await executeBuiltinSlashCommand("/live", { ctx: h.ctx });
 			expect(h.calls[1]).toEqual({
 				instructions: "Edited Codex system prompt.",
@@ -1115,21 +1116,16 @@ describe("LiveCommandController", () => {
 	});
 
 	it("notices each active custom persona without protocol lines once per process", async () => {
-		const previousDir = process.env.PI_CODING_AGENT_DIR;
-		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "live-protocol-notice-"));
-		process.env.PI_CODING_AGENT_DIR = dir;
-		__resetDirsFromEnvForTests();
-		const statePath = path.join(dir, "neopi-live-personas.json");
 		const h = createHarness();
 		try {
-			await Bun.write(
-				statePath,
-				JSON.stringify({
-					schemaVersion: 1,
+			h.ctx.settings.writeScopeValue(
+				cfgLivePersonaDefinitions,
+				{
 					personas: { alpha: { instructions: "No protocol yet." } },
-					active: "alpha",
-				}),
+				},
+				"project",
 			);
+			cfgLivePersona.set(h.ctx.settings, "alpha");
 			await h.controller.handleCommand();
 			expect(h.ctx.showStatus).toHaveBeenCalledWith(
 				'Live persona "alpha" lacks the client protocol lines; open /live configure → alpha → "Append client protocol lines".',
@@ -1139,10 +1135,12 @@ describe("LiveCommandController", () => {
 			expect(h.ctx.showStatus).toHaveBeenCalledTimes(1);
 			await h.controller.stop();
 
-			// Selection is the session's live.persona setting; the legacy `active` field only migrates once.
-			await Bun.write(
-				statePath,
-				JSON.stringify({ schemaVersion: 1, personas: { beta: { instructions: "Still missing." } } }),
+			h.ctx.settings.writeScopeValue(
+				cfgLivePersonaDefinitions,
+				{
+					personas: { beta: { instructions: "Still missing." } },
+				},
+				"session",
 			);
 			cfgLivePersona.set(h.ctx.settings, "beta");
 			await h.controller.handleCommand();
@@ -1153,43 +1151,30 @@ describe("LiveCommandController", () => {
 			await h.controller.stop();
 		} finally {
 			await h.controller.stop();
-			if (previousDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
-			else process.env.PI_CODING_AGENT_DIR = previousDir;
-			__resetDirsFromEnvForTests();
-			await fs.rm(dir, { recursive: true, force: true });
 		}
 	});
 
-	it("skips the protocol notice for present markers and unreadable persona state", async () => {
-		const previousDir = process.env.PI_CODING_AGENT_DIR;
-		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "live-protocol-present-"));
-		process.env.PI_CODING_AGENT_DIR = dir;
-		__resetDirsFromEnvForTests();
-		const statePath = path.join(dir, "neopi-live-personas.json");
+	it("skips the protocol notice for present markers and dangling selections", async () => {
 		const h = createHarness();
 		try {
-			await Bun.write(
-				statePath,
-				JSON.stringify({
-					schemaVersion: 1,
+			h.ctx.settings.writeScopeValue(
+				cfgLivePersonaDefinitions,
+				{
 					personas: { alpha: { instructions: "<client-protocol>present</client-protocol>" } },
-					active: "alpha",
-				}),
+				},
+				"project",
 			);
+			cfgLivePersona.set(h.ctx.settings, "alpha");
 			await h.controller.handleCommand();
 			expect(h.ctx.showStatus).not.toHaveBeenCalled();
 			await h.controller.stop();
-			await Bun.write(statePath, "{ corrupt");
+			h.ctx.settings.writeScopeValue(cfgLivePersonaDefinitions, undefined, "project");
 			await h.controller.handleCommand();
 			expect(h.controller.active).toBe(true);
 			expect(h.ctx.showStatus).not.toHaveBeenCalled();
 			await h.controller.stop();
 		} finally {
 			await h.controller.stop();
-			if (previousDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
-			else process.env.PI_CODING_AGENT_DIR = previousDir;
-			__resetDirsFromEnvForTests();
-			await fs.rm(dir, { recursive: true, force: true });
 		}
 	});
 

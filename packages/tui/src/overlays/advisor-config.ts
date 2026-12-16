@@ -31,6 +31,13 @@ import {
 	type TUI,
 	truncateToWidth,
 } from "../index";
+import {
+	COPY_SCOPE_KEY,
+	CopyScopePicker,
+	copyScopeLabel,
+	copyScopeHint,
+	scopeCopyName,
+} from "../components/copy-to-scope";
 import { getSelectListTheme, theme } from "../theme";
 import { sanitizeDisplayWarnings, shortenPath } from "../render/render-utils";
 import { sanitizeDisplayLine } from "./extensions/display-text";
@@ -81,6 +88,8 @@ export interface AdvisorConfig {
 	id?: string;
 	/** Discovery metadata, never serialized as part of an advisor entry. */
 	sourceScope?: AdvisorConfigScope;
+	/** Runtime-only: parked copies must not undo an all-files-off gate. */
+	suppressImplicitDefault?: boolean;
 	name: string;
 	/** Model selector with an optional `:level` thinking suffix, resolved like any other model override. */
 	model?: string;
@@ -91,6 +100,8 @@ export interface AdvisorConfig {
 	systemPrompt?: string;
 	/** Defaults to true; false retains the advisor in the roster and status displays without building its runtime. */
 	enabled?: boolean;
+	/** A disabled cross-scope copy does not replace an implicit default until first enabled. */
+	parkedCopy?: boolean;
 	/** Include the primary assistant's reasoning in this advisor's updates; defaults to true. */
 	includeThinking?: boolean;
 	/** Maximum non-blocker notes per advisor prompt update (default 4); blockers are exempt. */
@@ -104,6 +115,11 @@ export interface AdvisorConfig {
 
 /** The exact storage layer of an advisor roster. */
 export type AdvisorConfigScope = "project" | "project-omp" | "user" | "session";
+
+export function fileViewScope(scope: AdvisorConfigScope) {
+	if (scope === "user") return "global";
+	return scope === "project-omp" ? "project" : scope;
+}
 
 /** Editable raw contents of one `WATCHDOG.yml`, without cross-level merging or `@import` expansion, for exact round trips. */
 export interface WatchdogConfigDoc {
@@ -169,7 +185,7 @@ export interface AdvisorConfigCallbacks {
 	/** Copy the complete configured prompt using the host clipboard helper. */
 	copyPrompt?: (prompt: string) => void | Promise<void>;
 	/** Persist an independent copy into another exact source file. */
-	copyAdvisor?: (advisor: AdvisorConfig, targetPath: string) => Promise<void>;
+	copyAdvisor?: (advisor: AdvisorConfig, targetPath: string) => Promise<() => void>;
 	/** Sources available to copy and generation pickers, including absent scope files. */
 	getSources?: () => Promise<readonly { path: string; scope: AdvisorConfigScope; doc: WatchdogConfigDoc }[]>;
 	/** `authorTarget` is the route the author panel chose; the host resolves it to a model. */
@@ -223,10 +239,12 @@ export function cloneAdvisorConfig(advisor: AdvisorConfig, existing: readonly Ad
 	const copy = structuredClone(advisor);
 	copy.id = crypto.randomUUID();
 	delete copy.sourceScope;
-	const base = `${copy.name} (copy)`;
-	const slugs = new Set(existing.map(entry => slugifyAdvisorName(entry.name)));
-	copy.name = base;
-	for (let suffix = 2; slugs.has(slugifyAdvisorName(copy.name)); suffix++) copy.name = `${base} ${suffix}`;
+	delete copy.suppressImplicitDefault;
+	copy.name = scopeCopyName(
+		copy.name,
+		existing.map(entry => entry.name),
+		slugifyAdvisorName,
+	);
 	return copy;
 }
 
@@ -422,14 +440,14 @@ function screenHints(screen: Screen): (NativeHint | undefined)[] {
 			return [
 				actionHint(["tui.select.up", "tui.select.down"], t("overlaysModel.advisorConfig.moveHint")),
 				actionHint("tui.select.confirm", t("overlaysModel.advisorConfig.selectHint")),
-				{ keys: ["c"], label: t("overlaysModel.advisorConfig.cloneHint") },
+				{ keys: [COPY_SCOPE_KEY], label: copyScopeLabel() },
 				{ keys: ["delete"], label: t("overlaysModel.advisorConfig.deleteHint") },
 				actionHint("tui.select.cancel", t("overlaysModel.advisorConfig.closeHint")),
 			];
 		case "detail":
 			return [
 				actionHint("tui.select.confirm", t("overlaysModel.advisorConfig.editFieldHint")),
-				{ keys: ["c"], label: t("overlaysModel.advisorConfig.cloneHint") },
+				{ keys: [COPY_SCOPE_KEY], label: copyScopeLabel() },
 				{ keys: ["delete"], label: t("overlaysModel.advisorConfig.deleteHint") },
 				actionHint("tui.select.cancel", t("overlaysModel.advisorConfig.backHint")),
 			];
@@ -1449,11 +1467,13 @@ export class AdvisorConfigOverlayComponent implements Component {
 			const value = active instanceof SelectList ? active.getSelectedItem()?.value : undefined;
 			const match = this.#screen === "list" && value ? /^advisor:(\d+)$/.exec(value) : undefined;
 			const index = this.#screen === "detail" ? this.#detailIndex : match ? Number(match[1]) : -1;
-			if (matchesKey(data, "c") || matchesKey(data, "delete")) {
+			if (matchesKey(data, COPY_SCOPE_KEY) || matchesKey(data, "delete")) {
 				this.#keys.reset();
 				if (index >= 0) {
-					if (matchesKey(data, "c")) this.#cloneAdvisor(index);
-					else this.#showDeleteConfirmation(index);
+					if (matchesKey(data, COPY_SCOPE_KEY)) {
+						if (this.#cb.copyAdvisor) this.#onDetailSelect(index, "copy");
+						else this.#cloneAdvisor(index);
+					} else this.#showDeleteConfirmation(index);
 				}
 				return;
 			}
@@ -1896,6 +1916,7 @@ export class AdvisorConfigOverlayComponent implements Component {
 					return;
 				}
 				advisor.enabled = advisor.enabled === false ? undefined : false;
+				delete advisor.parkedCopy;
 				this.#dirty = true;
 				this.#showList(value);
 				return;
@@ -1916,6 +1937,7 @@ export class AdvisorConfigOverlayComponent implements Component {
 			"list",
 			list,
 			t("overlaysModel.advisorConfig.rosterFooter", {
+				copy: copyScopeLabel(),
 				move: editorKeys("tui.select.up", "tui.select.down"),
 				confirm: editorKey("tui.select.confirm"),
 				cancel: editorKey("tui.select.cancel"),
@@ -2127,6 +2149,7 @@ export class AdvisorConfigOverlayComponent implements Component {
 			"detail",
 			list,
 			t("overlaysModel.advisorConfig.detailsFooter", {
+				copy: copyScopeLabel(),
 				name: advisor.name,
 				confirm: editorKey("tui.select.confirm"),
 				cancel: editorKey("tui.select.cancel"),
@@ -2216,6 +2239,7 @@ export class AdvisorConfigOverlayComponent implements Component {
 			case "toggleEnabled": {
 				const a = this.#doc.advisors[index];
 				a.enabled = a.enabled === false ? undefined : false;
+				delete a.parkedCopy;
 				this.#dirty = true;
 				this.#showDetail(index);
 				return;
@@ -2262,44 +2286,41 @@ export class AdvisorConfigOverlayComponent implements Component {
 	}
 
 	async #showCopyTargets(index: number): Promise<void> {
+		const copy = this.#cb.copyAdvisor;
+		if (!copy || this.#pendingOperations) return;
+		if (this.#dirty) {
+			this.#cb.notify(t("overlaysModel.advisorConfig.unsavedChanges"));
+			return;
+		}
 		const revision = this.#viewRevision;
+		const fromList = this.#screen === "list";
 		const sources = await this.#cb.getSources?.();
-		if (!sources || revision !== this.#viewRevision) return;
-		const items: SelectItem[] = sources
-			.filter(source => source.path !== this.#deps.filePath)
-			.map(source => ({
-				value: source.path,
-				label: source.scope,
-				description: shortenPath(source.path),
-			}));
-		const list = new SelectList(items, Math.max(1, items.length), getSelectListTheme(), { search: "always" });
-		list.onSelect = item => {
-			const copy = this.#cb.copyAdvisor;
-			if (!copy || this.#pendingOperations > 0) return;
-			const copyRevision = this.#viewRevision;
-			const advisor = this.#doc.advisors[index];
-			this.#pendingOperations++;
-			void copy(advisor, item.value)
-				.then(
-					() => {
-						this.#pendingApply = true;
-						this.#cb.notify(
-							t("overlaysModel.advisorConfig.copiedAdvisor", {
-								name: advisor.name,
-								file: shortenPath(item.value),
-							}),
-						);
-						if (copyRevision === this.#viewRevision) this.#showDetail(index);
-					},
-					error => this.#cb.notify(t("overlaysModel.advisorConfig.copyAdvisorError", { error: String(error) })),
-				)
-				.finally(() => {
+		if (!sources || revision !== this.#viewRevision || this.#dirty) return;
+		const targets = sources
+			.filter(
+				source => source.path !== this.#deps.filePath && fileViewScope(source.scope) !== fileViewScope(this.#scope),
+			)
+			.map(source => ({ value: source.path, label: source.scope, description: shortenPath(source.path) }));
+		const list = new CopyScopePicker<() => void>({
+			targets,
+			save: async target => {
+				this.#pendingOperations++;
+				const current = this.#viewRevision;
+				try {
+					const rename = await copy(this.#doc.advisors[index], target);
+					return () => {
+						if (current === this.#viewRevision) rename();
+					};
+				} finally {
 					this.#pendingOperations--;
-					this.#cb.requestRender();
-				});
-		};
-		list.onCancel = () => this.#showDetail(index);
-		this.#setScreen("copy-target", list, t("overlaysModel.advisorConfig.copyHint"));
+				}
+			},
+			rename: open => open(),
+			cancel: () => (fromList ? this.#showList(`advisor:${index}`) : this.#showDetail(index)),
+			error: error => this.#cb.notify(t("overlaysModel.advisorConfig.copyAdvisorError", { error: String(error) })),
+			requestRender: this.#cb.requestRender,
+		});
+		this.#setScreen("copy-target", list, copyScopeHint());
 	}
 
 	/** Mounts the shared author panel; references are this file's draft plus every other source's advisors. */
@@ -2367,12 +2388,25 @@ export class AdvisorConfigOverlayComponent implements Component {
 		this.#showDetail(this.#doc.advisors.length - 1);
 	}
 
+	renameCopy(index: number): void {
+		this.#showNameEditor(index);
+	}
+
 	#showNameEditor(index: number): void {
 		this.#detailIndex = index;
 		const input = new Input();
 		input.setValue(this.#doc.advisors[index].name);
 		input.onSubmit = value => {
 			const name = value.trim();
+			if (
+				name &&
+				this.#doc.advisors.some(
+					(other, i) => i !== index && slugifyAdvisorName(other.name) === slugifyAdvisorName(name),
+				)
+			) {
+				this.#cb.notify(t("overlaysModel.advisorConfig.duplicateAdvisor"));
+				return;
+			}
 			if (name) {
 				this.#doc.advisors[index].name = name;
 				this.#dirty = true;

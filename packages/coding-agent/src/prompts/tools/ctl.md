@@ -1,4 +1,5 @@
 Inspect or control a running npi session without shelling out to `npi ctl`.
+`dispatched` acknowledges submission only. `completed` means the control command returned successfully, not that queued work finished. `failed` carries the error.
 
 Omit `target` or pass `"self"` for the calling session. For another session, use `list` to find an instance id, or pass its id prefix, session id, tmux pane (`%3`), or title.
 
