@@ -3067,6 +3067,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			getModelString: () => (hasExplicitModel && model ? formatModelStringWithRouting(model) : undefined),
 			getActiveModelString,
 			getActiveModel: () => agent?.state.model ?? model,
+			getContextTokens: () => session?.getContextUsage()?.tokens,
 			getActiveEffort: () => ({
 				level: session ? session.configuredThinkingLevel() : thinkingLevel,
 				origin: session?.effortOrigin ?? thinkingOrigin,
