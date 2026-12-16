@@ -1,5 +1,5 @@
 /**
- * Child process for the hint single-flight test: creates its ready file, waits
+ * Child process for the hint single-flight test: reports ready on stdout, waits
  * for one stdin line (the parent's start barrier), then condenses the same six
  * hints as its sibling under a daemon mutex, appending one line per model
  * request to the calls file. Exits 0 once every hint settled.
@@ -9,7 +9,7 @@ import { closeDaemonClient } from "../../src/daemon/client";
 import { daemonMutex } from "../../src/daemon/modules/mutex";
 import { RoutingHintCatalog, SkillDescriptionStore } from "../../src/extensibility/skill-descriptions";
 
-const [storePath, callsPath, readyPath] = process.argv.slice(2);
+const [storePath, callsPath] = process.argv.slice(2);
 const store = SkillDescriptionStore.open(storePath);
 const catalog = new RoutingHintCatalog({
 	store,
@@ -25,7 +25,7 @@ const catalog = new RoutingHintCatalog({
 	lock: job => daemonMutex("single-flight-test").lock(job),
 });
 
-fs.writeFileSync(readyPath, "");
+process.stdout.write("ready\n");
 for await (const _line of console) break;
 catalog.hints(
 	Array.from({ length: 6 }, (_, index) => ({
