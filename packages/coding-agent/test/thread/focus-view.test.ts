@@ -478,13 +478,25 @@ describe("focused view of a worker-homed agent session", () => {
 		expect(buildRpcSessionState(first, { includeDump: false }).dictationEnabled).toBe(false);
 		expect(buildRpcSessionState(second, { includeDump: false }).dictationEnabled).toBe(true);
 
+		// Streaming text and active time arrive on separate frames. Track the last
+		// worker publication rather than treating "Hel" as a view-flush barrier.
+		let flushed = 0;
+		const applyViewPatch = first.applyViewPatch.bind(first);
+		const observer = vi.spyOn(first, "applyViewPatch").mockImplementation(patch => {
+			flushed = patch.activeTimeMs ?? flushed;
+			applyViewPatch(patch);
+		});
+		cleanups.push(() => observer.mockRestore());
+
 		const running = probe.prompt("W1", "[hold] native active time");
 		try {
 			await waitFor(() => textOf(first.agent.state.streamMessage) === "Hel");
-			const flushed = first.getActiveTimeMs();
-			await Bun.sleep(30);
+			const atFirstText = flushed;
+			// A view flush after the first text is legitimate even while the reply is held.
+			await waitFor(async () => (await probe.report("W1")).activeTimeMs > atFirstText);
+			await first.sessionManager.flush();
+			await waitFor(async () => (await probe.report("W1")).activeTimeMs > flushed);
 			expect(first.getActiveTimeMs()).toBe(flushed);
-			expect((await probe.report("W1")).activeTimeMs).toBeGreaterThan(flushed);
 			expect(second.getActiveTimeMs()).toBe(0);
 		} finally {
 			await probe.release();
