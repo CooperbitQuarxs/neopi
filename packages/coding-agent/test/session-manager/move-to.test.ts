@@ -801,6 +801,42 @@ describe("SessionManager.moveTo", () => {
 		}
 	});
 
+	it.each(["idle", "queued behind a move"] as const)(
+		"#1066 rejects a new session on a child sealed by an unrecoverable relocation refusal (%s)",
+		async timing => {
+			const registry = new AgentRegistry();
+			const child = SessionManager.create(cwdA);
+			child.setAgentRegistry(registry, "Child");
+			try {
+				await child.ensureOnDisk();
+				const source = child.getSessionFile()!;
+				const destination = path.join(cwdB, path.basename(source));
+				fs.mkdirSync(cwdB, { recursive: true });
+				await Bun.write(destination, '{"type":"session","id":"foreign"}\n');
+				fs.unlinkSync(source);
+				let pending: Promise<string | undefined> | undefined;
+				if (timing === "queued behind a move") {
+					const finish = await registry.beginTranscriptMove(source);
+					pending = child.newSession();
+					expect(await child.relocateTranscript(source, destination)).toBe(false);
+					finish();
+				} else {
+					expect(await child.relocateTranscript(source, destination)).toBe(false);
+					pending = child.newSession();
+				}
+
+				await expect(pending).rejects.toThrow("sealed session manager");
+				expect(child.getSessionFile()).toBe(source);
+				child.appendMessage(makeAssistantMessage());
+				await child.flush().catch(() => {});
+				expect(fs.existsSync(source)).toBe(false);
+				expect(getHeader(await loadEntriesFromFile(destination))?.id).toBe("foreign");
+			} finally {
+				await child.close().catch(() => {});
+			}
+		},
+	);
+
 	const persistentGates = process.platform !== "linux" && process.platform !== "win32";
 
 	it.each(["intact", "foreign", "symlink"] as const)(
