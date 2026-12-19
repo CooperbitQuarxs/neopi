@@ -590,13 +590,17 @@ describe("Composer prepaint", () => {
 			});
 			mode.showSettingsSelector();
 			const settingsMenu = await withTimeout(opened.promise, 2000, "/settings did not open");
-			settingsMenu.render(120);
-			const initial = settingsMenu.navigationSnapshot();
+			const renderedNavigation = () => {
+				// Selection changes defer viewport reveal until the next frame.
+				settingsMenu.render(120);
+				return settingsMenu.navigationSnapshot();
+			};
+			const initial = renderedNavigation();
 			terminal.sendInput("\x04");
 			expect(mode.ui.getFocused()).toBe(settingsMenu);
-			expect(settingsMenu.navigationSnapshot()).not.toEqual(initial);
+			expect(renderedNavigation()).not.toEqual(initial);
 			terminal.sendInput("\x15");
-			expect(settingsMenu.navigationSnapshot()).toEqual(initial);
+			expect(renderedNavigation()).toEqual(initial);
 
 			terminal.sendInput("\x1b");
 			expect(mode.ui.getFocused()).toBe(mode.editor);
