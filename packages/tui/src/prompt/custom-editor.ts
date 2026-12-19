@@ -924,6 +924,19 @@ export class CustomEditor extends Editor {
 		) {
 			return cached.chips;
 		}
+		if (this.pendingImages.length === 0 && this.pendingTexts.length === 0) {
+			this.#composerChipsCache = {
+				textRevision: this.textRevision,
+				images: this.pendingImages,
+				imageCount: 0,
+				imageLinks: this.pendingImageLinks,
+				imageLinkCount: this.pendingImageLinks.length,
+				texts: this.pendingTexts,
+				textCount: 0,
+				chips: [],
+			};
+			return this.#composerChipsCache.chips;
+		}
 		const recorded = new Map<string, ChipKind>();
 		if (this.pendingImages.length > 0) {
 			for (const [label, expansion] of this.atoms) {
@@ -1989,6 +2002,22 @@ export class CustomEditor extends Editor {
 	/** The fork's Space-hold gesture is handled inside {@link handleInput}; nothing is pre-claimed. */
 	capturesInput(_data: string): boolean {
 		return false;
+	}
+
+	/**
+	 * The interrupt key, and an Escape that reaches {@link onEscape} (whose host opens its view on a
+	 * double press), may be half of a double press. Escape owned by autocomplete or Vim state is not.
+	 */
+	readsDoublePress(data: string): boolean {
+		const parsed = parseKey(data);
+		const canonical = parsed !== undefined ? canonicalKeyId(parsed) : undefined;
+		if (this.#matchesAction(canonical, "app.interrupt")) return true;
+		return (
+			this.#matchesAction(canonical, "app.navigation.dismiss") &&
+			this.onEscape !== undefined &&
+			!this.isShowingAutocomplete() &&
+			!this.vimConsumesEscape()
+		);
 	}
 
 	/** The fork-owned xAI shortcut bypasses normal input locks and focused modal bindings.

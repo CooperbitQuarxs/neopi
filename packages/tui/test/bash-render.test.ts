@@ -53,6 +53,34 @@ describe("bashToolRenderer", () => {
 		expect(rendered).toContain('echo "$DEBUG"');
 	});
 
+	it("rebuilds the env prefix over a command highlighted by an earlier rebuild", () => {
+		// ToolExecutionComponent rebuilds renderers over one persistent options object.
+		const options = { expanded: false, isPartial: true };
+		const first = sanitizeText(
+			bashToolRenderer
+				.renderCall({ command: "echo $MODE", env: { MODE: "one" } }, options, uiTheme)
+				.render(120)
+				.join("\n"),
+		);
+		expect(first).toContain('MODE="one"');
+		const rebuilt = sanitizeText(
+			bashToolRenderer
+				.renderCall({ command: "echo $MODE", env: { MODE: "two" } }, options, uiTheme)
+				.render(120)
+				.join("\n"),
+		);
+		expect(rebuilt).toContain('MODE="two"');
+		expect(rebuilt).not.toContain('MODE="one"');
+		const settled = bashToolRenderer
+			.renderResult({ content: [{ type: "text", text: "two" }] }, options, uiTheme, {
+				command: "echo $MODE",
+				env: { MODE: "three" },
+			})
+			.render(120)
+			.join("\n");
+		expect(sanitizeText(settled)).toContain('MODE="three"');
+	});
+
 	it("shows partial env assignments while tool args are still streaming", async () => {
 		const component = bashToolRenderer.renderCall(
 			{

@@ -1,7 +1,7 @@
 import { t } from "@oh-my-pi/pi-utils/i18n";
 import type { Component } from "../tui";
 import { getProjectDir, jsonContainerEnd, sanitizeText, spillUrl } from "@oh-my-pi/pi-utils";
-import { highlightCode, type Theme } from "../theme/theme";
+import { getThemeEpoch, highlightCode, type Theme } from "../theme/theme";
 import { renderStatusLine } from "../render/status-line";
 import { framedToolCard, type ToolCardSnapshot } from "../render/tool-card";
 import { formatOutputPaneLines } from "../render/output-pane";
@@ -296,9 +296,14 @@ export function getBashEnvForDisplay(args: BashRenderArgs): Record<string, unkno
  * `theme.fg("dim", ...)` form render only the first line as dim.
  */
 export function formatBashCommandLines(args: BashRenderArgs, uiTheme: Theme): string[] {
-	const command = replaceTabs(sanitizeText(args.command || "…"));
-	const prefix = bashCommandPrefix(args, uiTheme);
-	const highlightedLines = highlightCode(command, "bash");
+	return prefixBashCommandLines(bashCommandPrefix(args, uiTheme), highlightCode(bashDisplayCommand(args), "bash"));
+}
+
+function bashDisplayCommand(args: BashRenderArgs): string {
+	return replaceTabs(sanitizeText(args.command || "…"));
+}
+
+function prefixBashCommandLines(prefix: string, highlightedLines: readonly string[]): string[] {
 	if (highlightedLines.length === 0) return [prefix.trimEnd()];
 	return highlightedLines.map((line, i) => (i === 0 ? `${prefix}${line}` : line));
 }
@@ -516,17 +521,54 @@ function executedScriptArgs(args: BashRenderArgs, details: BashToolDetails | und
 	return details?.cwd === undefined ? args : { ...args, cwd: details.cwd, cdSeparator: details.cdSeparator };
 }
 
+const bashHighlightCacheKey = Symbol("bashHighlightCache");
+
+/**
+ * Highlighted command rows kept on the tool component's persistent render
+ * options: `ToolExecutionComponent` rebuilds its renderers on every streamed
+ * args/result update and spinner frame, and re-highlighting an unchanged
+ * command each time is the expensive part. Only the highlighting is shared;
+ * each renderer still builds its own dim prefix, which also depends on cwd
+ * and on parsed or streamed env.
+ */
+interface BashHighlightCacheEntry {
+	command: string;
+	themeEpoch: number;
+	lines: readonly string[];
+}
+
+interface BashHighlightCacheCarrier {
+	[bashHighlightCacheKey]?: BashHighlightCacheEntry;
+}
+
+/** Command rows for one renderer: the current prefix over the shared highlighted command. */
+function cachedBashCommandLines(options: RenderResultOptions, renderArgs: BashRenderArgs, uiTheme: Theme): string[] {
+	const carrier = options as BashHighlightCacheCarrier;
+	const command = bashDisplayCommand(renderArgs);
+	const themeEpoch = getThemeEpoch();
+	let entry = carrier[bashHighlightCacheKey];
+	if (entry === undefined || entry.command !== command || entry.themeEpoch !== themeEpoch) {
+		entry = { command, themeEpoch, lines: highlightCode(command, "bash") };
+		carrier[bashHighlightCacheKey] = entry;
+	}
+	return prefixBashCommandLines(bashCommandPrefix(renderArgs, uiTheme), entry.lines);
+}
+
 /** Builds a shell transcript renderer with caller-supplied command labels. */
 export function createShellRenderer<TArgs>(config: ShellRendererConfig<TArgs>) {
 	return {
 		renderCall(args: TArgs, options: RenderResultOptions, uiTheme: Theme): Component {
 			const renderArgs = toBashRenderArgs(args, config);
-			// Highlighting the whole (possibly still-streaming) command is the
-			// expensive part: defer it to the first paint, once per component,
-			// so a rebuild that is replaced before painting never pays for it.
+			// Defer command rows to the first paint, once per component, so a
+			// rebuild replaced before painting never pays for them; the
+			// highlighting itself is shared across rebuilds through `options`.
 			let cmdLines: string[] | undefined;
-			const dropCommandCache = () => {
+			const dropCommandLines = () => {
 				cmdLines = undefined;
+			};
+			const releaseCommandLines = () => {
+				cmdLines = undefined;
+				delete (options as BashHighlightCacheCarrier)[bashHighlightCacheKey];
 			};
 			return framedToolCard(
 				uiTheme,
@@ -534,7 +576,7 @@ export function createShellRenderer<TArgs>(config: ShellRendererConfig<TArgs>) {
 					const presentation = options.shellPresentation;
 					const commandLines = presentation
 						? visualCommandLines(presentation, renderArgs, undefined, uiTheme, contentWidth)
-						: (cmdLines ??= formatBashCommandLines(renderArgs, uiTheme));
+						: (cmdLines ??= cachedBashCommandLines(options, renderArgs, uiTheme));
 					const header =
 						config.showHeader === false
 							? undefined
@@ -562,7 +604,7 @@ export function createShellRenderer<TArgs>(config: ShellRendererConfig<TArgs>) {
 						sections: [{ content: capPreviewLines(commandLines, uiTheme, { expanded: options.expanded }) }],
 					};
 				},
-				{ onInvalidate: dropCommandCache, onReleaseRenderCaches: dropCommandCache },
+				{ onInvalidate: dropCommandLines, onReleaseRenderCaches: releaseCommandLines },
 			);
 		},
 
@@ -721,6 +763,7 @@ export function createShellRenderer<TArgs>(config: ShellRendererConfig<TArgs>) {
 							visual: true,
 							width: contentWidth,
 							styleLine: line => uiTheme.fg("toolOutput", replaceTabs(line)),
+							balancedPlainStyle: true,
 							uncapSixel: true,
 						},
 						uiTheme,
@@ -746,7 +789,7 @@ export function createShellRenderer<TArgs>(config: ShellRendererConfig<TArgs>) {
 									presentation
 										? visualCommandLines(presentation, renderArgs, scriptDetails, uiTheme, contentWidth)
 										: args
-											? (cmdLines ??= formatBashCommandLines(renderArgs, uiTheme))
+											? (cmdLines ??= cachedBashCommandLines(options, renderArgs, uiTheme))
 											: [],
 									uiTheme,
 									{ expanded },
@@ -768,7 +811,13 @@ export function createShellRenderer<TArgs>(config: ShellRendererConfig<TArgs>) {
 					cachedSnapshot = snapshot;
 					return snapshot;
 				},
-				{ onInvalidate: dropSnapshot, onReleaseRenderCaches: dropSnapshot },
+				{
+					onInvalidate: dropSnapshot,
+					onReleaseRenderCaches: () => {
+						dropSnapshot();
+						delete (options as BashHighlightCacheCarrier)[bashHighlightCacheKey];
+					},
+				},
 			);
 		},
 		describeCall(args: TArgs, options: RenderResultOptions): NativeToolView {
