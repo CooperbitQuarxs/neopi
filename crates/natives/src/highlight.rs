@@ -13,8 +13,6 @@ use std::{
 
 use napi::{JsString, Result};
 use napi_derive::napi;
-use omp_shell::rayon_global_pool_available;
-use rayon::prelude::*;
 use syntect::parsing::{ParseState, Scope, ScopeStack, SyntaxReference, SyntaxSet};
 
 use crate::{
@@ -607,7 +605,11 @@ const x = 1;
 ];
 
 /// Warm syntax grammars, scope matchers, and the regexes of commonly
-/// highlighted languages on the native worker pool.
+/// highlighted languages on one libuv blocking worker.
+///
+/// The snippets run sequentially on purpose: fanning them out with `par_iter`
+/// made this post-paint warmup the first Rayon user on a resumed session,
+/// spawning one global-pool thread per core for a handful of snippets.
 #[napi]
 pub fn warm_highlighter() -> task::Promise<()> {
 	task::blocking("highlight.warm", (), move |_| {
@@ -624,11 +626,7 @@ pub fn warm_highlighter() -> task::Promise<()> {
 				}
 			}
 		};
-		if rayon_global_pool_available() {
-			WARM_SNIPPETS.par_iter().for_each(warm);
-		} else {
-			WARM_SNIPPETS.iter().for_each(warm);
-		}
+		WARM_SNIPPETS.iter().for_each(warm);
 		Ok(())
 	})
 }

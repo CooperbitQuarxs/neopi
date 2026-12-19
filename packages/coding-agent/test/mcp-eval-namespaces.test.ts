@@ -77,11 +77,13 @@ describe("MCPEvalNamespaceCatalog", () => {
 		try {
 			const requests: string[] = [];
 			const compress = {
-				modelKey: () => "test/fast",
-				compress: async (_name: string, _description: string, request: string) => {
-					requests.push(request);
-					return "GitHub issues and pull requests";
-				},
+				select: () => ({
+					key: "test/fast",
+					compress: async (_name: string, _description: string, request: string) => {
+						requests.push(request);
+						return "GitHub issues and pull requests";
+					},
+				}),
 			};
 			const tools = [mcpTool("github", "search_issues", "Search issues by query.")];
 			const first = new MCPEvalNamespaceCatalog({ store, compress });
@@ -110,7 +112,9 @@ describe("MCPEvalNamespaceCatalog", () => {
 		try {
 			const catalog = new MCPEvalNamespaceCatalog({
 				store,
-				compress: { modelKey: () => "test/fast", compress: async () => "Fetch web pages by URL" },
+				compress: {
+					select: () => ({ key: "test/fast", compress: async () => "Fetch web pages by URL" }),
+				},
 			});
 			expect(catalog.preludes([mcpTool("fetch", "get")], new Set())[0].name).toBe("fetch_mcp");
 			await catalog.waitForPending();

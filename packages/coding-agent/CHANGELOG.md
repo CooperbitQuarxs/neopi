@@ -461,6 +461,7 @@
 - Use `npi update` for the fork's PR-based update workflow and `npi flash` for portable builds.
 - The Dictation model role supports xAI alongside the independent Ctrl+Space whole-recording path.
 - Advisor concerns now arrive between tool batches without cancelling running tools, blockers interrupt immediately, and nits appear only after the full primary turn ends.
+- Startup does fewer repeated checks when discovering skills and language servers. Background hint generation avoids repainting progress rows before they appear ([#1091](https://github.com/PsychedelicShayna/neopi/pull/1091), [#1095](https://github.com/PsychedelicShayna/neopi/pull/1095)).
 - Merged upstream 18.10.3. Upstream's new `task.structured` setting defaults on here, so task subagents keep accepting `outputSchema`/`schemaMode` and returning results through `yield` as before; set it off for upstream's plain-text subagent results.
 
 ### Removed
