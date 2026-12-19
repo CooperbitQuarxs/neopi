@@ -4,6 +4,7 @@ import { getLocale, setLocale } from "@oh-my-pi/pi-utils/i18n";
 import { SettingsList, type SettingsListTheme } from "@oh-my-pi/pi-tui/components/settings-list";
 import { KeybindingsManager, setKeybindings, TUI_KEYBINDINGS } from "@oh-my-pi/pi-tui/keybindings";
 import { TextFormField } from "@oh-my-pi/pi-tui/components/form";
+import { getHangulCompatibilityJamoWidth, setHangulCompatibilityJamoWidth } from "@oh-my-pi/pi-tui/utils";
 
 const testTheme: SettingsListTheme = {
 	label: (text: string) => text,
@@ -20,6 +21,35 @@ describe("SettingsList", () => {
 
 	afterEach(() => {
 		setKeybindings(new KeybindingsManager(TUI_KEYBINDINGS));
+	});
+
+	it("realigns values after a glyph width change without replacing the settings", () => {
+		const previous = getHangulCompatibilityJamoWidth();
+		try {
+			setHangulCompatibilityJamoWidth(1);
+			const list = new SettingsList(
+				[
+					{ id: "a", label: "\u3131\u314f", currentValue: "first" },
+					{ id: "b", label: "B", currentValue: "second" },
+				],
+				5,
+				testTheme,
+				() => {},
+				() => {},
+			);
+			const narrow = list
+				.render(60)
+				.find(line => line.includes("second"))!
+				.indexOf("second");
+			setHangulCompatibilityJamoWidth(2);
+			const wide = list
+				.render(60)
+				.find(line => line.includes("second"))!
+				.indexOf("second");
+			expect(wide).toBe(narrow + 2);
+		} finally {
+			setHangulCompatibilityJamoWidth(previous);
+		}
 	});
 
 	it("switches unmatched-search feedback in terminal and native views without changing the query", () => {

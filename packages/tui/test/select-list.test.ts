@@ -5,7 +5,7 @@ import { SelectList, type SelectListTheme } from "@oh-my-pi/pi-tui/components/se
 import { MenuKeyReader } from "@oh-my-pi/pi-tui/components/menu-navigation";
 import { KeybindingsManager, setKeybindings, TUI_KEYBINDINGS } from "@oh-my-pi/pi-tui/keybindings";
 import type { SgrMouseEvent } from "@oh-my-pi/pi-tui/mouse";
-import { visibleWidth } from "@oh-my-pi/pi-tui/utils";
+import { getHangulCompatibilityJamoWidth, setHangulCompatibilityJamoWidth, visibleWidth } from "@oh-my-pi/pi-tui/utils";
 import { SelectListSheet } from "@oh-my-pi/pi-tui/native/picker";
 
 const nativeContext = {
@@ -71,6 +71,64 @@ describe("SelectList", () => {
 
 	afterEach(() => {
 		setKeybindings(new KeybindingsManager(TUI_KEYBINDINGS));
+	});
+
+	it("shows the selected row after a controlled list reuses its array", () => {
+		const items = [{ value: "a", label: "Alpha" }];
+		const list = new SelectList(items, 8, testTheme);
+		list.render(60);
+		items.push({ value: "b", label: "Bravo" });
+		list.setItems(items);
+		list.setSelectedValue("b");
+		expect(list.render(60).join("\n")).toContain("Bravo");
+		expect(list.getSelectedItem()?.value).toBe("b");
+	});
+
+	it("remeasures primary and icon columns when the terminal's glyph widths change", () => {
+		const previous = getHangulCompatibilityJamoWidth();
+		try {
+			setHangulCompatibilityJamoWidth(1);
+			const list = new SelectList(
+				[
+					{ value: "a", label: "\u3131\u314f", icon: "\u3131", description: "first" },
+					{ value: "b", label: "B", description: "second" },
+				],
+				4,
+				testTheme,
+				{ minPrimaryColumnWidth: 1, maxPrimaryColumnWidth: 20 },
+			);
+			const narrow = visibleIndexOf(list.render(80)[1]!, "second");
+			setHangulCompatibilityJamoWidth(2);
+			const wide = list.render(80);
+			expect(visibleIndexOf(wide[0]!, "first")).toBe(narrow + 3);
+			expect(visibleIndexOf(wide[1]!, "second")).toBe(narrow + 3);
+		} finally {
+			setHangulCompatibilityJamoWidth(previous);
+		}
+	});
+
+	it("reveals the selected row when only description wrapping changes with the width profile", () => {
+		const previous = getHangulCompatibilityJamoWidth();
+		try {
+			setHangulCompatibilityJamoWidth(1);
+			const list = new SelectList(
+				[
+					{ value: "a", label: "First", description: "\u3131 ".repeat(10) },
+					{ value: "b", label: "Second" },
+				],
+				2,
+				testTheme,
+				{ wrapDescription: true },
+			);
+			expect(list.render(60).join("\n")).not.toContain("█");
+			setHangulCompatibilityJamoWidth(2);
+			list.setSelectedValue("b");
+			const rendered = list.render(60).join("\n");
+			expect(rendered).toContain("Second");
+			expect(rendered).toContain("█");
+		} finally {
+			setHangulCompatibilityJamoWidth(previous);
+		}
 	});
 
 	it("localizes search feedback without changing selectable values", () => {

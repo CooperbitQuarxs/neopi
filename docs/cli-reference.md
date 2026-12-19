@@ -153,7 +153,7 @@ See [providers](./providers.md) and [models](./models.md) for model resolution.
 | `--wait-async` | Print mode: wait for background jobs and react to each result in the same session (`async.printWake`). |
 | `--motion <mode>` | Animation preset: `full` (default), `reduced` (250 ms spinners, no shimmer or blink/fade), or `none` (static spinners and title). Streaming text is unaffected; see `--max-fps`. Overrides `tui.motion` and `PI_MOTION` for this run. |
 | `--spinner-interval <ms>` | Milliseconds between spinner frames, terminal title included (default `80`; `0` = static). Overrides `tui.spinnerInterval` and `PI_SPINNER_INTERVAL` for this run. |
-| `--max-fps <n>` | Repaint ceiling in frames per second (default `30`; `1`–`120`), streaming text included; keystroke echo keeps 30 fps. Overrides `tui.maxFps` and `PI_MAX_FPS` for this run. |
+| `--max-fps <n>` | Repaint ceiling in frames per second (default `30`; `1`–`120`), streaming text included; keystroke echo bypasses lower ceilings (up to 60 fps), subject to render backpressure. Overrides `tui.maxFps` and `PI_MAX_FPS` for this run. |
 | `--warn-cost <usd>` | Warn when session and subagent spend reaches this many USD (`session.warnCost`). |
 | `--max-cost <usd>` | Stop sending requests at this spend; an in-flight request can exceed it (`session.maxCost`). |
 

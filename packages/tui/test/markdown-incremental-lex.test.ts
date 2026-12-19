@@ -5,6 +5,7 @@ import { TERMINAL } from "@oh-my-pi/pi-tui/terminal-capabilities";
 import * as latexBlock from "@oh-my-pi/pi-tui/latex-block";
 import { Lexer } from "@oh-my-pi/pi-utils/marked";
 import { defaultMarkdownTheme } from "./test-themes.js";
+import { setExtensionLinks } from "@oh-my-pi/pi-tui/render/extension-links";
 
 // E2 contract: the streaming incremental lexer (lex(prefix) ++ lex(tail), reusing
 // frozen blank-line-bounded blocks) must produce BYTE-IDENTICAL output to a fresh
@@ -1194,6 +1195,36 @@ describe("Locked streaming tables", () => {
 		const locked = new Markdown(full, 0, 0, THEME);
 		locked.tableLocks = locks;
 		expect(locked.render(60)[0]).toEqual(firstRowBorder);
+	});
+
+	it("draws a locked table's extension links with the markers of an unlocked render", () => {
+		// A themed header under a proseFg default style is rendered again after the
+		// width measurement; locked widths skip that measurement entirely, so the
+		// link markers must not depend on whether it ran.
+		setExtensionLinks(["demo"]);
+		try {
+			const style = { color: (text: string) => `\x1b[36m${text}\x1b[39m`, proseFg: true };
+			const markdownTheme: MarkdownTheme = { ...THEME, tableHeader: text => `\x1b[1m${text}\x1b[22m` };
+			const table = "| [head](demo:h) | Value |\n|---|---|\n| [cell](demo:c) | d |\n| [more](demo:m) | e |\n";
+			const locks: TableLocks = new Map();
+			const live = new Markdown("", 0, 0, markdownTheme, style);
+			live.tableLocks = locks;
+			live.transientRenderCache = true;
+			live.setText(`${table}| x`);
+			live.render(60);
+			expect(live.lockOpenTable()).toBe(true);
+			live.render(60);
+			clearRenderCache();
+			const unlocked = new Markdown(table, 0, 0, markdownTheme, style).render(60);
+			expect(unlocked.join("\n")).toContain("omp-extension-link");
+			clearRenderCache();
+			const locked = new Markdown(table, 0, 0, markdownTheme, style);
+			locked.tableLocks = locks;
+			expect(locked.render(60)).toEqual(unlocked);
+		} finally {
+			setExtensionLinks([]);
+			clearRenderCache();
+		}
 	});
 
 	it("keeps a row with an unresolved reference label out of the stable text", () => {

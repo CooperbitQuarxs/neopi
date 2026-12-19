@@ -1824,3 +1824,193 @@ it("Settings help is modal and focused search keeps question marks literal", () 
 	expect(selector.render(80).join("\n")).not.toContain("Vim navigation");
 	expect(closed).toBe(false);
 });
+
+describe("settings global search drafts and exit", () => {
+	const ESC = "\x1b";
+	const PAGE_DOWN = "\x1b[6~";
+	const CARD: DescribeContext = { ...PREFS, supports: feature => feature !== "prefs" };
+	const ECHOES = Array.from({ length: 40 }, (_, index): SettingsDisplayEntry => ({
+		path: `test.echo${index}`,
+		type: "boolean",
+		defaultValue: false,
+		ui: { tab: "appearance", group: "Echoes", label: `Echo ${String(index).padStart(2, "0")}`, description: "" },
+	}));
+
+	beforeAll(async () => {
+		const dark = await getThemeByName("dark");
+		if (!dark) throw new Error("Failed to load dark theme");
+		setThemeInstance(dark);
+	});
+	beforeEach(() => {
+		setMenuSearchVimMode(false);
+	});
+
+	it("reveals the last confirmed match if End, / and Esc arrive before the next paint", () => {
+		const original = Object.getOwnPropertyDescriptor(process.stdout, "rows");
+		try {
+			Object.defineProperty(process.stdout, "rows", { configurable: true, value: 24 });
+			const { selector } = harness({}, { entries: ECHOES });
+			for (const key of ["/", "echo", ENTER]) selector.handleInput(key);
+			expect(selector.render(120).map(Bun.stripANSI).join("\n")).not.toContain("Echo 39");
+
+			for (const key of ["\x1b[F", "/", ESC]) selector.handleInput(key);
+			expect(prefs(selector).props.focus).toBe("test.echo39");
+			const rows = selector.render(120).map(Bun.stripANSI).join("\n");
+			expect(rows).toContain("Echo 39");
+			expect(rows).not.toContain("Echo 00");
+		} finally {
+			if (original) Object.defineProperty(process.stdout, "rows", original);
+			else Reflect.deleteProperty(process.stdout, "rows");
+		}
+	});
+
+	it("returns to the paged result row when an emptied draft is cancelled", () => {
+		const { selector } = harness({}, { entries: ECHOES });
+		selector.handleInput("/");
+		selector.handleInput("echo");
+		selector.handleInput(ENTER);
+		for (let i = 0; i < 3; i++) selector.handleInput(PAGE_DOWN);
+		const before = selector.render(120);
+		const selected = prefs(selector).props.focus;
+		expect(selected).toMatch(/^test\.echo/);
+		expect(selected).not.toBe("test.echo0");
+
+		selector.handleInput("/");
+		for (let i = 0; i < 4; i++) selector.handleInput(BACKSPACE);
+		selector.render(120); // The empty draft paints the underlying tab.
+		selector.handleInput(ESC); // Cancelling the draft restores the confirmed pattern.
+
+		expect(selector.navigationSnapshot()).toMatchObject({ query: "echo", searchFocused: false });
+		expect(prefs(selector).props.focus).toBe(selected);
+		expect(selector.render(120)).toEqual(before);
+	});
+
+	it("seeds the full match count and selection on opening search and after clearing a draft", () => {
+		const entries: SettingsDisplayEntry[] = [
+			{
+				path: "appearance.themeBudget0",
+				type: "boolean",
+				defaultValue: false,
+				ui: { tab: "appearance", label: "Custom theme", description: "" },
+			},
+			{
+				path: "files.themeBudget19",
+				type: "boolean",
+				defaultValue: false,
+				ui: { tab: "files", label: "Theme", description: "" },
+			},
+		];
+		const { selector } = harness({}, { entries });
+		const checkBlank = () => {
+			expect(selector.render(120).map(Bun.stripANSI).join("\n")).toContain("2 matches");
+			expect(JSON.stringify(selector.describe(CARD))).toContain("2 matches");
+			expect(prefs(selector).props.sections.flatMap(section => section.rows.map(r => r.id))).toEqual([
+				"appearance.themeBudget0",
+			]);
+		};
+		const typeQuery = () => {
+			selector.handleInput("theme");
+			const { props } = prefs(selector);
+			// Files ranks higher, but the first row in the blank projection still matches.
+			expect(props.sections[0]?.page).toBe("files");
+			expect(props.focus).toBe("appearance.themeBudget0");
+		};
+
+		selector.handleInput("/");
+		checkBlank();
+		typeQuery();
+		selector.handleInput("zzzz");
+		expect(prefs(selector).props.focus).toBeNull();
+		selector.handleInput("\x01"); // Ctrl+A, Ctrl+K clear the draft in one edit.
+		selector.handleInput("\x0b");
+		checkBlank();
+		typeQuery();
+
+		// Clearing a nonempty result set retains its selected id in the full projection.
+		send(selector, { type: "select", key: "", item: "files.themeBudget19" });
+		selector.handleInput("\x01");
+		selector.handleInput("\x0b");
+		checkBlank();
+		selector.handleInput("theme");
+		expect(prefs(selector).props.focus).toBe("files.themeBudget19");
+	});
+
+	it("matches everything for whitespace, including rows on other tabs", () => {
+		const { selector } = harness();
+		selector.handleInput("/");
+		selector.handleInput(" ");
+		expect(prefs(selector).props.sections.flatMap(section => section.rows)).toHaveLength(ENTRIES.length);
+		expect(selector.render(120).map(Bun.stripANSI).join("\n")).toContain(`${ENTRIES.length} matches`);
+		expect(JSON.stringify(selector.describe(CARD))).toContain(`${ENTRIES.length} matches`);
+	});
+
+	it("restores the confirmed selection and viewport after a draft filters the selected row away", () => {
+		const { selector } = harness({}, { entries: ECHOES });
+		for (const key of ["/", "echo", ENTER, PAGE_DOWN, PAGE_DOWN, PAGE_DOWN]) selector.handleInput(key);
+		const before = selector.render(120);
+		const focus = prefs(selector).props.focus;
+		expect(focus).not.toBe("test.echo0");
+		selector.handleInput("/");
+		selector.handleInput(" zzzz");
+		expect(prefs(selector).props.focus).toBeNull();
+		selector.render(120);
+		selector.handleInput(ESC);
+		expect(prefs(selector).props).toMatchObject({ query: "echo", focus });
+		expect(selector.render(120)).toEqual(before);
+	});
+
+	it("shows a value changed through the search results on the returned-to tab", () => {
+		const { selector, values } = harness();
+		selector.handleInput("/");
+		selector.handleInput("color-blind");
+		selector.handleInput(ENTER);
+		selector.handleInput(ENTER); // Toggle the boolean result.
+		expect(values.get(COLOR_BLIND)).toBe(true);
+		selector.handleInput(ESC);
+
+		expect(selector.navigationSnapshot()).toMatchObject({ tab: "appearance", searching: false });
+		expect(row(prefs(selector).props, COLOR_BLIND)).toEqual(
+			row(prefs(harness({ [COLOR_BLIND]: true }).selector).props, COLOR_BLIND),
+		);
+	});
+
+	it("shows the scope selected during search on the returned-to tab", () => {
+		const { selector } = scopedSettings({ [COLOR_BLIND]: false }, { [COLOR_BLIND]: true });
+		expect(ansiRow(selector, "Color-blind mode")).toContain("true");
+		selector.handleInput("/");
+		selector.handleInput("color");
+		selector.handleInput(PREVIOUS_SCOPE); // Project → User
+		selector.handleInput(ESC);
+
+		expect(selector.navigationSnapshot()).toMatchObject({ scope: "global", searching: false });
+		expect(ansiRow(selector, "Color-blind mode")).toContain("false");
+		expect(row(prefs(selector).props, COLOR_BLIND)).toEqual(
+			row(
+				prefs(scopedSettings({ [COLOR_BLIND]: false }, { [COLOR_BLIND]: true }, "global").selector).props,
+				COLOR_BLIND,
+			),
+		);
+	});
+
+	it("shows a tool registered just before search opens once search is cancelled", () => {
+		const tool = (name: string): SettingsToolEntry => ({
+			name,
+			available: true,
+			status: "Direct",
+			description: `${name} tool`,
+			setting: "",
+		});
+		let inventory = [tool("alpha_tool")];
+		const { selector } = harness({}, { tools: () => inventory });
+		send(selector, { type: "action", key: "", act: "page", value: "tools", mods: [] });
+		const labels = () => prefs(selector).props.sections.flatMap(section => section.rows.map(r => r.label));
+		expect(labels()).toContain("alpha_tool");
+
+		inventory = [tool("alpha_tool"), tool("beta_tool")];
+		selector.handleInput("/");
+		selector.handleInput(ESC);
+
+		expect(selector.navigationSnapshot()).toMatchObject({ tab: "tools", searching: false });
+		expect(labels()).toContain("beta_tool");
+	});
+});

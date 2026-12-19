@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from "bun:test";
-import { type Component, type RenderTimer, TUI } from "@oh-my-pi/pi-tui";
+import { type Component, Container, type RenderTimer, TUI } from "@oh-my-pi/pi-tui";
 import { DEFAULT_MAX_FPS, setMaxFps } from "@oh-my-pi/pi-tui/frame-rate";
 import { BackloggedTerminal } from "./backlogged-terminal";
 import { VirtualTerminal } from "./virtual-terminal";
@@ -137,18 +137,24 @@ describe("TUI input/render scheduling", () => {
 			}
 		});
 
-		it("paints a keystroke within one 30 fps frame at any ceiling", () => {
+		it("paints a keystroke within one 60 fps frame at any ceiling", () => {
 			setMaxFps(1);
 			const { tui, scheduler, term, events } = primed();
 			try {
-				scheduler.nowMs = 40;
+				// 20 ms after the last paint: past the 60 fps input cadence, where 30 fps would still wait.
+				scheduler.nowMs = 20;
 				term.sendInput("x");
 				scheduler.immediates.shift()?.();
 				const timer = scheduler.timers.shift();
-				// Already past the input cadence (1000/30 ms): due immediately, not in ~960 ms.
 				expect(timer?.delayMs).toBe(0);
 				timer?.callback();
 				expect(events).toEqual(["input", "render"]);
+
+				// A key repeat 10 ms after that paint waits only for the rest of its 60 fps frame.
+				scheduler.nowMs = 30;
+				term.sendInput("x");
+				scheduler.immediates.shift()?.();
+				expect(scheduler.timers.shift()?.delayMs).toBeCloseTo(1000 / 60 - 10);
 			} finally {
 				tui.stop();
 			}
@@ -311,6 +317,136 @@ describe("TUI input/render scheduling", () => {
 				expect(frame?.delayMs).toBe(0);
 				frame?.callback();
 				expect(events).toEqual(["wheel", "render"]);
+			} finally {
+				unsubscribe();
+				tui.stop();
+			}
+		});
+	});
+
+	describe("double-press grace", () => {
+		const ESC = "\x1b";
+		const CTRL_C = "\x03";
+		const GRACE_MS = 1000 / 30;
+
+		/** A composer whose host reads double Escape. */
+		class DoubleEscapeProbe extends InputProbe {
+			readsDoublePress(data: string): boolean {
+				return data === ESC;
+			}
+		}
+
+		/** Run queued work until no frame is pending, so the next key starts from an idle scheduler. */
+		function settle(scheduler: DeferredRenderScheduler): void {
+			for (let step = 0; step < 100 && (scheduler.immediates.length > 0 || scheduler.timers.length > 0); step++) {
+				scheduler.immediates.shift()?.();
+				const timer = scheduler.timers.shift();
+				if (timer && !timer.canceled) timer.callback();
+			}
+		}
+
+		/** Mount `root` focused on `focus` and paint the first frame. */
+		function mount(root: Component, focus: Component) {
+			const term = new VirtualTerminal(20, 4);
+			const scheduler = new DeferredRenderScheduler();
+			const tui = new TUI(term, undefined, { renderScheduler: scheduler });
+			tui.addChild(root);
+			tui.setFocus(focus);
+			tui.start();
+			settle(scheduler);
+			return { tui, scheduler, term };
+		}
+
+		/** Delay of the frame `key` schedules once every cadence has elapsed, so only a grace remains. */
+		function keyFrameDelay(scheduler: DeferredRenderScheduler, term: VirtualTerminal, key: string): number {
+			settle(scheduler);
+			scheduler.nowMs += 100;
+			term.sendInput(key);
+			scheduler.immediates.shift()?.();
+			const delay = scheduler.timers.at(-1)?.delayMs ?? Number.NaN;
+			settle(scheduler);
+			return delay;
+		}
+
+		it("holds the repaint for the declaring owner's Escape and paints other keys at once", () => {
+			const composer = new DoubleEscapeProbe([]);
+			const { tui, scheduler, term } = mount(composer, composer);
+			try {
+				expect(keyFrameDelay(scheduler, term, ESC)).toBeCloseTo(GRACE_MS);
+				expect(keyFrameDelay(scheduler, term, "x")).toBe(0);
+			} finally {
+				tui.stop();
+			}
+		});
+
+		it("keeps the composer's Escape grace beneath a paint-only overlay that passes keys through", () => {
+			const events: string[] = [];
+			const composer = new DoubleEscapeProbe(events);
+			const { tui, scheduler, term } = mount(composer, composer);
+			try {
+				tui.showOverlay({ render: () => ["sheet"] });
+				expect(keyFrameDelay(scheduler, term, ESC)).toBeCloseTo(GRACE_MS);
+				expect(events).toContain("input");
+			} finally {
+				tui.stop();
+			}
+		});
+
+		it("paints a keyboard-owning modal's Escape at once but keeps Ctrl+C's default grace", () => {
+			const composer = new DoubleEscapeProbe([]);
+			const { tui, scheduler, term } = mount(composer, composer);
+			try {
+				tui.showOverlay(new InputProbe([]));
+				expect(keyFrameDelay(scheduler, term, ESC)).toBe(0);
+				expect(keyFrameDelay(scheduler, term, CTRL_C)).toBeCloseTo(GRACE_MS);
+			} finally {
+				tui.stop();
+			}
+		});
+
+		it("follows a selector mounted inline in the composer's slot, not overlay presence", () => {
+			const composer = new DoubleEscapeProbe([]);
+			const slot = new Container();
+			slot.addChild(composer);
+			const { tui, scheduler, term } = mount(slot, composer);
+			try {
+				const selector = new InputProbe([]);
+				slot.clear();
+				slot.addChild(selector);
+				tui.setFocus(selector);
+				expect(keyFrameDelay(scheduler, term, ESC)).toBe(0);
+
+				slot.clear();
+				slot.addChild(composer);
+				tui.setFocus(composer);
+				expect(keyFrameDelay(scheduler, term, ESC)).toBeCloseTo(GRACE_MS);
+			} finally {
+				tui.stop();
+			}
+		});
+
+		it("keeps a pending grace when the key's handler shows an overlay", () => {
+			const composer = new DoubleEscapeProbe([]);
+			const { tui, scheduler, term } = mount(composer, composer);
+			const unsubscribe = tui.addInputListener(data => {
+				if (data === ESC) tui.showOverlay({ render: () => ["sheet"] });
+				return undefined;
+			});
+			try {
+				expect(keyFrameDelay(scheduler, term, ESC)).toBeCloseTo(GRACE_MS);
+			} finally {
+				unsubscribe();
+				tui.stop();
+			}
+		});
+
+		it("grants the grace to a key a listener rewrites into the owner's double press", () => {
+			const composer = new DoubleEscapeProbe([]);
+			const { tui, scheduler, term } = mount(composer, composer);
+			const unsubscribe = tui.addInputListener(data => (data === "q" ? { data: ESC } : undefined));
+			try {
+				expect(keyFrameDelay(scheduler, term, "q")).toBeCloseTo(GRACE_MS);
+				expect(keyFrameDelay(scheduler, term, "x")).toBe(0);
 			} finally {
 				unsubscribe();
 				tui.stop();

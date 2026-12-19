@@ -814,7 +814,7 @@
 "settings.setting.tui.spinnerInterval.label" = "Spinner Interval (ms)"
 "settings.setting.tui.spinnerInterval.description" = "Milliseconds between frames of every spinner, the terminal title included; 0 shows static glyphs. Unset follows Motion"
 "settings.setting.tui.maxFps.label" = "Max Frames Per Second"
-"settings.setting.tui.maxFps.description" = "Ceiling on how often the TUI repaints, streaming text included. Keystroke echo keeps 30 fps, so the pane you type in stays responsive"
+"settings.setting.tui.maxFps.description" = "Ceiling on how often the TUI repaints, streaming text included. Keystroke echo bypasses lower ceilings (up to 60 fps), so the pane you type in stays responsive"
 "settings.setting.tui.motion.label" = "Motion"
 "settings.setting.tui.motion.description" = "One switch over spinners, shimmer, and decorative blink/fade. Streaming text is unaffected (see Max Frames Per Second). A spinner interval you set still wins"
 "settings.setting.display.shellVisualization.label" = "Shell Visualization"

@@ -2884,6 +2884,19 @@ describe("Editor component", () => {
 			editor.handleInput("\x1b[45;5u"); // undo → removes "hi"
 			expect(editor.getText()).toBe("");
 		});
+
+		it("keeps accented and CJK letters in the word they extend", () => {
+			const editor = new Editor(defaultEditorTheme);
+			for (const char of ["c", "a", "f", "é", " ", "日", "本"]) editor.handleInput(char);
+			expect(editor.getText()).toBe("café 日本");
+
+			editor.handleInput("\x1b[45;5u"); // undo → removes "日本" as one word
+			expect(editor.getText()).toBe("café ");
+			editor.handleInput("\x1b[45;5u"); // undo → removes the space
+			expect(editor.getText()).toBe("café");
+			editor.handleInput("\x1b[45;5u"); // undo → removes "café" whole
+			expect(editor.getText()).toBe("");
+		});
 	});
 
 	describe("decorateText around the cursor seam", () => {

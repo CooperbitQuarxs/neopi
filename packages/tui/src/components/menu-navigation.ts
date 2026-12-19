@@ -335,6 +335,11 @@ export class MenuViewport {
 		return this.#top;
 	}
 
+	/** A selection motion since the last layout still needs to bring its row into view. */
+	get revealPending(): boolean {
+		return this.#revealPending;
+	}
+
 	/** Items the last layout showed (at least 1). */
 	get visibleItems(): number {
 		return this.#lastVisibleItems;
@@ -398,7 +403,9 @@ export class MenuViewport {
 				top = selectedIndex;
 				lineOffset = 0;
 			} else {
-				while (top < selectedIndex && rowsBetween(rowCounts, top, selectedIndex + 1) - lineOffset > budget) {
+				let span = rowsBetween(rowCounts, top, selectedIndex + 1);
+				while (top < selectedIndex && span - lineOffset > budget) {
+					span -= Math.max(0, rowCounts[top] ?? 0);
 					top++;
 					lineOffset = 0;
 				}

@@ -544,10 +544,15 @@ function samplesFrom(fromMs: number, count: number, stackAt: (i: number) => Loop
 	return Array.from({ length: count }, (_, i) => ({ atMs: fromMs + i, frames: stackAt(i) }));
 }
 
-/** A sampler whose samples the test queues; counts drains so the test sees every tick consume them. */
+/**
+ * A sampler whose samples the test queues. Counts conversions (`drain`) and
+ * conversion-free clears (`discard`) apart, so a test sees every tick empty it
+ * and only a logged block pay for converting stacks.
+ */
 function fakeSampler() {
 	let pending: LoopSample[] = [];
 	let drains = 0;
+	let discards = 0;
 	let starts = 0;
 	const sampler: LoopSampler = {
 		start() {
@@ -559,6 +564,10 @@ function fakeSampler() {
 			pending = [];
 			return out;
 		},
+		discard() {
+			discards++;
+			pending = [];
+		},
 	};
 	return {
 		sampler,
@@ -567,6 +576,9 @@ function fakeSampler() {
 		},
 		get drains(): number {
 			return drains;
+		},
+		get discards(): number {
+			return discards;
 		},
 		get starts(): number {
 			return starts;
@@ -580,8 +592,9 @@ const RENDER = frame("render", "/work/pi/packages/tui/src/tui.ts", 20);
 /**
  * Contract: with a stack sampler, a logged `ui.loop-blocked` record also names
  * the code that blocked the loop — `cause`, `causeShare`, `top` — judged only
- * from samples inside the blocked window. Every tick drains the sampler, so
- * samples never outlive the interval they were taken in.
+ * from samples inside the blocked window. Every tick empties the sampler, so
+ * samples never outlive the interval they were taken in; only the tick that
+ * logs a block converts them.
  */
 describe("LoopWatchdog stack attribution", () => {
 	test("a late tick names the frame dominating the blocked window and ignores older samples", () => {
@@ -621,18 +634,18 @@ describe("LoopWatchdog stack attribution", () => {
 		]);
 	});
 
-	test("an on-time tick drains the sampler and logs nothing", () => {
+	test("an on-time tick discards samples without converting them and logs nothing", () => {
 		const warnSpy = vi.spyOn(logger, "warn").mockImplementation(() => {});
 		const fake = fakeSampler();
 		const { wd, setNow, fireTick } = harness({ sampler: fake.sampler });
 
 		wd.start(); // deadline 250; start discards earlier samples
-		expect(fake.drains).toBe(1);
+		expect({ drains: fake.drains, discards: fake.discards }).toEqual({ drains: 0, discards: 1 });
 		fake.push(samplesFrom(0, 200, () => [RENDER, MAIN]));
 		setNow(250);
-		fireTick(); // on time: drains, logs nothing; next deadline 500
+		fireTick(); // on time: discards, logs nothing; next deadline 500
 
-		expect(fake.drains).toBe(2);
+		expect({ drains: fake.drains, discards: fake.discards }).toEqual({ drains: 0, discards: 2 });
 		expect(warnSpy).not.toHaveBeenCalled();
 
 		setNow(810); // a block with no samples taken since the last tick
@@ -642,7 +655,7 @@ describe("LoopWatchdog stack attribution", () => {
 		]);
 	});
 
-	test("suspension gaps and deduped ticks drain without logging", () => {
+	test("suspension gaps and deduped ticks discard without logging", () => {
 		const warnSpy = vi.spyOn(logger, "warn").mockImplementation(() => {});
 		const fake = fakeSampler();
 		const { wd, setNow, fireTick } = harness({ sleepMs: 5_000, sampler: fake.sampler });
@@ -651,19 +664,19 @@ describe("LoopWatchdog stack attribution", () => {
 		fake.push(samplesFrom(0, 50, () => [RENDER, MAIN]));
 		setNow(10_250); // a suspension: no CPU burned over a 10s gap
 		fireTick();
-		expect(fake.drains).toBe(2);
+		expect({ drains: fake.drains, discards: fake.discards }).toEqual({ drains: 0, discards: 2 });
 		expect(warnSpy).not.toHaveBeenCalled();
 
 		fake.push(samplesFrom(20_000, 300, () => [RENDER, MAIN]));
 		setNow(10_760); // deadline 10_500 → a real block logs
 		fireTick();
-		expect(fake.drains).toBe(3);
+		expect({ drains: fake.drains, discards: fake.discards }).toEqual({ drains: 1, discards: 2 });
 		expect(warnSpy).toHaveBeenCalledTimes(1);
 
 		fake.push(samplesFrom(21_000, 300, () => [RENDER, MAIN]));
 		setNow(11_400); // deadline 11_010 → still blocked: deduped
 		fireTick();
-		expect(fake.drains).toBe(4);
+		expect({ drains: fake.drains, discards: fake.discards }).toEqual({ drains: 1, discards: 3 });
 		expect(warnSpy).toHaveBeenCalledTimes(1);
 		wd.stop();
 	});
