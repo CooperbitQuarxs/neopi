@@ -989,6 +989,96 @@ function stripImagesFromMessageContent(message: AgentMessage): number {
 }
 
 /**
+ * True when reading `key` on the live `value` sees what its JSON form carries:
+ * no `toJSON` re-projects the object, and the field is either absent or an own
+ * enumerable data property (not inherited, hidden, accessor-backed, or a
+ * named field of an array or function, which JSON drops).
+ */
+export function liveFieldMatchesJson(value: unknown, key: string): boolean {
+	if (typeof value === "function") return !(key in value);
+	if (value === null || typeof value !== "object") return true;
+	if ("toJSON" in value && typeof value.toJSON === "function") return false;
+	if (Array.isArray(value)) return !(key in value);
+	const descriptor = Object.getOwnPropertyDescriptor(value, key);
+	if (descriptor === undefined) return !(key in value);
+	return descriptor.enumerable === true && "value" in descriptor;
+}
+
+/** {@link liveFieldMatchesJson} for an array and each item's `key`. */
+function liveItemsMatchJson(items: unknown, key: string): boolean {
+	if (!Array.isArray(items)) return liveFieldMatchesJson(items, key);
+	if ("toJSON" in items && typeof items.toJSON === "function") return false;
+	for (const item of items) {
+		if (!liveFieldMatchesJson(item, key)) return false;
+	}
+	return true;
+}
+
+/** {@link stripImagesFromMessage}'s result on a copy, leaving the input untouched. */
+export interface StrippedMessageCopy<T extends AgentMessage> {
+	message: T;
+	removed: number;
+}
+
+/**
+ * Strip images from `message`'s JSON form as {@link stripImagesFromMessage}
+ * would strip `JSON.parse(JSON.stringify(message))`, without that round trip:
+ * only the containers the stripper rewrites are copied, shallowly, so every
+ * other field stays shared and `message` is never mutated.
+ *
+ * Returns `undefined` when a field the stripper reads is not what JSON would
+ * carry — a `toJSON` projection, or an inherited, hidden or accessor-backed
+ * field. The caller must then strip a parsed copy of the JSON instead.
+ */
+export function stripImagesFromMessageCopy<T extends AgentMessage>(original: T): StrippedMessageCopy<T> | undefined {
+	const message: AgentMessage = original;
+	if (!liveFieldMatchesJson(message, "role")) return undefined;
+	let copy: AgentMessage;
+	switch (message.role) {
+		case "bashExecution":
+			if (!liveFieldMatchesJson(message, "images") || !liveItemsMatchJson(message.images, "type")) return undefined;
+			copy = { ...message };
+			break;
+		case "user":
+		case "developer":
+		case "custom":
+		case "hookMessage":
+			if (!liveFieldMatchesJson(message, "content") || !liveItemsMatchJson(message.content, "type"))
+				return undefined;
+			copy = { ...message };
+			break;
+		case "toolResult": {
+			if (
+				!liveFieldMatchesJson(message, "content") ||
+				!liveItemsMatchJson(message.content, "type") ||
+				!liveFieldMatchesJson(message, "details")
+			) {
+				return undefined;
+			}
+			const details: unknown = message.details;
+			if (!liveFieldMatchesJson(details, "images")) return undefined;
+			if (isRecord(details) && Array.isArray(details.images)) {
+				if (!liveItemsMatchJson(details.images, "type")) return undefined;
+				copy = { ...message, details: { ...details } };
+			} else {
+				copy = { ...message };
+			}
+			break;
+		}
+		case "fileMention":
+			if (!liveFieldMatchesJson(message, "files") || !liveItemsMatchJson(message.files, "image")) return undefined;
+			copy = { ...message, files: message.files.map(file => (isRecord(file) ? { ...file } : file)) };
+			break;
+		default:
+			return { message: original, removed: 0 };
+	}
+	const removed = stripImagesFromMessageContent(copy);
+	// Same shape as `original`: only the image carriers the stripper rewrote differ.
+	const stripped = copy as T;
+	return { message: stripped, removed };
+}
+
+/**
  * Replace every `ImageContent` block in already-converted LLM {@link Message}s
  * with a text placeholder, returning a new array only when something changed.
  *

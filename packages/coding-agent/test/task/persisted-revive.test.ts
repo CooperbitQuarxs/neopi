@@ -38,7 +38,7 @@ import {
 	resolveRetryFallbackChainKey,
 } from "@oh-my-pi/pi-coding-agent/session/retry-fallback-chains";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
-import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import * as sessionLoader from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
 import { createPersistedSubagentReviverFactory } from "@oh-my-pi/pi-coding-agent/task/persisted-revive";
 import { PerCallModelError, PerCallModelUnavailableError } from "@oh-my-pi/pi-coding-agent/task/model-approval";
@@ -2548,32 +2548,29 @@ describe("buildWakeRelayBody", () => {
 			expect(await Bun.file(sessionFile).exists()).toBe(false);
 		});
 
-		it("refuses a transcript deleted between open's snapshot read and its adoption", async () => {
+		it("refuses a transcript deleted between open's header probe and its snapshot read", async () => {
 			const cwd = makeTempDir("@pi-revive-stale-read-");
 			const sessionFile = await createPersistedSession(cwd);
 			const ref = createRef(sessionFile);
 			const reviver = await createFactory(cwd)(ref);
 			if (!reviver) throw new Error("Expected a persisted reviver");
-			// Delete the transcript from inside its own snapshot read: open()
-			// has resolved loadSessionFile but has not adopted the snapshot
-			// yet, so the reviver must fail closed on the fresh state instead
-			// of reviving stale history. Single-shot: only the snapshot read
-			// mutates, so the publish-time re-read observes the deletion.
-			const originalReadText = FileSessionStorage.prototype.readText;
-			const readTextSpy = vi.spyOn(FileSessionStorage.prototype, "readText").mockImplementationOnce(async function (
-				this: FileSessionStorage,
-				p: string,
-			) {
-				const text = await originalReadText.call(this, p);
+			// Delete the transcript from inside the header probe open() resolves
+			// the recorded cwd from: the journal read that follows the probe is
+			// the snapshot open() adopts, so the reviver must fail closed on it
+			// instead of reviving history the probe saw.
+			const originalReadSessionHeader = sessionLoader.readSessionHeader;
+			const probeSpy = vi.spyOn(sessionLoader, "readSessionHeader").mockImplementationOnce(async p => {
+				const header = await originalReadSessionHeader(p);
 				await fs.promises.rm(p);
-				return text;
+				return header;
 			});
 			try {
 				await expect(reviver(ref)).rejects.toThrow(/ENOENT/);
+				expect(probeSpy).toHaveBeenCalledTimes(1);
 				// Fail closed without minting: the missing path stays missing.
 				expect(await Bun.file(sessionFile).exists()).toBe(false);
 			} finally {
-				readTextSpy.mockRestore();
+				probeSpy.mockRestore();
 			}
 		});
 
