@@ -17,6 +17,7 @@ import {
 import { activeSubagentRuns, type EventBus } from "../utils/event-bus";
 import type { LiveSessionController } from "./controller";
 import type { LiveIngestPersonaSettings, LiveIngestSettingsSource } from "./ingest-settings";
+import { utf8PrefixEnd, utf8SuffixStart } from "./protocol";
 import { cfgLiveModelCatalogPath } from "./settings";
 import { LiveModelCatalogLoader, type CatalogIo } from "./model-catalog";
 import { LiveIngestOverflow, type OverflowObservation } from "./ingest-overflow";
@@ -150,20 +151,11 @@ const lowBase = (model?: string) => /luna|haiku|glm/i.test(model ?? "");
 const bytes = (s: string) => Buffer.byteLength(s, "utf8");
 function fit(text: string, max = 500): string {
 	if (bytes(text) <= max) return text;
-	let out = "";
-	for (const c of text) {
-		if (bytes(out) + bytes(c) + 3 > max) break;
-		out += c;
-	}
-	return out + "…";
+	return text.slice(0, utf8PrefixEnd(text, max - 3)) + "…";
 }
 function excerpt(text: string, cap: number): string {
 	if (bytes(text) <= cap) return text;
-	let tail = "";
-	for (const c of [...text].reverse()) {
-		if (bytes(tail) + bytes(c) > cap) break;
-		tail = c + tail;
-	}
+	const tail = text.slice(utf8SuffixStart(text, cap));
 	const i = Math.min(...[tail.indexOf(". "), tail.indexOf("\n")].filter(n => n >= 0));
 	return "…" + (Number.isFinite(i) && i < tail.length - 40 ? tail.slice(i + 1) : tail).trim();
 }

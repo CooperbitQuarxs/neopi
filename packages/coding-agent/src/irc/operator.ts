@@ -159,6 +159,9 @@ export class OperatorIrcClient {
 	#roomRefreshRunning = false;
 	#roomRefreshQueued = false;
 	#disposed = false;
+	/** The snapshot file whose directory exists, and the state last written to it. */
+	#savedFile: string | undefined;
+	#savedSnapshot: string | undefined;
 
 	constructor(
 		private readonly root: AgentRef,
@@ -281,10 +284,17 @@ export class OperatorIrcClient {
 		if (!this.#isCurrent()) return;
 		const file = this.#snapshotFile();
 		if (!file) return;
+		const serialized = JSON.stringify(snapshot);
+		if (file === this.#savedFile && serialized === this.#savedSnapshot) return;
 		try {
-			ensureIrcOperatorStateDirectory(file);
-			writeFileAtomicallySync(file, JSON.stringify(snapshot));
+			if (file !== this.#savedFile) {
+				ensureIrcOperatorStateDirectory(file);
+				this.#savedFile = file;
+			}
+			writeFileAtomicallySync(file, serialized);
+			this.#savedSnapshot = serialized;
 		} catch (error) {
+			this.#savedFile = undefined;
 			logger.warn("Could not save IRC client state", { error });
 		}
 	}

@@ -1122,6 +1122,50 @@ describe("captureIsolationBaseline", () => {
 		const baseline = await captureIsolationBaseline(iso, repo);
 		expect(baseline.nested.map(n => n.relativePath)).toEqual([path.join("vendor", "lib")]);
 	});
+
+	// Build output is gitignored, so an independent checkout there is invisible
+	// to the parent diff: discovery must still baseline it or its edits vanish.
+	it("captures nested-only edits in repos under ignored build output directories", async () => {
+		const repo = await createGitRepo();
+		await runGit(repo, ["config", "user.email", "src@example.com"]);
+		await runGit(repo, ["config", "user.name", "Source User"]);
+		await fs.writeFile(path.join(repo, ".gitignore"), "build/\ntarget/\n");
+		await runGit(repo, ["add", ".gitignore"]);
+		await runGit(repo, ["commit", "-q", "-m", "base"]);
+		for (const rel of ["build/dep", "target/debug/dep"]) {
+			const nested = path.join(repo, rel);
+			await fs.mkdir(nested, { recursive: true });
+			await initRepo(nested);
+			await runGit(nested, ["config", "user.email", "n@example.com"]);
+			await runGit(nested, ["config", "user.name", "Nested User"]);
+			await fs.writeFile(path.join(nested, "file.txt"), "v1\n");
+			await runGit(nested, ["add", "."]);
+			await runGit(nested, ["commit", "-q", "-m", "nested-init"]);
+		}
+
+		const iso = await fs.mkdtemp(path.join(os.tmpdir(), "omp-nested-build-iso-"));
+		tempDirs.push(iso);
+		await fs.cp(repo, iso, { recursive: true });
+		await vcs.detachGitDir(iso, vcs.requireGit(repo).info().commonDir);
+		// On case-insensitive volumes Git can resolve `.git` even when readdir reports `.GIT`.
+		const dep = path.join(iso, "build", "dep");
+		if (await Bun.file(path.join(dep, ".GIT", "HEAD")).exists()) {
+			await fs.rename(path.join(dep, ".git"), path.join(dep, "admin"));
+			await fs.rename(path.join(dep, "admin"), path.join(dep, ".GIT"));
+		}
+
+		const baseline = await captureIsolationBaseline(iso, repo);
+		expect(baseline.nested.map(n => n.relativePath).sort()).toEqual([
+			path.join("build", "dep"),
+			path.join("target", "debug", "dep"),
+		]);
+
+		await fs.writeFile(path.join(iso, "build", "dep", "file.txt"), "v2\n");
+		const delta = await captureDeltaPatch(iso, baseline);
+		expect(delta.rootPatch.trim()).toBe("");
+		expect(delta.nestedPatches.map(p => p.relativePath)).toEqual([path.join("build", "dep")]);
+		expect(delta.nestedPatches[0]?.patch).toContain("+v2");
+	});
 });
 
 describe("applyNestedPatches", () => {

@@ -5867,28 +5867,34 @@ export type AnthropicMessageParam = MessageParam;
  */
 function toWellFormedDeep(value: unknown): unknown {
 	if (typeof value === "string") {
-		const wellFormed = value.toWellFormed();
-		return wellFormed === value ? value : wellFormed;
+		return value.isWellFormed() ? value : value.toWellFormed();
 	}
 	if (Array.isArray(value)) {
-		let changed = false;
-		const next = value.map(entry => {
+		let next: unknown[] | undefined;
+		for (let i = 0; i < value.length; i++) {
+			const entry = value[i];
 			const sanitized = toWellFormedDeep(entry);
-			if (sanitized !== entry) changed = true;
-			return sanitized;
-		});
-		return changed ? next : value;
+			if (sanitized !== entry) {
+				if (next === undefined) next = value.slice();
+				next[i] = sanitized;
+			}
+		}
+		return next ?? value;
 	}
 	if (isRecord(value)) {
-		let changed = false;
-		const next: Record<string, unknown> = {};
-		for (const [key, entry] of Object.entries(value)) {
+		let next: Record<string, unknown> | undefined;
+		const isCompaction = value.type === "compaction";
+		for (const key in value) {
+			if (!Object.hasOwn(value, key)) continue;
+			const entry = value[key];
 			// The compaction signature covers this opaque list; don't sanitize any nested values.
-			const sanitized = value.type === "compaction" && key === "tool_changes" ? entry : toWellFormedDeep(entry);
-			if (sanitized !== entry) changed = true;
-			next[key] = sanitized;
+			const sanitized = isCompaction && key === "tool_changes" ? entry : toWellFormedDeep(entry);
+			if (sanitized !== entry) {
+				if (next === undefined) next = { ...value };
+				next[key] = sanitized;
+			}
 		}
-		return changed ? next : value;
+		return next ?? value;
 	}
 	return value;
 }
