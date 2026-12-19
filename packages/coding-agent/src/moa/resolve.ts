@@ -49,6 +49,14 @@ export interface ResolveMixtureContext {
 	documentEnvelopes?: Readonly<Record<string, string>>;
 	documentRoles?: Readonly<Record<string, string>>;
 	preparedPresets?: PreparedDocumentPresets;
+	/** Shares one model pool across the definitions of a document; called only once resolution needs it. */
+	modelPool?: () => MixtureModelPool;
+}
+
+/** The models a dependency resolves against, and the session allow-list over them. */
+export interface MixtureModelPool {
+	available: Model<Api>[];
+	isAllowed: (model: Model<Api>) => boolean;
 }
 
 function isMixtureApi(model: Model<Api>): boolean {
@@ -70,6 +78,12 @@ export function allowedModels(
 		filterAvailableModelsByEnabledPatterns(available, patterns, ctx.settings).map(formatModelString),
 	);
 	return model => allowed.has(formatModelString(model));
+}
+
+/** The registry's available models and the allow-list over them, as one resolution sees them. */
+export function mixtureModelPool(ctx: Pick<ResolveMixtureContext, "registry" | "settings">): MixtureModelPool {
+	const available = ctx.registry.getAvailable();
+	return { available, isAllowed: allowedModels(ctx, available) };
 }
 
 /** Edge sources and fan-out branches of a definition, computed once per resolution. */
@@ -163,8 +177,7 @@ export function resolveMixture(input: MixtureDefinition, ctx: ResolveMixtureCont
 	}
 	const definition = structuredClone(input);
 	const issues: MixtureIssue[] = [];
-	const available = ctx.registry.getAvailable();
-	const isAllowed = allowedModels(ctx, available);
+	const { available, isAllowed } = ctx.modelPool?.() ?? mixtureModelPool(ctx);
 	const shape = graphShape(definition);
 	const members: Record<string, ResolvedMember> = {};
 	definition.members.forEach((member, index) => {

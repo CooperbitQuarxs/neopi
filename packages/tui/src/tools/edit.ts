@@ -211,6 +211,29 @@ export interface EditRenderContext {
 	rawDetails?: unknown;
 }
 
+const editCallPreviewCachesKey = Symbol("editCallPreviewCaches");
+
+/**
+ * Call-preview diff caches kept on the tool component's persistent render
+ * options, so the rebuild on every streamed args update and spinner frame
+ * reuses the highlighted diff instead of re-rendering it.
+ */
+interface EditCallPreviewCachesCarrier {
+	[editCallPreviewCachesKey]?: RenderedStringCache[];
+}
+
+/**
+ * Drop the call preview's retained diff strings in place: the array stays
+ * attached to the options, so a repaint after a release still fills the slots
+ * the next release empties, and per-file result dispatch, which spreads the
+ * options into copies, empties the same slots.
+ */
+function releaseEditCallPreviewCaches(caches: RenderedStringCache[]): void {
+	// Slots use file indices; forEach skips holes left by rename-only and failed previews.
+	caches.forEach(releaseRenderedStringCache);
+	caches.length = 0;
+}
+
 /**
  * Lazily grown per-file preview cache slots: the file count of a streaming
  * multi-file patch is discovered mid-stream, so a fixed-size array would
@@ -1141,7 +1164,8 @@ export const editToolRenderer = {
 		if (fileCount <= 1 && !applyPatchError && (op === "delete" || (rename !== undefined && !hasPayload))) {
 			return renderInlineEditRow(uiTheme, { op, rename, rawPath, pending: true });
 		}
-		const callPreviewCaches: RenderedStringCache[] = [];
+		const carrier = options as EditCallPreviewCachesCarrier;
+		const callPreviewCaches = (carrier[editCallPreviewCachesKey] ??= []);
 		return framedToolCard(
 			uiTheme,
 			({ width }) => {
@@ -1189,11 +1213,7 @@ export const editToolRenderer = {
 					contentPaddingLeft: 0,
 				};
 			},
-			{
-				onReleaseRenderCaches: () => {
-					for (const cache of callPreviewCaches) releaseRenderedStringCache(cache);
-				},
-			},
+			{ onReleaseRenderCaches: () => releaseEditCallPreviewCaches(callPreviewCaches) },
 		);
 	},
 
@@ -1330,6 +1350,13 @@ export const editToolRenderer = {
 		uiTheme: Theme,
 		args?: EditRenderArgs,
 	): Component {
+		// Edit merges call and result, so the call card never renders again once a result exists.
+		const carrier = options as EditCallPreviewCachesCarrier;
+		const callPreviewCaches = carrier[editCallPreviewCachesKey];
+		if (callPreviewCaches) {
+			releaseEditCallPreviewCaches(callPreviewCaches);
+			delete carrier[editCallPreviewCachesKey];
+		}
 		const edits = Array.isArray(args?.edits) ? args.edits : undefined;
 		const perFileResults = result.details?.perFileResults;
 		const totalFiles = edits ? countEditFiles(edits) : 0;

@@ -41,7 +41,13 @@ import {
 import { getChroniclerToolSchemas, ChronicleTool, FinishChronicleTool, ReadChronicleTool } from "./chronicle-tool";
 import * as captureSettings from "./capture-settings";
 import { type ChroniclerNoteEmitter, NoteTool } from "./note-tool";
-import { type ChronicleEntry, isChroniclerSourceEntry, renderChronicleDelta, toChronicleEntry } from "./render";
+import {
+	CHRONICLE_ENTRY_SEPARATOR,
+	type ChronicleEntry,
+	isChroniclerSourceEntry,
+	renderChronicleEntry,
+	toChronicleEntry,
+} from "./render";
 import { type CaptureBatch, type CaptureSource, ChroniclerStore, isChroniclerCorruption } from "./store";
 import {
 	ChroniclerBlindMetadataError,
@@ -867,11 +873,14 @@ export class SessionChronicler {
 			if (gen !== this.#generation) return;
 			this.#blinded = hasOpenBlind(metadata);
 			const visible = chroniclerVisibleEntryIds(scan.orderedEntries, metadata);
-			scan = {
-				...scan,
-				entries: scan.entries.filter(entry => visible.has(entry.id)),
-				entryIds: new Set([...scan.entryIds].filter(id => visible.has(id))),
-			};
+			// Entry IDs are unique, so a full-size set hides nothing and the scan stays as built.
+			if (visible.size < scan.orderedEntries.length) {
+				scan = {
+					...scan,
+					entries: scan.entries.filter(entry => visible.has(entry.id)),
+					entryIds: new Set([...scan.entryIds].filter(id => visible.has(id))),
+				};
+			}
 			if (this.#blinded) return;
 		} catch (error) {
 			if (gen !== this.#generation) return;
@@ -930,8 +939,10 @@ export class SessionChronicler {
 
 			if (
 				!scan.forceFlush &&
-				this.#serializedChars(unseen) <
-					captureSettings.cfgChroniclerCaptureUnseenFlushChars.get(this.#host.settings)
+				!this.#reachesSerializedChars(
+					unseen,
+					captureSettings.cfgChroniclerCaptureUnseenFlushChars.get(this.#host.settings),
+				)
 			)
 				return;
 
@@ -940,10 +951,14 @@ export class SessionChronicler {
 		}
 	}
 
-	#serializedChars(entries: readonly ChronicleEntry[]): number {
+	/** Whether `entries` serialize to at least `threshold` characters; stops serializing once they do. */
+	#reachesSerializedChars(entries: readonly ChronicleEntry[], threshold: number): boolean {
 		let total = 0;
-		for (const entry of entries) total += JSON.stringify(entry.message).length;
-		return total;
+		for (const entry of entries) {
+			if (total >= threshold) return true;
+			total += JSON.stringify(entry.message).length;
+		}
+		return total >= threshold;
 	}
 
 	// ---- one capture pass -------------------------------------------------
@@ -1171,6 +1186,21 @@ export class SessionChronicler {
 		const budget = this.#budgetTokens(binding.model);
 		const carry = this.#resolvableCarry(binding, ownedIds);
 		const beats = binding.store.beats;
+		// Probes differ only in prefix length and listing, so each entry renders once and each prefix joins once.
+		// The framed request is still obfuscated whole per probe: a secret can span entries and the frame.
+		const includeThinking = captureSettings.cfgChroniclerCaptureIncludeThinking.get(this.#host.settings);
+		const renderedEntries: string[] = [];
+		let deltaCount = -1;
+		let delta = "";
+		const deltaOf = (count: number): string => {
+			if (count === deltaCount) return delta;
+			while (renderedEntries.length < count) {
+				renderedEntries.push(renderChronicleEntry(unseen[renderedEntries.length]!, includeThinking));
+			}
+			delta = renderedEntries.slice(0, count).join(CHRONICLE_ENTRY_SEPARATOR);
+			deltaCount = count;
+			return delta;
+		};
 
 		let rebuilt = false;
 		while (true) {
@@ -1188,9 +1218,14 @@ export class SessionChronicler {
 			);
 
 			while (true) {
-				const entries = unseen.slice(0, prefixCount);
 				const listing = beats.slice(beats.length - listingCount);
-				const framed = this.#renderFramed(binding, entries, listing, beats.length - listing.length, carry);
+				const framed = this.#renderFramed(
+					binding,
+					deltaOf(prefixCount),
+					listing,
+					beats.length - listing.length,
+					carry,
+				);
 				// Count the exact bytes that will be sent: obfuscation happens once,
 				// here, and the same text is handed to the model.
 				const requestText = this.#host.obfuscator?.obfuscate(framed) ?? framed;
@@ -1202,7 +1237,9 @@ export class SessionChronicler {
 				const localTotal = systemTokens + toolTokens + storedLocal + incoming;
 				const providerTotal = storedProvider + incoming;
 
-				if (Math.max(localTotal, providerTotal) <= budget) return { kind: "ok", entries, requestText };
+				if (Math.max(localTotal, providerTotal) <= budget) {
+					return { kind: "ok", entries: unseen.slice(0, prefixCount), requestText };
+				}
 				if (listingCount > 0) {
 					listingCount -= 1;
 					continue;
@@ -1248,19 +1285,13 @@ export class SessionChronicler {
 
 	#renderFramed(
 		binding: ChroniclerBinding,
-		entries: readonly ChronicleEntry[],
+		delta: string,
 		listing: readonly { id: string; title: string; kind: string; eventTime: string }[],
 		omitted: number,
 		carry: { sources: string[]; text: string } | null,
 	): string {
 		// The delta is rendered without an obfuscator: the whole framed request is
 		// obfuscated once by the caller, so a secret spanning fragments is caught.
-		const rendered = renderChronicleDelta(entries, {
-			includeThinking: captureSettings.cfgChroniclerCaptureIncludeThinking.get(this.#host.settings),
-		});
-		const message = rendered[0];
-		const block = message?.role === "user" && Array.isArray(message.content) ? message.content[0] : undefined;
-		const delta = block?.type === "text" ? block.text : "";
 		return renderPromptAsset(
 			"chronicler/context.md",
 			contextTemplate,

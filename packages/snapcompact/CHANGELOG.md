@@ -6,6 +6,10 @@
 
 - Archive prompt text can be inspected and overridden through the coding agent's `npi prompts` catalog, with session-local override resolution ([#2](https://github.com/PsychedelicShayna/neopi/issues/2)).
 
+### Changed
+
+- Estimating frame counts for large tool results avoids constructing temporary page strings ([#1043](https://github.com/PsychedelicShayna/neopi/pull/1043)).
+
 ## [18.20.0] - 2026-11-12
 
 ### Added

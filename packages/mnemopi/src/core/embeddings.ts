@@ -20,6 +20,7 @@ import {
 	type EmbeddingOutput,
 	getMnemopiRuntimeOptions,
 	mnemopiDebugEnabled,
+	type ResolvedMnemopiEmbeddingRuntimeOptions,
 	resolveEmbeddingProvider,
 } from "./runtime-options";
 import { clipToWindow, DEFAULT_INPUT_CHARS } from "./text-window";
@@ -61,6 +62,16 @@ const readyLocalModels = new Set<string>();
 let localModelInitializer: LocalModelInitializer = defaultLocalModelInitializer;
 let apiCallCount = 0;
 const queryCache = new LRUCache<string, Vector>({ max: QUERY_CACHE_MAX });
+/** A query embed still awaiting its provider, with the authorization of the scope that started it. */
+interface InflightQuery extends Pick<
+	ResolvedMnemopiEmbeddingRuntimeOptions,
+	"allowRemote" | "allowLocal" | "allowLocalLoad" | "onRequestFailed"
+> {
+	apiKey: ApiKey;
+	request: Promise<Vector | null>;
+}
+/** Query embeds still awaiting their provider, keyed like {@link queryCache}. */
+const queryInflight = new Map<string, InflightQuery>();
 
 // Provider identity table for the cache key. Each unique `provider` object/function
 // (configured via `withMnemopiRuntimeOptions`) gets a stable integer id so the cache
@@ -152,9 +163,10 @@ function queryCacheKey(text: string): string {
 		}
 	}
 	const model = defaultModel();
-	const apiUrl = active?.apiUrl ?? "";
-	// `input_type` changes the vector a query embeds to, so a toggle must not reuse cached ones.
-	return `${providerId}::${model}::${apiUrl}::${sendInputType() ? "typed" : ""}::${text}`;
+	const apiUrl = provider || providerOverride || isApiModel(model) ? embeddingBaseUrl() : "";
+	// Both clipping and `input_type` can change the vector. Keep arbitrary endpoint,
+	// model and query strings in distinct tuple slots, including when they contain separators.
+	return JSON.stringify([providerId, model, apiUrl, effectiveMaxInputChars(), sendInputType(), text]);
 }
 
 function inTestRuntime(): boolean {
@@ -531,6 +543,7 @@ async function providerAvailable(provider: EmbeddingProvider): Promise<boolean> 
 export function setEmbeddingProviderForTests(provider: EmbeddingProvider | null | undefined): void {
 	providerOverride = provider ?? null;
 	queryCache.clear();
+	queryInflight.clear();
 }
 
 export const setEmbeddingProvider = setEmbeddingProviderForTests;
@@ -540,6 +553,7 @@ export function setLocalModelInitializerForTests(initializer: LocalModelInitiali
 	localModelPromises.clear();
 	readyLocalModels.clear();
 	queryCache.clear();
+	queryInflight.clear();
 }
 
 /**
@@ -559,6 +573,7 @@ export function resetEmbeddingProviderForTests(): void {
 	localModelInitializer = defaultLocalModelInitializer;
 	apiCallCount = 0;
 	queryCache.clear();
+	queryInflight.clear();
 }
 
 export const resetEmbeddingStateForTests = resetEmbeddingProviderForTests;
@@ -609,6 +624,53 @@ export async function embedQuery(text: string): Promise<Vector | null> {
 	if (cached !== undefined) {
 		return cached;
 	}
+	// Only callers with equivalent policy and credentials can share the outstanding work.
+	// Keep credentials out of the persistent vector cache and its string keys.
+	const active = activeEmbeddingOptions();
+	const apiKey = embeddingApiKey();
+	const pending = queryInflight.get(key);
+	if (pending !== undefined) {
+		if (
+			pending.apiKey !== apiKey ||
+			pending.allowRemote !== active?.allowRemote ||
+			pending.allowLocal !== active?.allowLocal ||
+			pending.allowLocalLoad !== active?.allowLocalLoad ||
+			pending.onRequestFailed !== active?.onRequestFailed
+		) {
+			return embedQueryUncached(input, key);
+		}
+		// A live gate can change while the provider is busy. Check only the gate for
+		// this route, with the same endpoint as embed(), before waiting on the request.
+		if (active?.provider !== undefined || providerOverride !== null) {
+			if (active?.allowRemote?.("") === false) return null;
+		} else if (isApiModel(defaultModel())) {
+			if (active?.allowRemote?.(embeddingBaseUrl()) === false) return null;
+		} else {
+			if (active?.allowLocal?.() === false) return null;
+			// getLocalModel can still use a ready model without joining an in-progress load.
+			if (active?.allowLocalLoad?.() === false) return embedQueryUncached(input, key);
+		}
+		const shared = await pending.request.catch(() => null);
+		if (shared !== null) return shared;
+		return embedQueryUncached(input, key);
+	}
+	const entry: InflightQuery = {
+		apiKey,
+		allowRemote: active?.allowRemote,
+		allowLocal: active?.allowLocal,
+		allowLocalLoad: active?.allowLocalLoad,
+		onRequestFailed: active?.onRequestFailed,
+		request: embedQueryUncached(input, key),
+	};
+	queryInflight.set(key, entry);
+	try {
+		return await entry.request;
+	} finally {
+		if (queryInflight.get(key) === entry) queryInflight.delete(key);
+	}
+}
+
+async function embedQueryUncached(input: string, key: string): Promise<Vector | null> {
 	const vectors = await embed([input], "query");
 	const vector = vectors?.[0] ?? null;
 	if (vector !== null) {

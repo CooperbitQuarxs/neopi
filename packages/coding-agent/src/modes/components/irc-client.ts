@@ -1529,6 +1529,12 @@ export class IrcClientComponent implements Component {
 			if (event.act === "close") this.options.onClose();
 			else if (event.act === "pick" || event.act === "open")
 				this.#pickMessage(leafKey(event.key), event.act === "open");
+			// The rows at a cut of a long message list turn the page of whichever list is shown, a preview's too.
+			else if ((event.act === "earlier" || event.act === "newer") && this.#page !== "roster")
+				(this.#preview() ? this.#previewFeed : this.#feed).turnPage(
+					this.#entries(this.#displayId() ?? this.#model.selected),
+					event.act === "earlier" ? -1 : 1,
+				);
 			return;
 		}
 		if (event.type !== "select" && event.type !== "activate") return;

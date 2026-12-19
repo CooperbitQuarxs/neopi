@@ -45,8 +45,8 @@ import { boundKeys } from "../../chrome/keybinding-hints";
 import { bottomBorder, divider, PanelRows, row, topBorder } from "../../chrome/overlay-box";
 import { ExtensionList, type ExtensionListNavigation, type ExtensionListSwitch } from "./extension-list";
 import { InspectorPanel, type InspectorPanelNavigation, type ToolRuntimeSource } from "./inspector-panel";
-import type { ExtensionInspectorSource } from "./inspector-model";
-import { snapshotToolRuntimeSource } from "./live-tool-session";
+import type { ExtensionInspectorSource, LiveToolRecord } from "./inspector-model";
+import { snapshotToolRuntimeSource, ToolRuntimeFrame } from "./live-tool-session";
 import type { MCPRuntimeSource } from "./mcp-runtime";
 import {
 	applyDisabledExtensionsToState,
@@ -91,6 +91,29 @@ function extFooter(pane: "list" | "inspector", filtering: boolean): string {
 		value: `${pane === "list" ? t("overlays.extension_dashboard.toggle_footer") : ""}`,
 		expandKeyHint: `${expandKeyHint()}`,
 	});
+}
+
+/**
+ * Whether two live tool lists describe the same rows and preview. Schemas are
+ * left out: several tools build them on each read, so comparing them would
+ * rebuild the native tree on every describe.
+ */
+function sameLiveTools(left: readonly LiveToolRecord[], right: readonly LiveToolRecord[]): boolean {
+	return (
+		left.length === right.length &&
+		left.every((tool, index) => {
+			const other = right[index]!;
+			return (
+				tool.name === other.name &&
+				tool.label === other.label &&
+				tool.description === other.description &&
+				tool.hidden === other.hidden &&
+				tool.loadMode === other.loadMode &&
+				tool.source === other.source &&
+				tool.sourcePath === other.sourcePath
+			);
+		})
+	);
 }
 
 /**
@@ -161,6 +184,8 @@ export class ExtensionDashboard implements Component {
 	/** Bumped by every state change that reaches the screen; keys {@link #native}. */
 	#nativeVersion = 0;
 	readonly #native = new Memo<NativeNode>();
+	/** Live tools the cached native tree read; undefined when it read none. */
+	#nativeTools: readonly LiveToolRecord[] | undefined;
 	/** The last inspector page key, forwarded to the native preview (see {@link NativeNode.scroll}). */
 	#inspectorScroll: NativeScroll | undefined;
 	#mainList!: ExtensionList;
@@ -713,19 +738,23 @@ export class ExtensionDashboard implements Component {
 	/**
 	 * The picker sheet, or without `picker` a page: head, provider tabs,
 	 * search, the inventory list beside the inspector, and an action bar.
-	 * Rebuilt when state moves or the live tool set changes (MCP health
-	 * changes arrive as render requests, which bump the version).
+	 * Rebuilt when state moves or the live tool set the cached tree read
+	 * changes (MCP health changes arrive as render requests, which bump the version).
 	 */
 	describe(cx: DescribeContext): NativeNode {
 		if (this.#help.open) return this.#help.describe();
 		const sheet = this.nativeSheet(cx);
 		const toolFrame = snapshotToolRuntimeSource(this.#toolSource);
-		let tools = "";
-		for (const tool of toolFrame?.listLiveTools?.() ?? []) tools += `${tool.name}${tool.hidden ? "!" : ""}\0`;
-		return this.#native.get([this.#nativeVersion, sheet, tools, this.#inspectorScroll], () => {
+		// A tree that never read live tools cannot go stale when they change.
+		if (this.#nativeTools && !sameLiveTools(this.#nativeTools, toolFrame?.listLiveTools?.() ?? []))
+			this.#nativeVersion++;
+		return this.#native.get([this.#nativeVersion, sheet, this.#inspectorScroll], () => {
 			this.#mainList.setToolSource(toolFrame);
 			this.#inspector.setToolSource(toolFrame);
-			return sheet ? this.#describePicker() : this.#describePage();
+			const tree = sheet ? this.#describePicker() : this.#describePage();
+			this.#nativeTools =
+				toolFrame instanceof ToolRuntimeFrame && toolFrame.acquired ? toolFrame.listLiveTools() : undefined;
+			return tree;
 		});
 	}
 

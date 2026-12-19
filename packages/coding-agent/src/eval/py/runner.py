@@ -206,6 +206,9 @@ class _RunnerState:
     def __init__(self) -> None:
         self.execution_count: int = 0
         self.namespace_revision: int = 0
+        # (stream key, revision, snapshot, digest) of the latest streamed cell's
+        # shadow plan, reused by that cell's later prefixes; see _emit_shadow_plan.
+        self.shadow_stream_snapshot: tuple[str, int, dict[str, Any], str] | None = None
         self.cancel_requested: bool = False
         # User globals — kept across requests when running in session mode.
         self.user_ns: dict[str, Any] = {
@@ -575,6 +578,27 @@ def _shadow_call_kind(node: ast.AST, tool_available: bool = True) -> str | None:
     return None
 
 
+def _shadow_plan_snapshot(stream_key: Any) -> tuple[int, dict[str, Any], str]:
+    """Revision, snapshot and digest a shadow plan projects against.
+
+    Later prefixes of one streamed cell (same string `stream_key`) reuse the
+    snapshot its first prefix captured while no cell has run since; any other
+    request takes a fresh one. Values set by background work after the first
+    prefix are caught by the authoritative revision/digest admission check.
+    """
+    revision = _STATE.namespace_revision
+    cached = _STATE.shadow_stream_snapshot
+    if type(stream_key) is not str:
+        snapshot = _snapshot_user_namespace()
+        return revision, snapshot, _shadow_snapshot_digest(snapshot)
+    if cached is not None and cached[0] == stream_key and cached[1] == revision:
+        return revision, cached[2], cached[3]
+    snapshot = _snapshot_user_namespace()
+    digest = _shadow_snapshot_digest(snapshot)
+    _STATE.shadow_stream_snapshot = (stream_key, revision, snapshot, digest)
+    return revision, snapshot, digest
+
+
 def _emit_shadow_plan(req: dict) -> None:
     rid = str(req.get("id"))
     if _STATE.active_executions != 0:
@@ -589,7 +613,10 @@ def _emit_shadow_plan(req: dict) -> None:
     except SyntaxError:
         _emit({"type": "shadow_plan", "id": rid, "eligible": False, "reason": "incomplete or invalid Python"})
         return
-    snapshot = _snapshot_user_namespace()
+    revision, snapshot, digest = _shadow_plan_snapshot(req.get("stream_key"))
+    # The streaming caller keeps the first prefix's values; later prefixes
+    # only need the plan, revision and digest.
+    wire_values = snapshot if req.get("include_values", True) is not False else {}
     try:
         # Whole-cell validity gate: `ast.parse` accepts cells that `compile()`
         # rejects (e.g. use-before-global), while authoritative
@@ -603,9 +630,9 @@ def _emit_shadow_plan(req: dict) -> None:
                 "type": "shadow_plan",
                 "id": rid,
                 "eligible": True,
-                "revision": _STATE.namespace_revision,
-                "digest": _shadow_snapshot_digest(snapshot),
-                "values": snapshot,
+                "revision": revision,
+                "digest": digest,
+                "values": wire_values,
                 "operations": [],
                 "controls": [],
                 "barrier": {
@@ -626,9 +653,9 @@ def _emit_shadow_plan(req: dict) -> None:
                 "type": "shadow_plan",
                 "id": rid,
                 "eligible": True,
-                "revision": _STATE.namespace_revision,
-                "digest": _shadow_snapshot_digest(snapshot),
-                "values": snapshot,
+                "revision": revision,
+                "digest": digest,
+                "values": wire_values,
                 "operations": [],
                 "controls": [],
                 "barrier": {
@@ -870,9 +897,9 @@ def _emit_shadow_plan(req: dict) -> None:
             "type": "shadow_plan",
             "id": rid,
             "eligible": True,
-            "revision": _STATE.namespace_revision,
-            "digest": _shadow_snapshot_digest(snapshot),
-            "values": snapshot,
+            "revision": revision,
+            "digest": digest,
+            "values": wire_values,
             "operations": operations,
             "controls": controls,
             "barrier": barrier,
@@ -2929,6 +2956,7 @@ async def _handle_request_async(req: dict) -> None:
     if callable(reset_call_occurrences):
         reset_call_occurrences()
     _STATE.namespace_revision += 1
+    _STATE.shadow_stream_snapshot = None
     _STATE.user_ns["__omp_run_id__"] = rid
     _STATE.cancel_requested = False
     _STATE.execution_count += 1

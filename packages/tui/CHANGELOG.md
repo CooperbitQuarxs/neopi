@@ -14,6 +14,8 @@
 
 ### Changed
 
+- Tern redraws long transcripts faster as replies stream, and navigating long selection lists with wrapped descriptions takes less time per keypress ([#1036](https://github.com/PsychedelicShayna/neopi/pull/1036), [#1097](https://github.com/PsychedelicShayna/neopi/pull/1097)).
+- Key repeat can repaint at up to 60 fps, and dismissing menus no longer waits for an editor double press. Model search, settings, tree navigation and long command previews do less work on each update ([#1096](https://github.com/PsychedelicShayna/neopi/pull/1096), [#1098](https://github.com/PsychedelicShayna/neopi/pull/1098), [#1099](https://github.com/PsychedelicShayna/neopi/pull/1099)).
 - Model, account, session, and plugin pickers distinguish empty lists from filtered results, loading, errors, and unavailable sources. Uninstall requires a new selection after moving to another project.
 - Spawn, Advisor, and Setup explain invalid model searches; Setup and Recent report catalog failures when no models are usable. Model Hub keeps the full recovery hint visible on narrow terminals.
 - Plugin pickers report malformed registries and block uninstall if an invalid plugin ID could be mistaken for a real install. Resume keeps readable sessions visible when other transcripts cannot be read.

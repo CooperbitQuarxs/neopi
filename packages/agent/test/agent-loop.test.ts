@@ -7526,6 +7526,91 @@ describe("agentLoop streaming snapshots", () => {
 		// The finalized block's content stays stable across the whole turn.
 		updates.forEach(u => expect(textOf(u, 0)).toBe("A"));
 	});
+
+	it("shares a snapshot's usage until the live usage changes, then copies it", async () => {
+		const context: AgentContext = { systemPrompt: ["You are helpful."], messages: [], tools: [] };
+		const config: AgentLoopConfig = { model: createMockModel().model, convertToLlm: identityConverter };
+
+		const partial = createAssistantMessage([], "stop");
+		let advance = (): void => {};
+		const streamFn = () => {
+			const stream = new AssistantMessageEventStream();
+			stream.push({ type: "start", partial });
+			const delta = (text: string) => {
+				const block = partial.content[0];
+				if (block?.type !== "text") throw new Error("expected a streaming text block");
+				block.text += text;
+				stream.push({ type: "text_delta", contentIndex: 0, delta: text, partial });
+			};
+			const steps: (() => void)[] = [
+				() => {
+					partial.content.push({ type: "text", text: "" });
+					stream.push({ type: "text_start", contentIndex: 0, partial });
+				},
+				() => delta("a"),
+				() => {
+					partial.usage.output = 5;
+					partial.usage.totalTokens = 5;
+					delta("b");
+				},
+				() => delta("c"),
+				() => {
+					partial.usage.cost.output = 0.01;
+					partial.usage.cost.total = 0.01;
+					delta("d");
+				},
+				() => {
+					partial.usage.cttl = { ephemeral5m: 3 };
+					delta("e");
+				},
+				() => delta("f"),
+				() => stream.push({ type: "done", reason: "stop", message: partial }),
+			];
+			let step = 0;
+			advance = () => {
+				if (step < steps.length) steps[step++]!();
+			};
+			return stream;
+		};
+
+		const usages: AssistantMessage["usage"][] = [];
+		const stream = agentLoop([createUserMessage("stream")], context, config, undefined, streamFn);
+		for await (const event of stream) {
+			if (event.type === "message_update" && event.message.role === "assistant") usages.push(event.message.usage);
+			if (
+				(event.type === "message_start" && event.message.role === "assistant") ||
+				event.type === "message_update"
+			) {
+				advance();
+			}
+		}
+
+		expect(usages).toHaveLength(7);
+		// Unchanged usage rides along by reference...
+		expect(usages[1]).toBe(usages[0]);
+		expect(usages[3]).toBe(usages[2]);
+		expect(usages[6]).toBe(usages[5]);
+		// ...and a scalar, cost or nested-breakdown change mints a fresh copy.
+		expect(usages[2]).not.toBe(usages[1]);
+		expect(usages[4]).not.toBe(usages[3]);
+		expect(usages[5]).not.toBe(usages[4]);
+		expect(usages.map(usage => usage.output)).toEqual([0, 0, 5, 5, 5, 5, 5]);
+		expect(usages.map(usage => usage.cost.total)).toEqual([0, 0, 0, 0, 0.01, 0.01, 0.01]);
+		expect(usages.map(usage => usage.cttl?.ephemeral5m)).toEqual([
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			3,
+			3,
+		]);
+		// No snapshot aliases the mutable live usage or its cost.
+		for (const usage of usages) {
+			expect(usage).not.toBe(partial.usage);
+			expect(usage.cost).not.toBe(partial.usage.cost);
+		}
+	});
 });
 
 describe("agentLoop kCursorExecResolved (issue #4348)", () => {

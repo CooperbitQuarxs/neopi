@@ -395,69 +395,68 @@ export interface SortModelItemsOptions {
 	skipRoleRank?: boolean;
 }
 
+interface DecoratedModelItem {
+	item: ModelBrowserItem;
+	rank: number;
+	mru: number;
+	priority: number;
+	version: number;
+	isLatest: boolean;
+	date: string;
+	hasRecency: boolean;
+}
+
+const MODEL_DATE_RE = /-(\d{8})$/;
+const MODEL_LATEST_RE = /-latest$/;
+
+function decorateModelItems(
+	items: ReadonlyArray<ModelBrowserItem>,
+	options: SortModelItemsOptions,
+): DecoratedModelItem[] {
+	const { roles = {}, mruOrder = [], skipRoleRank = false } = options;
+	const mruIndex = new Map<string, number>();
+	for (let i = 0; i < mruOrder.length; i++) mruIndex.set(mruOrder[i]!, i);
+	return items.map(item => {
+		const isLatest = MODEL_LATEST_RE.test(item.id);
+		const date = item.id.match(MODEL_DATE_RE)?.[1] ?? "";
+		return {
+			item,
+			rank: skipRoleRank ? 0 : computeModelRank(item.model, roles),
+			mru: mruIndex.get(item.selector) ?? Number.MAX_SAFE_INTEGER,
+			priority: item.model.priority ?? Number.MAX_SAFE_INTEGER,
+			version: extractVersionNumber(item.id),
+			isLatest,
+			date,
+			hasRecency: isLatest || date !== "",
+		};
+	});
+}
+
+function compareDecoratedModelItems(a: DecoratedModelItem, b: DecoratedModelItem): number {
+	if (a.rank !== b.rank) return a.rank - b.rank;
+	if (a.mru !== b.mru) return a.mru - b.mru;
+	const providerCmp = a.item.provider.localeCompare(b.item.provider);
+	if (providerCmp !== 0) return providerCmp;
+	if (a.priority !== b.priority) return a.priority - b.priority;
+	if (a.version !== b.version) return b.version - a.version;
+	if (a.hasRecency !== b.hasRecency) return a.hasRecency ? -1 : 1;
+	if (!a.hasRecency) return a.item.id.localeCompare(b.item.id);
+	if (a.isLatest !== b.isLatest) return a.isLatest ? -1 : 1;
+	if (a.date && b.date) return b.date.localeCompare(a.date);
+	return a.item.id.localeCompare(b.item.id);
+}
+
 /**
  * Order models for display: role-assigned first, then most-recently-used,
  * then per provider by priority, version, and recency.
  */
 export function sortModelItems(items: ModelBrowserItem[], options: SortModelItemsOptions = {}): void {
-	items.sort(modelItemComparator(options));
-}
-
-function modelItemComparator(options: SortModelItemsOptions): (a: ModelBrowserItem, b: ModelBrowserItem) => number {
-	const { roles = {}, mruOrder = [], skipRoleRank = false } = options;
-	const mruIndex = new Map(mruOrder.map((key, i) => [key, i]));
-
-	const dateRe = /-(\d{8})$/;
-	const latestRe = /-latest$/;
-
-	return (a, b) => {
-		if (!skipRoleRank) {
-			const aRank = computeModelRank(a.model, roles);
-			const bRank = computeModelRank(b.model, roles);
-			if (aRank !== bRank) return aRank - bRank;
-		}
-
-		// Then MRU order (models in mruIndex come before those not in it)
-		const aMru = mruIndex.get(a.selector) ?? Number.MAX_SAFE_INTEGER;
-		const bMru = mruIndex.get(b.selector) ?? Number.MAX_SAFE_INTEGER;
-		if (aMru !== bMru) return aMru - bMru;
-
-		// By provider, then recency within provider
-		const providerCmp = a.provider.localeCompare(b.provider);
-		if (providerCmp !== 0) return providerCmp;
-
-		// Priority field (lower = better, e.g. Codex priority values)
-		const aPri = a.model.priority ?? Number.MAX_SAFE_INTEGER;
-		const bPri = b.model.priority ?? Number.MAX_SAFE_INTEGER;
-		if (aPri !== bPri) return aPri - bPri;
-
-		// Version number descending (higher version = better model)
-		const aVer = extractVersionNumber(a.id);
-		const bVer = extractVersionNumber(b.id);
-		if (aVer !== bVer) return bVer - aVer;
-
-		const aIsLatest = latestRe.test(a.id);
-		const bIsLatest = latestRe.test(b.id);
-		const aDate = a.id.match(dateRe)?.[1] ?? "";
-		const bDate = b.id.match(dateRe)?.[1] ?? "";
-
-		// Models with recency info come before those without
-		const aHasRecency = aIsLatest || aDate !== "";
-		const bHasRecency = bIsLatest || bDate !== "";
-		if (aHasRecency !== bHasRecency) return aHasRecency ? -1 : 1;
-
-		// If neither has recency info, fall back to alphabetical
-		if (!aHasRecency) return a.id.localeCompare(b.id);
-
-		// -latest always sorts first within recency group
-		if (aIsLatest !== bIsLatest) return aIsLatest ? -1 : 1;
-
-		// Both have dates — descending (newest first)
-		if (aDate && bDate) return bDate.localeCompare(aDate);
-
-		// Both -latest — alphabetical (a fixed -1 here made the order depend on input order)
-		return a.id.localeCompare(b.id);
-	};
+	if (items.length <= 1) return;
+	const decorated = decorateModelItems(items, options);
+	decorated.sort(compareDecoratedModelItems);
+	for (let i = 0; i < decorated.length; i++) {
+		items[i] = decorated[i]!.item;
+	}
 }
 
 /** Picker candidates and ordering inputs shared with composer model mentions. */
@@ -753,12 +752,17 @@ export class ModelItemRanker {
 		this.items = items;
 		this.options = options;
 		this.#corpus = new FuzzyCorpus(items, modelSearchText);
-		const compare = modelItemComparator({ roles: options.roles, mruOrder: options.mruOrder, skipRoleRank: true });
-		const ordered = [...items].sort(compare);
+		const ordered = decorateModelItems(items, {
+			roles: options.roles,
+			mruOrder: options.mruOrder,
+			skipRoleRank: true,
+		});
+		ordered.sort(compareDecoratedModelItems);
 		let group = 0;
 		for (let i = 0; i < ordered.length; i++) {
-			const item = ordered[i]!;
-			if (i > 0 && compare(ordered[i - 1]!, item) !== 0) group++;
+			const entry = ordered[i]!;
+			const item = entry.item;
+			if (i > 0 && compareDecoratedModelItems(ordered[i - 1]!, entry) !== 0) group++;
 			this.#keys.set(item, {
 				compactId: compactModelSearchText(item.id),
 				compactSelector: compactModelSearchText(item.selector),
@@ -1265,15 +1269,23 @@ export class ModelBrowser implements Component {
 	#availability: ModelAvailabilitySnapshot | undefined;
 	#availabilityReasons = new WeakMap<ModelBrowserItem, string | undefined>();
 	#baseItems: ModelBrowserItem[] = [];
+	/** `#baseItems` with recent/role and availability separators; cleared whenever any of those inputs change. */
+	#separatedBase: ModelBrowserItem[] | undefined;
+
+	#separatedBaseItems(): ModelBrowserItem[] {
+		this.#separatedBase ??= this.#insertSeparator(this.#baseItems);
+		return this.#separatedBase;
+	}
 
 	#syncAvailability(): void {
 		const snapshot = this.#settings.modelAvailability;
 		if (snapshot === this.#availability) return;
 		this.#availability = snapshot;
 		this.#availabilityReasons = new WeakMap();
+		this.#separatedBase = undefined;
 		this.#bumpPickerEpoch();
 		const key = this.#menu.selectedItem?.selector;
-		this.#menu.setItems(this.#insertSeparator(this.#baseItems), key);
+		this.#menu.setItems(this.#separatedBaseItems(), key);
 	}
 
 	#availabilityReason(item: ModelBrowserItem): string | undefined {
@@ -1298,6 +1310,10 @@ export class ModelBrowser implements Component {
 	});
 	#roles: RoleAssignments = {};
 	#mruOrder: ReadonlyArray<string> = [];
+	/** `#mruOrder` as a set, for {@link #isRecentOrRole}. */
+	#recentSelectors: ReadonlySet<string> = new Set();
+	/** Ids of role-assigned models by provider, for {@link #isRecentOrRole}. */
+	#roleModelIds: ReadonlyMap<string, ReadonlySet<string>> = new Map();
 	#affinity: SearchAffinity = { models: new Map(), providers: new Map() };
 	/** Ranker for the menu's current item array; rebuilt when items or affinity change. */
 	#ranker?: { source: readonly ModelBrowserItem[]; ranker: ModelItemRanker };
@@ -1414,9 +1430,10 @@ export class ModelBrowser implements Component {
 	setItems(items: ModelBrowserItem[]): void {
 		this.#syncAvailability();
 		this.#baseItems = items;
+		this.#separatedBase = undefined;
 		for (const item of items) this.#noteCreditChange(item.model);
 		const selectedKey = this.#menu.selectedItem?.selector;
-		this.#menu.setItems(this.#insertSeparator(items), selectedKey);
+		this.#menu.setItems(this.#separatedBaseItems(), selectedKey);
 		this.onSelectionChange?.(this.getSelected());
 		if (selectedKey) {
 			this.selectSelector(selectedKey);
@@ -1425,11 +1442,26 @@ export class ModelBrowser implements Component {
 
 	setRoles(roles: RoleAssignments): void {
 		this.#roles = roles;
+		const roleModelIds = new Map<string, Set<string>>();
+		for (const role in roles) {
+			const model = roles[role]?.model;
+			if (!model) continue;
+			let ids = roleModelIds.get(model.provider);
+			if (!ids) {
+				ids = new Set();
+				roleModelIds.set(model.provider, ids);
+			}
+			ids.add(model.id);
+		}
+		this.#roleModelIds = roleModelIds;
+		this.#separatedBase = undefined;
 		this.#syncAffinity();
 	}
 
 	setMruOrder(order: ReadonlyArray<string>): void {
 		this.#mruOrder = order;
+		this.#recentSelectors = new Set(order);
+		this.#separatedBase = undefined;
 		this.#syncAffinity();
 	}
 
@@ -1649,8 +1681,10 @@ export class ModelBrowser implements Component {
 				query.trim() ? fuzzyRank(base, query, modelSearchText).map(result => result.item) : base,
 			);
 		}
-		// The menu hands back the same array until `setItems`, and roles/MRU replace the
-		// affinity object, so one ranker serves every keystroke of a search.
+		// The menu hands back the same array until `setItems`, a blank query re-seats the
+		// cached separated base, and roles/MRU replace the affinity object, so one ranker
+		// serves every keystroke of a search and survives clearing it. Rank the menu's
+		// own order so regex matches keep the availability sections' order.
 		let cached = this.#ranker;
 		if (cached?.source !== items || cached.ranker.options.affinity !== this.#affinity) {
 			cached = {
@@ -1703,13 +1737,12 @@ export class ModelBrowser implements Component {
 	}
 
 	#isRecentOrRole(item: ModelBrowserItem): boolean {
-		if (this.#mruOrder.includes(item.selector)) return true;
-		for (const role in this.#roles) {
-			const r = this.#roles[role];
-			if (r && modelsAreEqual(r.model, item.model)) return true;
-		}
-		return false;
+		return (
+			this.#recentSelectors.has(item.selector) ||
+			this.#roleModelIds.get(item.model.provider)?.has(item.model.id) === true
+		);
 	}
+
 	#insertSeparator(items: ModelBrowserItem[]): ModelBrowserItem[] {
 		if (items[0]?.discovery) return items;
 		const filtered = items.filter(item => item.id !== "separator");
@@ -1773,10 +1806,10 @@ export class ModelBrowser implements Component {
 		const previousSelected = previousItems[previousSelectedIndex];
 		if (!query.trim()) {
 			// The menu passes items through unfiltered on a blank query, so
-			// re-seat the separator on the fresh base order here.
+			// re-seat the cached separated base order here without rebuilding the ranker.
 			this.#menu.setQuery("", false);
 			this.#menu.setItems(
-				this.#insertSeparator(this.#baseItems),
+				this.#separatedBaseItems(),
 				selection === "clamp" ? previousSelected?.selector : undefined,
 			);
 		} else if (selection === "reset-changed-prefix") {

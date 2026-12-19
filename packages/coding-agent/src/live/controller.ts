@@ -39,10 +39,12 @@ import {
 	buildSessionContextAppend,
 	CONTEXT_CHUNK_BYTES,
 	chunkLiveContext,
+	codePointStartBefore,
 	DEFAULT_LIVE_MODEL,
 	type LiveContextChannel,
 	type LiveClientMessage,
 	type LiveServerEvent,
+	utf8PrefixEnd,
 } from "./protocol";
 import { OUTPUT_ACTIVE_LEVEL, OutputActivity } from "./output-activity";
 import {
@@ -65,17 +67,18 @@ const DEFAULT_THINKING_FLUSH_MS = 3_000;
 const HELD_CONTEXT_CAP = 8;
 const ALWAYS_DELIVER = (): boolean => true;
 
+/**
+ * The first context chunk, ellipsized when more follows. Only that chunk is measured: when it exceeds the ellipsis
+ * budget, dropping its last four code points (at least four bytes) always suffices.
+ */
 function truncateToChunk(text: string): string {
-	const chunks = chunkLiveContext(text);
-	let item = chunks[0] ?? "";
-	if (chunks.length > 1) {
-		let units = [...item];
-		while (units.length > 0 && Buffer.byteLength(units.join(""), "utf8") > CONTEXT_CHUNK_BYTES - 3) {
-			units = units.slice(0, -4);
-		}
-		item = `${units.join("").trimEnd()}…`;
+	const end = utf8PrefixEnd(text, CONTEXT_CHUNK_BYTES);
+	if (end === text.length) return text;
+	let keep = end;
+	if (utf8PrefixEnd(text, CONTEXT_CHUNK_BYTES - 3) < end) {
+		for (let dropped = 0; dropped < 4 && keep > 0; dropped++) keep = codePointStartBefore(text, keep);
 	}
-	return item;
+	return `${text.slice(0, keep).trimEnd()}…`;
 }
 
 interface UserLedgerTurn {

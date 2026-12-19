@@ -2030,6 +2030,37 @@ describe("recall.execute (Mnemopi backend)", () => {
 		expect(result.content[0]).toEqual({ type: "text", text: "No relevant memories found." });
 	});
 
+	it("merges parallel scoped recalls in bank order and keeps a target whose fallback query fails", async () => {
+		const state = registerMnemopiState(
+			makeMnemopiConfig({
+				scoping: "per-project-tagged",
+				bank: "project-bank",
+				globalBank: "global-bank",
+			}),
+		);
+		const targets = state.getScopedRecallTargets();
+		expect(targets).toHaveLength(2);
+		const projectBank = targets[0].bank;
+		const timestamp = "2026-01-01T00:00:00.000Z";
+		const row = (id: string, content: string, score: number) => ({ id, content, source: null, timestamp, score });
+		const { promise: projectGate, resolve: openProject } = Promise.withResolvers<void>();
+		for (const target of targets) {
+			vi.spyOn(target.memory, "recallEnhanced").mockImplementation(async (query, _limit, options) => {
+				if (options?.channelId === projectBank) {
+					// The project bank answers last; its tie must still win as the first bank.
+					await projectGate;
+					return [row("project-copy", "shared espresso note", 0.5)];
+				}
+				openProject();
+				if (query !== "project bank espresso notes") throw new Error("shared fallback failed");
+				return [row("global-copy", "shared espresso note", 0.5), row("global-only", "global espresso tip", 0.4)];
+			});
+		}
+
+		const recalled = await state.collectScopedRecallResults("project bank espresso notes");
+		expect(recalled.map(result => result.id)).toEqual(["project-copy", "global-only"]);
+	});
+
 	it("returns a populated text block when a retained memory exists", async () => {
 		const settings = Settings.isolated({ "memory.backend": "mnemopi" });
 		registerMnemopiState();

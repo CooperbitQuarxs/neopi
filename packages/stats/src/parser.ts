@@ -498,15 +498,31 @@ function extractToolResultLink(sessionFile: string, entry: SessionMessageEntry):
 const LF = 0x0a;
 const CR = 0x0d;
 const jsonLineDecoder = new TextDecoder();
+/** Reads of a transcript range reuse one buffer of at most this size; only a line crossing it is read again whole. */
+const READ_CHUNK_BYTES = 2 * 1024 * 1024;
+const CHECKPOINT_BYTES = 256;
 
+/** Keep the last committed bytes right-aligned, before the parser reuses their buffer. */
+function appendCheckpoint(window: Uint8Array, bytes: Uint8Array): void {
+	if (bytes.length >= CHECKPOINT_BYTES) {
+		window.set(bytes.subarray(bytes.length - CHECKPOINT_BYTES));
+	} else {
+		window.copyWithin(0, bytes.length);
+		window.set(bytes, CHECKPOINT_BYTES - bytes.length);
+	}
+}
+
+/** The entry on one line, or `null` for a blank, malformed or non-object line (a cut-off number or string included). */
 function parseJsonLine(bytes: Uint8Array, start: number, end: number): SessionEntry | null {
 	while (end > start && bytes[end - 1] === CR) end--;
 	if (end <= start) return null;
+	let value: unknown;
 	try {
-		return JSON.parse(jsonLineDecoder.decode(bytes.subarray(start, end))) as SessionEntry;
+		value = JSON.parse(jsonLineDecoder.decode(bytes.subarray(start, end)));
 	} catch {
 		return null;
 	}
+	return typeof value === "object" && value !== null ? (value as SessionEntry) : null;
 }
 
 function visitSessionEntriesLenient(bytes: Uint8Array, visit: (entry: SessionEntry) => void): number {
@@ -529,6 +545,87 @@ function visitSessionEntriesLenient(bytes: Uint8Array, visit: (entry: SessionEnt
 		cursor = hasNewline ? newline + 1 : lineEnd;
 	}
 
+	return read;
+}
+
+/**
+ * {@link visitSessionEntriesLenient} over bytes `[from, to)` of an open transcript, streamed through one reused
+ * buffer so memory stays bounded by the read chunk plus the longest line rather than the range.
+ */
+async function visitSessionRangeLenient(
+	handle: fs.FileHandle,
+	from: number,
+	to: number,
+	visit: (entry: SessionEntry) => void,
+	checkpoint: Uint8Array,
+	prefix = false,
+): Promise<number> {
+	if (to <= from) return 0;
+	const chunk = Buffer.allocUnsafe(Math.min(READ_CHUNK_BYTES, to - from));
+	/** A boundary-spanning line must contribute the bytes actually parsed, not those used to locate its end. */
+	const parseRange = async (
+		start: number,
+		end: number,
+		terminated: boolean,
+	): Promise<SessionEntry | null | undefined> => {
+		const line = Buffer.allocUnsafe(end - start);
+		let filled = 0;
+		while (filled < line.length) {
+			const { bytesRead } = await handle.read(line, filled, line.length - filled, start + filled);
+			// A concurrent truncation invalidated this line's end. Leave the
+			// cursor at the preceding complete line rather than certify a gap.
+			if (bytesRead === 0) return undefined;
+			filled += bytesRead;
+		}
+		const entry = parseJsonLine(line, 0, filled);
+		// An offset-only caller already consumed the whole prefix, even if it
+		// chose an offset inside a line. A tail scan must retry an incomplete EOF.
+		if (entry || terminated || prefix) appendCheckpoint(checkpoint, line);
+		return entry;
+	};
+	// Start of a line that crosses a read boundary, or -1. It is read again whole once its end is found, so a
+	// huge line costs one buffer of its own length rather than a growing copy.
+	let lineStart = -1;
+	let position = from;
+	let read = 0;
+	while (position < to) {
+		const { bytesRead } = await handle.read(chunk, 0, Math.min(chunk.length, to - position), position);
+		if (bytesRead === 0) break;
+		const bytes = chunk.subarray(0, bytesRead);
+		let cursor = 0;
+		let checkpointStart = 0;
+		let newline = bytes.indexOf(LF);
+		if (lineStart !== -1 && newline !== -1) {
+			const entry = await parseRange(lineStart, position + newline, true);
+			if (entry === undefined) return read;
+			// parseRange included the line body; take its LF from this chunk.
+			checkpointStart = newline;
+			if (entry) visit(entry);
+			lineStart = -1;
+			cursor = newline + 1;
+			read = position + cursor - from;
+			newline = bytes.indexOf(LF, cursor);
+		}
+		if (lineStart === -1) {
+			for (; newline !== -1; newline = bytes.indexOf(LF, cursor)) {
+				const entry = parseJsonLine(bytes, cursor, newline);
+				if (entry) visit(entry);
+				cursor = newline + 1;
+				read = position + cursor - from;
+			}
+			if (cursor > checkpointStart) appendCheckpoint(checkpoint, bytes.subarray(checkpointStart, cursor));
+			if (cursor < bytesRead) lineStart = position + cursor;
+		}
+		position += bytesRead;
+	}
+	// Like the in-memory scan, an unterminated final line counts as read only once it parses.
+	if (lineStart !== -1) {
+		const entry = await parseRange(lineStart, position, false);
+		if (entry) {
+			visit(entry);
+			read = position - from;
+		}
+	}
 	return read;
 }
 
@@ -590,18 +687,27 @@ class ReplyTracker {
 	}
 }
 
-/** Rebuild the cursor state of `bytes` (a transcript prefix): the last service tier, the awaited replies and the Spotlight state. */
-function scanPrefixState(
-	bytes: Uint8Array,
+/** Rebuild the cursor state of the transcript prefix `[0, end)`: the last service tier, the awaited replies and the Spotlight state. */
+async function scanPrefixState(
+	handle: fs.FileHandle,
+	end: number,
 	spotlight: SpotlightCollector,
 	replies: ReplyTracker,
-): ServiceTierByFamily | undefined {
+	checkpoint: Uint8Array,
+): Promise<ServiceTierByFamily | undefined> {
 	let currentServiceTier: ServiceTierByFamily | undefined;
-	visitSessionEntriesLenient(bytes, entry => {
-		replies.visit(entry);
-		if (isServiceTierChange(entry)) currentServiceTier = coerceServiceTierByFamily(entry.serviceTier);
-		else spotlight.visit(entry);
-	});
+	await visitSessionRangeLenient(
+		handle,
+		0,
+		end,
+		entry => {
+			replies.visit(entry);
+			if (isServiceTierChange(entry)) currentServiceTier = coerceServiceTierByFamily(entry.serviceTier);
+			else spotlight.visit(entry);
+		},
+		checkpoint,
+		true,
+	);
 	return currentServiceTier;
 }
 export interface SessionParserState {
@@ -632,19 +738,21 @@ export interface ParseSessionResult {
 	reset?: boolean;
 }
 
-const CHECKPOINT_BYTES = 256;
-
-async function readCheckpoint(handle: fs.FileHandle, end: number): Promise<Uint8Array> {
-	// Positional reads keep the descriptor at zero for Bun.file(fd)'s subsequent tail read.
-	const start = Math.max(0, end - CHECKPOINT_BYTES);
-	const bytes = new Uint8Array(end - start);
+/** Verify and retain the previous cursor's bytes for appends shorter than one checkpoint. */
+async function matchesCheckpoint(
+	handle: fs.FileHandle,
+	state: SessionParserState,
+	window: Uint8Array,
+): Promise<boolean> {
+	const bytes = window.subarray(Math.max(0, CHECKPOINT_BYTES - state.offset));
+	const start = state.offset - bytes.length;
 	let read = 0;
 	while (read < bytes.length) {
 		const result = await handle.read(bytes, read, bytes.length - read, start + read);
-		if (result.bytesRead === 0) break;
+		if (result.bytesRead === 0) return false;
 		read += result.bytesRead;
 	}
-	return bytes.subarray(0, read);
+	return Bun.hash(bytes).toString(16) === state.checkpoint;
 }
 
 /**
@@ -663,12 +771,11 @@ export async function parseSessionFile(
 	state?: SessionParserState,
 	replay = false,
 ): Promise<ParseSessionResult> {
-	let bytes: Uint8Array;
 	let start = fromOffset;
 	let reset = false;
 	let currentServiceTier: ServiceTierByFamily | undefined;
 	let info: nodeFs.Stats;
-	let checkpoint: string;
+	const checkpoint = new Uint8Array(CHECKPOINT_BYTES);
 	let read: number;
 	const folder = extractFolderFromPath(sessionPath);
 	const agentType = classifyAgentType(sessionPath);
@@ -741,42 +848,31 @@ export async function parseSessionFile(
 		const handle = await fs.open(sessionPath, "r");
 		try {
 			info = await handle.stat();
-			const file = Bun.file(handle.fd);
 			let resume = state?.version === 1 && state.offset === fromOffset;
 			if (resume && state) {
+				// A same-size write with a new mtime (the in-place title slot included) may have changed any earlier
+				// byte; the tail checkpoint cannot tell, so it rebuilds.
 				reset =
 					!matchesSessionFile(state, info) ||
 					info.size < state.size ||
 					(info.size === state.size && info.mtimeMs !== state.mtimeMs);
-				if (!reset) {
-					const previous = await readCheckpoint(handle, fromOffset);
-					reset = Bun.hash(previous).toString(16) !== state.checkpoint;
-				}
+				if (!reset) reset = !(await matchesCheckpoint(handle, state, checkpoint));
 				// A cursor written before replies were tracked rebuilds its state from the prefix instead.
 				resume = !reset && state.pendingReplies !== undefined;
 			}
 			if (fromOffset > info.size) reset = true;
 			if (replay) resume = false;
 			start = reset || replay ? 0 : Math.max(0, fromOffset);
-			const readStart = resume ? start : 0;
-			bytes = await file.slice(readStart, info.size).bytes();
 			if (resume) {
 				currentServiceTier = state?.serviceTier ?? undefined;
 				spotlight = new SpotlightCollector(sessionPath, folder, state?.spotlight ?? emptySpotlightState());
 				replies = new ReplyTracker(state?.pendingReplies);
 			} else {
 				const prefix = new SpotlightCollector(sessionPath, folder, emptySpotlightState(), false);
-				currentServiceTier = scanPrefixState(bytes.subarray(0, start), prefix, replies);
+				currentServiceTier = await scanPrefixState(handle, start, prefix, replies, checkpoint);
 				spotlight = new SpotlightCollector(sessionPath, folder, prefix.state);
 			}
-			read = visitSessionEntriesLenient(bytes.subarray(start - readStart), visit);
-			const newOffset = start + read;
-			const checkpointStart = Math.max(0, newOffset - CHECKPOINT_BYTES);
-			const previous =
-				checkpointStart >= readStart
-					? bytes.subarray(checkpointStart - readStart, newOffset - readStart)
-					: await readCheckpoint(handle, newOffset);
-			checkpoint = Bun.hash(previous).toString(16);
+			read = await visitSessionRangeLenient(handle, start, info.size, visit, checkpoint);
 		} finally {
 			await handle.close();
 		}
@@ -814,7 +910,7 @@ export async function parseSessionFile(
 			birthtimeMs: info.birthtimeMs,
 			size: info.size,
 			mtimeMs: info.mtimeMs,
-			checkpoint,
+			checkpoint: Bun.hash(checkpoint.subarray(Math.max(0, CHECKPOINT_BYTES - newOffset))).toString(16),
 			serviceTier: currentServiceTier ?? null,
 			spotlight: spotlight.state,
 			pendingReplies: replies.state,
@@ -876,12 +972,27 @@ export async function listAllSessionFiles(): Promise<string[]> {
 	return (await Promise.all(folders.map(listSessionFiles))).flat();
 }
 
+// JSON escapes that can spell an entry ID other than as `JSON.stringify` writes it.
+const UNICODE_ESCAPE = Buffer.from("\\u");
+const SOLIDUS_ESCAPE = Buffer.from("\\/");
+
 /**
  * Find a specific entry in a session file.
  */
 export async function getSessionEntry(sessionPath: string, entryId: string): Promise<SessionEntry | null> {
+	// Decode only lines that can hold the ID: its serialized form, or an escape that may spell it differently.
+	const idBytes = Buffer.from(JSON.stringify(entryId));
+	const solidusEscapes = entryId.includes("/");
 	try {
 		for await (const line of readLines(Bun.file(sessionPath).stream())) {
+			const bytes = Buffer.from(line.buffer, line.byteOffset, line.byteLength);
+			if (
+				!bytes.includes(idBytes) &&
+				!bytes.includes(UNICODE_ESCAPE) &&
+				!(solidusEscapes && bytes.includes(SOLIDUS_ESCAPE))
+			) {
+				continue;
+			}
 			const entry = parseJsonLine(line, 0, line.length);
 			if (entry && "id" in entry && entry.id === entryId) {
 				return entry;

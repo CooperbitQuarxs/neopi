@@ -576,7 +576,7 @@ describe("committed transcript blocks release render caches", () => {
 			const pendingOptions = { expanded: false, isPartial: true };
 			const pendingCard = bashToolRenderer.renderCall({ command: multiLineScript }, pendingOptions, theme);
 			const freshPendingNarrow = bashToolRenderer
-				.renderCall({ command: multiLineScript }, pendingOptions, theme)
+				.renderCall({ command: multiLineScript }, { expanded: false, isPartial: true }, theme)
 				.render(52);
 
 			const beforePendingHighlight = highlightSpy.mock.calls.length;
@@ -584,6 +584,11 @@ describe("committed transcript blocks release render caches", () => {
 			expect(highlightSpy.mock.calls.length).toBe(beforePendingHighlight + 1);
 
 			pendingCard.render(60);
+			expect(highlightSpy.mock.calls.length).toBe(beforePendingHighlight + 1);
+
+			// A rebuild over the same persistent render options reuses the highlighted command.
+			const rebuilt = bashToolRenderer.renderCall({ command: multiLineScript }, pendingOptions, theme);
+			expect(rebuilt.render(80)).toEqual(pendingWide);
 			expect(highlightSpy.mock.calls.length).toBe(beforePendingHighlight + 1);
 
 			pendingCard.releaseRenderCaches?.();
@@ -954,6 +959,85 @@ describe("retired edit and write formatting", () => {
 		expect(highlights).toBe(1);
 	});
 
+	it("shares edit call previews across rebuilds and empties them on each release and at the result", async () => {
+		const theme = await getThemeByName("dark");
+		if (!theme) throw new Error("expected the dark theme");
+		const format = renderUtils.cachedRenderedString;
+		let formats = 0;
+		spyOn(renderUtils, "cachedRenderedString").mockImplementation((cache, theme, expanded, salt, content, render) =>
+			format(cache, theme, expanded, salt, content, () => {
+				formats++;
+				return render();
+			}),
+		);
+		const callArgs = { path: "src/values.ts", previewDiff: diff };
+		// ToolExecutionComponent hands every rebuilt renderer the same mutable render state.
+		const renderState = { expanded: true, isPartial: true };
+		const card = editToolRenderer.renderCall(callArgs, renderState, theme);
+		const rows = card.render(80);
+		const firstFormats = formats;
+		expect(firstFormats).toBeGreaterThan(0);
+		expect(editToolRenderer.renderCall(callArgs, renderState, theme).render(80)).toEqual(rows);
+		expect(formats).toBe(firstFormats);
+
+		const slots = editPreviewSlots(renderState);
+		const retainsPreview = () => slots.some(slot => slot.value !== "" || slot.content !== "");
+		expect(retainsPreview()).toBe(true);
+		card.releaseRenderCaches?.();
+		expect(retainsPreview()).toBe(false);
+		// A repaint after a release refills the same slots, so the next release still empties them.
+		expect(card.render(80)).toEqual(rows);
+		expect(retainsPreview()).toBe(true);
+		card.releaseRenderCaches?.();
+		expect(retainsPreview()).toBe(false);
+
+		// The merged result replaces the call card without releasing it.
+		card.render(80);
+		renderState.isPartial = false;
+		editToolRenderer.renderResult(result, renderState, theme, callArgs).render(80);
+		expect(retainsPreview()).toBe(false);
+		expect(Object.getOwnPropertySymbols(renderState)).toEqual([]);
+	});
+
+	it("releases a diff after a rename-only preview and still renders the merged result", async () => {
+		const theme = await getThemeByName("dark");
+		if (!theme) throw new Error("expected the dark theme");
+		const callArgs = { edits: [{ path: "old.ts", rename: "new.ts" }, { path: "values.ts" }] };
+		const renderState = {
+			expanded: true,
+			isPartial: true,
+			renderContext: { perFileDiffPreview: [{ path: "old.ts" }, { path: "values.ts", diff }] },
+		};
+		const card = editToolRenderer.renderCall(callArgs, renderState, theme);
+		const rows = card.render(80);
+		expect(rows.map(Bun.stripANSI).join("\n")).toContain("values.ts");
+		const slots = editPreviewSlots(renderState);
+		const preview = slots[1]!;
+		expect(preview.content).toBe(diff);
+		card.releaseRenderCaches?.();
+		expect(preview.content).toBe("");
+		expect(slots).toHaveLength(0);
+		expect(card.render(80)).toEqual(rows);
+
+		const repainted = slots[1]!;
+		const perFileResults = [
+			{ path: "new.ts", sourcePath: "old.ts", diff: "" },
+			{ path: "values.ts", diff },
+		];
+		renderState.isPartial = false;
+		const resultCard = editToolRenderer.renderResult(
+			{ content: [], details: { diff, perFileResults } },
+			renderState,
+			theme,
+			callArgs,
+		);
+		const rendered = resultCard.render(80).map(Bun.stripANSI).join("\n");
+		expect(rendered).toContain("new.ts");
+		expect(rendered).toContain("values.ts");
+		expect(repainted.content).toBe("");
+		expect(slots).toHaveLength(0);
+	});
+
 	it("drops a released write call's incremental highlighter state", async () => {
 		const theme = await getThemeByName("dark");
 		if (!theme) throw new Error("expected the dark theme");
@@ -979,6 +1063,16 @@ function previewHighlightedLines(renderState: object): WeakRef<object> {
 		if (Array.isArray(lines) && lines.length > 0) return new WeakRef(lines);
 	}
 	throw new Error("expected the streaming call render to keep highlighted preview rows");
+}
+
+/** The edit call's preview cache slots on the shared render state, found by shape under their private symbol. */
+function editPreviewSlots(renderState: object): { value: string; content: string }[] {
+	const carrier = renderState as Record<symbol, unknown>;
+	for (const key of Object.getOwnPropertySymbols(renderState)) {
+		const slots = carrier[key];
+		if (Array.isArray(slots) && slots.length > 0) return slots as { value: string; content: string }[];
+	}
+	throw new Error("expected the edit call render to keep preview cache slots");
 }
 
 describe("Container.invalidate", () => {

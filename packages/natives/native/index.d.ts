@@ -4882,7 +4882,11 @@ export declare function warmBlockParse(options: BlockParseOptions): Promise<unde
 
 /**
  * Warm syntax grammars, scope matchers, and the regexes of commonly
- * highlighted languages on the native worker pool.
+ * highlighted languages on one libuv blocking worker.
+ *
+ * The snippets run sequentially on purpose: fanning them out with `par_iter`
+ * made this post-paint warmup the first Rayon user on a resumed session,
+ * spawning one global-pool thread per core for a handful of snippets.
  */
 export declare function warmHighlighter(): Promise<undefined>
 

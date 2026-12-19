@@ -117,6 +117,49 @@ test("availability changes browse group order but not selection, search, or pick
 	expect(JSON.stringify(browser.describe())).toContain('"t":"Unavailable or recently failed"');
 });
 
+test("regex search follows availability order, and clearing it re-seats current recent and role groups", async () => {
+	await initTheme(false);
+	const items = buildBrowserItems(["model-a", "model-b", "model-c"].map(id => makeModel("demo", id)));
+	const restrict = (restricted: string) => ({
+		availabilityFor: (model: Model) =>
+			model.id === restricted ? { source: "catalog" as const, reason: "Unavailable at provider" } : undefined,
+	});
+	let snapshot = restrict("model-a");
+	const browser = new ModelBrowser(
+		createModelBrowserSource(Settings.isolated(), undefined, undefined, undefined, () => snapshot),
+	);
+	browser.setItems(items);
+	const grouping = { providers: false, rest: "Models" };
+	const recentRows = () => {
+		const order = browser.pickerOrder(grouping).order;
+		const start = order.findIndex(row => typeof row !== "string" && row.group === "recent");
+		if (start < 0) return [];
+		const end = order.findIndex((row, index) => index > start && typeof row !== "string");
+		return order.slice(start + 1, end < 0 ? undefined : end);
+	};
+
+	browser.setQuery("re:^model");
+	expect(browser.queryMatches?.map(item => item.selector)).toEqual(["demo/model-b", "demo/model-c", "demo/model-a"]);
+	expect(browser.getSelected()?.selector).toBe("demo/model-b");
+
+	snapshot = restrict("model-b");
+	browser.pickerOrder(grouping);
+	expect(browser.queryMatches?.map(item => item.selector)).toEqual(["demo/model-a", "demo/model-c", "demo/model-b"]);
+	expect(browser.getSelected()?.selector).toBe("demo/model-b");
+	snapshot = restrict("model-a");
+
+	browser.setMruOrder(["demo/model-c"]);
+	browser.setQuery("");
+	expect(recentRows()).toEqual(["demo/model-c"]);
+
+	browser.setQuery("model");
+	browser.setRoles({ default: { model: items[1]!.model, thinkingLevel: ThinkingLevel.Inherit, autoSelected: false } });
+	browser.setMruOrder([]);
+	browser.setQuery("");
+	expect(recentRows()).toEqual(["demo/model-b"]);
+	expect(browser.pickerOrder(grouping).order.at(-1)).toBe("demo/model-a");
+});
+
 describe("resolveRoleAssignments", () => {
 	test("rejects configured models that do not match the role's accepted kind", () => {
 		const chat = makeModel("demo", "chat");

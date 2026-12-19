@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Concurrent recalls can share the same query embedding, and linking related memories needs fewer database reads ([#1044](https://github.com/PsychedelicShayna/neopi/pull/1044)).
+
 ## [18.22.1] - 2026-11-17
 
 ### Fixed

@@ -407,6 +407,25 @@ describe("IRC client", () => {
 		}
 	});
 
+	it("shows a matching arrival under an unchanged Traffic filter", async () => {
+		const view = mount();
+		try {
+			await send(view.bus, "A", "Shayna", "ready from A");
+			view.client.open("traffic");
+			view.press("/");
+			for (const key of "ready") view.press(key);
+			view.press("\r");
+			const rows = () => Bun.stripANSI(view.client.render(120).join("\n"));
+			expect(rows()).toContain("ready from A");
+			await send(view.bus, "B", "Shayna", "ready from B");
+			await send(view.bus, "B", "Shayna", "not a match");
+			expect(rows()).toContain("ready from B");
+			expect(rows()).not.toContain("not a match");
+		} finally {
+			view.dispose();
+		}
+	});
+
 	describe("native description", () => {
 		const cx: DescribeContext = {
 			cols: 160,
@@ -457,9 +476,9 @@ describe("IRC client", () => {
 			}
 		});
 
-		async function councilView() {
+		async function councilView(count = 30) {
 			const view = mount();
-			for (let index = 1; index <= 30; index++) {
+			for (let index = 1; index <= count; index++) {
 				await view.bus.send({
 					from: index % 2 ? "A" : "B",
 					to: "Shayna",
@@ -570,6 +589,48 @@ describe("IRC client", () => {
 				// The close button closes the client, as `q` does.
 				view.client.handleNativeEvent({ type: "action", key: "head/esc-close", act: "close", mods: [] });
 				expect(view.close).toHaveBeenCalled();
+			} finally {
+				view.dispose();
+			}
+		});
+
+		it("turns a long room's message list to the earlier page from its row, selecting where reading continues", async () => {
+			const view = await councilView(130);
+			try {
+				const entries = view.model.entries(ircRoomId("council"));
+				const [feed, feedPath] = feedOf(view.client);
+				const hasRow = (list: NativeNode, key: string) => list.c?.some(child => "k" in child && child.key === key);
+				expect(hasRow(feed, "earlier")).toBe(true);
+				view.client.handleNativeEvent({ type: "action", key: `${feedPath}/earlier`, act: "earlier", mods: [] });
+				const [paged] = feedOf(view.client);
+				expect(paged.p).toMatchObject({ selected: ircFeedNodeKey(entries[29]!) });
+				expect(hasRow(paged, "earlier")).toBe(false);
+				expect(hasRow(paged, "newer")).toBe(true);
+				expect(view.model.selected).toBe(ircRoomId("council"));
+			} finally {
+				view.dispose();
+			}
+		});
+
+		it("redraws a failed fan-out card once a later leg of the same send is delivered", async () => {
+			const view = mount();
+			try {
+				const leg = {
+					from: "A",
+					group: "council",
+					groupText: "room hello",
+					body: "room hello",
+					broadcast: true,
+					localOnly: true,
+					fanoutId: "one-room-send",
+				};
+				await view.bus.send({ ...leg, to: "Nobody" });
+				view.client.open("resume", { conversationId: ircRoomId("council") });
+				const feed = () => JSON.stringify(feedOf(view.client)[0]);
+				expect(feed()).toContain("Unknown agent");
+				await view.bus.send({ ...leg, to: "Shayna" });
+				expect(feed()).toContain("room hello");
+				expect(feed()).not.toContain("Unknown agent");
 			} finally {
 				view.dispose();
 			}
@@ -852,6 +913,188 @@ describe("IRC conversation client model", () => {
 			expect(delivered.map(ircEntryId)).toEqual(initial.map(ircEntryId));
 			expect(client.unread()).toBe(2);
 			expect(client.open()).toBe(ircRoomId("council"));
+		} finally {
+			client.dispose();
+		}
+	});
+
+	it("hands out a fresh projection when an arrival or a later fan-out leg changes it, leaving earlier reads intact", async () => {
+		const { bus, source } = fixture();
+		const client = new IrcClientModel(source, { operatorId: "Shayna" });
+		const room = ircRoomId("council");
+		try {
+			const leg = {
+				from: "A",
+				group: "council",
+				groupText: "room message",
+				body: "room message",
+				broadcast: true,
+				localOnly: true,
+				fanoutId: "one-room-send",
+			};
+			await bus.send({ ...leg, to: "Nobody" });
+			const failedTraffic = client.entries(IRC_TRAFFIC_ID);
+			const failedRoom = client.entries(room);
+			expect(failedRoom.map(entry => entry.outcome)).toEqual(["failed"]);
+			await bus.send({ ...leg, to: "Shayna" });
+			const traffic = client.entries(IRC_TRAFFIC_ID);
+			expect(traffic).not.toBe(failedTraffic);
+			expect(client.entries(room)).not.toBe(failedRoom);
+			expect(traffic.map(entry => entry.message.to)).toEqual(["Shayna"]);
+			expect(client.entries(room).map(entry => entry.message.to)).toEqual(["Shayna"]);
+			expect(failedTraffic.map(entry => entry.outcome)).toEqual(["failed"]);
+			expect(failedRoom.map(entry => entry.outcome)).toEqual(["failed"]);
+			await send(bus, "B", "Shayna", "later arrival");
+			expect(client.entries(IRC_TRAFFIC_ID)).not.toBe(traffic);
+			expect(client.entries(IRC_TRAFFIC_ID)).toHaveLength(2);
+			expect(traffic).toHaveLength(1);
+		} finally {
+			client.dispose();
+		}
+	});
+
+	it("projects appended, reinserted, trimmed and rerouted history as a fresh projection of the same ledger would", () => {
+		const listeners = new Set<() => void>();
+		let ledger: IrcLogEntry[] = [];
+		const source = {
+			entries: () => ledger,
+			subscribe: (listener: () => void) => {
+				listeners.add(listener);
+				return () => {
+					listeners.delete(listener);
+				};
+			},
+		};
+		const change = (next: IrcLogEntry[]) => {
+			ledger = next;
+			for (const listener of listeners) listener();
+		};
+		const leg = (
+			id: string,
+			from: string,
+			to: string,
+			extra: Partial<IrcLogEntry["message"]> = {},
+			outcome: IrcLogEntry["outcome"] = "injected",
+		): IrcLogEntry => ({ message: { id, from, to, body: id, ts: 1, ...extra }, outcome, broadcast: false });
+		const remote = (sessionId: string) => ({
+			sessionId,
+			primaryId: "Main",
+			actingId: "Main",
+			role: "group" as const,
+			direction: "outbound" as const,
+		});
+		const options = { operatorId: "Shayna" };
+		const client = new IrcClientModel(source, options);
+		const projection = (model: IrcClientModel) => {
+			const conversations = model.conversations();
+			return {
+				traffic: model.entries(IRC_TRAFFIC_ID),
+				unread: model.unread(),
+				conversations: conversations.map(({ id, unread, lastMessageAt }) => ({
+					id,
+					unread,
+					lastMessageAt,
+					entries: model.entries(id),
+				})),
+			};
+		};
+		const expectFresh = () => {
+			const fresh = new IrcClientModel(source, options);
+			try {
+				expect(projection(client)).toEqual(projection(fresh));
+			} finally {
+				fresh.dispose();
+			}
+		};
+		try {
+			const dm = leg("dm", "A", "Shayna");
+			const failedRoom = leg("room-B", "A", "B", { group: "council", fanoutId: "room" }, "failed");
+			change([dm, failedRoom]);
+			expectFresh();
+			const room = leg("room-Shayna", "A", "Shayna", { group: "council", fanoutId: "room" });
+			const reply = leg("reply", "Shayna", "A");
+			change([...ledger, room, reply]);
+			expectFresh();
+			expect(client.entries(ircRoomId("council"))).toEqual([room]);
+			// A send that started earlier settles last: it lands before the newer rows.
+			const settledLate = leg("late", "B", "Shayna");
+			change([dm, settledLate, failedRoom, room, reply]);
+			expectFresh();
+			change(ledger.slice(2));
+			expectFresh();
+			// At the cap each arrival trims the oldest entries; a trim through a send's legs rebuilds.
+			for (let index = 0; index < 4; index++) {
+				change([...ledger.slice(1), leg(`capped-${index}`, index % 2 ? "A" : "B", "Shayna")]);
+				expectFresh();
+			}
+			const failedSplit = leg("split-B", "A", "B", { group: "ops", fanoutId: "split" }, "failed");
+			change([...ledger.slice(1), failedSplit, leg("between", "B", "Shayna")]);
+			expectFresh();
+			const split = leg("split-Shayna", "A", "Shayna", { group: "ops", fanoutId: "split" });
+			change([...ledger.slice(1), split]);
+			expectFresh();
+			expect(client.entries(ircRoomId("ops"))).toEqual([split]);
+			change(ledger.slice(ledger.indexOf(failedSplit) + 1));
+			expectFresh();
+			change([...ledger.slice(1), leg("after-split", "A", "Shayna")]);
+			expectFresh();
+			// A later leg of one send can name a different session than the row's representative.
+			const failedRemote = leg(
+				"remote-one",
+				"Shayna",
+				"Main",
+				{ fanoutId: "remote", remote: remote("one") },
+				"failed",
+			);
+			change([...ledger, failedRemote]);
+			expectFresh();
+			const rerouted = leg("remote-two", "Shayna", "Main", { fanoutId: "remote", remote: remote("two") });
+			change([...ledger, rerouted]);
+			expectFresh();
+			expect(client.entries(ircSessionDmId("one"))).toEqual([]);
+			expect(client.entries(ircSessionDmId("two"))).toEqual([rerouted]);
+		} finally {
+			client.dispose();
+		}
+	});
+
+	it("keeps a read fan-out row read when a later leg arrives as the ledger trims its first leg", () => {
+		const listeners = new Set<() => void>();
+		let ledger: IrcLogEntry[] = [];
+		const source = {
+			entries: () => ledger,
+			subscribe: (listener: () => void) => {
+				listeners.add(listener);
+				return () => {
+					listeners.delete(listener);
+				};
+			},
+		};
+		const change = (next: IrcLogEntry[]) => {
+			ledger = next;
+			for (const listener of listeners) listener();
+		};
+		const leg = (id: string, from: string, to: string, fanoutId?: string): IrcLogEntry => ({
+			message: { id, from, to, body: id, ts: 1, ...(fanoutId ? { group: "council", fanoutId } : {}) },
+			outcome: "injected",
+			broadcast: false,
+		});
+		const room = ircRoomId("council");
+		const client = new IrcClientModel(source, { operatorId: "Shayna" });
+		try {
+			const first = leg("x-B", "A", "B", "x");
+			const b = leg("b", "B", "Shayna");
+			const c = leg("c", "C", "Shayna");
+			change([first, b, c]);
+			client.trackUnviewed(true);
+			client.open("resume", room);
+			client.close();
+			expect(client.unread(room)).toBe(0);
+			const unviewed = client.unviewed();
+			change([b, c, leg("x-Shayna", "A", "Shayna", "x")]);
+			expect(client.unread(room)).toBe(0);
+			expect(client.unviewed()).toBe(unviewed);
+			expect(client.arrivedSinceOpen).toBe(false);
 		} finally {
 			client.dispose();
 		}

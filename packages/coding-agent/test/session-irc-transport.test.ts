@@ -167,3 +167,59 @@ linux("refuses forged publication provenance and never accepts control or extra 
 	}
 	expect(local.received).toEqual([]);
 });
+
+linux("keeps all 32 inbound slots available while discovery probes slow peers", async () => {
+	const local = await fixture();
+	const receiver = await local.open("receiver-session");
+	const [receiverFile] = (await fs.readdir(local.dir)).filter(name => name.endsWith(".json"));
+	const { startTicks } = await Bun.file(path.join(local.dir, receiverFile)).json();
+	const receiverEndpoint = ipcEndpoint(local.dir, receiverFile.slice(0, -5));
+	const sender = await local.open("sender-session");
+	const inbound: net.Socket[] = [];
+	const gate = Promise.withResolvers<void>();
+	const servers: net.Server[] = [];
+	let open = 0;
+	let peak = 0;
+	const saturated = Promise.withResolvers<void>();
+	try {
+		for (let index = 0; index < 40; index++) {
+			const id = crypto.randomUUID().replaceAll("-", "");
+			const endpoint = ipcEndpoint(local.dir, id);
+			await fs.mkdir(path.dirname(endpoint), { recursive: true, mode: 0o700 });
+			const server = net.createServer(socket => {
+				peak = Math.max(peak, ++open);
+				socket.once("close", () => open--);
+				if (open >= 8) saturated.resolve();
+				// A slow peer answers nothing until the delivery below has landed.
+				void gate.promise.then(() => socket.destroy());
+			});
+			servers.push(server);
+			server.listen(endpoint);
+			await once(server, "listening");
+			const publication = {
+				version: 1,
+				peer: { sessionId: `slow-${index}`, primaryId: "Main" },
+				scope: "/project",
+				pid: process.pid,
+				startTicks,
+			};
+			await fs.writeFile(path.join(local.dir, `${id}.json`), JSON.stringify(publication), { mode: 0o600 });
+		}
+		// Hold 31 inbound frames open so a real delivery needs the final slot.
+		for (let index = 0; index < 31; index++) inbound.push(net.createConnection(receiverEndpoint));
+		await Promise.all(inbound.map(socket => once(socket, "connect")));
+		const listing = receiver.list();
+		await saturated.promise;
+		expect(await sender.send("receiver-session", message)).toEqual({ to: "Main", outcome: "queued" });
+		gate.resolve();
+		expect(await listing).toEqual([
+			{ sessionId: "sender-session", primaryId: "Main", title: "Title for sender-session" },
+		]);
+		expect(peak).toBe(8);
+		expect(local.received.map(({ origin }) => origin.sessionId)).toEqual(["sender-session"]);
+	} finally {
+		gate.resolve();
+		for (const socket of inbound) socket.destroy();
+		for (const server of servers) server.close();
+	}
+});

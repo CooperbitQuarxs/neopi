@@ -14,13 +14,15 @@ const store = SkillDescriptionStore.open(storePath);
 const catalog = new RoutingHintCatalog({
 	store,
 	compress: {
-		modelKey: () => "test/fast",
-		async compress(name) {
-			fs.appendFileSync(callsPath, `${name}\n`);
-			// Stands in for model latency: the sibling asks for the same hint while this request runs.
-			await Bun.sleep(150);
-			return `Use for ${name}.`;
-		},
+		select: () => ({
+			key: "test/fast",
+			async compress(name) {
+				fs.appendFileSync(callsPath, `${name}\n`);
+				// Stands in for model latency: the sibling asks for the same hint while this request runs.
+				await Bun.sleep(150);
+				return `Use for ${name}.`;
+			},
+		}),
 	},
 	lock: job => daemonMutex("single-flight-test").lock(job),
 });
