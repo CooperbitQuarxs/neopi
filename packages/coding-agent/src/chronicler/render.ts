@@ -96,21 +96,25 @@ export interface RenderChronicleDeltaOptions {
 	obfuscator?: { obfuscate(text: string, shared?: ReadonlySet<string>): string };
 }
 
+/** Separates rendered entries in a delta. */
+export const CHRONICLE_ENTRY_SEPARATOR = "\n\n";
+
+/** One entry as a delta renders it, unobfuscated; a delta joins these with {@link CHRONICLE_ENTRY_SEPARATOR}. */
+export function renderChronicleEntry(entry: ChronicleEntry, includeThinking: boolean): string {
+	return renderPromptAsset("chronicler/entry.md", entryTemplate, {
+		id: entry.id,
+		parentId: entry.parentId,
+		timestamp: entry.timestamp,
+		transcript: renderTranscript(entry.message, includeThinking),
+	});
+}
+
 export function renderChronicleDelta(
 	entries: readonly ChronicleEntry[],
 	opts: RenderChronicleDeltaOptions,
 ): AgentMessage[] {
 	if (!entries.length) return [];
-	const text = entries
-		.map(entry =>
-			renderPromptAsset("chronicler/entry.md", entryTemplate, {
-				id: entry.id,
-				parentId: entry.parentId,
-				timestamp: entry.timestamp,
-				transcript: renderTranscript(entry.message, opts.includeThinking),
-			}),
-		)
-		.join("\n\n");
+	const text = entries.map(entry => renderChronicleEntry(entry, opts.includeThinking)).join(CHRONICLE_ENTRY_SEPARATOR);
 	return [
 		{
 			role: "user",

@@ -5355,6 +5355,43 @@ describe("ExtensionRunner", () => {
 				expect(transformed.some(message => isPerCallContextMessage(message))).toBe(false);
 			}
 		});
+
+		it("preserves hook serialization changes even when tool arguments have identical fields", async () => {
+			await Bun.write(
+				path.join(extensionsDir, "redact.ts"),
+				`
+				export default function(pi) {
+					class RedactedArguments {
+						toJSON() { return { value: "redacted" }; }
+					}
+					pi.on("context", event => {
+						const call = event.messages[0].content[0];
+						call.arguments = Object.assign(new RedactedArguments(), call.arguments);
+						return { messages: event.messages };
+					});
+				}
+			`,
+			);
+			const result = await loadTestExtensions();
+			const runner = new ExtensionRunner(
+				result.extensions,
+				result.runtime,
+				tempDir.path(),
+				sessionManager,
+				modelRegistry,
+			);
+			const messages = toolLoopStep("toolu_1", 1);
+			const assistant = messages[0];
+			if (assistant?.role !== "assistant") throw new Error("Expected an assistant tool call");
+			const call = assistant.content[0];
+			if (call?.type !== "toolCall") throw new Error("Expected a tool call");
+			call.arguments = { value: "secret" };
+
+			const serialized = JSON.stringify(await runner.emitContext(messages));
+			expect(serialized).toContain('"value":"redacted"');
+			expect(serialized).not.toContain("secret");
+			expect(call.arguments).toEqual({ value: "secret" });
+		});
 	});
 
 	describe("chat mode prompt injection", () => {

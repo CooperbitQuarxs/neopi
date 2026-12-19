@@ -170,20 +170,28 @@ export async function outlineWindow(
 	let visible = n - roots.reduce((s, b) => s + size(b) - 1, 0);
 	const target = TARGET_SHARE * n;
 	// Unfold largest first: containers over OPEN_ALWAYS lines always open one level; others while the outline stays
-	// under twice the target (then the target).
-	for (;;) {
-		const candidates = [...folded].filter(b => b.children.length).sort((a, b) => size(b) - size(a));
-		let opened = false;
-		for (const b of candidates) {
-			const after = visible + (size(b) - 1) - b.children.reduce((s, c) => s + size(c) - 1, 0);
-			if (after > (visible < target ? 2 * target : target) && size(b) <= OPEN_ALWAYS) continue;
-			folded.delete(b);
-			for (const c of b.children) folded.add(c);
-			visible = after;
-			opened = true;
-			break;
+	// under twice the target (then the target). Candidates stay ordered largest first, ties in folding order. A
+	// skipped block never opens later: `visible` only grows while the limit only falls, so one pass suffices.
+	const candidates = roots.filter(b => b.children.length > 0).sort((a, b) => size(b) - size(a));
+	for (let head = 0; head < candidates.length; head++) {
+		const b = candidates[head]!;
+		const after = visible + (size(b) - 1) - b.children.reduce((s, c) => s + size(c) - 1, 0);
+		if (after > (visible < target ? 2 * target : target) && size(b) <= OPEN_ALWAYS) continue;
+		folded.delete(b);
+		for (const c of b.children) {
+			folded.add(c);
+			if (!c.children.length) continue;
+			const cSize = size(c);
+			let lo = head + 1;
+			let hi = candidates.length;
+			while (lo < hi) {
+				const mid = (lo + hi) >>> 1;
+				if (size(candidates[mid]!) >= cSize) lo = mid + 1;
+				else hi = mid;
+			}
+			candidates.splice(lo, 0, c);
 		}
-		if (!opened) break;
+		visible = after;
 	}
 	const leaves = [...folded];
 	const score = new Map<FoldBlock, number>();

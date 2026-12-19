@@ -114,9 +114,32 @@ type NotificationEntry = Pick<IrcLogEntry, "outcome" | "broadcast"> & {
 	>;
 };
 
+/** One logical message: a send, or every leg of one fan-out. */
 interface ProjectedRow {
+	/** The leg it shows. */
 	entry: IrcLogEntry;
 	notified: boolean;
+	readonly firstLeg: IrcLogEntry;
+	/** Ledger ordinals of its first and latest legs; a trim through the row needs a rebuild. */
+	readonly first: number;
+	last: number;
+	readonly legs: string[];
+	/** Positions in Traffic and its conversation since their last rebuild (-1 when Traffic is its only view). */
+	trafficIndex: number;
+	conversationIndex: number;
+}
+
+/** The ledger the projection covers: its first entry's ordinal, length and end entries. */
+interface ProjectedSource {
+	readonly base: number;
+	readonly length: number;
+	readonly first: IrcLogEntry | undefined;
+	readonly last: IrcLogEntry | undefined;
+}
+
+/** Prefer a successful leg over a failure, and the operator's own successful delivery when available. */
+function replacesRepresentative(current: IrcLogEntry, leg: IrcLogEntry, operatorId: string | undefined): boolean {
+	return leg.outcome !== "failed" && (current.outcome === "failed" || leg.message.to === operatorId);
 }
 
 const NO_ENTRIES: readonly IrcLogEntry[] = [];
@@ -134,6 +157,15 @@ export class IrcClientModel {
 	#observedLegs = new Set<string>();
 	#traffic: IrcLogEntry[] = [];
 	#conversations = new Map<IrcConversationId, IrcLogEntry[]>();
+	/** Rows trimmed from the front of Traffic and of each conversation since the last rebuild. */
+	#trafficBase = 0;
+	readonly #conversationBases = new Map<IrcConversationId, number>();
+	/**
+	 * Projection arrays {@link entries} handed out. Readers cache by array identity,
+	 * so an append or replacement copies a published array before changing it.
+	 */
+	readonly #published = new WeakSet<readonly IrcLogEntry[]>();
+	#projected: ProjectedSource = { base: 0, length: 0, first: undefined, last: undefined };
 	#lastConversation: IrcConversationId;
 	#selected: IrcConversationId;
 	/**
@@ -212,6 +244,13 @@ export class IrcClientModel {
 
 	/** Chronological logical messages, in the bus's send order (not delivery completion order). */
 	entries(id: IrcConversationId = this.#selected): readonly IrcLogEntry[] {
+		const entries = this.#projection(id);
+		if (entries !== NO_ENTRIES) this.#published.add(entries);
+		return entries;
+	}
+
+	/** Internal reads that never hand the array out, so they need no copy before the next append. */
+	#projection(id: IrcConversationId): readonly IrcLogEntry[] {
 		return id === IRC_TRAFFIC_ID ? this.#traffic : (this.#conversations.get(id) ?? NO_ENTRIES);
 	}
 
@@ -226,7 +265,7 @@ export class IrcClientModel {
 
 	unread(id: IrcConversationId = IRC_TRAFFIC_ID): number {
 		let count = 0;
-		for (const entry of this.entries(id)) {
+		for (const entry of this.#projection(id)) {
 			if (this.#isUnread(entry)) count++;
 		}
 		return count;
@@ -279,7 +318,7 @@ export class IrcClientModel {
 			const summary = {
 				pinned: isPinned,
 				unread: this.unread(id),
-				lastMessageAt: this.entries(id).at(-1)?.message.ts,
+				lastMessageAt: this.#projection(id).at(-1)?.message.ts,
 			};
 			const target = isPinned ? pinned : recent;
 			if (id.startsWith("room:")) {
@@ -360,9 +399,43 @@ export class IrcClientModel {
 	}
 
 	#refresh(mode: "hydrate" | "open" | "closed"): void {
+		const entries = this.source.entries();
+		const base = mode === "hydrate" ? undefined : this.#advance(entries, mode);
+		if (base === undefined) this.#rebuild(entries, mode);
+		this.#projected = { base: base ?? 0, length: entries.length, first: entries[0], last: entries.at(-1) };
+	}
+
+	/**
+	 * Project only what the ledger trimmed from its front or added after the
+	 * projected entries, returning the new first entry's ordinal; undefined when
+	 * only a rebuild reproduces the projection.
+	 */
+	#advance(entries: readonly IrcLogEntry[], mode: "open" | "closed"): number | undefined {
+		const { base, length, first, last } = this.#projected;
+		if (length === 0 || entries.length === 0) return undefined;
+		let trimmed = 0;
+		if (entries[0] !== first) {
+			const row = this.#rows.get(ircEntryId(entries[0]!));
+			if (row?.firstLeg !== entries[0]) return undefined;
+			trimmed = row.first - base;
+			if (trimmed <= 0 || trimmed >= length) return undefined;
+		}
+		// The ledger only inserts and trims, so unchanged ends mean the projected entries between them are intact.
+		const kept = length - trimmed;
+		const cut = base + trimmed;
+		if (entries.length < kept || entries[kept - 1] !== last || !this.#appendable(entries, kept, cut)) {
+			return undefined;
+		}
+		if (trimmed > 0 && !this.#trim(cut)) return undefined;
+		this.#append(entries, kept, cut, mode);
+		return cut;
+	}
+
+	#rebuild(entries: readonly IrcLogEntry[], mode: "hydrate" | "open" | "closed"): void {
 		const rows = new Map<string, ProjectedRow>();
 		const observedLegs = new Set<string>();
-		for (const entry of this.source.entries()) {
+		for (let ordinal = 0; ordinal < entries.length; ordinal++) {
+			const entry = entries[ordinal]!;
 			const key = ircEntryId(entry);
 			const before = rows.get(key);
 			const leg = entry.message.id;
@@ -372,24 +445,30 @@ export class IrcClientModel {
 				this.#rows.get(key)?.notified ||
 				(mode !== "hydrate" && !this.#observedLegs.has(leg) && this.notifies(entry));
 			observedLegs.add(leg);
-			if (!before) rows.set(key, { entry, notified });
-			else {
+			if (!before) {
+				rows.set(key, {
+					entry,
+					notified,
+					firstLeg: entry,
+					first: ordinal,
+					last: ordinal,
+					legs: [leg],
+					trafficIndex: -1,
+					conversationIndex: -1,
+				});
+			} else {
 				before.notified = notified;
-				// Prefer a successful leg over a failure, and the operator's own
-				// successful delivery when available. Map position remains the first send leg's.
-				if (
-					entry.outcome !== "failed" &&
-					(before.entry.outcome === "failed" || entry.message.to === this.options.operatorId)
-				) {
-					before.entry = entry;
-				}
+				before.last = ordinal;
+				before.legs.push(leg);
+				// Map position remains the first send leg's.
+				if (replacesRepresentative(before.entry, entry, this.options.operatorId)) before.entry = entry;
 			}
 		}
 		const traffic: IrcLogEntry[] = [];
 		const conversations = new Map<IrcConversationId, IrcLogEntry[]>();
 		for (const [key, row] of rows) {
 			const { entry } = row;
-			traffic.push(entry);
+			row.trafficIndex = traffic.push(entry) - 1;
 			const id = ircEntryConversationId(entry);
 			if (
 				this.#trackingUnviewed &&
@@ -402,8 +481,11 @@ export class IrcClientModel {
 			}
 			if (id !== IRC_TRAFFIC_ID) {
 				const entries = conversations.get(id);
-				if (entries) entries.push(entry);
-				else conversations.set(id, [entry]);
+				if (entries) row.conversationIndex = entries.push(entry) - 1;
+				else {
+					conversations.set(id, [entry]);
+					row.conversationIndex = 0;
+				}
 			}
 			if (mode === "closed" && row.notified && !this.#rows.get(key)?.notified) this.#pendingNotifications.add(key);
 		}
@@ -420,6 +502,128 @@ export class IrcClientModel {
 		this.#observedLegs = observedLegs;
 		this.#traffic = traffic;
 		this.#conversations = conversations;
+		this.#trafficBase = 0;
+		this.#conversationBases.clear();
+	}
+
+	/**
+	 * Whether each leg in `entries` from `start` continues a row that survives the
+	 * trim at ordinal `cut`, in that row's conversation. A rebuild keeps a trimmed
+	 * row's state for its later leg and moves a rerouted row between views.
+	 */
+	#appendable(entries: readonly IrcLogEntry[], start: number, cut: number): boolean {
+		let added: Map<string, IrcConversationId> | undefined;
+		for (let index = start; index < entries.length; index++) {
+			const entry = entries[index]!;
+			const key = ircEntryId(entry);
+			const row = this.#rows.get(key);
+			if (row && row.first < cut) return false;
+			const projected = row ? ircEntryConversationId(row.entry) : added?.get(key);
+			const conversation = ircEntryConversationId(entry);
+			if (projected === undefined) (added ??= new Map()).set(key, conversation);
+			else if (projected !== conversation) return false;
+		}
+		return true;
+	}
+
+	/**
+	 * Forget the rows whose every leg precedes ordinal `cut`, as a rebuild of the
+	 * trimmed ledger would. False, changing nothing, when the trim splits a row's legs.
+	 */
+	#trim(cut: number): boolean {
+		let removed = 0;
+		for (const row of this.#rows.values()) {
+			if (row.first >= cut) break;
+			if (row.last >= cut) return false;
+			removed++;
+		}
+		const trimmedConversations = new Map<IrcConversationId, number>();
+		let remaining = removed;
+		for (const [key, row] of this.#rows) {
+			if (remaining-- === 0) break;
+			this.#rows.delete(key);
+			for (const leg of row.legs) this.#observedLegs.delete(leg);
+			this.#pendingNotifications.delete(key);
+			this.#read.delete(key);
+			this.#skimmed.delete(key);
+			if (row.conversationIndex < 0) continue;
+			const id = ircEntryConversationId(row.entry);
+			trimmedConversations.set(id, (trimmedConversations.get(id) ?? 0) + 1);
+		}
+		this.#traffic = this.#traffic.slice(removed);
+		this.#trafficBase += removed;
+		for (const [id, count] of trimmedConversations) {
+			const entries = this.#conversations.get(id)!;
+			if (count === entries.length) {
+				this.#conversations.delete(id);
+				this.#conversationBases.delete(id);
+			} else {
+				this.#conversations.set(id, entries.slice(count));
+				this.#conversationBases.set(id, (this.#conversationBases.get(id) ?? 0) + count);
+			}
+		}
+		return true;
+	}
+
+	/** The same projection as {@link #rebuild} over the whole ledger, touching only the entries from `start`. */
+	#append(entries: readonly IrcLogEntry[], start: number, base: number, mode: "open" | "closed"): void {
+		for (let index = start; index < entries.length; index++) {
+			const entry = entries[index]!;
+			const ordinal = base + index;
+			const key = ircEntryId(entry);
+			const row = this.#rows.get(key);
+			const leg = entry.message.id;
+			const wasNotified = row?.notified === true;
+			const notified = wasNotified || (!this.#observedLegs.has(leg) && this.notifies(entry));
+			this.#observedLegs.add(leg);
+			if (mode === "closed" && notified && !wasNotified) this.#pendingNotifications.add(key);
+			if (row) {
+				row.notified = notified;
+				row.last = ordinal;
+				row.legs.push(leg);
+				if (!replacesRepresentative(row.entry, entry, this.options.operatorId)) continue;
+				row.entry = entry;
+				this.#writableTraffic()[row.trafficIndex - this.#trafficBase] = entry;
+				if (row.conversationIndex >= 0) {
+					const id = ircEntryConversationId(entry);
+					this.#writableConversation(id)[row.conversationIndex - (this.#conversationBases.get(id) ?? 0)] = entry;
+				}
+				continue;
+			}
+			const traffic = this.#writableTraffic();
+			const id = ircEntryConversationId(entry);
+			let conversationIndex = -1;
+			if (id !== IRC_TRAFFIC_ID) {
+				const conversation = this.#writableConversation(id);
+				conversationIndex = (this.#conversationBases.get(id) ?? 0) + conversation.push(entry) - 1;
+			}
+			this.#rows.set(key, {
+				entry,
+				notified,
+				firstLeg: entry,
+				first: ordinal,
+				last: ordinal,
+				legs: [leg],
+				trafficIndex: this.#trafficBase + traffic.push(entry) - 1,
+				conversationIndex,
+			});
+			if (this.#trackingUnviewed && entry.message.from !== this.options.operatorId) {
+				this.#countUnviewed(entry);
+				if (mode === "closed") this.#arrivedSinceOpen = true;
+			}
+		}
+	}
+
+	#writableTraffic(): IrcLogEntry[] {
+		if (this.#published.has(this.#traffic)) this.#traffic = this.#traffic.slice();
+		return this.#traffic;
+	}
+
+	#writableConversation(id: IrcConversationId): IrcLogEntry[] {
+		const current = this.#conversations.get(id);
+		const entries = !current ? [] : this.#published.has(current) ? current.slice() : current;
+		if (entries !== current) this.#conversations.set(id, entries);
+		return entries;
 	}
 
 	#isUnread(entry: IrcLogEntry): boolean {
@@ -442,7 +646,7 @@ export class IrcClientModel {
 			this.#unviewed.delete(id);
 			this.#unviewedTotal -= unviewed;
 		}
-		for (const entry of this.entries(id)) {
+		for (const entry of this.#projection(id)) {
 			const key = ircEntryId(entry);
 			// Traffic shows every conversation's messages; the other views are the conversation itself.
 			if (id !== IRC_TRAFFIC_ID) {

@@ -206,4 +206,28 @@ describe("operator IRC delivery journal", () => {
 		const resumed = new IrcHistoryJournal(sessionId, file, cap);
 		expect(resumed.entries().map(row => row.message.id)).toEqual(["id-9", "id-10"]);
 	});
+
+	it("hands readers one entries view until a later record, out of order or trimmed, replaces it", () => {
+		const cap = 3;
+		const journal = new IrcHistoryJournal("memory-only", undefined, cap);
+		const row = (id: string) => ({
+			message: { id, from: "Human", to: "Peer", body: id, ts: 1 },
+			outcome: "injected" as const,
+			broadcast: false,
+		});
+		const ids = (entries: readonly { message: { id: string } }[]) => entries.map(entry => entry.message.id);
+		const earlier = journal.reserveOrder();
+		journal.record(journal.reserveOrder(), row("second"), cap);
+		const first = journal.entries();
+		expect(journal.entries()).toBe(first);
+		journal.record(earlier, row("first"), cap);
+		const reordered = journal.entries();
+		expect(reordered).not.toBe(first);
+		expect(ids(first)).toEqual(["second"]);
+		expect(ids(reordered)).toEqual(["first", "second"]);
+		journal.record(journal.reserveOrder(), row("third"), cap);
+		journal.record(journal.reserveOrder(), row("fourth"), cap);
+		expect(ids(journal.entries())).toEqual(["second", "third", "fourth"]);
+		expect(ids(reordered)).toEqual(["first", "second"]);
+	});
 });

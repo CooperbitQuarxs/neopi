@@ -510,16 +510,45 @@ function snapshotAssistantMessageIncremental(
 			content[openIndex] = snapshotAssistantContentBlock(liveContent[openIndex]!);
 		}
 	}
+	// Usage only moves on the few deltas that report it; share the previous
+	// snapshot's copy until then.
+	const usage = snapshotUsageCurrent(live.usage, prev.usage)
+		? prev.usage
+		: { ...live.usage, cost: { ...live.usage.cost } };
 	return {
 		...live,
 		content,
-		usage: {
-			...live.usage,
-			cost: { ...live.usage.cost },
-		},
+		usage,
 		disabledFeatures: live.disabledFeatures ? [...live.disabledFeatures] : undefined,
 		toolCallAbortMessages: live.toolCallAbortMessages ? { ...live.toolCallAbortMessages } : undefined,
 	};
+}
+
+/**
+ * Whether `prev`, a snapshot copy of an earlier live usage, still equals the
+ * copy a fresh snapshot of `live` would make. The snapshot clone is shallow
+ * except for `cost`, so nested breakdowns (`cttl`, `server`, `speech`, ...)
+ * compare by reference exactly as the clone would share them, and `cost`
+ * compares field by field. Keys are enumerated rather than listed so a field
+ * added to `Usage` can never be treated as unchanged.
+ */
+function snapshotUsageCurrent(live: AssistantMessage["usage"], prev: AssistantMessage["usage"]): boolean {
+	let keys = 0;
+	for (const key in live) {
+		keys++;
+		if (key !== "cost" && live[key as keyof typeof live] !== prev[key as keyof typeof prev]) return false;
+	}
+	for (const _key in prev) keys--;
+	if (keys !== 0) return false;
+	const liveCost = live.cost;
+	const prevCost = prev.cost;
+	let costKeys = 0;
+	for (const key in liveCost) {
+		costKeys++;
+		if (liveCost[key as keyof typeof liveCost] !== prevCost[key as keyof typeof prevCost]) return false;
+	}
+	for (const _key in prevCost) costKeys--;
+	return costKeys === 0;
 }
 
 /**
