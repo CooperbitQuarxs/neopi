@@ -1,5 +1,5 @@
 import { visibleWidth, wrapTextWithAnsi } from "@oh-my-pi/pi-tui";
-import { compact, md, node, span, stableKey, text } from "@oh-my-pi/pi-tui/native/describe";
+import { compact, keyed, md, node, span, stableKey, text } from "@oh-my-pi/pi-tui/native/describe";
 import { Memo } from "@oh-my-pi/pi-tui/native/memo";
 import type { NativeChild, NativeNode, NativeScroll } from "@oh-my-pi/pi-tui/native/node";
 import { agentColored, agentTinted } from "@oh-my-pi/pi-tui/overlays/agent-identity";
@@ -12,6 +12,13 @@ import { ircEntryId } from "../../irc/client-model";
 
 /** Native message lists cap themselves at this share of the window height and scroll inside it. */
 const NATIVE_FEED_MAX = 0.66;
+/**
+ * Most messages a native list mounts at once. Tern lays out every card it is given (a list of cards is never
+ * virtualized), so a long history is shown a page at a time, with a row at each cut that opens the next page.
+ */
+const NATIVE_FEED_PAGE = 100;
+/** Messages two consecutive native pages share, so the reader keeps their place across a page turn. */
+const NATIVE_PAGE_OVERLAP = 10;
 
 /** The sender's colour bar down the left of each message. */
 const RAIL = "▎";
@@ -85,6 +92,20 @@ interface FeedLayout {
 	starts: number[];
 }
 
+/** One message's rows in the row renderer: wrapped body, group and day breaks, and its total height. */
+interface FeedBlock {
+	body: readonly string[];
+	day: boolean;
+	joined: boolean;
+	height: number;
+}
+
+/** A message's native card parts that never change: its node key and its Markdown body. */
+interface NativeCard {
+	key: string;
+	body: NativeNode;
+}
+
 /** Full message rows, with a stable scroll anchor independent of delivery settlement and cursor movement. */
 export class IrcClientFeed {
 	#cache = new WeakMap<IrcLogEntry, readonly string[]>();
@@ -105,6 +126,14 @@ export class IrcClientFeed {
 	#pendingLines = 0;
 	#displayedSelection: string | undefined;
 	readonly #native = new Memo();
+	/** Native cards by message, built once: an arrival or a cursor move must not rebuild every body. */
+	readonly #cards = new WeakMap<IrcLogEntry, NativeCard>();
+	/** The first message of the native page, which holds the page in place while not following. */
+	#pageStart: string | undefined;
+	/** Whether the last native page ended at the newest message. */
+	#pageAtTail = true;
+	/** Message ids by the node keys of the cards last described. */
+	readonly #mounted = new Map<string, string>();
 
 	get following(): boolean {
 		return this.#follow && this.#page >= 0;
@@ -122,6 +151,7 @@ export class IrcClientFeed {
 		this.#displayedSelection = entryId;
 		this.#reveal = !!entryId;
 		this.#anchor = undefined;
+		this.#pageStart = undefined;
 		this.#offset = 0;
 		this.#page = 0;
 		this.#pendingPages = this.#pendingLines = 0;
@@ -165,15 +195,73 @@ export class IrcClientFeed {
 
 	/** Select the message a native card reports by its {@link ircFeedNodeKey}; false when it is gone. */
 	selectNodeKey(entries: readonly IrcLogEntry[], key: string): boolean {
-		const index = entries.findIndex(entry => ircFeedNodeKey(entry) === key);
+		const id = this.#mounted.get(key);
+		const index = id === undefined ? -1 : entries.findIndex(entry => ircEntryId(entry) === id);
 		if (index < 0) return false;
 		this.select(entries, index);
 		return true;
 	}
 
 	/**
+	 * Mount the native page before (`-1`) or after (`1`) the current one, overlapping it, and select the
+	 * message next to the old page so the terminal reveals where reading continues.
+	 */
+	turnPage(entries: readonly IrcLogEntry[], delta: -1 | 1): void {
+		const selected = this.selected(entries);
+		const [start, end] = this.#nativePage(entries, selected ? entries.indexOf(selected) : -1);
+		const step = NATIVE_FEED_PAGE - NATIVE_PAGE_OVERLAP;
+		if (delta < 0 ? start === 0 : end === entries.length) return;
+		const next = delta < 0 ? Math.max(0, start - step) : Math.min(entries.length - NATIVE_FEED_PAGE, start + step);
+		this.#pageStart = ircEntryId(entries[next]!);
+		this.select(entries, delta < 0 ? start - 1 : end);
+	}
+
+	/**
+	 * The [start, end) messages the native list mounts. Following, the newest page. Otherwise the page stays
+	 * where it starts, taking arrivals while it ends at the newest message and the selection is on its last
+	 * page, and moves only to keep the selection on it: a quarter page inside the edge the selection left by.
+	 */
+	#nativePage(entries: readonly IrcLogEntry[], selectedIndex: number): [number, number] {
+		const total = entries.length;
+		const last = Math.max(0, total - NATIVE_FEED_PAGE);
+		let start = last;
+		if (!this.#follow && selectedIndex >= 0) {
+			const pageStart = this.#pageStart;
+			let anchored = -1;
+			if (pageStart !== undefined) {
+				// A page whose first message the history dropped now starts at the oldest message kept.
+				anchored = Math.max(
+					0,
+					entries.findIndex(entry => ircEntryId(entry) === pageStart),
+				);
+			}
+			const margin = Math.floor(NATIVE_FEED_PAGE / 4);
+			if (anchored < 0) start = selectedIndex - Math.floor(NATIVE_FEED_PAGE / 2);
+			else if (selectedIndex < anchored) start = selectedIndex - margin;
+			else if (selectedIndex >= anchored + NATIVE_FEED_PAGE) start = selectedIndex + 1 + margin - NATIVE_FEED_PAGE;
+			else if (!(this.#pageAtTail && selectedIndex >= last)) start = anchored;
+			start = Math.max(0, Math.min(last, start));
+		}
+		const end = Math.min(total, start + NATIVE_FEED_PAGE);
+		this.#pageStart = total > 0 ? ircEntryId(entries[start]!) : undefined;
+		this.#pageAtTail = end === total;
+		return [start, end];
+	}
+
+	#card(entry: IrcLogEntry): NativeCard {
+		let card = this.#cards.get(entry);
+		if (!card) {
+			const { message } = entry;
+			card = { key: ircFeedNodeKey(entry), body: md(sanitizeDisplayText(message.groupText ?? message.body)) };
+			this.#cards.set(entry, card);
+		}
+		return card;
+	}
+
+	/**
 	 * The conversation as native nodes: a list that caps its height and scrolls itself, one card per message
-	 * (a group's later messages headless), day rules between days. `selected` keeps the cursor in view; scroll
+	 * (a group's later messages headless), day rules between days. Only one page of messages is mounted, with
+	 * an `earlier` or `newer` row at a cut that sends that action. `selected` keeps the cursor in view; scroll
 	 * motions travel as `scroll` requests, since the terminal owns the viewport. A click on a message sends
 	 * `select`, a double-click `open`, keyed by {@link ircFeedNodeKey}.
 	 */
@@ -201,14 +289,28 @@ export class IrcClientFeed {
 		this.#traffic = traffic;
 		const selected = this.selected(entries);
 		this.#displayedSelection = selected && ircEntryId(selected);
-		this.#position = { index: selected ? entries.indexOf(selected) + 1 : 0, total: entries.length, below: 0 };
-		const selectedKey = selected ? ircFeedNodeKey(selected) : null;
+		const selectedIndex = selected ? entries.indexOf(selected) : -1;
+		this.#position = { index: selectedIndex + 1, total: entries.length, below: 0 };
+		const [start, end] = this.#nativePage(entries, selectedIndex);
+		const selectedKey = selected ? this.#card(selected).key : null;
 		return this.#native.get(
-			[entries, entries.length, selectedKey, showCursor, traffic, this.#nativeScroll, empty],
+			[entries, entries.length, start, end, selectedKey, showCursor, traffic, this.#nativeScroll, empty],
 			() => {
 				const children: NativeChild[] = [];
-				for (let index = 0; index < entries.length; index++) {
+				this.#mounted.clear();
+				if (start > 0) {
+					children.push(
+						keyed(
+							text([span(t("overlays.irc_client.show_earlier", { count: start }), "accent")], {
+								actions: { click: "earlier" },
+							}),
+							"earlier",
+						),
+					);
+				}
+				for (let index = start; index < end; index++) {
 					const entry = entries[index]!;
+					const card = this.#card(entry);
 					const { day, joined } = grouping(entries[index - 1]?.message, entry.message, traffic);
 					if (day) {
 						children.push(
@@ -216,11 +318,32 @@ export class IrcClientFeed {
 								"rule",
 								{ label: [span(new Date(entry.message.ts).toDateString(), "muted")] },
 								undefined,
-								`d${index}`,
+								`d${card.key}`,
 							),
 						);
 					}
-					children.push(this.#describeEntry(entry, !joined, showCursor && entry === selected, name, traffic));
+					this.#mounted.set(card.key, ircEntryId(entry));
+					// The page's first card names its sender even when it continues a group cut off above it.
+					children.push(
+						this.#describeEntry(
+							entry,
+							card,
+							!joined || index === start,
+							showCursor && entry === selected,
+							name,
+							traffic,
+						),
+					);
+				}
+				if (end < entries.length) {
+					children.push(
+						keyed(
+							text([span(t("overlays.irc_client.show_newer", { count: entries.length - end }), "accent")], {
+								actions: { click: "newer" },
+							}),
+							"newer",
+						),
+					);
 				}
 				return {
 					...node(
@@ -243,6 +366,7 @@ export class IrcClientFeed {
 
 	#describeEntry(
 		entry: IrcLogEntry,
+		card: NativeCard,
 		head: boolean,
 		chosen: boolean,
 		name: (id: string) => string,
@@ -274,8 +398,8 @@ export class IrcClientFeed {
 				actions: { click: "pick", dblclick: "open" },
 				title: head ? undefined : clockTime(message.ts),
 			},
-			compact([md(sanitizeDisplayText(message.groupText ?? message.body)), state]),
-			ircFeedNodeKey(entry),
+			compact([card.body, state]),
+			card.key,
 		);
 	}
 
@@ -295,16 +419,23 @@ export class IrcClientFeed {
 		this.#moveRows(entries, delta, Math.max(1, this.#height - 1));
 	}
 
-	/** Select the message whose block starts nearest `rows` rendered rows away, as Traffic or a room lays it out. */
+	/**
+	 * Select the message whose block starts nearest `rows` rendered rows away, as Traffic or a room lays it
+	 * out. Only the blocks between the selection and that row are measured.
+	 */
 	#moveRows(entries: readonly IrcLogEntry[], delta: -1 | 1, rows: number): void {
 		const selected = this.selected(entries);
 		if (!selected) return;
-		const index = entries.indexOf(selected);
-		const { starts } = this.#layout(entries, this.#traffic);
-		const target = starts[index]! + delta * rows;
-		let next = index + delta;
-		if (delta > 0) while (next < entries.length - 1 && starts[next]! < target) next++;
-		else while (next > 0 && starts[next]! > target) next--;
+		let next = entries.indexOf(selected) + delta;
+		if (delta > 0) {
+			// Rows from the selection's block to the start of `next`.
+			let distance = this.#block(entries, next - 1).height;
+			while (next < entries.length - 1 && distance < rows) distance += this.#block(entries, next++).height;
+		} else if (next >= 0) {
+			// Rows from the start of `next` to the selection's block.
+			let distance = this.#block(entries, next).height;
+			while (next > 0 && distance < rows) distance += this.#block(entries, --next).height;
+		}
 		this.select(entries, next);
 	}
 
@@ -319,24 +450,30 @@ export class IrcClientFeed {
 		}
 	}
 
-	#layout(entries: readonly IrcLogEntry[], traffic: boolean): FeedLayout {
-		const width = this.#width;
+	/** Message `index`'s rows at the current width, as Traffic (by the last render) or a room lays them out. */
+	#block(entries: readonly IrcLogEntry[], index: number): FeedBlock {
+		const entry = entries[index]!;
+		let body = this.#cache.get(entry);
+		if (!body) {
+			const text = sanitizeDisplayText(entry.message.groupText ?? entry.message.body);
+			body = text.split("\n").flatMap(line => (line ? wrapTextWithAnsi(line, Math.max(1, this.#width - 2)) : [""]));
+			this.#cache.set(entry, body);
+		}
+		const { day, joined } = grouping(entries[index - 1]?.message, entry.message, this.#traffic);
+		// A blank line separates each group from the next; a day change adds its rule.
+		const lead = index === 0 || joined ? 0 : 1 + Number(day);
+		return { body, day, joined, height: lead + Number(!joined) + body.length };
+	}
+
+	#layout(entries: readonly IrcLogEntry[]): FeedLayout {
 		const starts = [0];
 		const grouped: boolean[] = [];
 		const newDay: boolean[] = [];
-		const bodies = entries.map((entry, index) => {
-			let body = this.#cache.get(entry);
-			if (!body) {
-				const text = sanitizeDisplayText(entry.message.groupText ?? entry.message.body);
-				body = text.split("\n").flatMap(line => (line ? wrapTextWithAnsi(line, Math.max(1, width - 2)) : [""]));
-				this.#cache.set(entry, body);
-			}
-			const { day, joined } = grouping(entries[index - 1]?.message, entry.message, traffic);
+		const bodies = entries.map((_, index) => {
+			const { body, day, joined, height } = this.#block(entries, index);
 			grouped.push(joined);
 			newDay.push(day);
-			// A blank line separates each group from the next; a day change adds its rule.
-			const lead = index === 0 || joined ? 0 : 1 + Number(day);
-			starts.push(starts[starts.length - 1]! + lead + Number(!joined) + body.length);
+			starts.push(starts[starts.length - 1]! + height);
 			return body;
 		});
 		return { bodies, grouped, newDay, starts };
@@ -356,7 +493,7 @@ export class IrcClientFeed {
 		}
 		this.#height = height;
 		this.#traffic = traffic;
-		const { bodies, grouped, newDay, starts } = this.#layout(entries, traffic);
+		const { bodies, grouped, newDay, starts } = this.#layout(entries);
 		const maxTop = Math.max(0, starts.at(-1)! - height);
 		const anchor = this.#anchor ? entries.findIndex(entry => ircEntryId(entry) === this.#anchor?.id) : -1;
 		let top = this.#follow ? maxTop : anchor >= 0 ? starts[anchor]! + this.#anchor!.line : this.#offset;

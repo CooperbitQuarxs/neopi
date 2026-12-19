@@ -422,10 +422,26 @@ export class PythonKernel extends BaseKernel<PythonKernelExecuteOptions> {
 		return { revision: frame.revision, digest: frame.digest, values: Object.freeze(frame.values ?? {}) };
 	}
 
-	/** Projects a candidate against an already-running, idle Python kernel. */
-	async shadowPlan(code: string, timeoutMs?: number): Promise<PythonShadowPlan | null> {
+	/**
+	 * Projects a candidate against an already-running, idle Python kernel.
+	 * Prefixes of one streamed cell share `streamKey`, letting the kernel reuse
+	 * their first snapshot; `includeValues: false` omits the snapshot values the
+	 * caller already holds.
+	 */
+	async shadowPlan(
+		code: string,
+		timeoutMs?: number,
+		options?: { streamKey?: string; includeValues?: boolean },
+	): Promise<PythonShadowPlan | null> {
 		const id = Snowflake.next();
-		const frame = await this.requestControl(JSON.stringify({ type: "shadow_plan", id, code }), id, timeoutMs);
+		const request = {
+			type: "shadow_plan",
+			id,
+			code,
+			...(options?.streamKey !== undefined ? { stream_key: options.streamKey } : {}),
+			...(options?.includeValues === false ? { include_values: false } : {}),
+		};
+		const frame = await this.requestControl(JSON.stringify(request), id, timeoutMs);
 		if (
 			frame.type !== "shadow_plan" ||
 			frame.eligible !== true ||

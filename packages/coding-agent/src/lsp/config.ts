@@ -1,6 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { $which, isRecord, logger, pathIsWithin, type WhichOptions } from "@oh-my-pi/pi-utils";
+import { $which, isRecord, logger, pathIsWithin, WhichCachePolicy, type WhichOptions } from "@oh-my-pi/pi-utils";
 import { parseSettingsToml } from "@oh-my-pi/pi-utils/settings-toml";
 import { YAML } from "bun";
 import type { ClaudePluginRoot } from "../discovery/helpers";
@@ -179,38 +179,53 @@ function applyRuntimeDefaults(servers: Record<string, ServerConfig>): Record<str
 // Configuration Loading
 // =============================================================================
 
+/** Probe results for one directory, shared across the marker lists checked during one config load. */
+interface RootMarkerMemo {
+	/** Marker → whether it is present; omitted for one-shot checks. */
+	found?: Map<string, boolean>;
+	/** One-level listing shared by every glob marker. */
+	entries?: string[];
+}
+
 /**
  * Check if any root marker file exists in the directory
  */
 export function hasRootMarkers(cwd: string, markers: string[]): boolean {
-	let entries: string[] | null = null;
+	return probeRootMarkers(cwd, markers, {});
+}
+
+function probeRootMarkers(dir: string, markers: string[], memo: RootMarkerMemo): boolean {
 	for (const marker of markers) {
-		// Handle glob-like patterns (e.g., "*.cabal"). Root markers live at the
-		// project root, so a one-level readdir is sufficient — and avoids
-		// Bun.Glob descending into node_modules for patterns like "**/*.cabal".
-		if (marker.includes("*")) {
-			if (entries === null) {
-				try {
-					entries = fs.readdirSync(cwd);
-				} catch {
-					entries = [];
-					logger.warn("Failed to list directory for glob root marker.", { marker, cwd });
-				}
-			}
-			const glob = new Bun.Glob(marker);
-			for (const entry of entries) {
-				if (glob.match(entry)) {
-					return true;
-				}
-			}
-			continue;
+		let present = memo.found?.get(marker);
+		if (present === undefined) {
+			present = rootMarkerPresent(dir, marker, memo);
+			memo.found?.set(marker, present);
 		}
-		const filePath = path.join(cwd, marker);
-		if (fs.existsSync(filePath)) {
-			return true;
-		}
+		if (present) return true;
 	}
 	return false;
+}
+
+function rootMarkerPresent(dir: string, marker: string, memo: RootMarkerMemo): boolean {
+	// Handle glob-like patterns (e.g., "*.cabal"). Root markers live at the
+	// project root, so a one-level readdir is sufficient — and avoids
+	// Bun.Glob descending into node_modules for patterns like "**/*.cabal".
+	if (marker.includes("*")) {
+		if (memo.entries === undefined) {
+			try {
+				memo.entries = fs.readdirSync(dir);
+			} catch {
+				memo.entries = [];
+				logger.warn("Failed to list directory for glob root marker.", { marker, cwd: dir });
+			}
+		}
+		const glob = new Bun.Glob(marker);
+		for (const entry of memo.entries) {
+			if (glob.match(entry)) return true;
+		}
+		return false;
+	}
+	return fs.existsSync(path.join(dir, marker));
 }
 
 /**
@@ -280,9 +295,14 @@ function resolveLocalCommand(basePath: string): string | null {
 	return null;
 }
 
-function resolveCommandFromLocalRoot(command: string, cwd: string): string | null {
+/** `memo` caches probes of `cwd`; bin directories share marker lists, so even a single lookup reuses it. */
+function resolveCommandFromLocalRoot(
+	command: string,
+	cwd: string,
+	memo: RootMarkerMemo = { found: new Map() },
+): string | null {
 	for (const { markers, binDir } of LOCAL_BIN_PATHS) {
-		if (!hasRootMarkers(cwd, markers)) continue;
+		if (!probeRootMarkers(cwd, markers, memo)) continue;
 		const resolved = resolveLocalCommand(path.join(cwd, binDir, command));
 		if (resolved) return resolved;
 	}
@@ -467,7 +487,9 @@ export function loadConfig(cwd: string): LspConfig {
 		}
 	}
 
-	// Filter to servers whose project markers exist and whose binary resolves (local or $PATH)
+	// Filter to servers whose project markers exist and whose binary resolves (local or $PATH).
+	// Defaults and local bin directories share markers, so each is probed once per load.
+	const cwdMarkers: RootMarkerMemo = { found: new Map() };
 	const servers: Record<string, ServerConfig> = {};
 	const nested: Record<string, ServerConfig> = {};
 	const unresolved: Record<string, ServerConfig> = {};
@@ -475,11 +497,14 @@ export function loadConfig(cwd: string): LspConfig {
 	for (const name in candidates) {
 		const config = candidates[name];
 		if (config.disabled) continue;
-		if (!hasRootMarkers(cwd, config.rootMarkers)) {
+		if (!probeRootMarkers(cwd, config.rootMarkers, cwdMarkers)) {
 			if (config.rootMarkers.length > 0) nested[name] = config;
 			continue;
 		}
-		const resolved = resolveCommand(config.command, cwd);
+		// The startup probe must not cache a PATH miss across an install before first use.
+		const resolved =
+			resolveCommandFromLocalRoot(config.command, cwd, cwdMarkers) ??
+			$which(config.command, { cache: WhichCachePolicy.Bypass });
 		if (!resolved) {
 			unresolved[name] = config;
 			continue;

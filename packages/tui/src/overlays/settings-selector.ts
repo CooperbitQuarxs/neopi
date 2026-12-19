@@ -939,6 +939,8 @@ export class SettingsSelectorComponent implements Component {
 	#personaPage?: { component?: Component; close: () => void };
 	#personaFeedback?: string;
 	#preSearchList: SettingsListNavigationState | undefined;
+	/** Selection and scroll position before refocusing a confirmed search with `/`. */
+	#preDraftList?: SettingsListNavigationState;
 	#searchQuery = "";
 	/** Single-line editor backing the search banner (cursor, word ops, paste). */
 	readonly #search = new MenuSearchField();
@@ -952,8 +954,9 @@ export class SettingsSelectorComponent implements Component {
 	 * Per-tab search candidates prepared once per search session. Dropped on
 	 * search start/end and whenever a value or condition may have changed
 	 * (`#refreshItems`, `#onSearchSettingChange`); rebuilt lazily by `#setSearchQuery`.
+	 * The fuzzy index is built on the first non-empty query.
 	 */
-	#searchCorpora: { tab: SettingTab; corpus: FuzzyCorpus<SettingItem> }[] | null = null;
+	#searchCorpora: { tab: SettingTab; candidates: SettingItem[]; corpus?: FuzzyCorpus<SettingItem> }[] | null = null;
 	#restoringNavigation = false;
 	#externalEditPending = false;
 	#applyPending = false;
@@ -1134,6 +1137,7 @@ export class SettingsSelectorComponent implements Component {
 		this.#menuKeys.reset();
 		this.#currentList = null;
 		this.#searchList = null;
+		this.#preDraftList = undefined;
 		this.#pluginComponent = null;
 		build();
 		this.#wireNavigation();
@@ -2226,9 +2230,11 @@ export class SettingsSelectorComponent implements Component {
 	/** Swap the tab content for the global search result list. */
 	#startSearch(initialQuery: string): void {
 		this.#preSearchTabId = this.#currentTabId;
+		// Search indexes this inventory, and Esc keeps the Tools list, so both must agree.
+		if (this.#currentTabId === "tools") this.#refreshTools();
+		else this.#tools = this.#context.tools?.() ?? [];
 		this.#preSearchList = this.#currentList?.navigationSnapshot();
 		this.#searchCorpora = null;
-		this.#tools = this.#context.tools?.() ?? [];
 		this.#heldSearchScope = undefined;
 		this.#search.setValue(initialQuery);
 		this.#search.focused = true;
@@ -2304,19 +2310,25 @@ export class SettingsSelectorComponent implements Component {
 				const item = this.#defToItem(def);
 				if (item) candidates.push(item);
 			}
-			return { tab, corpus: new FuzzyCorpus(candidates, getSettingItemFilterText) };
+			return { tab, candidates };
 		});
 		for (let order = 0; order < this.#searchCorpora.length; order++) {
-			const { tab, corpus } = this.#searchCorpora[order]!;
-			const ranked = corpus.rank(query);
-			const matched = ranked.map(result => result.item);
+			const entry = this.#searchCorpora[order]!;
+			const tab = entry.tab;
+			// Even while the underlying tab is displayed, seed the full count and selection
+			// in tab order. Empty queries need neither a fuzzy index nor scored results.
+			const ranked =
+				query.length === 0
+					? undefined
+					: (entry.corpus ??= new FuzzyCorpus(entry.candidates, getSettingItemFilterText)).rank(query);
+			const matched = ranked ? ranked.map(result => result.item) : entry.candidates;
 			counts.set(tab, matched.length);
 			if (matched.length === 0) continue;
 			total += matched.length;
 			tabResults.push({
 				tab,
 				matched,
-				bestScore: ranked[0]?.score ?? 0,
+				bestScore: ranked?.[0]?.score ?? 0,
 				order,
 			});
 		}
@@ -2372,7 +2384,17 @@ export class SettingsSelectorComponent implements Component {
 		this.#searchMatchCount = 0;
 		this.#tabs = getSettingsTabs();
 		this.#tabBar.setTabs(this.#tabs, targetTab);
-		this.#switchToTab(targetTab);
+		// Every change made while searching refreshes the underlying list in place
+		// (#refreshItems), so Esc back to it can keep it instead of rebuilding the tab.
+		const keptList = !jumpToSelection && previousList && targetTab === this.#currentTabId ? this.#currentList : null;
+		if (keptList) {
+			this.#setContent(() => {
+				this.#currentList = keptList;
+			});
+			keptList.setHoverItem(null);
+		} else {
+			this.#switchToTab(targetTab);
+		}
 		if (!jumpToSelection && previousList) this.#currentList?.restoreNavigation(previousList);
 		if (selected) {
 			this.#currentList?.selectItem(selected.id);
@@ -2434,10 +2456,9 @@ export class SettingsSelectorComponent implements Component {
 		if (def.tab === "appearance") {
 			this.#triggerStatusLinePreview();
 		}
-		// Values feed the searchable text and condition gates may have flipped:
-		// recompute results in place (selection is preserved by item id).
-		this.#searchCorpora = null;
-		this.#setSearchQuery(this.#searchQuery);
+		// Values feed the searchable text and condition gates may have flipped: recompute
+		// results in place (selection is preserved by item id) and the underlying tab.
+		this.#refreshItems();
 	}
 
 	/**
@@ -3194,8 +3215,10 @@ export class SettingsSelectorComponent implements Component {
 			return;
 		}
 		if (action?.kind === "search" && this.#currentTabId !== "plugins") {
-			if (this.#searchList) this.#search.focused = true;
-			else this.#startSearch(this.#searchQuery);
+			if (this.#searchList) {
+				this.#preDraftList = this.#searchList.navigationSnapshot();
+				this.#search.focused = true;
+			} else this.#startSearch(this.#searchQuery);
 			return;
 		}
 		if (activeList) {
@@ -3218,6 +3241,7 @@ export class SettingsSelectorComponent implements Component {
 			}
 			if (this.#search.query !== this.#searchQuery || hadPattern !== this.#search.value.length > 0)
 				this.#setSearchQuery(this.#search.query);
+			if (field === "exited") this.#finishSearchDraft(matchesKey(data, "escape"));
 			return;
 		}
 		const action = this.#menuKeys.read(data);
@@ -3234,6 +3258,15 @@ export class SettingsSelectorComponent implements Component {
 		}
 		if (action) list.handleNavigation(action);
 		else list.handleInput(data);
+	}
+
+	#finishSearchDraft(cancelled: boolean): void {
+		const previous = this.#preDraftList;
+		this.#preDraftList = undefined;
+		if (cancelled && previous && this.#searchList) {
+			this.#searchList.restoreNavigation(previous);
+			this.#syncTabBarToSelection(this.#searchList.getSelectedItem());
+		}
 	}
 
 	/** A credential editor is open: its value is never snapshotted and it holds history until closed. */
@@ -3300,6 +3333,7 @@ export class SettingsSelectorComponent implements Component {
 			scope: this.#context.settings.scope,
 			preSearchTab: this.#preSearchTabId,
 			preSearchList: this.#preSearchList,
+			preDraftList: this.#preDraftList,
 			searching: this.#searchList !== null,
 			query: this.#searchQuery,
 			search: this.#search.navigationSnapshot(),
@@ -3316,6 +3350,7 @@ export class SettingsSelectorComponent implements Component {
 		const list = this.#displayList;
 		this.#search.focused = false;
 		if (this.#searchList && this.#search.query !== this.#searchQuery) this.#setSearchQuery(this.#search.query);
+		this.#finishSearchDraft(true);
 		list?.leaveMenu();
 		this.#editingSetting = undefined;
 		if (isMenuHistoryLeaver(this.#pluginComponent)) this.#pluginComponent.leaveMenu();
@@ -3330,6 +3365,7 @@ export class SettingsSelectorComponent implements Component {
 			scope?: SettingsFileScope;
 			preSearchTab?: string;
 			preSearchList?: SettingsListNavigationState;
+			preDraftList?: SettingsListNavigationState;
 			searching?: boolean;
 			query?: string;
 			search?: unknown;
@@ -3353,6 +3389,7 @@ export class SettingsSelectorComponent implements Component {
 				if (typeof state.preSearchTab === "string")
 					this.#preSearchTabId = state.preSearchTab as SettingTab | "plugins";
 				if (state.preSearchList !== undefined) this.#preSearchList = state.preSearchList;
+				this.#preDraftList = state.preDraftList;
 				this.#search.focused = state.searchFocused === true;
 				if (typeof state.searchCursor === "number") this.#search.input.setCursor(state.searchCursor);
 				if (state.search !== undefined) this.#search.restoreNavigation(state.search);

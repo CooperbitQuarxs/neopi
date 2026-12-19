@@ -184,6 +184,7 @@ import { LocalProtocolHandler, type LocalProtocolOptions, outRepliesActive } fro
 import { onJudgeRejection } from "./judgment";
 import { stripXdUnderscorePrefix, stripXdUrlPrefix } from "@oh-my-pi/pi-tui/tools/xd-url";
 import { holdSharedLsp } from "./lsp/client";
+import { loadConfig as loadLspConfig } from "./lsp/config";
 import { LSP_STARTUP_EVENT_CHANNEL, type LspStartupEvent } from "./lsp/startup-events";
 import {
 	deduplicateMCPToolsByName,
@@ -7031,10 +7032,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// `lsp.enabled: false` skips discovery and warmup entirely; `lspServers` stays undefined.
 		let lspServers: CreateAgentSessionResult["lspServers"];
 		if (enableLsp && cfgLspEnabled.get(settings) && options.hasUI) {
-			const startupLspServers = discoverStartupLspServers(
-				cwd,
-				cfgLspLazy.get(settings) ? "available" : "connecting",
-			);
+			const lazy = cfgLspLazy.get(settings);
+			// A later lazy → eager toggle must re-probe, not reuse a startup snapshot.
+			const config = lazy ? undefined : loadLspConfig(cwd);
+			const startupLspServers = discoverStartupLspServers(cwd, lazy ? "available" : "connecting", config);
 			lspServers = startupLspServers;
 			let lspWarmupStarted = false;
 			const startLspWarmup = () => {
@@ -7043,7 +7044,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				for (const server of startupLspServers) server.status = "connecting";
 				void (async () => {
 					try {
-						const result = await logger.time("warmupLspServers", warmupLspServers, cwd);
+						const result = await logger.time("warmupLspServers", warmupLspServers, cwd, { config });
 						const serversByName = new Map(result.servers.map(server => [server.name, server] as const));
 						for (const server of startupLspServers) {
 							const next = serversByName.get(server.name);
@@ -7072,9 +7073,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					}
 				})();
 			};
-			if (cfgLspLazy.get(settings)) {
-				cfgLspLazy.listen(session, lazy => {
-					if (!lazy) startLspWarmup();
+			if (lazy) {
+				cfgLspLazy.listen(session, enabled => {
+					if (!enabled) startLspWarmup();
 				});
 			} else {
 				startLspWarmup();

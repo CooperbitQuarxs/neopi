@@ -157,7 +157,7 @@ export const launchHelp = {
 		}),
 		"max-fps": Flags.string({
 			description:
-				"Repaint ceiling in frames per second (default 30; 1-120); keystroke echo keeps 30 fps. Overrides tui.maxFps and PI_MAX_FPS for this run",
+				"Repaint ceiling in frames per second (default 30; 1-120); keystroke echo bypasses lower ceilings (up to 60 fps). Overrides tui.maxFps and PI_MAX_FPS for this run",
 		}),
 		motion: Flags.string({
 			description:

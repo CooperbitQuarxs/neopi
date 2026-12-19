@@ -16,6 +16,10 @@
 - Share individual broker-backed accounts with NeoProxy through an authenticated, secret-free account catalogue and credential-pinned inference that refreshes the selected account without rotating to siblings.
 - NanoGPT subscription usage shows daily and weekly input-token quotas, daily image quotas, and token trials ([#968](https://github.com/PsychedelicShayna/neopi/issues/968)).
 
+### Changed
+
+- DeepSeek responses with long unfinished inline code spans stream without repeatedly scanning the entire span ([#1043](https://github.com/PsychedelicShayna/neopi/pull/1043)).
+
 ### Fixed
 
 - Restored the `/login cursor` recovery hint when Cursor ends a session ([#1058](https://github.com/PsychedelicShayna/neopi/issues/1058)).

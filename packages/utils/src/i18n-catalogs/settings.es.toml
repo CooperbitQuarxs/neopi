@@ -843,7 +843,7 @@
 "settings.setting.tui.spinnerInterval.label" = "Intervalo del indicador de carga (ms)"
 "settings.setting.tui.spinnerInterval.description" = "Milisegundos entre fotogramas de cada indicador de carga, incluido el del título de la terminal; 0 muestra símbolos estáticos. Si no se establece, sigue la configuración de movimiento"
 "settings.setting.tui.maxFps.label" = "Máximo de fotogramas por segundo"
-"settings.setting.tui.maxFps.description" = "Límite de frecuencia con que se vuelve a dibujar la TUI, incluido el texto en streaming. El eco de las teclas mantiene 30 fps para que el panel donde escribes responda con fluidez"
+"settings.setting.tui.maxFps.description" = "Límite de frecuencia con que se vuelve a dibujar la TUI, incluido el texto en streaming. El eco de las teclas ignora límites más bajos (hasta 60 fps) para que el panel donde escribes responda con fluidez"
 "settings.setting.tui.motion.label" = "Movimiento"
 "settings.setting.tui.motion.description" = "Un solo control para los indicadores de carga, el efecto de brillo y el parpadeo o desvanecimiento decorativo. El texto en streaming no se ve afectado (consulta el máximo de fotogramas por segundo). El intervalo del indicador de carga que establezcas tiene prioridad"
 "settings.setting.display.shellVisualization.label" = "Visualización de shell"

@@ -61,6 +61,7 @@ import {
 	stripInternalDetailsFields,
 } from "./messages";
 import type { WorkPoolYieldItem } from "../task/workpool-yield";
+import { sessionMessagePersistenceKey } from "./turn-persistence";
 import { createInterruptedToolResults, sessionExitFollowsLastMessage } from "./exit-diagnostics";
 import type { RetryFallbackRole } from "./retry-fallback-chains";
 import {
@@ -127,11 +128,12 @@ import {
 	loadSessionFile,
 	normalizeAssistantUsage,
 	parseSessionContent,
+	readSessionHeader,
 	readSessionHeaderId,
 	resolveBlobRefsInEntries,
 	resolveBlobRefsInEntriesSync,
 	type SessionLoadResult,
-	visitEntriesFromFile,
+	visitEntriesOfTypeFromFile,
 } from "./session-loader";
 import { setMessageEntryId } from "./message-entry-ids";
 import { SessionJournalEvents, type SessionJournalEvent, type SessionJournalIdentity } from "./session-journal-events";
@@ -602,7 +604,38 @@ function isDraftOnlyMetadataEntry(entry: SessionEntry): boolean {
 }
 
 function orderedByTimestamp(a: SessionTreeNode, b: SessionTreeNode): number {
-	return new Date(a.entry.timestamp).getTime() - new Date(b.entry.timestamp).getTime();
+	return Date.parse(a.entry.timestamp) - Date.parse(b.entry.timestamp);
+}
+
+export interface CredentialPinState {
+	hash: string;
+	lastUsedAt: number;
+}
+
+/** Active-branch message entries by persistence key; an array only when keys collide. */
+type BranchMessagesByKey = Map<string, SessionMessageEntry | SessionMessageEntry[]>;
+
+function addBranchMessage(byKey: BranchMessagesByKey, entry: SessionMessageEntry): void {
+	const key = sessionMessagePersistenceKey(entry.message);
+	if (key === undefined) return;
+	const existing = byKey.get(key);
+	if (existing === undefined) byKey.set(key, entry);
+	else if (Array.isArray(existing)) existing.push(entry);
+	else byKey.set(key, [existing, entry]);
+}
+
+/**
+ * Fold one branch entry into the latest-pin-per-provider projection. A pin is
+ * appended only when the serving account changes, so a later assistant turn for
+ * the same provider was served by the pinned account and advances its last use.
+ */
+function foldCredentialPin(pins: Map<string, CredentialPinState>, entry: SessionEntry): void {
+	if (entry.type === "credential_pin") {
+		pins.set(entry.provider, { hash: entry.hash, lastUsedAt: Date.parse(entry.timestamp) });
+	} else if (entry.type === "message" && entry.message.role === "assistant") {
+		const pin = pins.get(entry.message.provider);
+		if (pin) pin.lastUsedAt = Math.max(pin.lastUsedAt, entry.message.timestamp);
+	}
 }
 
 /**
@@ -660,6 +693,14 @@ export class SessionEntryIndex {
 	// change or rebuild starts a fresh array (the old one is never mutated).
 	#generation = 0;
 	#branchCache: { leaf: string | null | undefined; generation: number; branch: SessionEntry[] } | undefined;
+	// Active-branch projections over entry metadata, keyed like the branch memo.
+	// They fold in inserts that extend the leaf, survive inserts that leave it in
+	// place (late usage, off-branch appends), and are dropped on any other move,
+	// so per-turn lookups stay O(1) instead of rescanning the whole branch.
+	#branchMessages: { leaf: string | null; generation: number; byKey: BranchMessagesByKey } | undefined;
+	#branchCredentialPins:
+		| { leaf: string | null; generation: number; pins: Map<string, CredentialPinState> }
+		| undefined;
 
 	clear(): void {
 		this.#entriesById.clear();
@@ -669,6 +710,14 @@ export class SessionEntryIndex {
 		this.#usage = emptyUsageStatistics();
 		this.#generation++;
 		this.#branchCache = undefined;
+		this.#branchMessages = undefined;
+		this.#branchCredentialPins = undefined;
+	}
+
+	/** Drop the active-branch projections after entries were rewritten in place. */
+	invalidateBranchProjections(): void {
+		this.#branchMessages = undefined;
+		this.#branchCredentialPins = undefined;
 	}
 
 	rebuild(entries: readonly SessionEntry[]): void {
@@ -680,27 +729,56 @@ export class SessionEntryIndex {
 
 	insert(entry: SessionEntry): void {
 		const previousLeaf = this.#leaf;
+		const previousGeneration = this.#generation;
 		const isNew = !this.#entriesById.has(entry.id);
 		this.#entriesById.set(entry.id, entry);
 		// Late usage is physically last but replays to the active leaf captured at append time.
 		const nextLeaf = sessionEntryLeafId(entry);
 		this.#leaf = nextLeaf;
 		this.#generation++;
+		// An insert extends the branch when it becomes the leaf under the old
+		// leaf, and keeps it when it records the old leaf as still active.
+		const extendsBranch = isNew && nextLeaf === entry.id && entry.parentId === previousLeaf;
+		const keepsBranch = isNew && nextLeaf !== entry.id && nextLeaf === previousLeaf;
 		const cache = this.#branchCache;
-		if (
-			isNew &&
-			nextLeaf === entry.id &&
-			cache !== undefined &&
-			cache.generation === this.#generation - 1 &&
-			cache.leaf === previousLeaf &&
-			entry.parentId === previousLeaf &&
-			entry.parentId !== null
-		) {
+		const cacheCurrent =
+			cache !== undefined && cache.generation === previousGeneration && cache.leaf === previousLeaf;
+		if (cacheCurrent && extendsBranch && entry.parentId !== null) {
 			cache.branch.push(entry);
 			cache.leaf = entry.id;
 			cache.generation = this.#generation;
+		} else if (cacheCurrent && keepsBranch) {
+			cache.generation = this.#generation;
 		} else {
 			this.#branchCache = undefined;
+		}
+
+		const messages = this.#branchMessages;
+		if (
+			messages !== undefined &&
+			(extendsBranch || keepsBranch) &&
+			messages.generation === previousGeneration &&
+			messages.leaf === previousLeaf
+		) {
+			messages.leaf = nextLeaf;
+			messages.generation = this.#generation;
+			if (extendsBranch && entry.type === "message") addBranchMessage(messages.byKey, entry);
+		} else {
+			this.#branchMessages = undefined;
+		}
+
+		const pins = this.#branchCredentialPins;
+		if (
+			pins !== undefined &&
+			(extendsBranch || keepsBranch) &&
+			pins.generation === previousGeneration &&
+			pins.leaf === previousLeaf
+		) {
+			pins.leaf = nextLeaf;
+			pins.generation = this.#generation;
+			if (extendsBranch) foldCredentialPin(pins.pins, entry);
+		} else {
+			this.#branchCredentialPins = undefined;
 		}
 
 		const bucket = this.#children.get(entry.parentId);
@@ -750,6 +828,8 @@ export class SessionEntryIndex {
 		this.#leaf = id;
 		this.#generation++;
 		this.#branchCache = undefined;
+		this.#branchMessages = undefined;
+		this.#branchCredentialPins = undefined;
 	}
 
 	/**
@@ -758,7 +838,63 @@ export class SessionEntryIndex {
 	 * not grow a view held by callers.
 	 */
 	detachBranchView(): void {
+		// The projections stay: such an insert either keeps the active leaf, or
+		// moves it and the following `setLeaf` drops them.
 		this.#branchCache = undefined;
+	}
+
+	/** Active-branch message entries by persistence key; rescans the branch only after it moved. */
+	#branchMessagesByKey(): BranchMessagesByKey {
+		const cache = this.#branchMessages;
+		if (cache !== undefined && cache.generation === this.#generation && cache.leaf === this.#leaf) {
+			return cache.byKey;
+		}
+		const byKey: BranchMessagesByKey = new Map();
+		for (const entry of this.branchView()) {
+			if (entry.type === "message") addBranchMessage(byKey, entry);
+		}
+		this.#branchMessages = { leaf: this.#leaf, generation: this.#generation, byKey };
+		return byKey;
+	}
+
+	#credentialPins(): Map<string, CredentialPinState> {
+		const cache = this.#branchCredentialPins;
+		if (cache !== undefined && cache.generation === this.#generation && cache.leaf === this.#leaf) {
+			return cache.pins;
+		}
+		const pins = new Map<string, CredentialPinState>();
+		for (const entry of this.branchView()) foldCredentialPin(pins, entry);
+		this.#branchCredentialPins = { leaf: this.#leaf, generation: this.#generation, pins };
+		return pins;
+	}
+
+	/** Latest credential pin per provider on the active branch; a fresh copy the caller may mutate. */
+	credentialPins(): Map<string, CredentialPinState> {
+		const copy = new Map<string, CredentialPinState>();
+		for (const [provider, pin] of this.#credentialPins()) {
+			copy.set(provider, { hash: pin.hash, lastUsedAt: pin.lastUsedAt });
+		}
+		return copy;
+	}
+
+	credentialPinHash(provider: string): string | undefined {
+		return this.#credentialPins().get(provider)?.hash;
+	}
+
+	/** True when a message with persistence `key` is on the active branch. */
+	hasBranchMessage(key: string): boolean {
+		return this.#branchMessagesByKey().has(key);
+	}
+
+	/** Newest active-branch message entry with persistence `key` that satisfies `matches`. */
+	findBranchMessage(key: string, matches: (entry: SessionMessageEntry) => boolean): SessionMessageEntry | undefined {
+		const found = this.#branchMessagesByKey().get(key);
+		if (found === undefined) return undefined;
+		if (!Array.isArray(found)) return matches(found) ? found : undefined;
+		for (let index = found.length - 1; index >= 0; index--) {
+			if (matches(found[index])) return found[index];
+		}
+		return undefined;
 	}
 
 	childrenOf(parentId: string): SessionEntry[] {
@@ -822,8 +958,12 @@ export class SessionEntryIndex {
 		const stack = [...roots];
 		while (stack.length > 0) {
 			const node = stack.pop()!;
-			node.children.sort(orderedByTimestamp);
-			stack.push(...node.children);
+			if (node.children.length > 1) {
+				node.children.sort(orderedByTimestamp);
+			}
+			for (let i = 0; i < node.children.length; i++) {
+				stack.push(node.children[i]);
+			}
 		}
 
 		return roots;
@@ -4480,6 +4620,7 @@ export class SessionManager {
 	 */
 	async rewriteEntries(): Promise<void> {
 		this.#bodyRevision++;
+		this.#index.invalidateBranchProjections();
 		if (!this.#persist || !this.#sessionFile) return;
 		await this.#rewriteAtomically();
 	}
@@ -4576,17 +4717,23 @@ export class SessionManager {
 	 * account, so its timestamp advances `lastUsedAt` — a resume seconds after
 	 * the last turn seeds a warm sticky instead of a stale one.
 	 */
-	getCredentialPins(): Map<string, { hash: string; lastUsedAt: number }> {
-		const pins = new Map<string, { hash: string; lastUsedAt: number }>();
-		for (const entry of this.getBranch()) {
-			if (entry.type === "credential_pin") {
-				pins.set(entry.provider, { hash: entry.hash, lastUsedAt: new Date(entry.timestamp).getTime() });
-			} else if (entry.type === "message" && entry.message.role === "assistant") {
-				const pin = pins.get(entry.message.provider);
-				if (pin) pin.lastUsedAt = Math.max(pin.lastUsedAt, entry.message.timestamp);
-			}
-		}
-		return pins;
+	getCredentialPins(): Map<string, CredentialPinState> {
+		return this.#index.credentialPins();
+	}
+
+	/** Latest credential pin hash for `provider` on the current branch, without copying the pin map. */
+	getCredentialPinHash(provider: string): string | undefined {
+		return this.#index.credentialPinHash(provider);
+	}
+
+	/** True when a message with persistence `key` (see `sessionMessagePersistenceKey`) is on the active branch. */
+	hasBranchMessage(key: string): boolean {
+		return this.#index.hasBranchMessage(key);
+	}
+
+	/** Newest active-branch message entry with persistence `key` that satisfies `matches`. */
+	findBranchMessage(key: string, matches: (entry: SessionMessageEntry) => boolean): SessionMessageEntry | undefined {
+		return this.#index.findBranchMessage(key, matches);
 	}
 
 	getLeafId(): string | null {
@@ -4613,7 +4760,7 @@ export class SessionManager {
 	 * newest change assigned a role, was a retry fallback hop, or none was recorded.
 	 */
 	getSessionLocalModelChange(): ModelChangeEntry | undefined {
-		const branch = this.getBranch();
+		const branch = this.#index.branchView();
 		for (let index = branch.length - 1; index >= 0; index--) {
 			const entry = branch[index];
 			if (entry.type !== "model_change") continue;
@@ -4681,6 +4828,7 @@ export class SessionManager {
 	 */
 	buildSessionContext(options?: BuildSessionContextOptions): SessionContext {
 		return buildSessionContext(this.#entries, this.#index.leafId(), this.#index.entriesById(), {
+			branch: this.#index.branchView(),
 			resolveFrameData: data => this.resolveFrameData(data),
 			...options,
 		});
@@ -4708,7 +4856,10 @@ export class SessionManager {
 			entry.message = sanitized;
 			changed = true;
 		}
-		if (changed) this.#bodyRevision++;
+		if (changed) {
+			this.#bodyRevision++;
+			this.#index.invalidateBranchProjections();
+		}
 		return changed;
 	}
 
@@ -4906,13 +5057,15 @@ export class SessionManager {
 		for (const carried of labelsToCarry) {
 			const labelEntry: LabelEntry = {
 				type: "label",
-				id: generateId(new Set([...keptIds, ...labels.map(entry => entry.id)])),
+				id: generateId(keptIds),
 				parentId,
 				timestamp: nowIso(),
 				runtime: currentRuntimeIdentity(),
 				targetId: carried.targetId,
 				label: carried.label,
 			};
+			// Fresh label ids join the kept set so later labels cannot collide with them.
+			keptIds.add(labelEntry.id);
 			labels.push(labelEntry);
 			parentId = labelEntry.id;
 		}
@@ -5143,8 +5296,16 @@ export class SessionManager {
 		storage: SessionStorage = new FileSessionStorage(),
 		options?: { initialCwd?: string; parentSession?: string; suppressBreadcrumb?: boolean; throwIfMissing?: boolean },
 	): Promise<SessionManager> {
-		const probed = await loadSessionFile(filePath, storage, { throwIfMissing: options?.throwIfMissing });
-		const header = probed.entries.find(entry => entry.type === "session") as SessionHeader | undefined;
+		// File sessions resolve the recorded cwd from the header's leading bytes
+		// alone, so the full journal is parsed once, after the cwd probe. Other
+		// backends, and a header the bounded read cannot settle (a missing file,
+		// or one larger than its read limit), keep the full probe read.
+		let header = storage instanceof FileSessionStorage ? await readSessionHeader(filePath) : undefined;
+		let probed: SessionLoadResult | undefined;
+		if (!header) {
+			probed = await loadSessionFile(filePath, storage, { throwIfMissing: options?.throwIfMissing });
+			header = probed.entries.find(entry => entry.type === "session") as SessionHeader | undefined;
+		}
 		// Resume into the session's recorded cwd only when it is verifiably
 		// accessible. A deleted or permission-blocked (macOS TCC denial) project
 		// dir would make the constructor's #cwd — and the `setProjectDir` chdir
@@ -5162,13 +5323,14 @@ export class SessionManager {
 		const manager = new SessionManager(cwd, dir, true, storage);
 		manager.#suppressBreadcrumb = options?.suppressBreadcrumb === true;
 		// Freshness gate for fail-closed callers (revive): the cwd probe above
-		// yields, so re-read after it and adopt only the fresh snapshot. A
+		// yields, so read the journal after it and adopt only that snapshot. A
 		// transcript deleted, truncated, or replaced mid-probe then fails
 		// closed here (ENOENT / holds-no-entries, without minting) instead of
-		// reviving stale history. Other callers keep the single probe read.
-		const loaded = options?.throwIfMissing
-			? await loadSessionFile(filePath, storage, { throwIfMissing: true })
-			: probed;
+		// reviving stale history. Other callers reuse a full probe read.
+		const loaded =
+			probed && !options?.throwIfMissing
+				? probed
+				: await loadSessionFile(filePath, storage, { throwIfMissing: options?.throwIfMissing });
 		await manager.#releaseLeaseOnFailure(() =>
 			manager.#setSessionFile(filePath, loaded, {
 				throwIfMissing: options?.throwIfMissing,
@@ -5285,7 +5447,7 @@ export class SessionManager {
 		};
 
 		try {
-			await visitEntriesFromFile(filePath, visit, storage);
+			await visitEntriesOfTypeFromFile(filePath, "session_init", visit, storage);
 		} catch {
 			return null;
 		}

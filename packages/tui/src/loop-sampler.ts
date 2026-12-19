@@ -3,7 +3,7 @@
  *
  * Phase labels cover only a handful of call sites, so most blocks used to log
  * as "unknown". JavaScriptCore's sampling profiler records the JS thread's
- * stack every millisecond while it runs JS and nothing while the loop idles,
+ * stack every ten milliseconds while it runs JS and nothing while the loop idles,
  * so the samples taken during a block name the code that caused it.
  */
 import { type SamplingProfileStackTraces, samplingProfilerStackTraces, startSamplingProfiler } from "bun:jsc";
@@ -33,6 +33,8 @@ export interface LoopSampler {
 	start(): void;
 	/** Returns the samples taken since the previous drain, oldest first, and forgets them. */
 	drain(): LoopSample[];
+	/** Forgets the samples taken since the previous drain without converting their stacks. */
+	discard(): void;
 }
 
 /** What dominated a blocked window, from {@link summarizeBlock}. */
@@ -57,9 +59,15 @@ let lastDrainAt = 0;
 /**
  * How long the buffer may go undrained before its samples are dropped. Nothing
  * drains while every watchdog is stopped (an external editor, a suspended
- * TUI), and the profiler keeps recording each millisecond of JS that runs.
+ * TUI), and the profiler keeps recording every ten milliseconds of JS that runs.
  */
 const IDLE_DISCARD_MS = 2_000;
+/**
+ * JSC sampling interval in microseconds. A logged block outlasts the default
+ * 250 ms threshold, so ten-millisecond samples still name its cause; JSC's
+ * 1 ms default interrupted the JS thread a thousand times a second.
+ */
+const SAMPLE_INTERVAL_US = 10_000;
 
 /**
  * The bun:jsc-backed sampler, or null when sampling is disabled: by env
@@ -75,13 +83,17 @@ export function createJscLoopSampler(): LoopSampler | null {
 	return {
 		start(): void {
 			if (profilerStarted) return;
-			startSamplingProfiler();
+			startSamplingProfiler(undefined, SAMPLE_INTERVAL_US);
 			profilerStarted = true;
 			lastDrainAt = performance.now();
 			const discard: Timer = setInterval(() => {
 				if (performance.now() - lastDrainAt >= IDLE_DISCARD_MS) samplingProfilerStackTraces();
 			}, IDLE_DISCARD_MS);
 			discard.unref();
+		},
+		discard(): void {
+			lastDrainAt = performance.now();
+			samplingProfilerStackTraces();
 		},
 		drain(): LoopSample[] {
 			lastDrainAt = performance.now();

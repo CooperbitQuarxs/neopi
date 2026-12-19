@@ -123,6 +123,13 @@ interface JsSession {
 	pending: Map<string, PendingRun>;
 	pendingSnapshots: Map<string, PromiseWithResolvers<Extract<WorkerOutbound, { type: "shadow-snapshot" }>>>;
 	pendingShadowRuns: Map<string, PromiseWithResolvers<Extract<WorkerOutbound, { type: "shadow-run" }>>>;
+	/** Bumped when a run, tool invocation or snapshot-checked admission starts in the worker. */
+	runEpoch: number;
+	/**
+	 * Snapshot of the latest streamed cell, reused by that cell's later prefixes
+	 * (see {@link shadowPlanIfPresent}); dropped when the next run starts.
+	 */
+	streamSnapshot?: { streamKey: string; runEpoch: number; snapshot: ShadowSnapshot; digest: string };
 	ownerIds: Set<string>;
 	hasFallbackOwner: boolean;
 }
@@ -286,6 +293,7 @@ export async function invokeJsTool(
 		aborted: false,
 		settled: false,
 	};
+	beginWorkerRun(session);
 	session.pending.set(runId, pending);
 
 	const onAbort = (): void => {
@@ -389,17 +397,47 @@ export async function shadowPlanIfPresent(options: {
 	code: string;
 	localRoots?: Record<string, string>;
 	timeoutMs?: number;
+	/**
+	 * Identifies one streamed cell. Later prefixes with the same key reuse the
+	 * snapshot its first prefix captured while no run has started since; a new
+	 * key always takes a fresh snapshot.
+	 */
+	streamKey?: string;
 }): Promise<JavaScriptShadowPlanningResult | null> {
-	const snapshot = await snapshotVmContext(options);
-	if (!snapshot) return null;
+	const session = sessions.get(resolveSessionKey(options.sessionKey, options.ownerId));
+	if (session?.state !== "alive") return null;
+	let reuse = session.streamSnapshot;
+	if (
+		options.streamKey === undefined ||
+		reuse?.streamKey !== options.streamKey ||
+		reuse.runEpoch !== session.runEpoch ||
+		session.pending.size > 0 ||
+		session.pendingShadowRuns.size > 0
+	) {
+		const runEpoch = session.runEpoch;
+		const snapshot = await snapshotVmContext(options);
+		if (!snapshot) return null;
+		reuse = { streamKey: options.streamKey ?? "", runEpoch, snapshot, digest: shadowSnapshotDigest(snapshot) };
+		// A run that started while the snapshot was in flight may already have changed the namespace.
+		if (options.streamKey !== undefined && session.state === "alive" && session.runEpoch === runEpoch) {
+			session.streamSnapshot = reuse;
+		}
+	}
+	const { snapshot, digest } = reuse;
 	return {
 		snapshot,
-		digest: shadowSnapshotDigest(snapshot),
+		digest,
 		plan: await projectJavaScriptShadowPlan(options.code, {
 			snapshot: snapshot.values,
 			initialGlobals: snapshot.initialGlobals,
 		}),
 	};
+}
+
+/** Marks the start of worker activity that can change the retained namespace. */
+function beginWorkerRun(session: JsSession): void {
+	session.runEpoch++;
+	session.streamSnapshot = undefined;
 }
 
 /**
@@ -538,6 +576,7 @@ export async function smokeTestJsEvalWorker(): Promise<void> {
 		pending: new Map(),
 		pendingSnapshots: new Map(),
 		pendingShadowRuns: new Map(),
+		runEpoch: 0,
 		ownerIds: new Set(),
 		hasFallbackOwner: false,
 	};
@@ -592,6 +631,7 @@ async function runOnce(
 		aborted: false,
 		settled: false,
 	};
+	beginWorkerRun(session);
 	session.pending.set(runId, pending);
 
 	const onAbort = (): void => {
@@ -710,6 +750,7 @@ async function acquireSession(
 			pending: new Map(),
 			pendingSnapshots: new Map(),
 			pendingShadowRuns: new Map(),
+			runEpoch: 0,
 			ownerIds: new Set(),
 			hasFallbackOwner: false,
 		};

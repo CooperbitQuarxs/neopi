@@ -20,7 +20,15 @@ import type { DescribeContext, NativeChild, NativeNode, NativeUiEvent } from "..
 import type { SymbolTheme } from "../symbols";
 import { type EntryProvenance, provenanceColor, provenanceGlyph, provenanceSuffix } from "../theme/provenance";
 import type { Component } from "../tui";
-import { Ellipsis, padding, replaceTabs, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "../utils";
+import {
+	Ellipsis,
+	getWidthConfigEpoch,
+	padding,
+	replaceTabs,
+	truncateToWidth,
+	visibleWidth,
+	wrapTextWithAnsi,
+} from "../utils";
 import { ScrollView } from "./scroll-view";
 
 const DEFAULT_PRIMARY_COLUMN_WIDTH = 32;
@@ -209,6 +217,13 @@ export class SelectList implements Component, MouseRoutable {
 	readonly #search = new MenuSearchField();
 	readonly #keys = new MenuKeyReader();
 	readonly #viewport = new MenuViewport();
+	#columnMetricsCache?: {
+		items: readonly SelectItem[];
+		widthEpoch: number;
+		primaryColumnWidth: number;
+		iconColumnWidth: number;
+		rowCounts?: { width: number; counts: readonly number[] };
+	};
 
 	onSelect?: (item: SelectItem) => void;
 	onCancel?: () => void;
@@ -350,6 +365,8 @@ export class SelectList implements Component, MouseRoutable {
 
 	/** Replace controlled items while retaining the selected value when possible. */
 	setItems(items: readonly SelectItem[]): void {
+		// Controlled lists may repopulate the same array or edit items in place.
+		this.invalidate();
 		if (this.#selection.setItems(items)) {
 			this.#viewport.reveal();
 			this.#notifySelectionChange();
@@ -523,7 +540,7 @@ export class SelectList implements Component, MouseRoutable {
 	}
 
 	invalidate(): void {
-		// No cached state to invalidate currently
+		this.#columnMetricsCache = undefined;
 	}
 
 	render(width: number, showSelection = true): readonly string[] {
@@ -543,8 +560,19 @@ export class SelectList implements Component, MouseRoutable {
 			return lines;
 		}
 
-		const primaryColumnWidth = this.#getPrimaryColumnWidth();
-		const iconColumnWidth = this.#getIconColumnWidth();
+		const visibleItems = this.#selection.visibleItems;
+		const widthEpoch = getWidthConfigEpoch();
+		let columnMetrics = this.#columnMetricsCache;
+		if (!columnMetrics || columnMetrics.items !== visibleItems || columnMetrics.widthEpoch !== widthEpoch) {
+			columnMetrics = {
+				items: visibleItems,
+				widthEpoch,
+				primaryColumnWidth: this.#getPrimaryColumnWidth(),
+				iconColumnWidth: this.#getIconColumnWidth(),
+			};
+			this.#columnMetricsCache = columnMetrics;
+		}
+		const { primaryColumnWidth, iconColumnWidth } = columnMetrics;
 		const wrapEnabled = this.layout.wrapDescription === true;
 		// `maxVisible` is the picker's visual row budget. For non-wrap layouts
 		// every item is one row, so the budget matches the original item count.
@@ -554,22 +582,49 @@ export class SelectList implements Component, MouseRoutable {
 		// assume the scrollbar column might be reserved). For non-wrap layouts
 		// every count is 1, so total visual rows equal the visible item count.
 		const conservativeRowWidth = Math.max(0, width - 1);
-		// oxlint-disable-next-line unicorn/no-new-array -- length preallocation
-		const rowCounts = new Array<number>(this.#selection.visibleItems.length);
-		for (let i = 0; i < this.#selection.visibleItems.length; i++) {
-			const item = this.#selection.visibleItems[i];
-			if (!item) {
-				rowCounts[i] = 0;
-				continue;
+		let rowCounts: readonly number[];
+		if (this.layout.measureItem || this.layout.renderItem) {
+			// oxlint-disable-next-line unicorn/no-new-array -- length preallocation
+			const counts = new Array<number>(visibleItems.length);
+			for (let i = 0; i < visibleItems.length; i++) {
+				const item = visibleItems[i];
+				// Custom callbacks may depend on selection or reuse a scratch buffer.
+				if (!item) {
+					counts[i] = 0;
+					continue;
+				}
+				const context = this.#renderContext(item, i, conservativeRowWidth);
+				counts[i] = this.layout.measureItem
+					? Math.max(1, Math.trunc(this.layout.measureItem(context)))
+					: Math.max(1, this.layout.renderItem!(context).length);
 			}
-			const context = this.#renderContext(item, i, conservativeRowWidth);
-			rowCounts[i] = this.layout.measureItem
-				? Math.max(1, Math.trunc(this.layout.measureItem(context)))
-				: this.layout.renderItem
-					? Math.max(1, this.layout.renderItem(context).length)
-					: wrapEnabled
-						? this.#computeItemRowCount(item, conservativeRowWidth, primaryColumnWidth, iconColumnWidth)
-						: 1;
+			rowCounts = counts;
+		} else {
+			// Row counts depend on the same items, width profile and columns, plus the available width.
+			const cachedCounts = columnMetrics.rowCounts;
+			if (cachedCounts?.width === conservativeRowWidth) {
+				rowCounts = cachedCounts.counts;
+			} else {
+				// oxlint-disable-next-line unicorn/no-new-array -- length preallocation
+				const counts = new Array<number>(visibleItems.length);
+				for (let i = 0; i < visibleItems.length; i++) {
+					const item = visibleItems[i];
+					if (!item) {
+						counts[i] = 0;
+					} else if (wrapEnabled) {
+						counts[i] = this.#computeItemRowCount(
+							item,
+							conservativeRowWidth,
+							primaryColumnWidth,
+							iconColumnWidth,
+						);
+					} else {
+						counts[i] = 1;
+					}
+				}
+				columnMetrics.rowCounts = { width: conservativeRowWidth, counts };
+				rowCounts = counts;
+			}
 		}
 
 		const window = this.#viewport.layout(rowCounts, this.#selection.selectedIndex, visualBudget);
@@ -587,13 +642,12 @@ export class SelectList implements Component, MouseRoutable {
 		// scrollbar carries the offscreen rows.
 		const rows: string[] = [];
 		for (let i = startIndex; i < endIndex && rows.length < visualBudget; i++) {
-			const item = this.#selection.visibleItems[i];
+			const item = visibleItems[i];
 			if (!item) continue;
 			const isSelected = i === this.#selection.selectedIndex;
 			const hovered = i === this.#hoveredIndex && !isSelected;
-			const context = this.#renderContext(item, i, rowWidth);
 			const itemRows = this.layout.renderItem
-				? [...this.layout.renderItem(context)]
+				? this.layout.renderItem(this.#renderContext(item, i, rowWidth))
 				: this.#renderItem(item, isSelected && showSelection, rowWidth, primaryColumnWidth, iconColumnWidth);
 			for (let line = i === startIndex ? window.lineOffset : 0; line < itemRows.length; line++) {
 				const row = itemRows[line]!;
@@ -730,6 +784,7 @@ export class SelectList implements Component, MouseRoutable {
 		// keep the cheap path uniform for items outside the visible window.
 		const layout = this.#computeItemLayout(item, false, width, primaryColumnWidth, iconColumnWidth);
 		if (layout.kind !== "description") return 1;
+		if (visibleWidth(layout.descriptionSingleLine) <= layout.remainingWidth) return 1;
 		const wrapped = this.#wrapDescription(layout.descriptionSingleLine, layout.remainingWidth);
 		return Math.max(1, wrapped.length);
 	}
@@ -803,9 +858,15 @@ export class SelectList implements Component, MouseRoutable {
 
 	#getPrimaryColumnWidth(): number {
 		const { min, max } = this.#getPrimaryColumnBounds();
-		const widestPrimary = this.#selection.visibleItems.reduce((widest, item) => {
-			return Math.max(widest, visibleWidth(this.#getDisplayValue(item)) + PRIMARY_COLUMN_GAP);
-		}, 0);
+		if (min === max) return min;
+		let widestPrimary = 0;
+		for (const item of this.#selection.visibleItems) {
+			const width = visibleWidth(this.#getDisplayValue(item)) + PRIMARY_COLUMN_GAP;
+			if (width > widestPrimary) {
+				widestPrimary = width;
+				if (widestPrimary >= max) return max;
+			}
+		}
 
 		return clamp(widestPrimary, min, max);
 	}
@@ -929,6 +990,7 @@ export class SelectList implements Component, MouseRoutable {
 	}
 
 	#setFilter(filter: string, notify: boolean): void {
+		this.invalidate();
 		let changed: boolean;
 		if (filter.trim()) {
 			pushLoopPhase("ui.select-filter");

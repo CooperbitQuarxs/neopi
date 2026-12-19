@@ -7,6 +7,10 @@
 - Added read-only `countSessionMessages` for complete journal counts without constructing message bodies or acquiring writer leases ([#555](https://github.com/PsychedelicShayna/neopi/issues/555)).
 - Added synchronous Git status queries for build identity in synchronous SDK hosts.
 
+### Changed
+
+- Syntax highlighting warms up on one background worker instead of starting a thread per core ([#1094](https://github.com/PsychedelicShayna/neopi/pull/1094)).
+
 ### Fixed
 
 - Fixed native CI builds and voice tests using outdated dependency features after workspace manifest changes.

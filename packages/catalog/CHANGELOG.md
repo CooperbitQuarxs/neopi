@@ -13,6 +13,10 @@
 - Added Grok STT models to the xAI and xAI OAuth catalogs.
 - Added endpoint-specific sampling capability rules so first-party OpenAI models do not receive unsupported sampling extensions ([#53](https://github.com/PsychedelicShayna/neopi/issues/53)).
 
+### Changed
+
+- Large model catalogs load faster at startup, and models routed through different providers no longer share the wrong context limit ([#1092](https://github.com/PsychedelicShayna/neopi/pull/1092)).
+
 ### Fixed
 
 - Unbundled `gpt-image-*` models are no longer dropped from OpenAI discovery, and unbundled Jev models from OpenCode Zen route as judgments instead of chat. ([#735](https://github.com/PsychedelicShayna/neopi/issues/735))
