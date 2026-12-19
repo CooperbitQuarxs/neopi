@@ -7,6 +7,10 @@
 - The stats dashboard follows the selected language for supported navigation, cost estimates and empty states, dates, live status, theme controls, table pagination, JSON copy actions, and shared messages; untranslated terms remain in English.
 - Embed the full native stats dashboard in an authenticated host, including live indexing, sessions and traces, without sharing credentials with the dashboard ([#520](https://github.com/PsychedelicShayna/neopi/issues/520)).
 
+### Changed
+
+- Stats reads large journals in chunks instead of loading the entire file at once ([#1034](https://github.com/PsychedelicShayna/neopi/pull/1034)).
+
 ## [19.0.0] - 2026-11-18
 
 ### Breaking Changes

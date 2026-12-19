@@ -430,6 +430,7 @@
 
 ### Changed
 
+- Long sessions spend less time checking earlier turns and copying branches. Resuming a recent session by ID and reviving a saved worker avoid redundant journal reads ([#1030](https://github.com/PsychedelicShayna/neopi/pull/1030), [#1031](https://github.com/PsychedelicShayna/neopi/pull/1031), [#1033](https://github.com/PsychedelicShayna/neopi/pull/1033)).
 - Settings shows scope and effective values separately from help. Use Ctrl+S or Ctrl+Shift+S to cycle editable scopes, and F2 to read full details. On long native Preferences pages, the selected row shows its write scope and effective source.
 - Settings help uses clearer English and Spanish and explains what each revised control does, including when early file reads help and when they do extra work.
 - The Alt+I IRC client separates messages with a blank line and marks each with a rail and name in the sender's Agent Hub colour, its body faintly tinted toward that colour.
