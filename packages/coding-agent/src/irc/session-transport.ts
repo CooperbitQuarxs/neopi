@@ -8,6 +8,7 @@ import { oneLineLabel } from "@oh-my-pi/pi-tui/tools/task";
 import { getBaseConfigRoot, isEnoent, isRecord, logger } from "@oh-my-pi/pi-utils";
 import { isSameUserPeer, peerCredentials, peerCredentialsSupported } from "../control/peercred";
 import { procStartTicks } from "../control/registry";
+import { Semaphore } from "../task/parallel";
 import { writeFileAtomically, writeFileAtomicallySync } from "../utils/atomic-file";
 import { assertOwnerPrivateDir } from "../utils/owner-private-dir";
 
@@ -22,6 +23,8 @@ const MAX_FRAME_BYTES = 6 * MAX_MESSAGE_BYTES + 4096; // worst-case JSON string 
 const PROBE_MS = 1500;
 const DELIVERY_MS = 40_000;
 const MAX_CONNECTIONS = 32;
+/** Discovery probes have a separate budget from inbound connections. */
+const MAX_PROBES = 8;
 export const SESSION_IRC_WAKE_LIMIT = 20;
 const WAKE_WINDOW_MS = 10 * 60_000;
 
@@ -249,6 +252,9 @@ export class SessionIrcTransport {
 	readonly #options: SessionIrcOptions;
 	readonly #server: net.Server;
 	readonly #sockets = new Set<net.Socket>();
+	#inbound = 0;
+	/** Held from a probe's connect until its socket leaves {@link #sockets}. */
+	readonly #probes = new Semaphore(MAX_PROBES);
 	readonly #wakes = new Map<string, { since: number; count: number }>();
 	#close: Promise<void> | undefined;
 
@@ -350,12 +356,14 @@ export class SessionIrcTransport {
 	async #entries(): Promise<Entry[]> {
 		assertOwnerPrivateDir(this.#dir, "Session IRC registry");
 		const names = await fs.promises.readdir(this.#dir);
-		const entries: Entry[] = [];
+		const reads: Promise<Entry | undefined>[] = [];
 		for (const name of names) {
 			if (!name.endsWith(".json")) continue;
 			const id = name.slice(0, -5);
-			if (!validPublicationId(id) || id === this.#entry.id) continue;
-			const entry = await readEntry(this.#dir, id);
+			if (validPublicationId(id) && id !== this.#entry.id) reads.push(readEntry(this.#dir, id));
+		}
+		const entries: Entry[] = [];
+		for (const entry of await Promise.all(reads)) {
 			if (entry?.scope === this.#entry.scope) entries.push(entry);
 		}
 		return entries;
@@ -364,17 +372,40 @@ export class SessionIrcTransport {
 	/** List live, compatible, mutually opted-in peers. Ambiguous session IDs are not advertised. */
 	async list(): Promise<SessionIrcPeer[]> {
 		if (!this.#current()) return [];
-		const peers: SessionIrcPeer[] = [];
 		const entries = await this.#entries();
 		const counts = new Map([[this.#entry.peer.sessionId, 1]]);
 		for (const entry of entries) counts.set(entry.peer.sessionId, (counts.get(entry.peer.sessionId) ?? 0) + 1);
-		for (const entry of entries) {
-			if (!this.#current()) return [];
-			if (counts.get(entry.peer.sessionId) !== 1) continue;
-			const result = await this.#query(entry, { version: VERSION, from: this.#entry.id, to: entry.id, op: "probe" });
-			if (isRecord(result) && result.ok === true) peers.push(entry.peer);
-		}
-		return this.#current() ? peers : [];
+		const live = await Promise.all(
+			entries.map(async entry => {
+				if (counts.get(entry.peer.sessionId) !== 1) return false;
+				await this.#probes.acquire();
+				let held = true;
+				const release = () => {
+					if (!held) return;
+					held = false;
+					this.#probes.release();
+				};
+				if (!this.#current()) {
+					release();
+					return false;
+				}
+				let result: unknown;
+				try {
+					result = await this.#query(
+						entry,
+						{ version: VERSION, from: this.#entry.id, to: entry.id, op: "probe" },
+						undefined,
+						release,
+					);
+				} catch (error) {
+					// Only a connection that never opened; otherwise its close releases the slot.
+					release();
+					throw error;
+				}
+				return isRecord(result) && result.ok === true;
+			}),
+		);
+		return this.#current() ? entries.filter((_, index) => live[index]).map(entry => entry.peer) : [];
 	}
 
 	async send(
@@ -423,10 +454,11 @@ export class SessionIrcTransport {
 		socket.once("close", () => this.#sockets.delete(socket));
 	}
 
-	#query(entry: Entry, request: Request, authorized?: () => boolean): Promise<unknown> {
+	#query(entry: Entry, request: Request, authorized?: () => boolean, closed?: () => void): Promise<unknown> {
 		const { promise, resolve } = Promise.withResolvers<unknown>();
 		const socket = net.createConnection(ipcEndpoint(this.#dir, entry.id));
 		this.#track(socket);
+		if (closed) socket.once("close", closed);
 		const finish = (value?: unknown) => {
 			clearTimeout(timer);
 			socket.destroy();
@@ -455,15 +487,17 @@ export class SessionIrcTransport {
 
 	#accept(socket: net.Socket): void {
 		const peer = peerCredentials(socket);
-		if (!this.#current() || !isSameUserPeer(peer) || peer.pid <= 0 || this.#sockets.size >= MAX_CONNECTIONS) {
+		if (!this.#current() || !isSameUserPeer(peer) || peer.pid <= 0 || this.#inbound >= MAX_CONNECTIONS) {
 			socket.destroy();
 			return;
 		}
 		this.#track(socket);
+		this.#inbound++;
 		const deadline = setTimeout(() => socket.destroy(), PROBE_MS);
 		let deliveryDeadline: NodeJS.Timeout | undefined;
 		socket.once("error", () => socket.destroy());
 		socket.once("close", () => {
+			this.#inbound--;
 			clearTimeout(deadline);
 			clearTimeout(deliveryDeadline);
 		});

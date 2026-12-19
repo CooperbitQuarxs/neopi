@@ -1688,14 +1688,22 @@ export class Editor implements Component, Focusable {
 		return Math.max(1, visibleHeight - 1);
 	}
 
-	#updateScrollOffset(layoutWidth: number, layoutLines: LayoutLine[], visibleHeight: number): void {
+	#updateScrollOffset(layoutLines: LayoutLine[], visibleHeight: number): void {
 		if (layoutLines.length <= visibleHeight) {
 			this.#scrollOffset = 0;
 			return;
 		}
 
-		const visualLines = this.#buildVisualLineMap(layoutWidth);
-		const cursorLine = this.#findCurrentVisualLine(visualLines);
+		// The cursor row is already marked in the computed layout; re-wrapping the
+		// buffer through #buildVisualLineMap() would find the same row. With no
+		// owner, follow #findCurrentVisualLine and fall back to the last row.
+		let cursorLine = layoutLines.length - 1;
+		for (let i = 0; i < layoutLines.length; i++) {
+			if (layoutLines[i]!.hasCursor) {
+				cursorLine = i;
+				break;
+			}
+		}
 		if (cursorLine < this.#scrollOffset) {
 			this.#scrollOffset = cursorLine;
 		} else if (cursorLine >= this.#scrollOffset + visibleHeight) {
@@ -1722,7 +1730,7 @@ export class Editor implements Component, Focusable {
 		// Layout the text
 		const layoutLines = this.#layoutText(layoutWidth);
 		const visibleContentHeight = this.#getVisibleContentHeight(layoutLines.length);
-		this.#updateScrollOffset(layoutWidth, layoutLines, visibleContentHeight);
+		this.#updateScrollOffset(layoutLines, visibleContentHeight);
 		const visibleLayoutLines = layoutLines.slice(this.#scrollOffset, this.#scrollOffset + visibleContentHeight);
 
 		const result: string[] = [];
@@ -4318,7 +4326,14 @@ export class Editor implements Component, Focusable {
 		this.#exitHistoryForEditing();
 		// Undo coalescing: consecutive word typing collapses into one undo unit
 		// (mirrors Input); any other action resets the run via #lastAction.
-		const isWordChunk = [...segmenter.segment(char)].every(seg => getWordNavKind(seg.segment) !== "whitespace");
+		// Printable ASCII skips Intl.Segmenter: only the space is whitespace there.
+		// Everything else (controls, accented letters, CJK, emoji) keeps the full
+		// Unicode classification so undo grouping stays identical.
+		const code = char.length === 1 ? char.charCodeAt(0) : -1;
+		const isWordChunk =
+			code >= 0x20 && code < 0x7f
+				? code !== 0x20
+				: [...segmenter.segment(char)].every(seg => getWordNavKind(seg.segment) !== "whitespace");
 		let line = this.#state.lines[this.#state.cursorLine] || "";
 		// The space a Tab word accept added is provisional until the next keystroke:
 		// a typed space is swallowed, closing punctuation or a hyphen replaces it,

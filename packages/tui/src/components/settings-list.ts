@@ -14,7 +14,15 @@ import type { DescribeContext, NativeChild, NativeNode, NativeUiEvent } from "..
 import type { Component } from "../tui";
 import { activeThemeSymbol } from "../theme/active-symbols";
 import type { SymbolKey } from "../theme/symbols";
-import { Ellipsis, padding, replaceTabs, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "../utils";
+import {
+	Ellipsis,
+	getWidthConfigEpoch,
+	padding,
+	replaceTabs,
+	truncateToWidth,
+	visibleWidth,
+	wrapTextWithAnsi,
+} from "../utils";
 import { ScrollView } from "./scroll-view";
 import { MenuHelp, menuHintLines } from "./menu-hints";
 import { FormField, type FormFieldOptions, type FormFieldTheme, SelectFormField, TextFormField } from "./form";
@@ -195,6 +203,7 @@ export interface SettingsListNavigationState {
 	filterDraft?: string;
 	sectionFocused: boolean;
 	viewportTop: MenuViewportPosition | number | undefined;
+	viewportRevealPending?: boolean;
 	submenuId: string | null;
 	submenu: unknown;
 }
@@ -264,6 +273,7 @@ export class SettingsList implements Component {
 	#sidebarHitCol = 0;
 	#nativeList?: { props: TspProps<"list">; items: readonly NativeNode[]; node: NativeNode };
 	#nativeRoot?: { body: NativeChild; hint: string; node: NativeNode };
+	#maxLabelWidthCache?: { items: readonly SettingItem[]; widthEpoch: number; width: number };
 	constructor(
 		items: SettingItem[],
 		maxVisible: number,
@@ -322,6 +332,7 @@ export class SettingsList implements Component {
 			...(this.#search.focused ? { filterDraft: this.#search.value } : {}),
 			sectionFocused: this.#sectionFocus,
 			viewportTop: this.#viewport.top,
+			...(this.#viewport.revealPending ? { viewportRevealPending: true } : {}),
 			submenuId: this.#submenuItemId,
 			submenu: isMenuHistoryParticipant(this.#submenuComponent)
 				? this.#submenuComponent.navigationSnapshot()
@@ -345,6 +356,7 @@ export class SettingsList implements Component {
 			filterDraft?: string;
 			sectionFocused?: boolean;
 			viewportTop?: MenuViewportPosition | number;
+			viewportRevealPending?: boolean;
 			submenuId?: string;
 			submenu?: unknown;
 		};
@@ -369,6 +381,8 @@ export class SettingsList implements Component {
 				if (isMenuHistoryParticipant(submenu)) submenu.restoreNavigation(state.submenu);
 			}
 			this.#viewport.setTop(state.viewportTop);
+			// A draft may have opened between the selection motion and its first paint.
+			if (state.viewportRevealPending) this.#viewport.reveal();
 			this.#notifySelection();
 		} finally {
 			this.#restoring = false;
@@ -776,7 +790,26 @@ export class SettingsList implements Component {
 	}
 
 	invalidate(): void {
+		this.#maxLabelWidthCache = undefined;
 		this.#submenuComponent?.invalidate?.();
+	}
+
+	#getMaxLabelWidth(): number {
+		const cached = this.#maxLabelWidthCache;
+		const widthEpoch = getWidthConfigEpoch();
+		if (cached && cached.items === this.#filteredItems && cached.widthEpoch === widthEpoch) return cached.width;
+		let widest = 0;
+		for (const item of this.#filteredItems) {
+			if (item.heading) continue;
+			const w = visibleWidth(item.label + this.#warningMark(item));
+			if (w > widest) {
+				widest = w;
+				if (widest >= 30) break;
+			}
+		}
+		const width = Math.min(30, widest);
+		this.#maxLabelWidthCache = { items: this.#filteredItems, widthEpoch, width };
+		return width;
 	}
 
 	/**
@@ -1029,10 +1062,7 @@ export class SettingsList implements Component {
 		} else {
 			const viewportHeight = Math.min(this.#maxVisible, this.#filteredItems.length);
 			const { startIndex } = this.#viewport.layout(this.#rowCounts, this.#selectedIndex, viewportHeight);
-			const labelWidths = this.#filteredItems
-				.filter(item => !item.heading)
-				.map(item => visibleWidth(item.label + this.#warningMark(item)));
-			const maxLabelWidth = Math.min(30, labelWidths.length > 0 ? Math.max(...labelWidths) : 0);
+			const maxLabelWidth = this.#getMaxLabelWidth();
 			const itemRowsOverflow = this.#filteredItems.length > viewportHeight;
 			const itemRowWidth = Math.max(0, width - (itemRowsOverflow ? 1 : 0));
 			const visibleItems = this.#filteredItems.slice(startIndex, startIndex + viewportHeight);
@@ -1147,10 +1177,7 @@ export class SettingsList implements Component {
 		const viewportHeight = Math.min(this.#maxVisible, this.#filteredItems.length);
 		const { startIndex: startRow } = this.#viewport.layout(this.#rowCounts, this.#selectedIndex, viewportHeight);
 		// Label column width spans all items so the layout stays stable across sections.
-		const labelWidths = this.#filteredItems
-			.filter(item => !item.heading)
-			.map(item => visibleWidth(item.label + this.#warningMark(item)));
-		const maxLabelWidth = Math.min(30, labelWidths.length > 0 ? Math.max(...labelWidths) : 0);
+		const maxLabelWidth = this.#getMaxLabelWidth();
 		const overflow = this.#filteredItems.length > viewportHeight;
 		const rowWidth = Math.max(0, paneWidth - (overflow ? 1 : 0));
 		const itemRows: string[] = [];

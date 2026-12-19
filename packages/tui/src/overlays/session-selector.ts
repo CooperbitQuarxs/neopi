@@ -2,6 +2,8 @@ import { getLocale, type Locale, t } from "@oh-my-pi/pi-utils/i18n";
 import {
 	type Component,
 	Container,
+	FuzzyQuery,
+	fuzzyLetterMask,
 	FuzzyText,
 	matchesKey,
 	padding,
@@ -373,10 +375,12 @@ function sessionSearchText(session: SessionSelectorEntry): string {
  */
 const kSearchTextLower = Symbol("session.searchTextLower");
 const kSearchTextRaw = Symbol("session.searchTextRaw");
+const kSearchLetterMask = Symbol("session.searchLetterMask");
 
 interface SearchableSessionInfo extends SessionSelectorEntry {
 	[kSearchTextLower]?: string;
 	[kSearchTextRaw]?: string;
+	[kSearchLetterMask]?: number;
 }
 
 function sessionTextLower(session: SessionSelectorEntry): string {
@@ -387,6 +391,21 @@ function sessionTextLower(session: SessionSelectorEntry): string {
 		tagged[kSearchTextLower] = textLower;
 	}
 	return textLower;
+}
+
+/**
+ * Cached {@link fuzzyLetterMask} of the haystack: checked against
+ * {@link FuzzyQuery.requiredLetters} so sessions that cannot match skip the
+ * transient fuzzy index entirely.
+ */
+function sessionLetterMask(session: SessionSelectorEntry): number {
+	const tagged = session as SearchableSessionInfo;
+	let mask = tagged[kSearchLetterMask];
+	if (mask === undefined) {
+		mask = fuzzyLetterMask(sessionTextLower(session));
+		tagged[kSearchLetterMask] = mask;
+	}
+	return mask;
 }
 
 function sessionTextRaw(session: SessionSelectorEntry): string {
@@ -404,6 +423,7 @@ function retitle(session: SessionSelectorEntry, title: string): void {
 	delete (session as NativeSessionInfo)[kNativeItem];
 	delete (session as SearchableSessionInfo)[kSearchTextLower];
 	delete (session as SearchableSessionInfo)[kSearchTextRaw];
+	delete (session as SearchableSessionInfo)[kSearchLetterMask];
 }
 
 function tokenizeSessionQuery(query: string): string[] {
@@ -447,19 +467,26 @@ function isLiteralMatch(textLower: string, tokens: string[]): boolean {
 function scoreFuzzySession<T extends SessionSelectorEntry>(
 	session: T,
 	index: number,
-	tokens: string[],
+	queries: readonly FuzzyQuery[],
 	fuzzy: FuzzyText,
 ): RankedSessionMatch<T> | undefined {
 	let score = 0;
 	let worstTokenScore = Number.NEGATIVE_INFINITY;
-	for (const token of tokens) {
-		const match = fuzzy.match(token);
+	for (const query of queries) {
+		const match = fuzzy.match(query);
 		if (!match.matches) return undefined;
 		score += match.score;
 		worstTokenScore = Math.max(worstTokenScore, match.score);
 	}
 	if (worstTokenScore >= MIN_PURE_FUZZY_TOKEN_SCORE) return undefined;
 	return { session, score, index };
+}
+
+/** Letters a session must contain to fuzzy-match every token ({@link FuzzyQuery.requiredLetters}). */
+function requiredQueryLetters(queries: readonly FuzzyQuery[]): number {
+	let mask = 0;
+	for (const query of queries) mask |= query.requiredLetters;
+	return mask;
 }
 
 function compareLiteralRank(a: RankedSessionMatch, b: RankedSessionMatch): number {
@@ -511,6 +538,8 @@ export function rankSessionSearchMatches<T extends SessionSelectorEntry>(allSess
 
 	const literal: RankedSessionMatch<T>[] = [];
 	const fuzzyMatches: RankedSessionMatch<T>[] = [];
+	const queries = tokens.map(token => new FuzzyQuery(token));
+	const queryMask = requiredQueryLetters(queries);
 	for (let index = 0; index < allSessions.length; index++) {
 		const session = allSessions[index]!;
 		const textLower = sessionTextLower(session);
@@ -518,7 +547,8 @@ export function rankSessionSearchMatches<T extends SessionSelectorEntry>(allSess
 			literal.push({ session, score: 0, index });
 			continue;
 		}
-		const match = scoreFuzzySession(session, index, tokens, new FuzzyText(textLower));
+		if ((sessionLetterMask(session) & queryMask) !== queryMask) continue;
+		const match = scoreFuzzySession(session, index, queries, new FuzzyText(textLower));
 		if (match) fuzzyMatches.push(match);
 	}
 
@@ -894,11 +924,13 @@ class SessionList<T extends SessionSelectorEntry> implements Component {
 		// Fuzzy pass: building a fuzzy index per session is too expensive to run
 		// across a huge listing inside one keystroke, so scan a bounded slice now
 		// and spill the remainder into async chunks.
+		const queries = tokens.map(token => new FuzzyQuery(token));
+		const queryMask = requiredQueryLetters(queries);
 		const inlineEnd = Math.min(rest.length, FUZZY_SCAN_INLINE_COUNT);
-		this.#scoreFuzzy(tokens, rest, 0, inlineEnd);
+		this.#scoreFuzzy(queries, queryMask, rest, 0, inlineEnd);
 		this.#composeFiltered();
 		if (inlineEnd < rest.length) {
-			this.#scheduleFuzzyScan(this.#scanGeneration, tokens, rest, inlineEnd, this.#fuzzyRanked.length);
+			this.#scheduleFuzzyScan(this.#scanGeneration, queries, queryMask, rest, inlineEnd, this.#fuzzyRanked.length);
 		}
 		// New query rebuilds ranking from scratch. Same-query refilter (delete)
 		// and async compose (fuzzy scan / history merge) only clamp so an
@@ -909,12 +941,13 @@ class SessionList<T extends SessionSelectorEntry> implements Component {
 	}
 
 	/** Fuzzy-score `rest[start..end)` (indexes into the unfiltered list) into {@link #fuzzyRanked}. */
-	#scoreFuzzy(tokens: string[], rest: number[], start: number, end: number): void {
+	#scoreFuzzy(queries: readonly FuzzyQuery[], queryMask: number, rest: number[], start: number, end: number): void {
 		const all = this.#allSessions;
 		for (let i = start; i < end; i++) {
 			const index = rest[i]!;
 			const session = all[index]!;
-			const match = scoreFuzzySession(session, index, tokens, new FuzzyText(sessionTextLower(session)));
+			if ((sessionLetterMask(session) & queryMask) !== queryMask) continue;
+			const match = scoreFuzzySession(session, index, queries, new FuzzyText(sessionTextLower(session)));
 			if (match) this.#fuzzyRanked.push(match);
 		}
 	}
@@ -927,14 +960,21 @@ class SessionList<T extends SessionSelectorEntry> implements Component {
 	 * keystroke on a large listing, and the native picker replays its
 	 * row-arrival animation on every reorder. A stale generation aborts silently.
 	 */
-	#scheduleFuzzyScan(generation: number, tokens: string[], rest: number[], start: number, shown: number): void {
+	#scheduleFuzzyScan(
+		generation: number,
+		queries: readonly FuzzyQuery[],
+		queryMask: number,
+		rest: number[],
+		start: number,
+		shown: number,
+	): void {
 		this.#scanTimer = setTimeout(() => {
 			this.#scanTimer = undefined;
 			if (generation !== this.#scanGeneration) return;
 			const end = Math.min(rest.length, start + FUZZY_SCAN_CHUNK_COUNT);
-			this.#scoreFuzzy(tokens, rest, start, end);
+			this.#scoreFuzzy(queries, queryMask, rest, start, end);
 			if (end < rest.length) {
-				this.#scheduleFuzzyScan(generation, tokens, rest, end, shown);
+				this.#scheduleFuzzyScan(generation, queries, queryMask, rest, end, shown);
 			} else {
 				if (this.#fuzzyRanked.length > shown) this.#composeFiltered();
 				this.onRequestRender?.();
@@ -1176,13 +1216,32 @@ class SessionList<T extends SessionSelectorEntry> implements Component {
 		});
 	}
 
+	#sessionsByPathCache: { version: number; sessions: T[]; length: number; map: Map<string, T> } | undefined;
+
+	/** Path index of {@link #allSessions}; the first entry wins, matching a linear `find`. */
+	#sessionsByPath(): Map<string, T> {
+		const cached = this.#sessionsByPathCache;
+		const sessions = this.#allSessions;
+		if (
+			cached?.version === this.#datasetVersion &&
+			cached.sessions === sessions &&
+			cached.length === sessions.length
+		) {
+			return cached.map;
+		}
+		const map = new Map<string, T>();
+		for (const session of sessions) if (!map.has(session.path)) map.set(session.path, session);
+		this.#sessionsByPathCache = { version: this.#datasetVersion, sessions, length: sessions.length, map };
+		return map;
+	}
+
 	hasSession(path: string): boolean {
-		return this.#allSessions.some(session => session.path === path);
+		return this.#sessionsByPath().has(path);
 	}
 
 	/** Label of the session at `sessionPath` in this listing, else its file name. */
 	parentLabel(sessionPath: string): string {
-		const parent = this.#allSessions.find(s => s.path === sessionPath);
+		const parent = this.#sessionsByPath().get(sessionPath);
 		return parent ? sessionLabel(parent) : path.basename(sessionPath, ".jsonl");
 	}
 

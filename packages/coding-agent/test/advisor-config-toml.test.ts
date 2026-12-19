@@ -1,8 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import * as nodeFs from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { parseSettingsToml } from "@oh-my-pi/pi-utils/settings-toml";
+import * as advisorConfig from "../src/advisor/config";
 import {
 	advisorConfigFilePath,
 	advisorRosterForRuntime,
@@ -262,6 +264,56 @@ describe("WATCHDOG.toml sibling", () => {
 			expect(applied.at(-1)!.advisors.map(advisor => advisor.name)).toEqual(["Toml"]);
 		} finally {
 			stop();
+		}
+	});
+
+	it("drops a discovery that predates a coalesced atomic replacement and applies the replacement", async () => {
+		// Some platforms report an atomic replacement only by its temporary source name; drive those events directly.
+		const listeners = new Map<string, (event: string, name: string | null) => void>();
+		vi.spyOn(nodeFs, "watch").mockImplementation(((
+			directory: string,
+			_options: unknown,
+			listener: (event: string, name: string | null) => void,
+		) => {
+			listeners.set(directory, listener);
+			const watcher = { on: () => watcher, close: () => listeners.delete(directory) };
+			return watcher;
+		}) as unknown as typeof nodeFs.watch);
+		const discover = advisorConfig.discoverAdvisorConfigs;
+		const pending: PromiseWithResolvers<DiscoveredAdvisors>[] = [];
+		vi.spyOn(advisorConfig, "discoverAdvisorConfigs").mockImplementation(() => {
+			const discovery = Promise.withResolvers<DiscoveredAdvisors>();
+			pending.push(discovery);
+			return discovery.promise;
+		});
+		const roster = path.join(project, "WATCHDOG.yml");
+		await Bun.write(roster, "advisors:\n  - name: Old\n");
+		const stale = await discover(project, agentDir);
+		const applied: DiscoveredAdvisors[] = [];
+		vi.useFakeTimers();
+		const stop = watchAdvisorConfigs(project, agentDir, discovered => applied.push(discovered));
+		try {
+			listeners.get(project)!("change", "WATCHDOG.yml");
+			vi.advanceTimersByTime(100);
+			expect(pending).toHaveLength(1);
+
+			const temporary = path.join(project, "WATCHDOG.yml.tmp");
+			await Bun.write(temporary, "advisors:\n  - name: Replacement\n");
+			await fs.rename(temporary, roster);
+			const replacement = await discover(project, agentDir);
+			listeners.get(project)!("rename", "WATCHDOG.yml.tmp");
+			pending[0]!.resolve(stale);
+			await pending[0]!.promise;
+			expect(applied).toEqual([]);
+
+			vi.advanceTimersByTime(100);
+			expect(pending).toHaveLength(2);
+			pending[1]!.resolve(replacement);
+			await pending[1]!.promise;
+			expect(applied.map(entry => entry.advisors.map(advisor => advisor.name))).toEqual([["Replacement"]]);
+		} finally {
+			stop();
+			vi.useRealTimers();
 		}
 	});
 });

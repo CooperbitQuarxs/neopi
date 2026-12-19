@@ -27,7 +27,7 @@ interface FakeServer {
 }
 
 /** Answers like a NIM asymmetric retriever (400 without `input_type`) unless `respond` overrides every answer. */
-function startServer(respond?: () => Response): FakeServer {
+function startServer(respond?: () => Response | Promise<Response>): FakeServer {
 	const requests: RecordedRequest[] = [];
 	const server = Bun.serve({
 		port: 0,
@@ -151,5 +151,126 @@ describe("onRequestFailed", () => {
 		);
 		expect(calls).toBe(1);
 		expect(vectors).toBeNull();
+	});
+});
+
+describe("concurrent query embeds", () => {
+	let server: FakeServer;
+	beforeEach(() => {
+		resetEmbeddingProviderForTests();
+	});
+	afterEach(() => {
+		server.stop();
+	});
+
+	it("shares one request between concurrent recalls of the same query", async () => {
+		server = startServer(() => new Response(JSON.stringify({ data: [{ index: 0, embedding: [0, 1, 0] }] })));
+		const [first, second] = await Promise.all([
+			run(server, {}, () => embedQuery("which package manager")),
+			run(server, {}, () => embedQuery("which package manager")),
+		]);
+		expect(server.requests).toHaveLength(1);
+		expect(first).not.toBeNull();
+		expect(second).toEqual(first);
+	});
+
+	it("checks only the active endpoint's authorization before joining", async () => {
+		server = startServer(() => Response.json({ data: [{ embedding: [0, 1, 0] }] }));
+		const options = {
+			allowRemote: (url: string) => new URL(url).origin === new URL(server.url).origin,
+			allowLocal: () => {
+				throw new Error("API queries must not probe local model policy");
+			},
+		};
+		const [first, second] = await Promise.all([
+			run(server, options, () => embedQuery("which package manager")),
+			run(server, options, () => embedQuery("which package manager")),
+		]);
+		expect(first).not.toBeNull();
+		expect(second).toEqual(first);
+		expect(server.requests).toHaveLength(1);
+	});
+
+	it("does not share concurrent requests with different credentials", async () => {
+		server = startServer(() => Response.json({ data: [{ embedding: [0, 1, 0] }] }));
+		await Promise.all([
+			run(server, { apiKey: "first-key" }, () => embedQuery("which package manager")),
+			run(server, { apiKey: "second-key" }, () => embedQuery("which package manager")),
+		]);
+		expect(server.requests).toHaveLength(2);
+	});
+
+	it("keeps endpoint and query boundaries distinct even when both contain separators", async () => {
+		server = startServer(() => Response.json({ data: [{ embedding: [0, 1, 0] }] }));
+		const options = { maxInputChars: 16, inputType: false, queryPrefix: "" };
+		await Promise.all([
+			run(server, options, () => embedQuery("p::16::::q")),
+			run(server, { ...options, apiUrl: `${server.url}::16::::p` }, () => embedQuery("q")),
+		]);
+		expect(server.requests.map(request => request.input[0]).sort()).toEqual(["p::16::::q", "q"]);
+	});
+
+	it("separates in-flight and cached queries with different input caps", async () => {
+		server = startServer(() => Response.json({ data: [{ embedding: [0, 1, 0] }] }));
+		const text = "z".repeat(100);
+		await Promise.all([
+			run(server, { maxInputChars: 16 }, () => embedQuery(text)),
+			run(server, { maxInputChars: 32 }, () => embedQuery(text)),
+		]);
+		await run(server, { maxInputChars: 64 }, () => embedQuery(text));
+		expect(server.requests.map(request => request.input[0]?.length).sort()).toEqual([16, 32, 64]);
+	});
+
+	it("lets a waiting recall embed on its own when the shared request fails", async () => {
+		let calls = 0;
+		server = startServer(() =>
+			++calls === 1
+				? new Response("forbidden", { status: 403 })
+				: new Response(JSON.stringify({ data: [{ index: 0, embedding: [0, 1, 0] }] })),
+		);
+		const [first, second] = await Promise.all([
+			run(server, {}, () => embedQuery("which package manager")),
+			run(server, {}, () => embedQuery("which package manager")),
+		]);
+		expect(first).toBeNull();
+		expect(Array.from(second ?? [])).toEqual([0, 1, 0]);
+		expect(server.requests).toHaveLength(2);
+	});
+
+	/** A server that holds every answer until released; `received` settles once a request arrived. */
+	function heldServer(): { received: Promise<void>; release: () => void } {
+		const received = Promise.withResolvers<void>();
+		const held = Promise.withResolvers<void>();
+		server = startServer(async () => {
+			received.resolve();
+			await held.promise;
+			return new Response(JSON.stringify({ data: [{ index: 0, embedding: [0, 1, 0] }] }));
+		});
+		return { received: received.promise, release: () => held.resolve() };
+	}
+
+	it("does not make another session's offline scope wait on an online request", async () => {
+		const { received, release } = heldServer();
+		const online = run(server, { allowRemote: () => true }, () => embedQuery("which package manager"));
+		await received;
+		const offline = await run(server, { allowRemote: () => false }, () => embedQuery("which package manager"));
+		expect(offline).toBeNull();
+		release();
+		expect(Array.from((await online) ?? [])).toEqual([0, 1, 0]);
+		expect(server.requests).toHaveLength(1);
+	});
+
+	it("falls back at once when the same scope went offline after its request started", async () => {
+		const { received, release } = heldServer();
+		let offline = false;
+		const allowRemote = () => !offline;
+		const first = run(server, { allowRemote }, () => embedQuery("which package manager"));
+		await received;
+		offline = true;
+		const second = await run(server, { allowRemote }, () => embedQuery("which package manager"));
+		expect(second).toBeNull();
+		release();
+		expect(Array.from((await first) ?? [])).toEqual([0, 1, 0]);
+		expect(server.requests).toHaveLength(1);
 	});
 });

@@ -717,6 +717,7 @@ function formatCellOutputLines(
 			visual: true,
 			width: innerWidth,
 			styleLine: styleText,
+			balancedPlainStyle: true,
 			showHiddenMarker: false,
 		},
 		theme,

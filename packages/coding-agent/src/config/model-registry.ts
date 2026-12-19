@@ -567,6 +567,9 @@ export class ModelRegistry {
 	#catalogMetricRowKeys = new Set<string>();
 	#internedStaticModels: Map<string, Model<Api>> = new Map();
 	#providerLookupSnapshots: Map<string, Model<Api>[]> = new Map();
+	/** Multi-provider static snapshots keyed by sorted provider list; cleared with `#providerLookupSnapshots`. */
+	#availableStaticSnapshots: Map<string, Model<Api>[]> = new Map();
+	#staticFacts?: { revision: number | undefined; key: string; config: ModelFactConfig };
 	#fullKindSnapshots = new WeakMap<Model<Api>[], Partial<Record<ModelKind, Model<Api>[]>>>();
 	#chatIdPrefixes = new WeakMap<Model<Api>[], Map<string, string>>();
 	#customProviderApiKeys: Map<string, string> = new Map();
@@ -1203,6 +1206,7 @@ export class ModelRegistry {
 		this.#hasFullSnapshot = false;
 		this.#internedStaticModels.clear();
 		this.#providerLookupSnapshots.clear();
+		this.#availableStaticSnapshots.clear();
 		// Like the owner after a discovery pass: a composed catalog is rebuilt as the update
 		// lands, not on the next session's model resolution.
 		if (recompose) this.#ensureFullSnapshot();
@@ -1741,6 +1745,7 @@ export class ModelRegistry {
 			if (this.#runtimeModelModifiers.size > 0) {
 				this.#internedStaticModels.clear();
 				this.#providerLookupSnapshots.clear();
+				this.#availableStaticSnapshots.clear();
 				if (this.#hasFullSnapshot) {
 					this.#models = this.#finalizeModels(this.#applyRuntimeModelModifiers(this.#unprojectedModels));
 				}
@@ -1962,6 +1967,7 @@ export class ModelRegistry {
 		this.#runtimeAuthoritativeProviders.clear();
 		this.#internedStaticModels.clear();
 		this.#providerLookupSnapshots.clear();
+		this.#availableStaticSnapshots.clear();
 		this.#commandConfigsByProvider.clear();
 		this.#modelFactResolutions.clear();
 	}
@@ -1970,6 +1976,8 @@ export class ModelRegistry {
 		const providers = new Set<string>(getBundledProviders());
 		for (const provider of this.#pendingStandardCacheProviders) providers.add(provider);
 		for (const provider of this.#cachedStandardModelsByProvider.keys()) providers.add(provider);
+		// Model facts can synthesize a row from discovery transport before the first roster arrives.
+		for (const { provider } of this.#discoverableProviders) providers.add(provider);
 		for (const model of this.#cachedDiscoverableModels) providers.add(model.provider);
 		for (const model of this.#runtimeDiscoveredModels) providers.add(model.provider);
 		for (const model of this.#customModelOverlays) providers.add(model.provider);
@@ -1995,6 +2003,7 @@ export class ModelRegistry {
 			}
 		}
 		this.#providerLookupSnapshots.delete(providerName);
+		this.#availableStaticSnapshots.clear();
 	}
 
 	/** A modifier runs only for a provider holding OAuth credentials; without one it cannot touch the catalog. */
@@ -2185,12 +2194,33 @@ export class ModelRegistry {
 		return resolutions.map(result => result.model);
 	}
 
-	#composeStaticModels(providerFilter?: ReadonlySet<string>): Model<Api>[] {
+	/** Fact edits can change both row values and membership before the first full refresh. */
+	#staticFactConfig(): ModelFactConfig {
+		// A registry without an explicit scope can pick up process settings after construction.
+		const revision = this.#settings?.revision;
+		const previous = this.#staticFacts;
+		if (revision !== undefined && previous?.revision === revision) return previous.config;
+		const config = this.getModelFactConfig();
+		const key = config.enabled ? JSON.stringify(config) : "";
+		if (previous && key !== previous.key) {
+			this.#availableStaticSnapshots.clear();
+			this.#providerLookupSnapshots.clear();
+			this.#internedStaticModels.clear();
+			this.#modelFactResolutions.clear();
+		}
+		this.#staticFacts = { revision, key, config };
+		return config;
+	}
+
+	#composeStaticModels(providerFilter: ReadonlySet<string>, config = this.#staticFactConfig()): Model<Api>[] {
 		// Modifiers and fact references can depend on another provider's rows.
-		const projectFullCatalog =
-			providerFilter !== undefined && (this.#modelModifierCanApply() || this.getModelFactConfig().enabled);
+		const projectFullCatalog = this.#modelModifierCanApply() || config.enabled;
 		const compositionFilter = projectFullCatalog ? undefined : providerFilter;
-		const unprojected = this.#projectBaseModels(this.#composeBaseModels(compositionFilter), compositionFilter);
+		const unprojected = this.#projectBaseModels(
+			this.#composeBaseModels(compositionFilter),
+			compositionFilter,
+			config,
+		);
 		const projected = this.#finalizeModels(this.#applyRuntimeModelModifiers(unprojected));
 		const selected = projectFullCatalog ? projected.filter(model => providerFilter.has(model.provider)) : projected;
 		return this.#internStaticModels(selected);
@@ -2199,12 +2229,13 @@ export class ModelRegistry {
 	#ensureFullSnapshot(): Model<Api>[] {
 		if (!this.#hasFullSnapshot) {
 			this.#baseModels = this.#composeBaseModels();
-			this.#unprojectedModels = this.#projectBaseModels(this.#baseModels);
+			this.#unprojectedModels = this.#projectBaseModels(this.#baseModels, undefined, this.#staticFactConfig());
 			this.#models = this.#internStaticModels(
 				this.#finalizeModels(this.#applyRuntimeModelModifiers(this.#unprojectedModels)),
 			);
 			this.#hasFullSnapshot = true;
 			this.#providerLookupSnapshots.clear();
+			this.#availableStaticSnapshots.clear();
 		}
 		return this.#models;
 	}
@@ -2284,6 +2315,7 @@ export class ModelRegistry {
 		this.#modelFactResolutions.clear();
 		this.#internedStaticModels.clear();
 		this.#providerLookupSnapshots.clear();
+		this.#availableStaticSnapshots.clear();
 		this.#unprojectedModels = this.#projectBaseModels(this.#baseModels);
 		this.#models = this.#finalizeModels(this.#applyRuntimeModelModifiers(this.#unprojectedModels));
 		this.#scheduleMirrorFlush();
@@ -4458,16 +4490,17 @@ export class ModelRegistry {
 		return models;
 	}
 
-	#modelsForProviderLookup(provider: string): Model<Api>[] {
+	#modelsForProviderLookup(provider: string, config?: ModelFactConfig): Model<Api>[] {
 		if (this.#hasFullSnapshot) return this.#models;
 		const normalizedProvider = provider.trim().toLowerCase();
 		if (!normalizedProvider) return [];
+		config ??= this.#staticFactConfig();
 		const cached = this.#providerLookupSnapshots.get(normalizedProvider);
 		if (cached) return cached;
 		const matchingProviders = new Set(
 			this.#knownStaticProviders().filter(candidate => candidate.toLowerCase() === normalizedProvider),
 		);
-		const models = this.#composeStaticModels(matchingProviders);
+		const models = this.#composeStaticModels(matchingProviders, config);
 		this.#providerLookupSnapshots.set(normalizedProvider, models);
 		return models;
 	}
@@ -4624,18 +4657,32 @@ export class ModelRegistry {
 				provider => requested.has(provider.toLowerCase()) && isProviderAvailable(provider),
 			),
 		);
+		if (availableProviders.size === 0) return [];
+		const config = this.#staticFactConfig();
 		// Reuse the same provider snapshot as find()/getProviderModels(). The
 		// availability gate above stays live, while catalog invalidation remains
 		// owned by refresh, discovery and runtime provider registration. Whole-
 		// catalog modifiers can inspect live credentials, so keep reprojecting
 		// those rather than extending the lifetime of their output.
-		if (availableProviders.size === 1 && !this.#modelModifierCanApply()) {
-			const models = this.#withModelVariants(
-				this.#modelsForProviderLookup(availableProviders.values().next().value!),
-			);
+		if (!this.#modelModifierCanApply()) {
+			let staticModels: Model<Api>[];
+			if (availableProviders.size === 1) {
+				staticModels = this.#modelsForProviderLookup(availableProviders.values().next().value!, config);
+			} else {
+				const cacheKey = [...availableProviders].sort().join("\u0000");
+				const cached = this.#availableStaticSnapshots.get(cacheKey);
+				if (cached) {
+					staticModels = cached;
+				} else {
+					staticModels = this.#composeStaticModels(availableProviders, config);
+					if (this.#availableStaticSnapshots.size >= 16) this.#availableStaticSnapshots.clear();
+					this.#availableStaticSnapshots.set(cacheKey, staticModels);
+				}
+			}
+			const models = this.#withModelVariants(staticModels);
 			return kind === "all" ? models.slice() : models.filter(model => modelKind(model) === kind);
 		}
-		const models = this.#withModelVariants(this.#composeStaticModels(availableProviders));
+		const models = this.#withModelVariants(this.#composeStaticModels(availableProviders, config));
 		return kind === "all" ? models : models.filter(model => modelKind(model) === kind);
 	}
 
@@ -5286,6 +5333,7 @@ export class ModelRegistry {
 				// provider slice; an ordinary overlay only invalidates its provider.
 				if (config.oauth?.modifyModels) {
 					this.#providerLookupSnapshots.clear();
+					this.#availableStaticSnapshots.clear();
 					this.#internedStaticModels.clear();
 				} else {
 					this.#invalidateProviderModelCache(providerName);

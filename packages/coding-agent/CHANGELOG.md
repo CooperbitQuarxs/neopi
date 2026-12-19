@@ -430,6 +430,7 @@
 
 ### Changed
 
+- Long sessions spend less time checking earlier turns and copying branches. Resuming a recent session by ID and reviving a saved worker avoid redundant journal reads ([#1030](https://github.com/PsychedelicShayna/neopi/pull/1030), [#1031](https://github.com/PsychedelicShayna/neopi/pull/1031), [#1033](https://github.com/PsychedelicShayna/neopi/pull/1033)).
 - Settings shows scope and effective values separately from help. Use Ctrl+S or Ctrl+Shift+S to cycle editable scopes, and F2 to read full details. On long native Preferences pages, the selected row shows its write scope and effective source.
 - Settings help uses clearer English and Spanish and explains what each revised control does, including when early file reads help and when they do extra work.
 - The Alt+I IRC client separates messages with a blank line and marks each with a rail and name in the sender's Agent Hub colour, its body faintly tinted toward that colour.
@@ -446,6 +447,7 @@
 - Chronicler settings moved from **Memory** to their own **Chronicler** tab next to **Memory**.
 - The Agent author role is described as "Authors agent definition prose, wherever agents can be generated." in the roles picker.
 - The Chronicler summary role's description now says it summarizes index nodes only when `/chron index` or the chronicle index command runs; nothing indexes automatically.
+- The IRC viewer updates conversations incrementally, and streaming eval calls reuse planning work within a cell. Spotlight spends less time recovering partial structured output ([#1045](https://github.com/PsychedelicShayna/neopi/pull/1045), [#1046](https://github.com/PsychedelicShayna/neopi/pull/1046), [#1047](https://github.com/PsychedelicShayna/neopi/pull/1047)).
 - `/settings` and `/roles` open at session scope by default; set `settings.defaultScope` or `models.defaultScope` to `project` or `global` for a wider default ([#760](https://github.com/PsychedelicShayna/neopi/issues/760)).
 - `browser.screenshotMaxWidth` and `browser.screenshotMaxHeight` are opt-in: unset or 0 (the default) leaves browser screenshots at the model-aware size and diff captures at 1024px; a positive value still caps them.
 - `/live` now requests `gpt-live-1.1-codex` by default and Settings → Providers → Services → Live Model switches between GPT Live 1.1 and GPT Live 1; the setting and `/live model` say the model is requested, because the service does not report which model answers ([#803](https://github.com/PsychedelicShayna/neopi/issues/803)).
@@ -459,6 +461,7 @@
 - Use `npi update` for the fork's PR-based update workflow and `npi flash` for portable builds.
 - The Dictation model role supports xAI alongside the independent Ctrl+Space whole-recording path.
 - Advisor concerns now arrive between tool batches without cancelling running tools, blockers interrupt immediately, and nits appear only after the full primary turn ends.
+- Startup does fewer repeated checks when discovering skills and language servers. Background hint generation avoids repainting progress rows before they appear ([#1091](https://github.com/PsychedelicShayna/neopi/pull/1091), [#1095](https://github.com/PsychedelicShayna/neopi/pull/1095)).
 - Merged upstream 18.10.3. Upstream's new `task.structured` setting defaults on here, so task subagents keep accepting `outputSchema`/`schemaMode` and returning results through `yield` as before; set it off for upstream's plain-text subagent results.
 
 ### Removed

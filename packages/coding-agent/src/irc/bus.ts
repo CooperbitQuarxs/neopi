@@ -908,7 +908,7 @@ export class IrcBus implements IrcBusApi {
 	}
 
 	/** Strict root/session history for the operator client; initial hydration is silent. */
-	historyForRoot(root: AgentRef): IrcLogEntry[] {
+	historyForRoot(root: AgentRef): readonly IrcLogEntry[] {
 		if (root.kind !== "main" || this.#registry.get(root.id) !== root) return [];
 		const sessionId = ircHistorySessionId(root);
 		if (!sessionId) return [];

@@ -452,13 +452,22 @@ export function capArchiveFrameBytes(context: Context, model: Model): Context {
  */
 const IMAGE_DECODE_CACHE_MAX_ENTRIES = 512;
 const imageDecodeFailures = new LRUCache<string, string | null>({ max: IMAGE_DECODE_CACHE_MAX_ENTRIES });
+/** Per-block verdicts: a block replayed every turn skips re-hashing its base64 while its fields are unchanged. */
+const imageDecodeByRef = new WeakMap<ImageContent, { mimeType: string; data: string; reason: string | null }>();
 
 async function unreadableImageReason(image: ImageContent): Promise<string | null> {
-	const key = `${image.mimeType}:${image.data.length}:${String(Bun.hash(image.data))}`;
-	const cached = imageDecodeFailures.get(key);
-	if (cached !== undefined) return cached;
-	const reason = await imageDecodeFailureReason(image);
-	imageDecodeFailures.set(key, reason);
+	// Snapshot the fields: the block may be reassigned while the decode below is pending,
+	// and the verdict belongs to the bytes that were decoded.
+	const { mimeType, data } = image;
+	const refHit = imageDecodeByRef.get(image);
+	if (refHit && refHit.mimeType === mimeType && refHit.data === data) return refHit.reason;
+	const key = `${mimeType}:${data.length}:${String(Bun.hash(data))}`;
+	let reason = imageDecodeFailures.get(key);
+	if (reason === undefined) {
+		reason = await imageDecodeFailureReason({ type: "image", mimeType, data });
+		imageDecodeFailures.set(key, reason);
+	}
+	imageDecodeByRef.set(image, { mimeType, data, reason });
 	return reason;
 }
 

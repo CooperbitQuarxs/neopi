@@ -263,7 +263,6 @@ export class DownloadActivityHud implements Component {
 
 	update(activity: DownloadActivity): void {
 		const now = Date.now();
-		this.#revision++;
 		let row = this.#rows.get(activity.id);
 		if (!row) {
 			row = { activity, startedAt: now };
@@ -272,6 +271,10 @@ export class DownloadActivityHud implements Component {
 			row.timer.unref?.();
 		}
 		row.activity = activity;
+		// A running row stays hidden until its reveal timer renders it: a burst of
+		// steps (one per skill being optimized) changes nothing on screen until then.
+		if (activity.state === "running" && now - row.startedAt < DOWNLOAD_REVEAL_MS) return;
+		this.#revision++;
 		if (activity.state !== "running") {
 			clearTimeout(row.timer);
 			const shown = now - row.startedAt >= DOWNLOAD_REVEAL_MS;
