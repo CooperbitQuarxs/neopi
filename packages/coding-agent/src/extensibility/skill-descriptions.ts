@@ -41,12 +41,18 @@ const STORE_CLOSE_GRACE_MS = 4_000;
 const inFlight = new Map<string, Promise<void>>();
 const compressionSlots = new Semaphore(4);
 
-/** Background compression through a fast model; the model key scopes cached unusable answers. */
-export interface SkillDescriptionCompressor {
-	/** `provider/id` of the model the next request would use; `undefined` when none is available. */
-	modelKey(): string | undefined;
-	/** @throws on transport failures, missing models or credentials, and non-`stop` completions. */
+/** The model one background request runs on. */
+export interface SkillDescriptionModel {
+	/** `provider/id`; scopes cached unusable answers. */
+	readonly key: string;
+	/** @throws on transport failures, missing credentials, and non-`stop` completions. */
 	compress(name: string, description: string, request: string): Promise<string>;
+}
+
+/** Background compression through a fast model. */
+export interface SkillDescriptionCompressor {
+	/** The model the next request would use; `undefined` when none is available. */
+	select(): SkillDescriptionModel | undefined;
 }
 
 /** A completed request exhausted its output budget, rather than failing in transit. */
@@ -55,7 +61,8 @@ class SkillDescriptionLengthError extends Error {}
 /**
  * Resolve the fast role for each background request the way `/models` shows it — configured `smol`,
  * the inherited `default` when `smol` is unset, then the built-in chain — before a configured `tiny`.
- * Never uses the session's foreground model. `getCostGate` returns the session tree's gate per request,
+ * Never uses the session's foreground model. A selection compresses on the model it resolved, so one
+ * request composes the catalog once. `getCostGate` returns the session tree's gate per request,
  * following it across new sessions and switches; each provider attempt is admitted and metered there.
  * `usageLedger` is the session whose prompt asked for the compression; each attempt is journaled there,
  * under `purpose` (default `skill-description`); `oneshotKind` (default `skill_description`) tags telemetry.
@@ -72,7 +79,7 @@ export function createSkillDescriptionCompressor(
 		oneshotKind?: string;
 	} = {},
 ): SkillDescriptionCompressor {
-	const select = (): Model<Api> | undefined => {
+	const resolve = (): Model<Api> | undefined => {
 		// The first exact provider/id match wins before every other matching phase.
 		// Resolve only that provider when possible: rendering uncached skill hints
 		// must not expand unrelated account catalogs for every background request.
@@ -99,74 +106,76 @@ export function createSkillDescriptionCompressor(
 			resolveRoleSelection(["tiny"], settings, available)?.model
 		);
 	};
-	return {
-		modelKey() {
-			const model = select();
-			return model ? `${model.provider}/${model.id}` : undefined;
-		},
-		async compress(_name, _description, request) {
-			const model = select();
-			if (!model) throw new Error("No smol or tiny model available");
-			const apiKey = await registry.getApiKey(model, options.sessionId);
-			if (!apiKey) throw new Error(`No credential for ${model.provider}/${model.id}`);
-			const gate = options.getCostGate?.();
-			gate?.admit();
-			// A refusal inside a provider's retry loop aborts the request, so no retry
-			// layer (`fetchWithRetry`, SDK clients) treats it as a transient network error.
-			const refused = new AbortController();
-			const refuseAttempt = (): void => {
-				const refusal = gate?.check();
-				if (!refusal) return;
-				const error = new CostCapError(refusal);
-				refused.abort(error);
-				throw error;
-			};
-			const journal = journalCompletion(options.usageLedger, { purpose: options.purpose ?? "skill-description" });
-			let response: AssistantMessage;
-			try {
-				response = await instrumentedCompleteSimple(
-					model,
-					{
-						messages: [{ role: "user", content: request, timestamp: Date.now() }],
+	const compress = async (model: Model<Api>, request: string): Promise<string> => {
+		const apiKey = await registry.getApiKey(model, options.sessionId);
+		if (!apiKey) throw new Error(`No credential for ${model.provider}/${model.id}`);
+		const gate = options.getCostGate?.();
+		gate?.admit();
+		// A refusal inside a provider's retry loop aborts the request, so no retry
+		// layer (`fetchWithRetry`, SDK clients) treats it as a transient network error.
+		const refused = new AbortController();
+		const refuseAttempt = (): void => {
+			const refusal = gate?.check();
+			if (!refusal) return;
+			const error = new CostCapError(refusal);
+			refused.abort(error);
+			throw error;
+		};
+		const journal = journalCompletion(options.usageLedger, { purpose: options.purpose ?? "skill-description" });
+		let response: AssistantMessage;
+		try {
+			response = await instrumentedCompleteSimple(
+				model,
+				{
+					messages: [{ role: "user", content: request, timestamp: Date.now() }],
+				},
+				{
+					apiKey: registry.resolver(model, options.sessionId),
+					sessionId: options.sessionId,
+					maxTokens: 1024,
+					disableReasoning: true,
+					temperature: 0,
+					signal: AbortSignal.any([AbortSignal.timeout(30_000), refused.signal]),
+					beforeDispatch: gate ? refuseAttempt : undefined,
+					fetch: gate ? transportFetch(model, undefined, refuseAttempt) : undefined,
+					onAttempt: message => {
+						gate?.record(message.usage.cost.total);
+						journal?.(message, request);
 					},
-					{
-						apiKey: registry.resolver(model, options.sessionId),
-						sessionId: options.sessionId,
-						maxTokens: 1024,
-						disableReasoning: true,
-						temperature: 0,
-						signal: AbortSignal.any([AbortSignal.timeout(30_000), refused.signal]),
-						beforeDispatch: gate ? refuseAttempt : undefined,
-						fetch: gate ? transportFetch(model, undefined, refuseAttempt) : undefined,
-						onAttempt: message => {
-							gate?.record(message.usage.cost.total);
-							journal?.(message, request);
-						},
-					},
-					{ telemetry: options.getTelemetry?.(), oneshotKind: options.oneshotKind ?? "skill_description" },
-				);
-			} catch (error) {
-				if (refused.signal.aborted) throw refused.signal.reason;
-				throw error;
-			}
+				},
+				{ telemetry: options.getTelemetry?.(), oneshotKind: options.oneshotKind ?? "skill_description" },
+			);
+		} catch (error) {
 			if (refused.signal.aborted) throw refused.signal.reason;
-			if (response.stopReason === "length") {
-				throw new SkillDescriptionLengthError("Model stopped: length");
-			}
-			if (response.stopReason !== "stop") {
-				throw new Error(`Model stopped: ${response.stopReason} ${response.errorMessage ?? ""}`);
-			}
-			return response.content
-				.filter(block => block.type === "text")
-				.map(block => block.text)
-				.join("");
+			throw error;
+		}
+		if (refused.signal.aborted) throw refused.signal.reason;
+		if (response.stopReason === "length") {
+			throw new SkillDescriptionLengthError("Model stopped: length");
+		}
+		if (response.stopReason !== "stop") {
+			throw new Error(`Model stopped: ${response.stopReason} ${response.errorMessage ?? ""}`);
+		}
+		return response.content
+			.filter(block => block.type === "text")
+			.map(block => block.text)
+			.join("");
+	};
+	return {
+		select() {
+			const model = resolve();
+			if (!model) return undefined;
+			return {
+				key: `${model.provider}/${model.id}`,
+				compress: (_name, _description, request) => compress(model, request),
+			};
 		},
 	};
 }
 
-function keyFor(skill: Pick<Skill, "name" | "description">): string {
+function keyFor(skill: Pick<Skill, "name" | "description">, prompt: string): string {
 	return new Bun.CryptoHasher("sha256")
-		.update(resolvePromptAsset("skills/compress-description.md", compressDescriptionPrompt).text)
+		.update(prompt)
 		.update("\0")
 		.update(skill.name)
 		.update("\0")
@@ -176,7 +185,11 @@ function keyFor(skill: Pick<Skill, "name" | "description">): string {
 
 /** A deterministic, bounded routing hint while model compression is pending. */
 export function previewSkillDescription(description: string): string {
-	const text = description.replace(/\s+/g, " ").trim();
+	return previewNormalized(description.replace(/\s+/g, " ").trim());
+}
+
+/** {@link previewSkillDescription} of whitespace-normalized `text`. */
+function previewNormalized(text: string): string {
 	if (text.length <= MAX_PREVIEW_CHARS) return text;
 	const boundary = text.slice(0, MAX_PREVIEW_CHARS - 1);
 	const sentence = boundary.match(/^.*?[.!?](?=\s|$)/)?.[0];
@@ -509,11 +522,11 @@ export class RoutingHintCatalog {
 		// miss that model already answered unusably needs nothing more. Deferred until the current
 		// synchronous prompt rendering has finished.
 		const lock = this.#lock;
-		let batchModel: Promise<string | undefined> | undefined;
+		let batchModel: Promise<SkillDescriptionModel | undefined> | undefined;
 		for (const [key, request] of misses) {
 			const job = `${store.path}:${key}`;
 			if (inFlight.has(job)) continue;
-			batchModel ??= Promise.resolve().then(() => compressor.modelKey());
+			batchModel ??= Promise.resolve().then(() => compressor.select());
 			const pending = compressHint(store, compressor, batchModel, request, lock && (() => lock(job))).finally(() =>
 				inFlight.delete(job),
 			);
@@ -532,9 +545,11 @@ export class SkillDescriptionCatalog {
 
 	/** Read the session's frozen prompt hints without starting new model work. */
 	snapshot(skills: readonly Skill[]): Array<Skill & { description: string }> {
+		if (skills.length === 0) return [];
+		const prompt = resolvePromptAsset("skills/compress-description.md", compressDescriptionPrompt).text;
 		return skills.map(skill => ({
 			...skill,
-			description: this.#hints.peek(keyFor(skill), previewSkillDescription(skill.description)),
+			description: this.#hints.peek(keyFor(skill, prompt), previewSkillDescription(skill.description)),
 		}));
 	}
 
@@ -545,27 +560,32 @@ export class SkillDescriptionCatalog {
 		// short input qualifies — `previewSkillDescription` truncates longer
 		// text to fit, which must still schedule compression. `keyFor` runs
 		// only for long descriptions that may schedule compression.
-		const requests = skills.map((skill): RoutingHintRequest | undefined =>
-			skill.description.replace(/\s+/g, " ").trim().length <= MAX_PREVIEW_CHARS
-				? undefined
-				: {
-						key: keyFor(skill),
+		let prompt: string | undefined;
+		const previews: string[] = [];
+		const requests = skills.map((skill): RoutingHintRequest | undefined => {
+			const normalized = skill.description.replace(/\s+/g, " ").trim();
+			const preview = previewNormalized(normalized);
+			previews.push(preview);
+			if (normalized.length <= MAX_PREVIEW_CHARS) return undefined;
+			prompt ??= resolvePromptAsset("skills/compress-description.md", compressDescriptionPrompt).text;
+			return {
+				key: keyFor(skill, prompt),
+				name: skill.name,
+				description: skill.description,
+				placeholder: preview,
+				activity: "Optimizing skills",
+				render: () =>
+					renderPromptAsset("skills/compress-description.md", compressDescriptionPrompt, {
 						name: skill.name,
 						description: skill.description,
-						placeholder: previewSkillDescription(skill.description),
-						activity: "Optimizing skills",
-						render: () =>
-							renderPromptAsset("skills/compress-description.md", compressDescriptionPrompt, {
-								name: skill.name,
-								description: skill.description,
-							}),
-					},
-		);
+					}),
+			};
+		});
 		const hints = this.#hints.hints(requests.filter(request => request !== undefined));
 		let next = 0;
 		return skills.map((skill, index) => ({
 			...skill,
-			description: requests[index] ? hints[next++] : previewSkillDescription(skill.description),
+			description: requests[index] ? hints[next++] : previews[index],
 		}));
 	}
 
@@ -588,7 +608,7 @@ export class SkillDescriptionCatalog {
 async function compressHint(
 	store: SkillDescriptionStore,
 	compressor: SkillDescriptionCompressor,
-	batchModel: Promise<string | undefined>,
+	batchModel: Promise<SkillDescriptionModel | undefined>,
 	request: RoutingHintRequest,
 	lock: (() => Promise<() => void>) | undefined,
 ): Promise<void> {
@@ -598,7 +618,8 @@ async function compressHint(
 	let failure: string | undefined;
 	try {
 		const candidate = await batchModel;
-		if (candidate === undefined || store.isClosing || store.get(unusableKey(key, candidate)) !== undefined) return;
+		if (candidate === undefined || store.isClosing || store.get(unusableKey(key, candidate.key)) !== undefined)
+			return;
 		if (request.activity !== undefined) settle = trackStep(request.activity);
 		await compressionSlots.acquire();
 		let unlock: (() => void) | undefined;
@@ -606,24 +627,25 @@ async function compressHint(
 			if (store.isClosing) return;
 			unlock = await lock?.();
 			if (store.isClosing || store.get(key) !== undefined) return;
-			// Unusable answers are remembered per model: that model is not asked again, a newly selected one is.
 			// Re-resolved because the role can change while this job waits behind running requests.
-			const model = compressor.modelKey();
-			const unusable = model === undefined ? undefined : unusableKey(key, model);
-			if (unusable !== undefined && store.get(unusable) !== undefined) return;
+			const model = compressor.select();
+			if (!model) throw new Error("No smol or tiny model available");
+			// Unusable answers are remembered per model: that model is not asked again, a newly selected one is.
+			const unusable = unusableKey(key, model.key);
+			if (store.get(unusable) !== undefined) return;
 			let result: string | null = null;
 			try {
-				result = validCompression(await compressor.compress(name, request.description, request.render()));
+				result = validCompression(await model.compress(name, request.description, request.render()));
 			} catch (error) {
 				if (!(error instanceof SkillDescriptionLengthError)) throw error;
 			}
 			if (store.isClosed) return;
 			if (result !== null) {
 				store.put(key, result);
-			} else if (unusable !== undefined) {
+			} else {
 				logger.warn("Routing hint compression unusable; keeping the placeholder for this model", {
 					name,
-					model,
+					model: model.key,
 				});
 				store.put(unusable, request.placeholder);
 			}

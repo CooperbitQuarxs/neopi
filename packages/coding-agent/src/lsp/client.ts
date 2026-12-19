@@ -7,7 +7,7 @@ import { encodeMessageFrame, MessageFramer } from "../jsonrpc/message-framing";
 import { ToolAbortError, throwIfAborted } from "../tools/tool-errors";
 import { resolveSyscallTarget } from "../tools/path-utils";
 import { findRepoRoot } from "../capability/fs";
-import { getConfig } from "./config";
+import { configCache, getConfig, type LspConfig } from "./config";
 import { applyWorkspaceEdit, type ExecutedWorkspaceChange } from "./edits";
 import { getLspmuxCommand, isLspmuxSupported } from "./lspmux";
 import { daemonClient } from "../daemon/client";
@@ -108,6 +108,7 @@ const READER_EXIT_GRACE_MS = 100;
 // Idle timeout configuration (disabled by default)
 let idleTimeoutMs: number | null = null;
 let idleCheckInterval: NodeJS.Timeout | null = null;
+const warmupIdleTimeouts = new WeakMap<LspClient, number>();
 const IDLE_CHECK_INTERVAL_MS = 60 * 1000;
 
 // Shared server mode: language servers hosted by the omp daemon's `lsp` module, one
@@ -310,7 +311,7 @@ async function connectSharedLspTransport(opts: {
 
 /**
  * Configure the global fallback idle timeout for LSP clients (used in tests/overrides).
- * When unset, each client evaluates against its workspace config (`getConfig(client.cwd).idleTimeoutMs`).
+ * When unset, each client evaluates against its workspace's idle timeout.
  * @param ms - Timeout in milliseconds, or null/undefined to disable global override
  */
 export function setIdleTimeout(ms: number | null | undefined): void {
@@ -337,14 +338,22 @@ export function isIdleClient(client: LspClient, now: number, timeoutMs: number):
 	return now - client.lastActivity > timeoutMs;
 }
 
+function workspaceIdleTimeout(client: LspClient): number | undefined {
+	// Recheck the live config after first use or reload, but don't let a background
+	// handshake or idle sweep freeze discovery before the first tool call.
+	const current = configCache.get(client.cwd);
+	if (current) return current.idleTimeoutMs;
+	return warmupIdleTimeouts.get(client) ?? getConfig(client.cwd).idleTimeoutMs;
+}
+
 function hasConfiguredIdleTimeout(client?: LspClient): boolean {
 	if (idleTimeoutMs && idleTimeoutMs > 0) return true;
 	if (client) {
-		const timeoutMs = getConfig(client.cwd).idleTimeoutMs;
+		const timeoutMs = workspaceIdleTimeout(client);
 		if (timeoutMs && timeoutMs > 0) return true;
 	}
 	for (const c of clients.values()) {
-		const timeoutMs = getConfig(c.cwd).idleTimeoutMs;
+		const timeoutMs = workspaceIdleTimeout(c);
 		if (timeoutMs && timeoutMs > 0) return true;
 	}
 	return false;
@@ -390,7 +399,7 @@ function maybeStopIdleChecker(): void {
 export async function checkIdleClients(): Promise<void> {
 	const now = Date.now();
 	for (const [key, client] of Array.from(clients.entries())) {
-		const timeoutMs = idleTimeoutMs ?? getConfig(client.cwd).idleTimeoutMs;
+		const timeoutMs = idleTimeoutMs ?? workspaceIdleTimeout(client);
 		if (timeoutMs && timeoutMs > 0 && isIdleClient(client, now, timeoutMs)) {
 			await shutdownClient(key);
 		}
@@ -1564,12 +1573,14 @@ export function clearInitializationFailure(config: ServerConfig, cwd: string): v
  * @param signal - Optional caller abort signal. Threaded into the initialize `sendRequest`
  *   and the `initialized` notification so a wedged server surfaces the caller's
  *   timeout/cancel instead of falling back to the internal 30s default.
+ * @param warmupConfig - Startup-only idle policy, used until the workspace config is first requested.
  */
 export async function getOrCreateClient(
 	config: ServerConfig,
 	cwd: string,
 	initTimeoutMs?: number,
 	signal?: AbortSignal,
+	warmupConfig?: LspConfig,
 ): Promise<LspClient> {
 	const key = clientKey(config, cwd);
 	// Check if client already exists
@@ -1750,6 +1761,7 @@ export async function getOrCreateClient(
 			if (invalidatedClientKeys.has(key)) {
 				throw new Error(`LSP configuration was superseded during initialization: ${config.command}`);
 			}
+			if (warmupConfig) warmupIdleTimeouts.set(client, warmupConfig.idleTimeoutMs ?? 0);
 			clients.set(key, client);
 			maybeStartIdleChecker(client);
 			initFailures.delete(key);

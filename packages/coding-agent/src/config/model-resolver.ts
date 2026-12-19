@@ -30,6 +30,7 @@ import { NATIVE_PROXY_PROVIDER_ID } from "@oh-my-pi/pi-ai/auth-gateway/catalog";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { roleDefaultModels } from "@oh-my-pi/pi-catalog/compat/behavior";
 import { resolveBareVariantSelector, resolveVariantSelector } from "@oh-my-pi/pi-catalog/compat/collapse";
+import { bundledCatalogAxisProviders } from "@oh-my-pi/pi-catalog/compat/cascade";
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import { providerEntry } from "@oh-my-pi/pi-catalog/compat/providers";
 import { collapseVariantId, stripThinkingVariantSuffix } from "@oh-my-pi/pi-catalog/compat/taxonomy";
@@ -443,8 +444,11 @@ function getProviderSpellingIndex(availableModels: readonly Model<Api>[]): Map<s
 }
 
 const kProviderWireRouteIndex = Symbol("model-resolver.wireRouteIndex");
+const kProviderRevisionIndex = Symbol("model-resolver.providerRevisionIndex");
 type ModelsWithWireRouteIndex = readonly Model<Api>[] & {
 	[kProviderWireRouteIndex]?: Map<string, Model<Api> | null>;
+	/** Lowercased provider → lowercased base id → first row declaring that revision suffix. */
+	[kProviderRevisionIndex]?: Map<string, Map<string, Model<Api>>>;
 };
 
 /**
@@ -478,6 +482,40 @@ function getProviderWireRouteIndex(availableModels: readonly Model<Api>[]): Map<
 		}
 	}
 	tagged[kProviderWireRouteIndex] = index;
+	return index;
+}
+
+/**
+ * Reverse index for catalog-declared revision suffixes (e.g. Vertex
+ * `claude-opus-4-8@default` matched by `claude-opus-4-8`): lowercased base id →
+ * first matching row of `provider`, built on the provider's first lookup.
+ * Only rows whose policy provider a suffix rule names resolve catalog policy,
+ * so the build is one scan like the per-miss scan it replaces, and repeated
+ * misses (discovery merges) cost one map read.
+ */
+function getProviderRevisionIndex(availableModels: readonly Model<Api>[], provider: string): Map<string, Model<Api>> {
+	const tagged = availableModels as ModelsWithWireRouteIndex;
+	let byProvider = tagged[kProviderRevisionIndex];
+	if (!byProvider) {
+		byProvider = new Map();
+		tagged[kProviderRevisionIndex] = byProvider;
+	}
+	let index = byProvider.get(provider);
+	if (index) return index;
+	index = new Map();
+	const suffixProviders = bundledCatalogAxisProviders("selectorRevisionSuffix");
+	for (const model of availableModels) {
+		if (suffixProviders !== null && !suffixProviders.has(model.providerType ?? model.provider)) continue;
+		if (model.provider.toLowerCase() !== provider) continue;
+		const suffix = resolveCatalogPolicy(model).selectorRevisionSuffix;
+		if (typeof suffix !== "string") continue;
+		const modelIdLower = model.id.toLowerCase();
+		const suffixLower = suffix.toLowerCase();
+		if (!modelIdLower.endsWith(suffixLower)) continue;
+		const baseId = modelIdLower.slice(0, modelIdLower.length - suffixLower.length);
+		if (!index.has(baseId)) index.set(baseId, model);
+	}
+	byProvider.set(provider, index);
 	return index;
 }
 
@@ -556,11 +594,7 @@ export function resolveProviderModelReference(
 	// Revision-pinned ids (Vertex `claude-opus-4-8@default`) are also named without
 	// the revision the catalog declares for them (`selector-revision-suffix`).
 	if (!normalizedModelId.includes("@")) {
-		const revisioned = availableModels.find(model => {
-			if (model.provider.toLowerCase() !== normalizedProvider) return false;
-			const suffix = resolveCatalogPolicy(model).selectorRevisionSuffix;
-			return typeof suffix === "string" && model.id.toLowerCase() === `${normalizedModelId}${suffix.toLowerCase()}`;
-		});
+		const revisioned = getProviderRevisionIndex(availableModels, normalizedProvider).get(normalizedModelId);
 		if (revisioned) return revisioned;
 	}
 

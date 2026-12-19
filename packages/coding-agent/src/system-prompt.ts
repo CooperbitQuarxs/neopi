@@ -23,6 +23,7 @@ import {
 	renderPromptAsset,
 	renderPromptAssetTracked,
 	resolvePromptAsset,
+	withPromptAssetBatch,
 } from "@oh-my-pi/pi-utils/prompt-assets";
 import { contextFileCapability } from "./capability/context-file";
 import { systemPromptCapability } from "./capability/system-prompt";
@@ -582,16 +583,18 @@ export function projectSystemPromptToolMetadata(
 		metadata.set(name, metadataEntry);
 	};
 
-	if (projection.mode === "compact") {
-		for (const name of projection.toolNames) {
-			const tool = tools.get(name);
-			if (tool) addTool(name, tool);
+	// One assembly pass: tool description getters resolve their prompt assets against one snapshot.
+	return withPromptAssetBatch(() => {
+		if (projection.mode === "compact") {
+			for (const name of projection.toolNames) {
+				const tool = tools.get(name);
+				if (tool) addTool(name, tool);
+			}
+		} else {
+			for (const [name, tool] of tools) addTool(name, tool);
 		}
-	} else {
-		for (const [name, tool] of tools) addTool(name, tool);
-	}
-
-	return metadata;
+		return metadata;
+	});
 }
 
 export interface BuildSystemPromptOptions {

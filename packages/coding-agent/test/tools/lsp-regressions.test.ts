@@ -10,7 +10,12 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { preloadPluginRoots } from "@oh-my-pi/pi-coding-agent/discovery/helpers";
 import { rejectionOf, trackUnhandled } from "../helpers/rejection";
 import { restoreEnvValue } from "../helpers/settings-test-state";
-import { createLspWritethrough, LspTool } from "@oh-my-pi/pi-coding-agent/lsp";
+import {
+	createLspWritethrough,
+	discoverStartupLspServers,
+	LspTool,
+	warmupLspServers,
+} from "@oh-my-pi/pi-coding-agent/lsp";
 import * as lspClient from "@oh-my-pi/pi-coding-agent/lsp/client";
 import * as lspConfig from "@oh-my-pi/pi-coding-agent/lsp/config";
 import { configCache, getServersForFile, type LspConfig, loadConfig } from "@oh-my-pi/pi-coding-agent/lsp/config";
@@ -3222,6 +3227,91 @@ describe("lsp regressions", () => {
 				tempDir.removeSync();
 			}
 		});
+
+		it("finds a workspace server installed between startup and first use", async () => {
+			const tempDir = TempDir.createSync("@omp-lsp-late-install-");
+			const project = tempDir.path();
+			vi.spyOn(Bun, "which").mockReturnValue(null);
+			try {
+				await Bun.write(tempDir.join("package.json"), "{}");
+				expect(discoverStartupLspServers(project, "available")).toEqual([]);
+				expect((await warmupLspServers(project)).servers).toEqual([]);
+				const server = tempDir.join("node_modules", ".bin", "typescript-language-server");
+				await Bun.write(server, "");
+				const matches = getServersForFile(lspConfig.getConfig(project), tempDir.join("index.ts"));
+				expect(matches.map(([, config]) => config.resolvedCommand)).toContain(server);
+			} finally {
+				configCache.delete(project);
+				vi.restoreAllMocks();
+				tempDir.removeSync();
+			}
+		});
+
+		it("shares the startup probe with eager warmup but rechecks the project pin on first use", async () => {
+			// A version-manager shim keeps its path, size and mtime while the project pin changes.
+			if (process.platform === "win32") return;
+			const tempDir = TempDir.createSync("@omp-lsp-ts-probe-cache-");
+			const bin = tempDir.join("shims");
+			const probes = tempDir.join("probes.log");
+			const tsc = path.join(bin, "tsc");
+			await Bun.write(
+				tsc,
+				`#!/bin/sh\necho probe >> '${probes}'\nread -r pin < .ts-pin\nprintf 'Version %s\\n' "$pin"\n`,
+			);
+			await fs.promises.chmod(tsc, 0o755);
+			const project = tempDir.join("project");
+			await Bun.write(path.join(project, "tsconfig.json"), "{}");
+			await Bun.write(path.join(project, ".ts-pin"), "7.0.2\n");
+			await Bun.write(path.join(project, "lsp.json"), JSON.stringify({ idleTimeoutMs: 60_000 }));
+			const originalPath = process.env.PATH;
+			process.env.PATH = bin;
+			try {
+				installHandshakeLsp();
+				const config = loadConfig(project);
+				const discovered = discoverStartupLspServers(project, "connecting", config).map(server => server.name);
+				expect(discovered).toContain("typescript-native");
+				expect(discovered).not.toContain("typescript-language-server");
+				const warmed = await warmupLspServers(project, { config });
+				expect(warmed.servers).toEqual([expect.objectContaining({ name: "typescript-native", status: "ready" })]);
+				expect(lspClient.isIdleCheckerRunning()).toBe(true);
+				await lspClient.checkIdleClients();
+				expect((await Bun.file(probes).text()).split("\n").filter(Boolean)).toHaveLength(1);
+
+				await Bun.write(path.join(project, ".ts-pin"), "6.0.0\n");
+				const server = path.join(bin, "typescript-language-server");
+				await Bun.write(server, "#!/bin/sh\n");
+				await fs.promises.chmod(server, 0o755);
+				const reloaded = lspConfig.getConfig(project).servers;
+				expect(reloaded["typescript-language-server"]?.resolvedCommand).toBe(server);
+				expect(reloaded["typescript-native"]).toBeUndefined();
+				expect((await Bun.file(probes).text()).split("\n").filter(Boolean)).toHaveLength(2);
+			} finally {
+				await lspClient.shutdownAll();
+				vi.restoreAllMocks();
+				configCache.delete(project);
+				if (originalPath === undefined) delete process.env.PATH;
+				else process.env.PATH = originalPath;
+				tempDir.removeSync();
+			}
+		});
+	});
+
+	it("treats a dangling root-marker symlink as absent", async () => {
+		if (process.platform === "win32") return;
+		const tempDir = TempDir.createSync("@omp-lsp-dangling-marker-");
+		vi.spyOn(Bun, "which").mockReturnValue(null);
+		try {
+			await fs.promises.symlink(tempDir.join("missing.json"), tempDir.join("package.json"));
+			const binDir = tempDir.join("node_modules", ".bin");
+			await Bun.write(path.join(binDir, "typescript-language-server"), "");
+
+			const config = loadConfig(tempDir.path());
+			expect(config.servers["typescript-language-server"]).toBeUndefined();
+			expect(config.nested?.servers["typescript-language-server"]).toBeDefined();
+		} finally {
+			vi.restoreAllMocks();
+			tempDir.removeSync();
+		}
 	});
 
 	it("detects Ruff in Windows virtualenv Scripts directories", async () => {
@@ -3317,18 +3407,15 @@ describe("lsp regressions", () => {
 		await Bun.write(specPath, "---- MODULE Spec ----\n====\n");
 
 		const resolvedTlapmLsp = path.join(tempDir.path(), "bin", "tlapm_lsp");
-		const whichSpy = vi
-			.spyOn(piUtils, "$which")
-			.mockImplementation(command => (command === "tlapm_lsp" ? resolvedTlapmLsp : null));
-		const existsSpy = vi
-			.spyOn(fs, "existsSync")
-			.mockImplementation(candidate => typeof candidate === "string" && candidate === specPath);
+		vi.spyOn(piUtils, "$which").mockImplementation(command => (command === "tlapm_lsp" ? resolvedTlapmLsp : null));
+		vi.spyOn(fs, "existsSync").mockImplementation(
+			candidate => typeof candidate === "string" && candidate === specPath,
+		);
 
 		try {
 			const config = loadConfig(tempDir.path());
 			expect(getServersForFile(config, specPath).map(([name]) => name)).toEqual(["tlaplus"]);
-			expect(whichSpy).toHaveBeenCalledWith("tlapm_lsp");
-			expect(existsSpy).toHaveBeenCalled();
+			expect(config.servers.tlaplus?.resolvedCommand).toBe(resolvedTlapmLsp);
 			expect(detectLanguageId(specPath)).toBe("tlaplus");
 			expect(detectLanguageId(aliasPath)).toBe("tlaplus");
 		} finally {
@@ -3412,9 +3499,7 @@ describe("lsp regressions", () => {
 		);
 
 		const resolvedCsharpLs = path.join(tempDir.path(), "bin", "csharp-ls");
-		const whichSpy = vi
-			.spyOn(piUtils, "$which")
-			.mockImplementation(command => (command === "csharp-ls" ? resolvedCsharpLs : null));
+		vi.spyOn(piUtils, "$which").mockImplementation(command => (command === "csharp-ls" ? resolvedCsharpLs : null));
 
 		try {
 			await preloadPluginRoots(home, cwd);
@@ -3424,7 +3509,6 @@ describe("lsp regressions", () => {
 			expect(config.servers["csharp-ls"]?.resolvedCommand).toBe(resolvedCsharpLs);
 			expect(getServersForFile(config, path.join(cwd, "Program.cs")).map(([name]) => name)).toEqual(["csharp-ls"]);
 			expect(config.servers["csharp-ls"]?.rootMarkers).toEqual(["."]);
-			expect(whichSpy).toHaveBeenCalledWith("csharp-ls");
 		} finally {
 			try {
 				await preloadPluginRoots(path.join(tempDir.path(), "empty-home"), cwd);

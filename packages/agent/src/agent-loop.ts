@@ -57,7 +57,7 @@ import {
 } from "@oh-my-pi/pi-ai/utils/harmony-leak";
 import { isDsmlLeakRecoveryTarget, removeDsmlToolMarkupLeak } from "@oh-my-pi/pi-ai/utils/dsml-leak";
 import { cloneJsonTree, logger, sanitizeText, structuredCloneJSON, toError } from "@oh-my-pi/pi-utils";
-import { renderPromptAsset } from "@oh-my-pi/pi-utils/prompt-assets";
+import { renderPromptAsset, withPromptAssetBatch } from "@oh-my-pi/pi-utils/prompt-assets";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import { LiveSteeringChannel } from "./live-steering";
 import { agentPauseGate } from "./pause";
@@ -1134,7 +1134,7 @@ export function normalizeTools(tools: AgentContext["tools"], options: NormalizeT
 	const pruneDescriptions = options.pruneDescriptions === true;
 	const injectIntent = options.injectIntent && Bun.env.PI_NO_INTENT !== "1";
 	const intentDescription = Bun.env.PI_INTENT_DESC || options.intentDescription || DEFAULT_INTENT_FIELD_DESCRIPTION;
-	return tools?.map(t => {
+	const normalize = (t: AgentTool<any>) => {
 		const intentMode = resolveIntentMode(t.intent);
 		const doInjectIntent =
 			injectIntent && intentMode !== "omit" && !schemaDefinesProperty(toolWireSchema(t), INTENT_FIELD);
@@ -1162,7 +1162,9 @@ export function normalizeTools(tools: AgentContext["tools"], options: NormalizeT
 		const examplesBlock = renderToolExamples(normalized, examples ? undefined : intentField);
 		normalized.description = placeToolExamples(t.name, description, examplesBlock);
 		return normalized;
-	});
+	};
+	// One description-collection pass: tool getters resolve their prompt assets against one snapshot.
+	return withPromptAssetBatch(() => tools?.map(normalize));
 }
 
 function resolveIntentMode(intent: AgentTool["intent"]): "require" | "optional" | "omit" {

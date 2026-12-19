@@ -83,4 +83,45 @@ describe("download HUD", () => {
 		expect(row).not.toContain("downloading");
 		hud.dispose();
 	});
+
+	it("requests no frame for steps of a row still inside its reveal window, then reveals the latest step", () => {
+		vi.useFakeTimers();
+		try {
+			clock = 1_000_000;
+			vi.spyOn(Date, "now").mockImplementation(() => clock);
+			let frames = 0;
+			const hud = new DownloadActivityHud(() => {
+				frames++;
+			});
+			for (let loaded = 0; loaded < 20; loaded++) {
+				hud.update(activity({ label: "Optimizing skills", unit: "steps", loaded, total: 40 }));
+			}
+			expect(frames).toBe(0);
+
+			clock += 150;
+			vi.advanceTimersByTime(150);
+			expect(frames).toBe(1);
+			expect(plain(hud.render(100))).toMatch(/ 19\/40$/);
+
+			hud.update(activity({ label: "Optimizing skills", unit: "steps", loaded: 20, total: 40 }));
+			expect(frames).toBe(2);
+			hud.dispose();
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("keeps the described rows while only a hidden row changes", () => {
+		const hud = hudAt(1_000_000);
+		hud.update(activity({ id: 1, label: "SmolLM2-135M", loaded: 1, total: 100 }));
+		clock += 200;
+		const shown = hud.describe();
+		hud.update(activity({ id: 2, label: "Optimizing skills", unit: "steps", loaded: 1, total: 40 }));
+		hud.update(activity({ id: 2, label: "Optimizing skills", unit: "steps", loaded: 2, total: 40 }));
+		expect(hud.describe()).toBe(shown);
+
+		clock += 200;
+		expect(hud.describe()).not.toBe(shown);
+		hud.dispose();
+	});
 });
