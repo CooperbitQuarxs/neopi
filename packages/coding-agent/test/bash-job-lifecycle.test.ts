@@ -25,7 +25,8 @@ beforeEach(async () => {
 		getSessionId: () => cwd,
 		getSessionSpawns: () => "*",
 		asyncJobManager: manager,
-		settings: Settings.isolated({}),
+		// This job is local. Don't spend its TERM deadline starting a daemon to check for service-name collisions.
+		settings: Settings.isolated({ "launch.enabled": false }),
 	};
 	tool = new BashTool(session);
 	write = new WriteTool(session);
