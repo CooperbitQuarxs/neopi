@@ -1,4 +1,4 @@
-import { provenanceGlyph, provenanceSuffix, uiProvenanceSuffix } from "../theme/provenance";
+import { provenanceGlyph, provenanceSuffix, uiProvenance, uiProvenanceSuffix } from "../theme/provenance";
 import { slugify } from "@oh-my-pi/pi-utils";
 import { getLocale, t, type Locale } from "@oh-my-pi/pi-utils/i18n";
 import type { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
@@ -183,7 +183,12 @@ function settingsHintsNode(
 			break;
 	}
 	if (canScope) hints.unshift({ keys: ["ctrl+s", "ctrl+shift+s"], label: t("tui.scope.label") });
-	if (canInspect) hints.push({ keys: [DETAILS_KEY], label: t("settings.inspector.details") });
+	if (canInspect)
+		hints.push({
+			keys: [DETAILS_KEY],
+			label: t("settings.inspector.details"),
+			provenance: uiProvenance("features", "settings-inspector"),
+		});
 	return hintsRow([...hints, ...extra]);
 }
 
@@ -1224,7 +1229,8 @@ export class SettingsSelectorComponent implements Component {
 		if (!this.#scopeLocked) {
 			hint += ` · ${formatKeyHint("ctrl+s")}/${formatKeyHint("ctrl+shift+s")} ${t("tui.scope.label")}`;
 		}
-		if (canInspect) hint += ` · ${formatKeyHint(DETAILS_KEY)} ${t("settings.inspector.details")}`;
+		if (canInspect)
+			hint += ` · ${formatKeyHint(DETAILS_KEY)} ${t("settings.inspector.details")}${uiProvenanceSuffix("features", "settings-inspector", true)}`;
 		return hint;
 	}
 

@@ -679,7 +679,7 @@ describe("Tray", () => {
 		const f = fixture();
 		f.jobs.push(job("bg_1"), job("bg_2", { status: "failed", endTime: 2_000, errorText: "boom" }));
 		const { tray } = setup(f);
-		const star = { t: ` ${provenanceGlyph("gold")}`, s: "provenanceGold" };
+		const star = { t: ` ${provenanceGlyph("silver")}`, s: "provenanceSilver" };
 		expect(tray.caption(true)?.p).toEqual({
 			role: "omp.tray.caption",
 			spans: [{ t: "1 job in the background" }, star],

@@ -285,7 +285,10 @@ describe("InteractiveMode tray", () => {
 		// Idle main agent: the caption stands in for the status rows.
 		const caption = children(described[activity]!.node!).find(node => role(node) === "omp.tray.caption");
 		expect(caption?.p).toMatchObject({
-			spans: [{ t: "1 agent, 2 jobs in the background" }, { t: ` ${provenanceGlyph("gold")}`, s: "provenanceGold" }],
+			spans: [
+				{ t: "1 agent, 2 jobs in the background" },
+				{ t: ` ${provenanceGlyph("silver")}`, s: "provenanceSilver" },
+			],
 		});
 
 		const cards = children(described[activity + 1]!.node!);

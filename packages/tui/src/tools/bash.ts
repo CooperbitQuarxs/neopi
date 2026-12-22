@@ -2,6 +2,7 @@ import { t } from "@oh-my-pi/pi-utils/i18n";
 import { type Component, Container } from "../tui";
 import { getProjectDir, jsonContainerEnd, sanitizeText, spillUrl } from "@oh-my-pi/pi-utils";
 import { getThemeEpoch, highlightCode, type Theme } from "../theme/theme";
+import { uiProvenance } from "../theme/provenance";
 import { renderStatusLine } from "../render/status-line";
 import { framedToolCard, type ToolCardSnapshot } from "../render/tool-card";
 import { formatOutputPaneLines } from "../render/output-pane";
@@ -49,7 +50,7 @@ import {
 import { renderShellVisualization, shellVizText } from "./shell-viz-render";
 import { compact, keyed, node, row, span, stableKey, text } from "../native/describe";
 import type { NativeChild } from "../native/node";
-import { quietButton } from "../native/overlay";
+import { provenanceLabel, quietButton } from "../native/overlay";
 import type { ShellStepView } from "./shell-steps";
 import {
 	describeToolCommandNode,
@@ -533,7 +534,11 @@ function describeStepOutput(step: ShellStepView, previewLines: number): NativeCh
 				: undefined;
 	const head = row(
 		compact<NativeChild>([
-			text(step.label, { role: "omp.tool.bash.step.label", wrap: "none", truncate: "end" }),
+			text(provenanceLabel(step.label, uiProvenance("features", "shell-output-source")), {
+				role: "omp.tool.bash.step.label",
+				wrap: "none",
+				truncate: "end",
+			}),
 			step.note !== undefined &&
 				text([span(step.note, "mono")], { role: "omp.tool.bash.step.note", wrap: "none", truncate: "end" }),
 			node("spacer", { grow: 1 }),

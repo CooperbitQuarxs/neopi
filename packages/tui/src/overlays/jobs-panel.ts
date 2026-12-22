@@ -772,7 +772,7 @@ function describeSource(shown: ShellStepView, settled: boolean): NativeNode {
 			text: shown.label,
 			caret: true,
 			trigger: "quiet",
-			title: "Output source",
+			title: `Output source${uiProvenanceSuffix("features", "shell-output-source")}`,
 			align: "start",
 			items: shown.sources.map(source => ({
 				id: `${SOURCE_ACT}${source.id}`,
